@@ -1,4 +1,5 @@
-/* Browser sidebar. Fills its own webview; the page card sits to its right.
+/* Browser sidebar. Fills its own webview; the page card sits to its right (its toolbar is
+   ui/toolbar.html, one per card).
    --strip must match Palette::strip in src/theme.rs (the window behind the card). */
 
 :root {
@@ -106,94 +107,85 @@ body.peek #sidebar { box-shadow: inset -1px 0 0 var(--divider); }
 
 /* ------------------------------------------------------------------ title bar row */
 
+/* The current space's name, centered. Its 30 px row lines up with the card toolbar's
+   (--card-top: where the card starts, below the sidebar's top; sent by the host). */
 #topbar {
+  position: relative;
   flex: none;
   height: 42px;
   display: flex;
-  align-items: center;
-  gap: 1px;
-  margin: 0 -2px;
+  justify-content: center;
+  align-items: flex-start;
+  padding: var(--card-top, 4px) 40px 0;
+  margin: 0 -10px;
   app-region: drag;
 }
-#topbar button { app-region: no-drag; }
-#topbar .spacer { flex: 1; min-width: 8px; }
+#topbar button,
+#topbar input { app-region: no-drag; }
+/* macOS draws its window buttons (the traffic lights) at the top left; keep the name centered. */
+body.mac #topbar { padding: 0 72px; align-items: center; }
 
-#reload .stop-icon { display: none; }
-#reload.loading .stop-icon { display: block; }
-#reload.loading .reload-icon { display: none; }
-
-#window-controls { display: flex; gap: 1px; }
-/* macOS draws its own window buttons (the traffic lights) at the top left of the sidebar. */
-body.mac #window-controls { display: none; }
-body.mac #topbar { padding-left: 64px; }
-#win-max .restore-icon { display: none; }
-body.maximized #win-max .restore-icon { display: block; }
-body.maximized #win-max .max-icon { display: none; }
-#win-close:hover { background: var(--close-hover); color: #fff; }
-
-/* ------------------------------------------------------------------ address */
-
-#address-row {
-  position: relative;
-  flex: none;
-  margin: 4px 0 14px;
+/* Same spot, size and look as the card toolbar's #toggle-sidebar, which it covers. */
+#peek-toggle {
+  display: none;
+  position: absolute;
+  left: calc(var(--card-left, 8px) + 4px);
+  top: calc(var(--card-top, 4px) + 3px);
+  width: 28px;
+  height: 24px;
+  border-radius: 6px;
 }
+#peek-toggle svg { width: 15px; height: 15px; }
+body.peek #peek-toggle { display: grid; }
+/* On macOS the traffic lights are in that corner. */
+body.mac #peek-toggle { display: none; }
 
-#address {
-  width: 100%;
-  height: 38px;
+#space-selector {
+  max-width: 100%;
+  height: 30px;
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 0 68px 0 12px;
-  border-radius: 11px;
-  background: var(--field);
-  text-align: left;
+  gap: 7px;
+  padding: 0 6px 0 10px;
+  border-radius: 8px;
   color: var(--text-soft);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
   transition: background-color 120ms ease;
 }
-#address:hover { background: var(--field-hover); }
-
-#site-icon {
+#space-selector:hover,
+#space-selector[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+#space-selector[hidden] { display: none; }
+#space-selector .chevron { width: 14px; height: 14px; color: var(--muted); }
+#space-dot {
   flex: none;
-  width: 14px;
-  height: 14px;
-  color: var(--muted);
-  display: grid;
-  place-items: center;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--space);
 }
-#site-icon svg { width: 14px; height: 14px; stroke-width: 1.6; }
-#site-icon.insecure { color: #d9822b; }
-
-#address-text {
-  flex: 1;
+#space-name {
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
-  mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+  text-overflow: ellipsis;
 }
-#address-text:empty::before { content: "Search or enter address"; color: var(--muted); }
-
-#copy-link,
-#bookmark {
-  position: absolute;
-  top: 4px;
-  right: 34px;
-  width: 30px;
-  height: 30px;
-  opacity: 0;
-  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+#space-rename {
+  width: 100%;
+  max-width: 180px;
+  height: 26px;
+  margin-top: 2px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  outline: 1.5px solid var(--space);
+  background: var(--field);
+  color: var(--text);
+  font: 600 13px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  text-align: center;
+  user-select: text;
 }
-#bookmark { right: 4px; }
-#address-row:hover #copy-link:not(:disabled),
-#address-row:hover #bookmark:not(:disabled),
-#bookmark.on { opacity: 1; }
-#bookmark.on { color: var(--space); }
-#bookmark.on svg { fill: currentColor; }
-#copy-link .done-icon { display: none; }
-#copy-link.done { opacity: 1; color: var(--text); }
-#copy-link.done .done-icon { display: block; }
-#copy-link.done .copy-icon { display: none; }
 
 /* ------------------------------------------------------------------ tabs */
 
@@ -204,7 +196,7 @@ body.maximized #win-max .max-icon { display: none; }
   flex-direction: column;
   overflow-y: auto;
   overflow-x: hidden;
-  margin: 0 -4px;
+  margin: 6px -4px 0;
   padding: 0 4px;
   scrollbar-width: none;
 }
@@ -313,6 +305,8 @@ kbd {
 .tab-close,
 .tab-audio,
 .tab-home,
+.tab-unsplit,
+.tab-pin,
 .tab-split {
   flex: none;
   display: grid;
@@ -325,6 +319,8 @@ kbd {
 .tab-close svg,
 .tab-audio svg,
 .tab-home svg,
+.tab-unsplit svg,
+.tab-pin svg,
 .tab-split svg { width: 14px; height: 14px; }
 .tab-close { display: none; }
 .tab:hover .tab-close { display: grid; }
@@ -332,12 +328,27 @@ kbd {
 .tab.unloaded:hover .tab-close { display: none; }
 .tab-close:hover,
 .tab-audio:hover,
-.tab-home:hover { background: var(--pressed); color: var(--text); }
+.tab-home:hover,
+.tab-unsplit:hover,
+.tab-pin:hover { background: var(--pressed); color: var(--text); }
+
+/* Pin (or unpin), and separate a split, show on hover with the close button. A new tab
+   can't be pinned. */
+.tab-pin,
+.tab-unsplit { display: none; }
+.tab:hover:not(.blank) .tab-pin { display: grid; }
+.tab.in-split:hover .tab-unsplit { display: grid; }
+/* Drawn on a 24 px grid: the same 1.5 px line at 14 px. */
+.tab-pin svg { stroke-width: 2.4; }
+.tab-pin .unpin-icon { display: none; }
+.tab.pinned .tab-pin .unpin-icon { display: block; }
+.tab.pinned .tab-pin .pin-icon { display: none; }
 
 /* A pinned tab that has left its own page offers the way back. */
 .tab-home { display: none; }
 .tab.away:hover .tab-home { display: grid; }
 
+/* Marks a tab in split view; on hover the button to separate it takes its place. */
 .tab-split { display: none; width: 18px; }
 .tab.in-split .tab-split { display: grid; }
 .tab.in-split:hover .tab-split { display: none; }
@@ -351,49 +362,7 @@ kbd {
 .tab.muted .tab-audio .muted-icon { display: block; }
 .tab.muted .tab-audio .sound-icon { display: none; }
 
-/* ------------------------------------------------------------------ space header and today line */
-
-#space-header {
-  flex: none;
-  height: 26px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 11px;
-  margin-bottom: 2px;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-}
-#space-dot {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--space);
-}
-#space-name {
-  flex: 1;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-#space-rename {
-  flex: 1;
-  min-width: 0;
-  height: 22px;
-  margin: 0 -6px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: 6px;
-  outline: 1.5px solid var(--space);
-  background: var(--field);
-  color: var(--text);
-  font: inherit;
-  user-select: text;
-}
+/* ------------------------------------------------------------------ today line */
 
 #today {
   flex: none;
@@ -501,6 +470,39 @@ body.has-today #today:hover #clear-today { opacity: 1; }
   color: var(--text);
 }
 .menu-item:hover:not(:disabled) { background: var(--hover); }
+.menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.menu-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-right: 9px;
+  border-radius: 50%;
+  background: var(--color);
+}
+.menu-hint {
+  flex: none;
+  margin-left: 12px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+/* A choice (a space): a check marks the current one; the others keep its room. */
+.menu-item.checked .menu-label { font-weight: 600; }
+.menu-item[aria-checked]::after {
+  content: "";
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-left: 8px;
+}
+.menu-item.checked::after {
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.75 8.25l2.75 2.75 5.75-6'/%3E%3C/svg%3E") center / contain no-repeat;
+}
 .menu-item:disabled { color: var(--faint); }
 .menu-item.danger:hover:not(:disabled) { background: var(--close-hover); color: #fff; }
 .menu-sep {

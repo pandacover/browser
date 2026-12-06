@@ -3,7 +3,8 @@
 //! One shared WebView2 environment (one browser process, GPU process and network process;
 //! each tab gets its own renderer). The window has no title bar (`frame.rs`); the sidebar,
 //! the page cards and the split's second card are child "panes", and the command bar is a
-//! popup window owned by the main window.
+//! popup window owned by the main window. Each card pane holds its toolbar's webview along
+//! its top and, below it, one host window per tab.
 //!
 //! WebView2 callbacks only queue a `browser::Event` and post `WM_APP_EVENT`; the window
 //! procedure drains the queue.
@@ -36,11 +37,10 @@ use windows::{
 use windows::core::{Error, Result};
 
 use crate::{
-    browser::{self, Command, Event, FRAME_MESSAGE, PageState, Rect, Surface, TabId, TimerId, WindowAction},
+    browser::{self, Command, Corner, Corners, Event, FRAME_MESSAGE, PageState, Rect, Surface, TabId, TimerId, WindowAction},
     session,
     theme::{Palette, Rgb},
 };
-use frame::PaneShape;
 
 /// Errors the shared browser code sees.
 type Res<T> = std::result::Result<T, String>;
@@ -57,6 +57,7 @@ const UI_HOST: &str = "browser.ui";
 pub const UI_ORIGIN: &str = "https://browser.ui/";
 pub const UI_URL: &str = "https://browser.ui/chrome.html";
 pub const COMMAND_URL: &str = "https://browser.ui/command.html";
+pub const TOOLBAR_URL: &str = "https://browser.ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "https://browser.ui/newtab.html";
 /// Strip along the top edge that resizes the window. Webviews start below it, because
 /// the window only sees the mouse where no webview covers it.
@@ -368,7 +369,14 @@ pub struct Host {
     /// The page cards, clipped to rounded corners. Tab webviews live in the first, except the
     /// right-hand tab of a split, which lives in the second.
     panes: [HWND; 2],
-    pane_shapes: [PaneShape; 2],
+    /// Round each card's corners (`frame::create_corner`), in `Corner::ALL` order.
+    corners: [[HWND; 4]; 2],
+    /// Which of each card's corners are rounded now.
+    rounded: [Corners; 2],
+    /// The corner windows' size (the radius) they were last drawn at.
+    corner_size: i32,
+    /// The window's color, which the corners are drawn in.
+    corner_color: Rgb,
     command_popup: HWND,
     /// Set while in full screen: how to put the window back.
     fullscreen: Option<FullscreenRestore>,
@@ -376,13 +384,16 @@ pub struct Host {
 
 impl Host {
     fn new(hwnd: HWND, palette: &Palette) -> Result<Host> {
-        // Created bottom to top: the sidebar stacks above the page so it can slide over it.
+        // Created bottom to top: the sidebar stacks above the page so it can slide over it,
+        // and over the cards' corners, which stack above the cards.
         let content_pane = frame::create_pane(hwnd)?;
         // The right-hand card of split view; hidden until a split is shown.
         let split_pane = frame::create_pane(hwnd)?;
         unsafe {
             let _ = ShowWindow(split_pane, SW_HIDE);
         }
+        let corner = || frame::create_corner(hwnd);
+        let corners = [[corner()?, corner()?, corner()?, corner()?], [corner()?, corner()?, corner()?, corner()?]];
         let sidebar_pane = frame::create_pane(hwnd)?;
         let command_popup = frame::create_popup(hwnd, palette.dark)?;
         Ok(Host {
@@ -390,7 +401,10 @@ impl Host {
             env: None,
             sidebar_pane,
             panes: [content_pane, split_pane],
-            pane_shapes: [PaneShape::default(); 2],
+            corners,
+            rounded: [[false; 4]; 2],
+            corner_size: 0,
+            corner_color: palette.strip,
             command_popup,
             fullscreen: None,
         })
@@ -432,6 +446,8 @@ impl Host {
         let parent = match surface {
             Surface::Sidebar => self.sidebar_pane,
             Surface::CommandBar => self.command_popup,
+            // Along the top of its card, beside (never over) the tab host windows.
+            Surface::Toolbar(pane) => self.panes[pane],
         };
         self.create_view(parent, false, move |view| Event::UiViewReady(surface, view))
     }
@@ -594,19 +610,43 @@ impl Host {
         frame::set_pane_color(self.panes[pane], rgb);
     }
 
-    /// Clip card pane `pane` to rounded corners at its new size.
-    pub fn shape_pane(&mut self, pane: usize, width: i32, height: i32, radius: i32) {
-        frame::shape_pane(self.panes[pane], &mut self.pane_shapes[pane], width, height, radius);
+    /// Which of card pane `pane`'s corners are rounded, and how much. The corner windows that
+    /// round them move with the card in `move_panes`.
+    pub fn shape_pane(&mut self, pane: usize, _width: i32, _height: i32, radius: i32, corners: Corners) {
+        self.rounded[pane] = corners;
+        if radius != self.corner_size {
+            self.corner_size = radius;
+            for (hwnd, corner) in self.corners.iter().flat_map(|c| c.iter().zip(Corner::ALL)) {
+                frame::paint_corner(*hwnd, corner, radius, self.corner_color);
+            }
+        }
     }
 
-    /// Move the card panes and the sidebar together; `split_change` shows or hides the
-    /// second card.
+    /// Move the card panes, their corners and the sidebar together; `split_change` shows or
+    /// hides the second card.
     pub fn move_panes(&self, cards: [Rect; 2], split_change: Option<bool>, sidebar: Rect) {
-        frame::move_panes(&[
-            (self.panes[0], to_rect(cards[0]), HWND_BOTTOM, None),
-            (self.panes[1], to_rect(cards[1]), HWND_BOTTOM, split_change),
-            (self.sidebar_pane, to_rect(sidebar), HWND_TOP, None),
-        ]);
+        let mut moves = vec![
+            (self.panes[0], to_rect(cards[0]), Some(HWND_BOTTOM), None),
+            (self.panes[1], to_rect(cards[1]), Some(HWND_BOTTOM), split_change),
+        ];
+        let size = self.corner_size;
+        for (pane, card) in cards.iter().enumerate() {
+            let shown = card.width() >= 2 * size && card.height() >= 2 * size && size > 0;
+            for (i, corner) in Corner::ALL.into_iter().enumerate() {
+                let on = shown && self.rounded[pane][i];
+                let (x, y) = match corner {
+                    Corner::TopLeft => (card.left, card.top),
+                    Corner::TopRight => (card.right - size, card.top),
+                    Corner::BottomLeft => (card.left, card.bottom - size),
+                    Corner::BottomRight => (card.right - size, card.bottom - size),
+                };
+                let r = RECT { left: x, top: y, right: x + size, bottom: y + size };
+                // Their place in the stacking order (above the cards, below the sidebar) never changes.
+                moves.push((self.corners[pane][i], r, None, Some(on)));
+            }
+        }
+        moves.push((self.sidebar_pane, to_rect(sidebar), Some(HWND_TOP), None));
+        frame::move_panes(&moves);
     }
 
     /// One frame of the sidebar's slide, paced by the compositor.
@@ -698,7 +738,7 @@ impl View {
         Ok(View { controller, view, host })
     }
 
-    /// Settings and events for the sidebar or the command bar.
+    /// Settings and events for the sidebar, a card's toolbar or the command bar.
     pub fn configure_ui(&self, surface: Surface, ui_dir: &str, background: Rgb) -> Res<()> {
         self.configure_ui_inner(surface, ui_dir, background).map_err(|e| e.to_string())
     }
@@ -709,7 +749,8 @@ impl View {
             let settings = view.Settings()?;
             settings.SetIsStatusBarEnabled(false)?;
             settings.SetIsZoomControlEnabled(false)?;
-            // Lets `app-region: drag` in the sidebar move the window like a title bar.
+            // Lets `app-region: drag` in the sidebar and the toolbars move the window like a
+            // title bar.
             if let Ok(s9) = settings.cast::<ICoreWebView2Settings9>() {
                 s9.SetIsNonClientRegionSupportEnabled(true)?;
             }

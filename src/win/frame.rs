@@ -2,7 +2,8 @@
 //! rounded corners, but has no title bar: the sidebar draws the window buttons, and the
 //! page sits as a rounded card inside a thin margin.
 //!
-//! Also the child "panes" that hold webviews, and the command bar's popup window.
+//! Also the child "panes" that hold webviews, the small windows that round the cards'
+//! corners, and the command bar's popup window.
 
 use windows::{
     Win32::{
@@ -12,7 +13,11 @@ use windows::{
                 DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
                 DwmSetWindowAttribute,
             },
-            Gdi::{BeginPaint, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HBRUSH, PAINTSTRUCT, SetWindowRgn},
+            Gdi::{
+                AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
+                CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
+                FillRect, GetDC, HBRUSH, PAINTSTRUCT, ReleaseDC, SelectObject,
+            },
         },
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
@@ -20,7 +25,7 @@ use windows::{
 };
 
 use super::TOP_RESIZE_DIP;
-use crate::browser::CARD_MARGIN_DIP;
+use crate::browser::{CARD_MARGIN_DIP, Corner};
 
 const PANE_CLASS: PCWSTR = w!("BrowserPane");
 const POPUP_CLASS: PCWSTR = w!("BrowserPopup");
@@ -130,33 +135,123 @@ extern "system" fn pane_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     }
 }
 
-/// A pane's last placement, so layout only touches what actually changed. Re-setting a
-/// window region or a webview's bounds makes it redraw, which shows up as flicker.
-#[derive(Default, Clone, Copy, PartialEq)]
-pub struct PaneShape {
-    pub width: i32,
-    pub height: i32,
-    pub radius: i32,
+/// A small window over one corner of a page card that rounds it: the window's color outside
+/// the arc, see-through inside, with smooth (anti-aliased) edges. Clipping the card itself
+/// with a window region can't anti-alias, which left jagged pixels.
+///
+/// A layered child of the main window (layered children need Windows 8, declared in
+/// app.manifest), above the cards and below the sidebar, so a peeking sidebar covers it. It
+/// lets clicks through (`WS_EX_TRANSPARENT`). Created hidden; `paint_corner` gives it pixels.
+pub fn create_corner(parent: HWND) -> Result<HWND> {
+    unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            PANE_CLASS,
+            PCWSTR::null(),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            None,
+            None,
+            None,
+        )
+    }
 }
 
-/// Clip a pane to rounded corners for its new size. Done before the pane moves (without
-/// redrawing), so the move and the new shape show up in the same frame.
-pub fn shape_pane(pane: HWND, last: &mut PaneShape, width: i32, height: i32, radius: i32) {
-    let shape = PaneShape { width, height, radius };
-    if *last == shape {
+/// Draw a corner window: `size` pixels square, `color` outside an arc of radius `size`.
+pub fn paint_corner(hwnd: HWND, corner: Corner, size: i32, color: (u8, u8, u8)) {
+    if size <= 0 {
         return;
     }
-    *last = shape;
+    let alpha = corner_mask(corner, size);
     unsafe {
-        // The window takes ownership of the region.
-        let region = (radius > 0).then(|| CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2));
-        SetWindowRgn(pane, region, false);
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size, // top-down rows
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        if let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            // Premultiplied BGRA.
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
+            let (r, g, b) = color;
+            for (p, &a) in pixels.iter_mut().zip(&alpha) {
+                let m = |c: u8| (c as u32 * a as u32 + 127) / 255;
+                *p = (a as u32) << 24 | m(r) << 16 | m(g) << 8 | m(b);
+            }
+            let old = SelectObject(dc, bitmap.into());
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                Some(screen),
+                None,
+                Some(&SIZE { cx: size, cy: size }),
+                Some(dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+        }
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
     }
+}
+
+/// How much of each pixel (row by row, `size` square) lies outside the corner's arc, 0-255:
+/// the part the window's color covers. 4×4 samples per pixel smooth the edge.
+pub fn corner_mask(corner: Corner, size: i32) -> Vec<u8> {
+    const N: i32 = 4;
+    let r = size as f32;
+    let mut out = Vec::with_capacity((size * size) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            // Distance from the arc's center, which sits at the corner's inner end.
+            let (cx, cy) = match corner {
+                Corner::TopLeft => (r, r),
+                Corner::TopRight => (0.0, r),
+                Corner::BottomLeft => (r, 0.0),
+                Corner::BottomRight => (0.0, 0.0),
+            };
+            let mut outside = 0;
+            for sy in 0..N {
+                for sx in 0..N {
+                    let px = x as f32 + (sx as f32 + 0.5) / N as f32 - cx;
+                    let py = y as f32 + (sy as f32 + 0.5) / N as f32 - cy;
+                    if px * px + py * py > r * r {
+                        outside += 1;
+                    }
+                }
+            }
+            out.push((outside * 255 / (N * N)) as u8);
+        }
+    }
+    out
 }
 
 /// Move several panes at once, so the screen never shows some moved and others not.
-/// Each move can also show (`Some(true)`) or hide (`Some(false)`) its pane.
-pub fn move_panes(moves: &[(HWND, RECT, HWND, Option<bool>)]) {
+/// Each move can put the window after another in the stacking order (`None` keeps its place),
+/// and show (`Some(true)`) or hide (`Some(false)`) it.
+pub fn move_panes(moves: &[(HWND, RECT, Option<HWND>, Option<bool>)]) {
     unsafe {
         let Ok(mut dwp) = BeginDeferWindowPos(moves.len() as i32) else { return };
         for &(pane, r, after, show) in moves {
@@ -165,15 +260,16 @@ pub fn move_panes(moves: &[(HWND, RECT, HWND, Option<bool>)]) {
                 Some(false) => SWP_HIDEWINDOW,
                 None => SET_WINDOW_POS_FLAGS(0),
             };
+            let order = if after.is_none() { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
             match DeferWindowPos(
                 dwp,
                 pane,
-                Some(after),
+                after,
                 r.left,
                 r.top,
                 (r.right - r.left).max(0),
                 (r.bottom - r.top).max(0),
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | visibility,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | visibility | order,
             ) {
                 Ok(next) => dwp = next,
                 Err(_) => return,
@@ -309,5 +405,28 @@ pub fn on_nchittest(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             HTCLIENT
         };
         LRESULT(code as isize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corner_masks_cover_the_outside_of_the_arc() {
+        let size = 8;
+        let at = |m: &Vec<u8>, x: i32, y: i32| m[(y * size + x) as usize];
+        let tl = corner_mask(Corner::TopLeft, size);
+        assert_eq!(at(&tl, 0, 0), 255, "the very corner is the window's color");
+        assert_eq!(at(&tl, 7, 7), 0, "next to the card is see-through");
+        assert_eq!(at(&tl, 7, 0), 0, "the top edge, away from the corner, is the card's");
+        assert!(tl.iter().any(|&a| a > 0 && a < 255), "the edge is smooth");
+        // The others are mirror images.
+        let br = corner_mask(Corner::BottomRight, size);
+        assert_eq!(at(&br, 7, 7), 255);
+        assert_eq!(at(&br, 0, 0), 0);
+        assert_eq!(at(&corner_mask(Corner::TopRight, size), 7, 0), 255);
+        assert_eq!(at(&corner_mask(Corner::BottomLeft, size), 0, 7), 255);
+        assert_eq!(at(&tl, 2, 5), at(&br, 5, 2));
     }
 }

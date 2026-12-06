@@ -1,4 +1,4 @@
-// Checks the sidebar and command bar pages in a headless Chromium (no window), with a fake
+// Checks the sidebar, card toolbar and command bar pages in a headless Chromium (no window), with a fake
 // host: `chrome.webview` is replaced by a stub that records what the page sends and lets the
 // test deliver the host's messages. Covers rendering, menus, dragging and the command bar's
 // query protocol; the Rust side is covered by `cargo test` and the live browser by e2e.mjs.
@@ -192,7 +192,7 @@ await check("tab classes: unloaded, away from pin, split partner, active", async
   if (!c4.includes("split-partner") || c4.includes("active")) throw new Error("tab 4: " + c4);
 });
 
-await check("space header, color and switcher", async () => {
+await check("space name, color and switcher", async () => {
   eq(await ui.evaluate(() => document.querySelector("#space-name").textContent), "Home");
   eq(await ui.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--space").trim()), "#5b6cf0");
   eq(await ui.evaluate(() => [...document.querySelectorAll(".space-button")].map((b) => b.classList.contains("current"))), [true, false]);
@@ -213,10 +213,76 @@ await check("switching spaces neither rebuilds the dots nor fades the list in", 
   await deliver(ui, baseState);
 });
 
-await check("bookmark star reflects state and toggles", async () => {
-  eq(await ui.evaluate(() => document.querySelector("#bookmark").classList.contains("on")), true);
-  await ui.evaluate(() => document.querySelector("#bookmark").click());
-  if (!(await lastSent(ui, "toggleBookmark"))) throw new Error("not sent");
+await check("the sidebar no longer has the page, sidebar or window buttons (they're in the card toolbars)", async () => {
+  eq(await ui.evaluate(() => ["#back", "#forward", "#reload", "#address", "#copy-link", "#bookmark", "#toggle-sidebar",
+    "#window-controls", "#win-close", "#space-header"].filter((s) => document.querySelector(s))), []);
+});
+
+await check("the space selector sits centered in the title row and switches spaces", async () => {
+  const [sel, top] = await ui.evaluate(() => ["#space-selector", "#topbar"].map((s) => {
+    const r = document.querySelector(s).getBoundingClientRect();
+    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+  }));
+  const middle = (sel.left + sel.right) / 2;
+  if (Math.abs(middle - 126) > 1) throw new Error(`not centered in the 252 px sidebar: ${middle}`);
+  if (sel.top < top.top || sel.bottom > top.bottom) throw new Error("outside the title row");
+  // Lined up with the card toolbar's 30 px row (the card starts 4 px below the sidebar's top).
+  await deliver(ui, { ...baseState, cardLeft: 8, cardTop: 4 });
+  eq(await ui.evaluate(() => { const r = document.querySelector("#space-selector").getBoundingClientRect(); return [r.top, r.height]; }), [4, 30]);
+  await ui.click("#space-selector");
+  const items = await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].map((b) => [b.querySelector(".menu-label").textContent, b.getAttribute("aria-checked")]));
+  eq(items, [["Home", "true"], ["Work", "false"], ["Rename space", null], ["New space", null]]);
+  eq(await ui.evaluate(() => document.querySelector("#space-selector").getAttribute("aria-expanded")), "true");
+  const menu = await ui.evaluate(() => { const r = document.querySelector("#menu").getBoundingClientRect(); return [r.left, r.right, r.top]; });
+  if (menu[0] < 0 || menu[1] > 252 || menu[2] < sel.bottom) throw new Error("menu misplaced: " + menu);
+  await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].find((b) => b.textContent.startsWith("Work")).click());
+  eq((await lastSent(ui, "switchSpace")).space, 2);
+  // Clicking the selector again closes its own menu.
+  await ui.click("#space-selector");
+  await ui.click("#space-selector");
+  eq(await ui.evaluate(() => document.querySelector("#menu").hidden), true, "second click closes");
+  // Rename from the menu edits the name in place.
+  await ui.click("#space-selector");
+  await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].find((b) => b.textContent === "Rename space").click());
+  eq(await ui.evaluate(() => [document.querySelector("#space-selector").hidden, document.activeElement.id]), [true, "space-rename"]);
+  await ui.keyboard.press("Escape");
+  eq(await ui.evaluate(() => document.querySelector("#space-selector").hidden), false);
+});
+
+await check("the slid-out sidebar shows the card toolbar's sidebar button in the same spot", async () => {
+  await deliver(ui, { ...baseState, cardLeft: 8, cardTop: 4 });
+  eq(await ui.evaluate(() => getComputedStyle(document.querySelector("#peek-toggle")).display), "none", "docked");
+  await deliver(ui, { ...baseState, sidebar: "peek", cardLeft: 8, cardTop: 4 });
+  // The toolbar's button is 4 px in and 3 px down from the card's corner (see the toolbar check).
+  eq(await ui.evaluate(() => { const r = document.querySelector("#peek-toggle").getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }), [12, 7, 28, 24]);
+  await ui.evaluate(() => (window.__sent.length = 0));
+  await ui.click("#peek-toggle");
+  eq((await sent(ui)).map((m) => m.cmd), ["toggleSidebar"]);
+  await deliver(ui, baseState);
+});
+
+await check("hovering a tab shows pin, unsplit (in split view) and close", async () => {
+  await deliver(ui, baseState);
+  const shown = (id) => ui.evaluate((id) => [".tab-unsplit", ".tab-pin", ".tab-close", ".tab-split"]
+    .filter((s) => getComputedStyle(document.querySelector(`.tab[data-id="${id}"] ${s}`)).display !== "none"), id);
+  eq(await shown(3), [".tab-split"], "not hovered: only the split mark");
+  await ui.hover('.tab[data-id="3"] .tab-title');
+  eq(await shown(3), [".tab-unsplit", ".tab-pin", ".tab-close"]);
+  await ui.evaluate(() => (window.__sent.length = 0));
+  await ui.click('.tab[data-id="3"] .tab-pin');
+  await ui.click('.tab[data-id="3"] .tab-unsplit');
+  eq(await sent(ui), [{ cmd: "pin", id: 3 }, { cmd: "separate" }], "no activate either");
+  await ui.hover('.tab[data-id="2"] .tab-title');
+  eq(await shown(2), [".tab-pin", ".tab-close"]);
+  eq(await ui.evaluate(() => document.querySelector('.tab[data-id="2"] .tab-pin').title), "Unpin tab");
+  await ui.click('.tab[data-id="2"] .tab-pin');
+  eq((await sent(ui)).pop(), { cmd: "unpin", id: 2 });
+  // A new tab can't be pinned.
+  await deliver(ui, { ...baseState, tabs: [...baseState.tabs, tab(9, { newTab: true, url: "" })] });
+  await ui.hover('.tab[data-id="9"] .tab-title');
+  eq(await shown(9), [".tab-close"]);
+  await deliver(ui, baseState);
+  await ui.mouse.move(0, 0);
 });
 
 await check("tab menu: pin a today tab, move it to another space, split with it", async () => {
@@ -299,11 +365,107 @@ await check("Clear and Archive buttons", async () => {
   if (!(await lastSent(ui, "clearToday")) || !(await lastSent(ui, "openArchive"))) throw new Error("not sent");
 });
 
+// ------------------------------------------------------------------ card toolbar
+const bar1 = await newPage("toolbar.html", 760, 30);
+const toolbarState = {
+  type: "state", bookmarked: true, inactive: false, color: "#e5484d",
+  sidebarButton: true, windowButtons: true, sidebar: "docked", maximized: false,
+  tab: { url: "https://www.example.com/path?q=1", loading: false, canBack: true, canForward: false, newTab: false },
+};
+const box = (page, sel) => page.evaluate((s) => {
+  const r = document.querySelector(s).getBoundingClientRect();
+  return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+}, sel);
+
+await check("toolbar says ready", async () => eq((await sent(bar1))[0].cmd, "ready"));
+
+await check("toolbar shows its tab: site, history buttons, bookmark star", async () => {
+  await deliver(bar1, toolbarState);
+  eq(await bar1.evaluate(() => document.querySelector("#address-text").textContent), "example.com");
+  eq(await bar1.evaluate(() => document.querySelector("#address").title), "https://www.example.com/path?q=1 (Ctrl+L)");
+  eq(await bar1.evaluate(() => [document.querySelector("#back").disabled, document.querySelector("#forward").disabled]), [false, true]);
+  eq(await bar1.evaluate(() => document.querySelector("#site-icon").dataset.icon), "lock");
+  eq(await bar1.evaluate(() => document.querySelector("#bookmark").classList.contains("on")), true);
+  eq(await bar1.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--space").trim()), "#e5484d");
+});
+
+await check("toolbar layout: sidebar button, nav buttons, omnibox with copy link inside, bookmark beside it, extensions, window buttons", async () => {
+  const [toggle, back, fwd, reload, omni, copy, star, ext, min, max, close] = await Promise.all(
+    ["#toggle-sidebar", "#back", "#forward", "#reload", "#omnibox", "#copy-link", "#bookmark", "#extensions-button",
+      "#win-min", "#win-max", "#win-close"].map((s) => box(bar1, s)));
+  // #peek-toggle in the sidebar copies this spot.
+  eq([toggle.left, toggle.top, toggle.right - toggle.left, toggle.bottom - toggle.top], [4, 3, 28, 24], "sidebar button");
+  if (!(toggle.right <= back.left && back.right <= fwd.left && fwd.right <= reload.left && reload.right <= omni.left)) throw new Error("nav buttons out of order");
+  if (!(copy.left >= omni.left && copy.right <= omni.right && copy.top >= omni.top && copy.bottom <= omni.bottom)) {
+    throw new Error(`copy link not inside the omnibox: ${JSON.stringify([copy, omni])}`);
+  }
+  if (!(omni.right <= star.left && star.left - omni.right < 12)) throw new Error(`bookmark not beside the omnibox: ${JSON.stringify([omni, star])}`);
+  if (!(star.right <= ext.left && ext.right <= min.left && min.right <= max.left && max.right <= close.left)) {
+    throw new Error(`window buttons not after extensions: ${JSON.stringify([ext, min, max, close])}`);
+  }
+  if (!(close.right <= 760 && 760 - close.right < 8)) throw new Error(`close not at the end: ${JSON.stringify(close)}`);
+  for (const b of [toggle, back, omni, star, ext, close]) if (b.top < 0 || b.bottom > 30) throw new Error("taller than the toolbar");
+});
+
+await check("toolbar buttons send their commands; the extensions placeholder sends nothing", async () => {
+  await bar1.evaluate(() => (window.__sent.length = 0));
+  for (const sel of ["#toggle-sidebar", "#back", "#reload", "#address", "#bookmark", "#win-min", "#win-max", "#win-close"]) await bar1.click(sel);
+  // aria-disabled, so Playwright won't click it unless forced.
+  await bar1.click("#extensions-button", { force: true });
+  eq((await sent(bar1)).map((m) => m.cmd),
+    ["toggleSidebar", "back", "reload", "openCommandBar", "toggleBookmark", "minimize", "maximize", "close"]);
+});
+
+await check("toolbar: only the first card has the sidebar button, only the last the window buttons", async () => {
+  const display = () => bar1.evaluate(() => ["#toggle-sidebar", "#window-controls"].map((s) => getComputedStyle(document.querySelector(s)).display));
+  eq(await display(), ["grid", "flex"], "single card");
+  await deliver(bar1, { ...toolbarState, windowButtons: false });
+  eq(await display(), ["grid", "none"], "left card of a split");
+  await deliver(bar1, { ...toolbarState, sidebarButton: false });
+  eq(await display(), ["none", "flex"], "right card of a split");
+  await deliver(bar1, { ...toolbarState, maximized: true, sidebar: "hidden" });
+  eq(await bar1.evaluate(() => [document.querySelector("#win-max").title, document.querySelector("#toggle-sidebar").title]), ["Restore", "Show sidebar (Ctrl+S)"]);
+  await deliver(bar1, toolbarState);
+  eq(await bar1.evaluate(() => document.querySelector("#toggle-sidebar").title), "Hide sidebar (Ctrl+S)");
+});
+
+await check("toolbar: loading turns reload into stop", async () => {
+  await deliver(bar1, { ...toolbarState, tab: { ...toolbarState.tab, loading: true } });
+  eq(await bar1.evaluate(() => document.querySelector("#reload").title), "Stop");
+  await bar1.click("#reload");
+  eq((await sent(bar1)).pop().cmd, "stop");
+});
+
+await check("toolbar: a new tab page shows the placeholder, no star or copy link", async () => {
+  await deliver(bar1, { ...toolbarState, bookmarked: false, tab: { url: "", loading: true, canBack: false, canForward: false, newTab: true } });
+  eq(await bar1.evaluate(() => document.querySelector("#address-text").textContent), "");
+  eq(await bar1.evaluate(() => document.querySelector("#reload").title), "Reload (F5)");
+  eq(await bar1.evaluate(() => [document.querySelector("#bookmark").disabled, document.querySelector("#copy-link").disabled]), [true, true]);
+});
+
+await check("toolbar: the other card of a split is marked inactive", async () => {
+  await deliver(bar1, { ...toolbarState, inactive: true });
+  eq(await bar1.evaluate(() => document.body.classList.contains("inactive")), true);
+  await deliver(bar1, toolbarState);
+  eq(await bar1.evaluate(() => document.body.classList.contains("inactive")), false);
+});
+
+await check("toolbar fits a narrow split card without overflowing", async () => {
+  await bar1.setViewportSize({ width: 300, height: 30 });
+  for (const [side, extra] of [["left", { windowButtons: false }], ["right", { sidebarButton: false }]]) {
+    await deliver(bar1, { ...toolbarState, ...extra });
+    const last = await box(bar1, side === "left" ? "#bookmark" : "#win-close");
+    eq(await bar1.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${side}: no overflow`);
+    if (last.right > 300) throw new Error(`${side}: cut off at ${last.right}`);
+  }
+  await deliver(bar1, toolbarState);
+});
+
 // ------------------------------------------------------------------ platforms
 await check("Windows: our own window buttons and Ctrl shortcut hints", async () => {
   eq(await ui.evaluate(() => document.body.classList.contains("mac")), false);
-  eq(await ui.evaluate(() => getComputedStyle(document.querySelector("#window-controls")).display), "flex");
-  eq(await ui.evaluate(() => document.querySelector("#back").title), "Back (Alt+Left)");
+  eq(await bar1.evaluate(() => getComputedStyle(document.querySelector("#window-controls")).display), "flex");
+  eq(await bar1.evaluate(() => document.querySelector("#back").title), "Back (Alt+Left)");
   eq(await ui.evaluate(() => document.querySelector("#new-tab kbd").textContent), "Ctrl T");
 });
 
@@ -316,19 +478,33 @@ await check("macOS: the traffic lights instead of our window buttons, ⌘ shortc
   await mac.evaluate((d) => window.__deliver(d), baseState);
   const get = (fn, arg) => mac.evaluate(fn, arg);
   eq(await get(() => document.body.classList.contains("mac")), true);
-  eq(await get(() => getComputedStyle(document.querySelector("#window-controls")).display), "none");
-  eq(await get(() => getComputedStyle(document.querySelector("#topbar")).paddingLeft), "64px");
-  eq(await get(() => document.querySelector("#back").title), "Back (⌘[)");
-  eq(await get(() => document.querySelector("#forward").title), "Forward (⌘])");
+  // Room for the traffic lights on the left, and as much on the right so the name stays centered.
+  eq(await get(() => [getComputedStyle(document.querySelector("#topbar")).paddingLeft, getComputedStyle(document.querySelector("#topbar")).paddingRight]), ["72px", "72px"]);
   eq(await get(() => document.querySelector("#new-tab kbd").textContent), "⌘T");
-  eq(await get(() => document.querySelector("#reload").title), "Reload (⌘R)");
-  eq(await get(() => document.querySelector("#toggle-sidebar").title), "Hide sidebar (⌘S)");
+  eq(await get(() => document.querySelector("#peek-toggle").title), "Keep sidebar open (⌘S)");
   eq(await get(() => document.querySelector(".space-button").title), "Home (⌃1)");
   eq(await get(() => document.querySelector('.tab[data-id="5"] .tab-close').title), "Close tab (⌘W)");
   eq(await get(() => document.querySelector('.tab[data-id="3"] .tab-split').title), "In split view (⌘\\)");
+  eq((await get(() => window.__sent))[0].cmd, "ready");
+  await mac.close();
+});
+
+await check("macOS: the card toolbar's hints use ⌘", async () => {
+  const mac = await browser.newPage({ viewport: { width: 760, height: 30 } });
+  mac.on("pageerror", (e) => errors.push(`toolbar.html (macOS): ${e.message}`));
+  await mac.addInitScript(() => Object.defineProperty(Navigator.prototype, "platform", { get: () => "MacIntel" }));
+  await mac.addInitScript(fakeHost);
+  await mac.goto(UI + "toolbar.html");
+  await mac.evaluate((d) => window.__deliver(d), { ...toolbarState, tab: { ...toolbarState.tab, url: "https://t3.example/" } });
+  const get = (fn) => mac.evaluate(fn);
+  eq(await get(() => document.querySelector("#back").title), "Back (⌘[)");
+  eq(await get(() => document.querySelector("#forward").title), "Forward (⌘])");
+  eq(await get(() => document.querySelector("#reload").title), "Reload (⌘R)");
+  eq(await get(() => document.querySelector("#toggle-sidebar").title), "Hide sidebar (⌘S)");
+  eq(await get(() => getComputedStyle(document.querySelector("#window-controls")).display), "none", "traffic lights instead");
+  eq(await get(() => document.querySelector("#bookmark").title), "Remove bookmark (⌘D)");
   // Only the hints change, never a page's address.
   eq(await get(() => document.querySelector("#address").title), "https://t3.example/ (⌘L)");
-  eq((await get(() => window.__sent))[0].cmd, "ready");
   await mac.close();
 });
 
@@ -357,6 +533,16 @@ await check("mac host bridge: the sidebar talks to the host through window.ipc",
     ["1", "2", "today", "3", "4", "5"]);
   await page.click('.tab[data-id="5"]');
   eq((await ipc(page)).filter((m) => m.cmd === "activate").pop(), { cmd: "activate", id: 5 });
+  await page.close();
+});
+
+await check("mac host bridge: the toolbar talks to the host through window.ipc", async () => {
+  const page = await macHostPage("toolbar.html", 760, 30);
+  eq((await ipc(page))[0], { cmd: "ready" });
+  await receive(page, toolbarState);
+  eq(await page.evaluate(() => document.querySelector("#address-text").textContent), "example.com");
+  await page.click("#address");
+  eq((await ipc(page)).pop(), { cmd: "openCommandBar" });
   await page.close();
 });
 

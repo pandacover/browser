@@ -1,0 +1,229 @@
+/* Toolbar across the top of a page card (one per card; two in split view). Fills its own
+   webview: a compact 30 px strip (TOOLBAR_HEIGHT_DIP in src/browser.rs).
+   --bar must match Palette::toolbar in src/theme.rs (the webview's background before it draws). */
+
+:root {
+  --bar: #f7f7f9;
+  --text: #1d1d22;
+  --text-soft: #3b3b44;
+  --muted: #74747f;
+  --hover: rgba(20, 20, 40, 0.055);
+  --pressed: rgba(20, 20, 40, 0.09);
+  --field: rgba(20, 20, 40, 0.05);
+  --field-hover: rgba(20, 20, 40, 0.075);
+  --divider: rgba(20, 20, 40, 0.08);
+  /* The line under the toolbar: the window's color (--strip in chrome.css), the same as the
+     seam between split cards, so every edge of a card reads alike. */
+  --edge: #e8e8ec;
+  --accent: #4b5bd6;
+  --close-hover: #c42b1c;
+  /* The current space's color (set from the host's state). */
+  --space: var(--accent);
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bar: #222226;
+    --text: #ececef;
+    --text-soft: #c9c9d0;
+    --muted: #8d8d97;
+    --hover: rgba(255, 255, 255, 0.05);
+    --pressed: rgba(255, 255, 255, 0.085);
+    --field: rgba(255, 255, 255, 0.055);
+    --field-hover: rgba(255, 255, 255, 0.08);
+    --divider: rgba(255, 255, 255, 0.07);
+    --edge: #18181b;
+    --accent: #8c9bff;
+    color-scheme: dark;
+  }
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bar);
+  color: var(--text);
+  font: 12.5px/16px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  background: none;
+  padding: 0;
+  outline: none;
+}
+
+svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.icon-button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--muted);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.icon-button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.icon-button:active:not(:disabled) { background: var(--pressed); }
+.icon-button:disabled { opacity: 0.35; }
+
+/* ------------------------------------------------------------------ the bar */
+
+#toolbar {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding: 0 4px;
+  /* The line between the toolbar and the page. */
+  box-shadow: inset 0 -1px 0 var(--edge);
+  app-region: drag;
+}
+#toolbar button { app-region: no-drag; }
+
+/* Only the first card's toolbar has the sidebar button. Its spot (4 px in, 3 px down) is
+   copied by #peek-toggle in chrome.css. */
+#toggle-sidebar { display: none; margin-right: 3px; }
+body.sidebar-button #toggle-sidebar { display: grid; }
+
+#reload .stop-icon { display: none; }
+#reload.loading .stop-icon { display: block; }
+#reload.loading .reload-icon { display: none; }
+
+/* ------------------------------------------------------------------ omnibox */
+
+#omnibox {
+  position: relative;
+  flex: 1;
+  min-width: 56px;
+  margin: 0 3px 0 5px;
+  app-region: no-drag;
+}
+
+#address {
+  width: 100%;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 28px 0 9px;
+  border-radius: 7px;
+  background: var(--field);
+  text-align: left;
+  color: var(--text-soft);
+  transition: background-color 120ms ease;
+}
+#address:hover { background: var(--field-hover); }
+/* The other card in split view: its address is quieter. */
+body.inactive #address { color: var(--muted); }
+
+#site-icon {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+}
+#site-icon svg { width: 13px; height: 13px; stroke-width: 1.6; }
+#site-icon.insecure { color: #d9822b; }
+
+#address-text {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  mask-image: linear-gradient(to right, #000 calc(100% - 12px), transparent);
+}
+#address-text:empty::before { content: "Search or enter address"; color: var(--muted); }
+
+/* Sits inside the omnibox, at its right end; shows while the omnibox is hovered. */
+#copy-link {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 22px;
+  height: 20px;
+  border-radius: 5px;
+  opacity: 0;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+#copy-link svg { width: 13px; height: 13px; }
+#omnibox:hover #copy-link:not(:disabled) { opacity: 1; }
+#copy-link:hover:not(:disabled) { background: var(--pressed); }
+#copy-link .done-icon { display: none; }
+#copy-link.done { opacity: 1; color: var(--text); }
+#copy-link.done .done-icon { display: block; }
+#copy-link.done .copy-icon { display: none; }
+
+#bookmark.on { color: var(--space); }
+#bookmark.on svg { fill: currentColor; }
+
+/* ------------------------------------------------------------------ extensions */
+
+#extensions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 2px;
+}
+#extensions::before {
+  content: "";
+  width: 1px;
+  height: 14px;
+  background: var(--divider);
+}
+/* A placeholder until extensions exist: no hover or press feedback. */
+#extensions-button { cursor: default; opacity: 0.6; }
+#extensions-button:hover,
+#extensions-button:active { background: none; color: var(--muted); }
+
+/* ------------------------------------------------------------------ window buttons */
+
+/* Only the last card's toolbar has them; macOS draws its own (the traffic lights). */
+#window-controls {
+  flex: none;
+  display: none;
+  align-items: center;
+  gap: 1px;
+  margin-left: 2px;
+}
+body.window-buttons #window-controls { display: flex; }
+body.mac #window-controls { display: none; }
+#window-controls::before {
+  content: "";
+  width: 1px;
+  height: 14px;
+  margin-right: 4px;
+  background: var(--divider);
+}
+#win-max .restore-icon { display: none; }
+body.maximized #win-max .restore-icon { display: block; }
+body.maximized #win-max .max-icon { display: none; }
+#win-close:hover { background: var(--close-hover); color: #fff; }
+
+/* A narrow split card: the placeholder goes first, so the window buttons always fit. */
+@media (max-width: 360px) {
+  #extensions { display: none; }
+}
