@@ -1,14 +1,16 @@
-//! Browser state, the same on every platform: two UI webviews written in HTML under `ui/`
-//! (the sidebar, and the command bar that floats over the page), and one webview per tab.
+//! Browser state, the same on every platform: UI webviews written in HTML under `ui/` (the
+//! sidebar, a toolbar across the top of each page card, and the command bar that floats over
+//! the page), and one webview per tab.
 //! Everything native (the window, its panes, timers, the webviews themselves) goes through
 //! `platform::Host` and `platform::View`: WebView2 and Win32 on Windows (`src/win`), WebKit and
 //! AppKit on macOS (`src/mac`).
 //!
-//! Layout: the sidebar sits on the left; the active tab is a rounded card to its right.
+//! Layout: the sidebar sits on the left; the active tab is a card to its right.
 //! Each lives in its own "pane" (a child window on Windows, a view on macOS), so the sidebar
 //! can slide out over the page when it's hidden ("peek"). In split view a second card pane sits
-//! beside the first, and the right-hand tab's webview is moved into it. The command bar floats
-//! above everything.
+//! right beside the first (a hairline apart), and the right-hand tab's webview is moved into
+//! it. Each card pane has its own toolbar webview along its top (back, forward, reload, the
+//! omnibox), and the tab's page sits below it. The command bar floats above everything.
 //!
 //! Tabs belong to spaces; the sidebar shows the current space's pinned tabs, then its
 //! "today" tabs. Pinned tabs remember their own page and only unload when closed. Today tabs
@@ -16,7 +18,8 @@
 //! history and bookmarks (`library.rs`), which the command bar searches.
 //!
 //! No flicker: the UI webviews never stop rendering. A hidden sidebar is only moved out of
-//! sight, and a closed command bar is only parked out of sight, so showing them never shows an
+//! sight, a toolbar in full screen is only moved above its card, and a closed command bar is
+//! only parked out of sight, so showing them never shows an
 //! empty frame. The command bar is revealed only once its page says it has drawn the new content.
 //! Panes move together in one batch, and nothing is re-set unless it changed.
 //!
@@ -36,15 +39,21 @@ use serde_json::{Value, json};
 
 use crate::{
     library::{Library, Page},
-    platform::{self, COMMAND_URL, Host, NEW_TAB_URL, UI_ORIGIN, UI_URL, View},
+    platform::{self, COMMAND_URL, Host, NEW_TAB_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
     session,
     theme::{Palette, Rgb},
 };
 
 /// Gap around the page card, in device-independent pixels.
 pub const CARD_MARGIN_DIP: i32 = 8;
-/// Corner radius of the page card.
+/// Corner radius of the page card. In split view only the outer corners are rounded; the two
+/// cards meet square at the seam (`rounded_corners`).
 pub const CARD_RADIUS_DIP: i32 = 8;
+/// Height of the toolbar across the top of each page card (`#toolbar` in ui/toolbar.css fills it).
+const TOOLBAR_HEIGHT_DIP: i32 = 30;
+/// The seam between the two cards of a split: the window's color shows through it as a
+/// hairline, so two pages (or toolbars) of the same color don't run into each other.
+const SPLIT_DIVIDER_DIP: i32 = 1;
 /// Sidebar width in device-independent pixels; the user can drag its edge.
 const SIDEBAR_DEFAULT_DIP: i32 = 252;
 const SIDEBAR_MIN_DIP: i32 = 200;
@@ -58,6 +67,9 @@ const TIMER_PRESENT: TimerId = 4;
 /// Hides the sidebar even if the page never confirmed it had drawn at its new size.
 const TIMER_HIDE: TimerId = 5;
 const HIDE_TIMEOUT_MS: u32 = 150;
+/// Hides the outgoing tab even if the incoming one never confirmed it had drawn.
+const TIMER_SWAP: TimerId = 6;
+const SWAP_TIMEOUT_MS: u32 = 200;
 /// Prefix of the message a page sends (through a script we run) once it has drawn a frame.
 pub const FRAME_MESSAGE: &str = "__browser_frame_";
 const PEEK_TICK_MS: u32 = 10;
@@ -108,6 +120,33 @@ const BACKGROUND_SCRIPT: &str = r#"(() => {
     (matchMedia("(prefers-color-scheme: dark)").matches &&
       /dark/.test(getComputedStyle(document.documentElement).colorScheme) ? "rgb(18, 18, 18)" : "rgb(255, 255, 255)");
 })()"#;
+
+/// A corner of a page card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Corner {
+    pub const ALL: [Corner; 4] = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight];
+}
+
+/// Which of a card's corners are rounded, in `Corner::ALL` order.
+pub type Corners = [bool; 4];
+
+/// A card's rounded corners: all four on its own; in split view only the ones away from the
+/// seam (the left card's left pair, the right card's right pair); none in full screen.
+pub fn rounded_corners(pane: usize, split: bool, fullscreen: bool) -> Corners {
+    match (fullscreen, split, pane) {
+        (true, _, _) => [false; 4],
+        (false, false, _) => [true; 4],
+        (false, true, 0) => [true, false, true, false],
+        (false, true, _) => [false, true, false, true],
+    }
+}
 
 pub type TabId = u32;
 type SpaceId = u32;
@@ -179,6 +218,8 @@ pub enum Event {
 pub enum Surface {
     Sidebar,
     CommandBar,
+    /// The toolbar of card pane 0 or 1 (the right side of a split).
+    Toolbar(usize),
 }
 
 impl Surface {
@@ -186,6 +227,7 @@ impl Surface {
         match self {
             Surface::Sidebar => UI_URL,
             Surface::CommandBar => COMMAND_URL,
+            Surface::Toolbar(_) => TOOLBAR_URL,
         }
     }
 }
@@ -331,6 +373,10 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         command_height_dip: COMMAND_MIN_HEIGHT_DIP,
         command_bounds: Rect::default(),
         command_mode: CommandMode::NewTab,
+        toolbars: [None, None],
+        toolbar_ready: [false; 2],
+        toolbar_sent: [String::new(), String::new()],
+        toolbar_bounds: [Rect::default(); 2],
         tabs: Vec::new(),
         active: None,
         next_id: 1,
@@ -358,6 +404,10 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         saved_session: String::new(),
         hide_pending: None,
         frame_nonce: 0,
+        retiring: Vec::new(),
+        swap_pending: None,
+        retiring_rects: [Rect::default(); 2],
+        closing: Vec::new(),
     };
 
     let mut maximized = false;
@@ -506,6 +556,27 @@ impl Split {
     }
 }
 
+/// A tab's webview that has left the screen but is still showing, on top of the tab that
+/// replaces it, until that one has drawn (`Browser::sync_views`).
+struct Retiring {
+    id: TabId,
+    view: View,
+    pane: usize,
+    bounds: Rect,
+    /// The tab is gone (closed or unloaded): close the view instead of hiding it.
+    close: bool,
+}
+
+/// A script that has the page post `FRAME_MESSAGE` + `nonce` once it has drawn. Three
+/// animation frames: the page lays out (at a new size, or after being shown), draws, and that
+/// frame reaches the screen.
+fn frame_signal_script(nonce: u32) -> String {
+    format!(
+        "requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => \
+         window.chrome?.webview?.postMessage('{FRAME_MESSAGE}{nonce}'))))"
+    )
+}
+
 #[derive(Clone, Copy)]
 struct Slide {
     start: Instant,
@@ -539,6 +610,13 @@ pub struct Browser {
     command_height_dip: i32,
     command_bounds: Rect,
     command_mode: CommandMode,
+    /// The toolbar along the top of each card pane; each shows the tab in its pane.
+    toolbars: [Option<View>; 2],
+    toolbar_ready: [bool; 2],
+    /// The state last posted to each toolbar, so an unchanged one isn't sent again.
+    toolbar_sent: [String; 2],
+    /// Bounds last given to each toolbar's webview, relative to its pane.
+    toolbar_bounds: [Rect; 2],
     /// Every space's tabs. Within a space, pinned and today tabs each keep this order.
     tabs: Vec<Tab>,
     active: Option<TabId>,
@@ -579,6 +657,14 @@ pub struct Browser {
     /// the frame message it waits for).
     hide_pending: Option<u32>,
     frame_nonce: u32,
+    /// Outgoing tabs still on screen, over the incoming ones, until those have drawn.
+    retiring: Vec<Retiring>,
+    /// The nonce of the frame message that ends `retiring`.
+    swap_pending: Option<u32>,
+    /// The card panes `retiring` was set up for; if they change, it ends at once.
+    retiring_rects: [Rect; 2],
+    /// On-screen views of tabs that were just closed, for the next `sync_views`.
+    closing: Vec<Retiring>,
 }
 
 impl Browser {
@@ -589,6 +675,10 @@ impl Browser {
                 self.env_ready = true;
                 self.create_ui_view(Surface::Sidebar);
                 self.create_ui_view(Surface::CommandBar);
+                // Both cards' toolbars, the second one too: it's ready (and drawn at its
+                // size) by the time a split first shows.
+                self.create_ui_view(Surface::Toolbar(0));
+                self.create_ui_view(Surface::Toolbar(1));
                 let visible = self.visible_tabs();
                 let wanted: Vec<TabId> =
                     self.tabs.iter().filter(|t| !t.suspended || visible.contains(&t.id)).map(|t| t.id).collect();
@@ -616,6 +706,7 @@ impl Browser {
             }
             Event::UiMessage(Surface::Sidebar, msg) => self.on_ui_message(&msg),
             Event::UiMessage(Surface::CommandBar, msg) => self.on_command_message(&msg),
+            Event::UiMessage(Surface::Toolbar(pane), msg) => self.on_toolbar_message(pane, &msg),
             Event::TabUpdated(id) => self.refresh_tab(id),
             Event::TabNavigating(id, uri) => {
                 if let Some(tab) = self.tab_mut(id) {
@@ -654,22 +745,19 @@ impl Browser {
                 }
             }
             Event::TabFramed(msg) => {
-                if self.hide_pending.is_some_and(|n| msg == format!("{FRAME_MESSAGE}{n}")) {
+                let is = |nonce: Option<u32>| nonce.is_some_and(|n| msg == format!("{FRAME_MESSAGE}{n}"));
+                if is(self.swap_pending) {
+                    self.finish_swap();
+                }
+                if is(self.hide_pending) {
                     self.finish_hide();
                 }
             }
             Event::OpenInNewTab(url) => {
                 self.open_tab(url, true, self.active);
             }
-            Event::TabFocused(id) => {
-                // A click into the other side of a split makes that side the active tab.
-                if self.active != Some(id) && self.split_shown().is_some_and(|s| s.has(id)) {
-                    self.active = Some(id);
-                    self.remember_active();
-                    self.update_window_title();
-                    self.ui_dirty = true;
-                }
-            }
+            // A click into the other side of a split makes that side the active tab.
+            Event::TabFocused(id) => self.activate_split_side(id),
             Event::TabCloseRequested(id) => self.close_tab(id),
             Event::TabFullscreenChanged(id) => self.on_fullscreen_changed(id),
             Event::TabSuspended(id, ok) => {
@@ -708,6 +796,7 @@ impl Browser {
         match surface {
             Surface::Sidebar => self.palette.strip,
             Surface::CommandBar => self.palette.panel,
+            Surface::Toolbar(_) => self.palette.toolbar,
         }
     }
 
@@ -723,7 +812,7 @@ impl Browser {
     fn setup_ui(&mut self, surface: Surface, view: View) -> Result<(), String> {
         view.configure_ui(surface, &self.ui_dir, self.surface_color(surface))?;
         view.navigate(surface.url())?;
-        // Both stay visible (rendering) for good: hiding a webview drops its picture,
+        // They all stay visible (rendering) for good: hiding a webview drops its picture,
         // and showing it again flashes an empty frame.
         view.set_visible(true);
         match surface {
@@ -734,6 +823,10 @@ impl Browser {
             Surface::CommandBar => {
                 self.command = Some(view);
                 self.command_bounds = Rect::default();
+            }
+            Surface::Toolbar(pane) => {
+                self.toolbars[pane] = Some(view);
+                self.toolbar_bounds[pane] = Rect::default();
             }
         }
         self.layout();
@@ -866,15 +959,128 @@ impl Browser {
             // Fallback for `app-region: drag` (and the only way on macOS): start the native
             // window move from the cursor.
             "dragWindow" => self.window_action(WindowAction::Drag),
-            "reloadUi" => {
-                self.close_command_bar(false);
-                self.ui_ready = false;
-                self.command_ready = false;
-                for view in [&self.ui, &self.command].into_iter().flatten() {
-                    view.reload();
-                }
-            }
+            "reloadUi" => self.reload_ui(),
             other => log(&format!("unknown UI command: {other}")),
+        }
+    }
+
+    /// Ctrl+Shift+F5 in any of the UI pages: load them all again from `ui/`.
+    fn reload_ui(&mut self) {
+        self.close_command_bar(false);
+        self.ui_ready = false;
+        self.command_ready = false;
+        self.toolbar_ready = [false; 2];
+        for view in [&self.ui, &self.command].into_iter().chain(&self.toolbars).flatten() {
+            view.reload();
+        }
+    }
+
+    // ---------------------------------------------------------------- card toolbars
+
+    /// A message from the toolbar of card pane `pane`. Its buttons act on the tab in that
+    /// card, which becomes the active tab first (in split view it may be the other side).
+    fn on_toolbar_message(&mut self, pane: usize, raw: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(raw) else {
+            log(&format!("bad toolbar message: {raw}"));
+            return;
+        };
+        let command = match msg["cmd"].as_str().unwrap_or_default() {
+            "ready" => {
+                self.toolbar_ready[pane] = true;
+                self.toolbar_sent[pane].clear();
+                self.ui_dirty = true;
+                return;
+            }
+            // Its empty space is title bar too (see the sidebar's "dragWindow").
+            "dragWindow" => return self.window_action(WindowAction::Drag),
+            "maximize" => {
+                return self.window_action(if self.maximized { WindowAction::Restore } else { WindowAction::Maximize });
+            }
+            "reloadUi" => return self.reload_ui(),
+            // The first card's toolbar has the sidebar button; the last one, the window's.
+            "toggleSidebar" => return self.run(Command::ToggleSidebar),
+            "minimize" => return self.window_action(WindowAction::Minimize),
+            "close" => return self.window_action(WindowAction::Close),
+            "back" => Command::Back,
+            "forward" => Command::Forward,
+            "reload" => Command::Reload,
+            "openCommandBar" => Command::EditAddress,
+            "toggleBookmark" => Command::ToggleBookmark,
+            "stop" => {
+                self.activate_pane(pane);
+                if let Some(view) = self.active_view() {
+                    view.stop();
+                }
+                return;
+            }
+            other => {
+                log(&format!("unknown toolbar command: {other}"));
+                return;
+            }
+        };
+        self.activate_pane(pane);
+        self.run(command);
+    }
+
+    /// The tab whose page is in card pane `pane`. For the second pane that's the right side
+    /// of the split even while the split isn't on screen, so its toolbar is up to date (and
+    /// drawn) by the time the split shows again.
+    fn pane_tab(&self, pane: usize) -> Option<TabId> {
+        match (pane, self.split_shown()) {
+            (0, Some(s)) => Some(s.left),
+            (0, None) => self.active,
+            _ => self.split.map(|s| s.right),
+        }
+    }
+
+    /// Make the tab in card pane `pane` the active one (only changes anything in split view).
+    fn activate_pane(&mut self, pane: usize) {
+        if let Some(id) = self.pane_tab(pane) {
+            self.activate_split_side(id);
+        }
+    }
+
+    /// In split view, make the side `id` is on the active tab.
+    fn activate_split_side(&mut self, id: TabId) {
+        if self.active != Some(id) && self.split_shown().is_some_and(|s| s.has(id)) {
+            self.active = Some(id);
+            self.remember_active();
+            self.update_window_title();
+            self.ui_dirty = true;
+        }
+    }
+
+    /// Send card pane `pane`'s toolbar the state of the tab in it, if that changed.
+    fn flush_toolbar(&mut self, pane: usize) {
+        if !self.toolbar_ready[pane] {
+            return;
+        }
+        let Some(view) = &self.toolbars[pane] else { return };
+        let tab = self.pane_tab(pane).and_then(|id| self.tab(id));
+        let state = json!({
+            "type": "state",
+            "tab": tab.map(|t| json!({
+                "url": if t.url == NEW_TAB_URL { "" } else { t.url.as_str() },
+                "loading": t.loading,
+                "canBack": t.can_back,
+                "canForward": t.can_forward,
+                "newTab": t.url == NEW_TAB_URL || t.url.is_empty(),
+            })),
+            "bookmarked": tab.is_some_and(|t| self.library.is_bookmarked(&t.url)),
+            // The other card of a split on screen.
+            "inactive": self.split_shown().is_some() && tab.map(|t| t.id) != self.active,
+            "color": self.current_space().map_or("", |s| s.color.as_str()),
+            // The sidebar button sits at the left end of the first card's toolbar, and the
+            // window buttons at the right end of the last card's (the second one in split view).
+            "sidebarButton": pane == 0,
+            "windowButtons": pane == 1 || self.split_shown().is_none(),
+            "sidebar": self.sidebar_mode(),
+            "maximized": self.maximized,
+        })
+        .to_string();
+        if state != self.toolbar_sent[pane] {
+            view.post_json(&state);
+            self.toolbar_sent[pane] = state;
         }
     }
 
@@ -1055,9 +1261,17 @@ impl Browser {
         }
     }
 
-    /// Send the whole tab list to the UI, at most once per batch of events.
+    /// Send the whole tab list to the sidebar, and each card's toolbar its tab, at most once
+    /// per batch of events. A page that isn't ready yet asks for the state when it is.
     fn flush_ui_state(&mut self) {
-        if !self.ui_dirty || !self.ui_ready {
+        if !self.ui_dirty {
+            return;
+        }
+        self.ui_dirty = false;
+        for pane in 0..2 {
+            self.flush_toolbar(pane);
+        }
+        if !self.ui_ready {
             return;
         }
         let Some(view) = &self.ui else { return };
@@ -1091,22 +1305,34 @@ impl Browser {
             .collect();
         let spaces: Vec<Value> =
             self.spaces.iter().map(|s| json!({ "id": s.id, "name": s.name, "color": s.color })).collect();
-        let bookmarked = self.active.and_then(|id| self.tab(id)).is_some_and(|t| self.library.is_bookmarked(&t.url));
         let state = json!({
             "type": "state",
             "active": self.active,
             "tabs": tabs,
             "space": self.space,
             "spaces": spaces,
-            "bookmarked": bookmarked,
             "splitShown": self.split_shown().is_some(),
-            "sidebar": if self.sidebar_docked { "docked" } else if self.peek { "peek" } else { "hidden" },
+            "sidebar": self.sidebar_mode(),
             "maximized": self.maximized,
             "commandBar": self.command_shown,
             "fullscreen": self.fullscreen,
+            // Where the card's toolbar starts when the sidebar slides out over it, relative
+            // to the sidebar (in DIPs, which are CSS pixels): the slid-out sidebar draws the
+            // toolbar's sidebar button in the same spot, so it stays in view.
+            "cardLeft": CARD_MARGIN_DIP,
+            "cardTop": CARD_MARGIN_DIP - self.sidebar_top_dip(),
         });
         view.post_json(&state.to_string());
-        self.ui_dirty = false;
+    }
+
+    fn sidebar_mode(&self) -> &'static str {
+        if self.sidebar_docked {
+            "docked"
+        } else if self.peek {
+            "peek"
+        } else {
+            "hidden"
+        }
     }
 
     // ---------------------------------------------------------------- tabs
@@ -1325,17 +1551,69 @@ impl Browser {
         }
     }
 
-    /// Lay out, show the tabs that should be on screen and hide the rest of `before`.
-    /// New ones are shown before old ones are hidden, so there's never an empty frame.
+    /// Lay out, show the tabs that should be on screen and hide the rest of `before` (and close
+    /// the views in `closing`).
+    ///
+    /// A webview that is shown again has no picture until its page draws, so hiding the old tab
+    /// and showing the new one at once flashes a plain color in between. Where an incoming tab
+    /// takes exactly the place of an outgoing one (same pane, same size: a tab switch, a space
+    /// switch, closing a tab), the incoming one goes underneath and the outgoing one stays on
+    /// screen until the incoming page says it has drawn (`finish_swap`), or `SWAP_TIMEOUT_MS`.
     fn sync_views(&mut self, before: &[TabId]) {
         let after = self.visible_tabs();
         for &id in &after {
             self.ensure_webview(id);
         }
+        // Ends a pending swap first if the cards moved or changed size.
         self.layout();
         let now = Instant::now();
         let secs = now_secs();
         let minimized = self.minimized;
+
+        // Outgoing tabs from a swap still in progress (minus any that are back on screen).
+        let mut prior = std::mem::take(&mut self.retiring);
+        // Tabs coming on screen that aren't on it now (an outgoing tab still showing is).
+        let on_screen = |id: TabId| before.contains(&id) || prior.iter().any(|r| !r.close && r.id == id);
+        let incoming: Vec<(usize, Rect, View)> = self
+            .tabs
+            .iter()
+            .filter(|t| after.contains(&t.id) && !on_screen(t.id))
+            .filter_map(|t| Some((t.pane, t.bounds, t.view.clone()?)))
+            .collect();
+        prior.retain(|r| r.close || !after.contains(&r.id));
+        // Tabs leaving the screen now, and the views of closed tabs.
+        let mut leaving = Vec::new();
+        for &id in before {
+            if after.contains(&id) || prior.iter().any(|r| !r.close && r.id == id) {
+                continue;
+            }
+            if let Some(t) = self.tab(id)
+                && let Some(view) = t.view.clone()
+            {
+                leaving.push(Retiring { id, view, pane: t.pane, bounds: t.bounds, close: false });
+            }
+        }
+        leaving.append(&mut self.closing);
+        // Nothing new on screen (say, a background tab closed): a swap in progress carries on,
+        // still waiting for the tab it was waiting for.
+        let carry_on = incoming.is_empty() && self.swap_pending.is_some() && !prior.is_empty();
+        if carry_on {
+            self.retiring = prior;
+        } else {
+            leaving.append(&mut prior);
+        }
+
+        let replaces = |r: &Retiring, (pane, bounds, _): &(usize, Rect, View)| r.pane == *pane && r.bounds == *bounds;
+        let hold = platform::HOLD_OUTGOING_TABS && !minimized;
+        let (held, done): (Vec<Retiring>, Vec<Retiring>) =
+            leaving.into_iter().partition(|r| hold && incoming.iter().any(|i| replaces(r, i)));
+        let waiting: Vec<View> =
+            incoming.iter().filter(|i| held.iter().any(|r| replaces(r, i))).map(|i| i.2.clone()).collect();
+        // Underneath before it shows, so the outgoing tab stays in front.
+        for v in &waiting {
+            v.send_to_back();
+        }
+
         for tab in self.tabs.iter_mut().filter(|t| after.contains(&t.id)) {
             tab.last_active = now;
             tab.last_used = secs;
@@ -1348,12 +1626,69 @@ impl Browser {
         for tab in self.tabs.iter_mut().filter(|t| before.contains(&t.id) && !after.contains(&t.id)) {
             tab.last_active = now;
             tab.last_used = secs;
-            if let Some(v) = &tab.view {
+        }
+        for r in done {
+            self.retire(r, &after);
+        }
+
+        if carry_on {
+            // `retiring`, its nonce and its timer stay as they are.
+        } else if held.is_empty() {
+            if self.swap_pending.take().is_some() {
+                self.host.kill_timer(TIMER_SWAP);
+            }
+        } else {
+            self.frame_nonce += 1;
+            let nonce = self.frame_nonce;
+            self.swap_pending = Some(nonce);
+            self.retiring = held;
+            self.retiring_rects = self.pane_rects();
+            let script = frame_signal_script(nonce);
+            for v in &waiting {
+                v.eval(&script);
+            }
+            self.host.set_timer(TIMER_SWAP, SWAP_TIMEOUT_MS);
+        }
+        self.ui_dirty = true;
+    }
+
+    /// Take an outgoing tab off the screen: close its view if the tab is gone, otherwise hide it
+    /// (unless it's back on screen, in `visible`).
+    fn retire(&self, r: Retiring, visible: &[TabId]) {
+        if r.close {
+            r.view.close();
+        } else if !visible.contains(&r.id) {
+            // The tab's view now, in case it was replaced meanwhile.
+            if let Some(v) = self.tab(r.id).and_then(|t| t.view.as_ref()) {
                 v.set_visible(false);
                 v.set_memory_target(false);
             }
         }
-        self.ui_dirty = true;
+    }
+
+    /// The incoming tabs have drawn (or took too long): take the outgoing ones away.
+    fn finish_swap(&mut self) {
+        if self.swap_pending.take().is_some() {
+            self.host.kill_timer(TIMER_SWAP);
+        }
+        let visible = self.visible_tabs();
+        for r in std::mem::take(&mut self.retiring) {
+            self.retire(r, &visible);
+        }
+    }
+
+    /// A tab's view is going away. If it's on screen (in `before`), it waits in `closing` so
+    /// the next `sync_views` can keep it there until the tab replacing it has drawn.
+    fn close_view(&mut self, id: TabId, view: View, pane: usize, bounds: Rect, before: &[TabId]) {
+        if before.contains(&id) {
+            self.closing.push(Retiring { id, view, pane, bounds, close: true });
+        } else if let Some(r) = self.retiring.iter_mut().find(|r| r.id == id && !r.close) {
+            // Still showing from a swap in progress: close it when that ends.
+            r.view = view;
+            r.close = true;
+        } else {
+            view.close();
+        }
     }
 
     /// Ctrl+W or a tab's close button. A pinned tab only unloads, back to its own page.
@@ -1381,8 +1716,8 @@ impl Browser {
             }
         }
         self.library.archive(tab.page(), now_secs());
-        if let Some(v) = &tab.view {
-            v.close();
+        if let Some(v) = tab.view.clone() {
+            self.close_view(id, v, tab.pane, tab.bounds, &before);
         }
         for sp in &mut self.spaces {
             if sp.active == Some(id) {
@@ -1404,9 +1739,7 @@ impl Browser {
         let before = self.visible_tabs();
         let Some(tab) = self.tab_mut(id) else { return };
         let Some(pin) = tab.pin.clone() else { return };
-        if let Some(v) = tab.view.take() {
-            v.close();
-        }
+        let old = tab.view.take().map(|v| (v, tab.pane, tab.bounds));
         tab.pending_url = Some(pin.url.clone());
         tab.url = pin.url;
         tab.title = pin.title;
@@ -1421,6 +1754,9 @@ impl Browser {
         tab.suspending = false;
         tab.bounds = Rect::default();
         tab.background = WHITE;
+        if let Some((v, pane, bounds)) = old {
+            self.close_view(id, v, pane, bounds, &before);
+        }
         self.end_split_with(id);
         if self.active == Some(id) {
             self.replace_active(id, &order, &before, false);
@@ -1600,8 +1936,9 @@ impl Browser {
         self.tabs = kept;
         for tab in gone {
             self.library.archive(tab.page(), now);
-            if let Some(v) = &tab.view {
-                v.close();
+            if let Some(v) = tab.view.clone() {
+                // Its tabs are off screen by now, but one may still be leaving it.
+                self.close_view(tab.id, v, tab.pane, tab.bounds, &[]);
             }
         }
         self.spaces.retain(|s| s.id != space);
@@ -1917,19 +2254,27 @@ impl Browser {
             rects[self.pane_index(active)] = full;
             return rects;
         }
-        let gap = self.host.scale(CARD_MARGIN_DIP);
-        let left_width = (full.right - full.left - gap) / 2;
+        // Side by side, split by a hairline.
+        let divider = self.host.scale(SPLIT_DIVIDER_DIP).max(1);
+        let left_width = (full.width() - divider) / 2;
         [
             Rect { right: full.left + left_width, ..full },
-            Rect { left: full.left + left_width + gap, ..full },
+            Rect { left: full.left + left_width + divider, ..full },
         ]
     }
 
-    /// Bounds for a tab's webview, relative to its pane. While the sidebar is about to hide,
-    /// the page already has the wider size (the card clips it until then).
+    /// Height of the toolbar at the top of each card; none in full screen.
+    fn toolbar_height(&self) -> i32 {
+        if self.fullscreen { 0 } else { self.host.scale(TOOLBAR_HEIGHT_DIP) }
+    }
+
+    /// Bounds for a tab's webview, relative to its pane: below the card's toolbar. While the
+    /// sidebar is about to hide, the page already has the wider size (the card clips it until
+    /// then).
     fn tab_bounds(&self, id: TabId) -> Rect {
         let r = self.pane_rects()[self.pane_index(id)];
-        let mut b = Rect { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top };
+        let top = self.toolbar_height().min(r.height().max(0));
+        let mut b = Rect { left: 0, top, right: r.right - r.left, bottom: r.bottom - r.top };
         if self.hide_pending.is_some() && self.sidebar_docked && !self.fullscreen && self.split_shown().is_none() {
             b.right += self.sidebar_width() - self.host.scale(CARD_MARGIN_DIP);
         }
@@ -1958,13 +2303,7 @@ impl Browser {
                 tab.bounds = bounds;
             }
         }
-        // Three animation frames: the page lays out at the new size, draws, and that frame
-        // reaches the screen.
-        let script = format!(
-            "requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => \
-             window.chrome?.webview?.postMessage('{FRAME_MESSAGE}{nonce}'))))"
-        );
-        view.eval(&script);
+        view.eval(&frame_signal_script(nonce));
         self.host.set_timer(TIMER_HIDE, HIDE_TIMEOUT_MS);
         // Refresh the fill color too, in case the page changed since it loaded.
         self.read_tab_background(id);
@@ -1986,9 +2325,14 @@ impl Browser {
         let rc = self.host.client_rect();
         let w = self.sidebar_width();
         // Leaves a thin strip at the top so the window can be resized from there.
-        let top = if self.maximized || self.fullscreen { 0 } else { self.host.scale(platform::TOP_RESIZE_DIP) };
+        let top = self.host.scale(self.sidebar_top_dip());
         let x = if self.fullscreen { -w } else { self.sidebar_x() };
         Rect { left: x, top, right: x + w, bottom: rc.bottom }
+    }
+
+    /// The thin strip above the sidebar left for resizing the window (none when it can't be).
+    fn sidebar_top_dip(&self) -> i32 {
+        if self.maximized || self.fullscreen { 0 } else { platform::TOP_RESIZE_DIP }
     }
 
     /// Horizontal offset of the sidebar: 0 when out, -width when hidden, and in between while sliding.
@@ -2023,8 +2367,12 @@ impl Browser {
                 }
                 None => Instant::now(),
             };
+            // A slide already under way keeps its own chain of frames going; starting a second
+            // would move the sidebar twice per screen refresh, and wait for each.
+            if self.slide.is_none() {
+                self.host.request_animate();
+            }
             self.slide = Some(Slide { start, showing: out });
-            self.host.request_animate();
         }
         self.layout();
         self.ui_dirty = true;
@@ -2046,10 +2394,14 @@ impl Browser {
     }
 
     fn layout(&mut self) {
+        let rects = self.pane_rects();
+        // Outgoing tabs held on screen only cover the incoming ones while nothing moves.
+        if self.swap_pending.is_some() && (self.minimized || rects != self.retiring_rects) {
+            self.finish_swap();
+        }
         if self.minimized {
             return;
         }
-        let rects = self.pane_rects();
         let radius = if self.fullscreen { 0 } else { self.host.scale(CARD_RADIUS_DIP) };
         let sidebar = self.sidebar_rect();
         let visible = self.visible_tabs();
@@ -2068,9 +2420,11 @@ impl Browser {
             }
             self.host.set_pane_color(tab.pane, tab.background);
         }
+        self.place_toolbars(&rects);
+        let split = self.split_shown().is_some();
         for (i, r) in rects.iter().enumerate() {
             if r.right > r.left {
-                self.host.shape_pane(i, r.width(), r.height(), radius);
+                self.host.shape_pane(i, r.width(), r.height(), radius, rounded_corners(i, split, self.fullscreen));
             }
         }
         self.host.move_panes(rects, split_pane_change, sidebar);
@@ -2084,6 +2438,27 @@ impl Browser {
         self.place_command_bar();
     }
 
+    /// Each card's toolbar along its top. They never hide (that would drop their picture):
+    /// in full screen they wait just above their card, out of sight. A card that isn't shown
+    /// keeps its toolbar at the size a split's side would have, ready for when one shows.
+    fn place_toolbars(&mut self, rects: &[Rect; 2]) {
+        let height = self.host.scale(TOOLBAR_HEIGHT_DIP);
+        let top = if self.fullscreen { -height } else { 0 };
+        let full = self.content_rect().width();
+        let divider = self.host.scale(SPLIT_DIVIDER_DIP).max(1);
+        let split_width = full - divider - (full - divider) / 2;
+        for (pane, r) in rects.iter().enumerate() {
+            let width = if r.right > r.left { r.width() } else { split_width };
+            let b = Rect { left: 0, top, right: width.max(0), bottom: top + height };
+            if b != self.toolbar_bounds[pane]
+                && let Some(v) = &self.toolbars[pane]
+            {
+                v.set_bounds(b);
+                self.toolbar_bounds[pane] = b;
+            }
+        }
+    }
+
     pub fn on_resize(&mut self) {
         let minimized = self.host.is_minimized();
         let maximized = self.host.is_maximized();
@@ -2095,6 +2470,7 @@ impl Browser {
             self.minimized = minimized;
             if minimized {
                 self.close_command_bar(false);
+                self.finish_swap();
             }
             // Hidden webviews stop rendering, which saves CPU and battery while minimized.
             for id in self.visible_tabs() {
@@ -2161,7 +2537,7 @@ impl Browser {
 
     pub fn on_move(&mut self) {
         // Keeps dropdowns, tooltips and IME windows positioned correctly.
-        for v in [&self.ui, &self.command].into_iter().flatten() {
+        for v in [&self.ui, &self.command].into_iter().chain(&self.toolbars).flatten() {
             v.notify_parent_moved();
         }
         for id in self.visible_tabs() {
@@ -2235,8 +2611,19 @@ impl Browser {
                     self.library_saved_at = Instant::now();
                 }
             }
-            TIMER_PRESENT => self.show_command_bar(),
-            TIMER_HIDE => self.finish_hide(),
+            // These three should rarely fire: each means a page never said it had drawn.
+            TIMER_PRESENT => {
+                log("command bar: no \"present\" from its page in time; showing it anyway");
+                self.show_command_bar();
+            }
+            TIMER_HIDE => {
+                log("sidebar hide: the page never said it had drawn at its new size");
+                self.finish_hide();
+            }
+            TIMER_SWAP => {
+                log("tab swap: the incoming tab never said it had drawn; taking the outgoing one away");
+                self.finish_swap();
+            }
             _ => {}
         }
         // Called straight from the timer, outside the event queue.
@@ -2245,7 +2632,8 @@ impl Browser {
 
     fn suspend_idle_tabs(&mut self) {
         let now = Instant::now();
-        let visible = self.visible_tabs();
+        let mut visible = self.visible_tabs();
+        visible.extend(self.retiring.iter().map(|r| r.id));
         let suspend_after = self.suspend_after;
         for tab in &mut self.tabs {
             let idle = now.duration_since(tab.last_active) >= suspend_after;
@@ -2310,12 +2698,15 @@ impl Browser {
     }
 
     fn close_all(self) {
+        for r in self.retiring.iter().chain(&self.closing).filter(|r| r.close) {
+            r.view.close();
+        }
         for tab in &self.tabs {
             if let Some(v) = &tab.view {
                 v.close();
             }
         }
-        for v in [&self.ui, &self.command].into_iter().flatten() {
+        for v in [&self.ui, &self.command].into_iter().chain(&self.toolbars).flatten() {
             v.close();
         }
     }
@@ -2348,7 +2739,7 @@ fn fatal(msg: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rect, parse_rgb};
+    use super::{Rect, parse_rgb, rounded_corners};
 
     #[test]
     fn reads_page_background_colors() {
@@ -2359,6 +2750,16 @@ mod tests {
         assert_eq!(parse_rgb("null"), None);
         assert_eq!(parse_rgb(r#""garbage(1, x)""#), None);
         assert_eq!(parse_rgb(""), None);
+    }
+
+    #[test]
+    fn split_cards_round_only_their_outer_corners() {
+        // Top-left, top-right, bottom-left, bottom-right.
+        assert_eq!(rounded_corners(0, false, false), [true; 4]);
+        assert_eq!(rounded_corners(0, true, false), [true, false, true, false]);
+        assert_eq!(rounded_corners(1, true, false), [false, true, false, true]);
+        assert_eq!(rounded_corners(0, false, true), [false; 4]);
+        assert_eq!(rounded_corners(1, true, true), [false; 4]);
     }
 
     #[test]

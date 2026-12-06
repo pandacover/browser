@@ -83,12 +83,24 @@ async function waitFor(what, fn, timeout = 15000) {
   throw new Error(`timed out waiting for ${what} (last: ${JSON.stringify(last)})`);
 }
 
-const uiTarget = (await targets()).find((t) => t.url.startsWith("https://browser.ui/chrome.html"));
-const commandTarget = (await targets()).find((t) => t.url.startsWith("https://browser.ui/command.html"));
-if (!uiTarget || !commandTarget) throw new Error("UI pages not found; is the browser running with --remote-debugging-port?");
+const UI_PAGES = ["chrome.html", "command.html", "toolbar.html"].map((f) => `https://browser.ui/${f}`);
+const uiTarget = (await targets()).find((t) => t.url.startsWith(UI_PAGES[0]));
+const commandTarget = (await targets()).find((t) => t.url.startsWith(UI_PAGES[1]));
+// One toolbar per page card: the first card's, and the second (split view) card's.
+const toolbarTargets = (await targets()).filter((t) => t.url.startsWith(UI_PAGES[2]));
+if (!uiTarget || !commandTarget || toolbarTargets.length !== 2) {
+  throw new Error("UI pages not found; is the browser running with --remote-debugging-port?");
+}
 const ui = await Cdp.connect(uiTarget.webSocketDebuggerUrl);
 const bar = await Cdp.connect(commandTarget.webSocketDebuggerUrl);
 const state = () => ui.eval("JSON.parse(JSON.stringify(state))");
+// With no split, only the first card's toolbar has a tab.
+const toolbars = await Promise.all(toolbarTargets.map((t) => Cdp.connect(t.webSocketDebuggerUrl)));
+const withTab = await Promise.all(toolbars.map((t) => t.eval("!!state.tab")));
+if (withTab.filter(Boolean).length !== 1) throw new Error(`toolbars with a tab: ${withTab}`);
+const toolbar = toolbars[withTab.indexOf(true)];
+const splitToolbar = toolbars[withTab.indexOf(false)];
+const toolbarState = (t = toolbar) => t.eval("JSON.parse(JSON.stringify(state))");
 const active = async () => {
   const s = await state();
   return s.tabs.find((t) => t.id === s.active);
@@ -102,7 +114,7 @@ const submitCommand = (text) =>
             document.querySelector('#form').requestSubmit(); true`);
 /** Ctrl+L: open the command bar on the current page's address. */
 const editAddress = async () => {
-  await ui.eval("address.click(); true");
+  await toolbar.eval("address.click(); true");
   await waitFor("command bar open", barOpen);
 };
 
@@ -153,17 +165,19 @@ await check("Ctrl+L edits the current address and navigates the same tab", async
   if ((await state()).tabs.length !== startCount) throw new Error("opened a new tab");
 });
 
-await check("sidebar shows just the site", async () => {
-  const v = await ui.eval("addressText.textContent");
+await check("the card's toolbar shows just the site", async () => {
+  const v = await toolbar.eval("addressText.textContent");
   if (v !== "example.org") throw new Error(v);
 });
 
 await check("back and forward", async () => {
   await waitFor("canBack", async () => (await active()).canBack);
-  await ui.eval("document.querySelector('#back').click(); true");
+  await waitFor("back enabled", () => toolbar.eval("!document.querySelector('#back').disabled"));
+  await toolbar.eval("document.querySelector('#back').click(); true");
   await waitFor("back to example.com", async () => (await active()).url === "https://example.com/");
   await waitFor("canForward", async () => (await active()).canForward);
-  await ui.eval("document.querySelector('#forward').click(); true");
+  await waitFor("forward enabled", () => toolbar.eval("!document.querySelector('#forward').disabled"));
+  await toolbar.eval("document.querySelector('#forward').click(); true");
   await waitFor("forward to example.org", async () => (await active()).url === "https://example.org/");
 });
 
@@ -180,7 +194,7 @@ await check("search terms go to the search engine", async () => {
     const url = (await active()).url;
     return url.includes("google.") && decoded(url).includes("browser e2e test");
   });
-  await ui.eval("document.querySelector('#back').click(); true");
+  await toolbar.eval("document.querySelector('#back').click(); true");
   await waitFor("back to example.org", async () => (await active()).url === "https://example.org/");
 });
 
@@ -281,13 +295,13 @@ await check("a pinned tab sits above the line, and closing it only unloads it", 
   await waitFor("unpinned", async () => !(await state()).tabs.some((t) => t.pinned));
 });
 
-await check("Ctrl+D bookmarks the page and the star shows it", async () => {
-  if ((await state()).bookmarked) throw new Error("already bookmarked");
-  await ui.eval("send('toggleBookmark'); true");
-  await waitFor("bookmarked", async () => (await state()).bookmarked);
-  if (!(await ui.eval("bookmarkBtn.classList.contains('on')"))) throw new Error("star not shown");
-  await ui.eval("send('toggleBookmark'); true");
-  await waitFor("not bookmarked", async () => !(await state()).bookmarked);
+await check("the toolbar's star bookmarks the page and shows it", async () => {
+  if ((await toolbarState()).bookmarked) throw new Error("already bookmarked");
+  await toolbar.eval("bookmarkBtn.click(); true");
+  await waitFor("bookmarked", async () => (await toolbarState()).bookmarked);
+  if (!(await toolbar.eval("bookmarkBtn.classList.contains('on')"))) throw new Error("star not shown");
+  await toolbar.eval("bookmarkBtn.click(); true");
+  await waitFor("not bookmarked", async () => !(await toolbarState()).bookmarked);
 });
 
 await check("the command bar finds pages from history", async () => {
@@ -328,8 +342,24 @@ await check("split view shows two tabs side by side, Ctrl+\\ again separates the
   await waitFor("split shown", async () => (await state()).splitShown);
   const pair = (await state()).tabs.filter((t) => t.split);
   if (pair.length !== 2) throw new Error(JSON.stringify(pair));
-  const other = await pageOf(pair.find((t) => t.id !== s.active));
+  const otherTab = pair.find((t) => t.id !== s.active);
+  const other = await pageOf(otherTab);
   await waitFor("both narrower", async () => (await first.eval("innerWidth")) < fullWidth * 0.6 && (await other.eval("innerWidth")) < fullWidth * 0.6);
+  // Each card has its own toolbar, showing its own tab; the other card's is marked inactive.
+  await waitFor("second card's toolbar", async () => {
+    const t = await toolbarState(splitToolbar);
+    return t.tab?.url === otherTab.url && t.inactive;
+  });
+  // Its buttons act on its own tab, which becomes the active one.
+  await splitToolbar.eval("address.click(); true");
+  await waitFor("command bar open", barOpen);
+  if ((await state()).active !== otherTab.id) throw new Error("the second card's tab didn't become active");
+  if ((await bar.eval("query.value")) !== otherTab.url) throw new Error("the command bar isn't editing the second card's address");
+  await bar.eval("query.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'})); true");
+  await waitFor("closed", barClosed);
+  // Back to the left side, so it's the one that fills the card once separated.
+  await ui.eval(`send('activate', {id: ${s.active}}); true`);
+  await waitFor("left side active", async () => (await state()).active === s.active);
   await ui.eval("send('separate'); true");
   await waitFor("separated", async () => !(await state()).splitShown && !(await state()).tabs.some((t) => t.split));
   await waitFor("full width again", async () => (await first.eval("innerWidth")) === fullWidth);
@@ -440,11 +470,12 @@ await check("dragging a tab with the mouse reorders it", async () => {
 
 await check("closed webviews are gone from the process (targets)", async () => {
   const s = await state();
-  const pages = (await targets()).filter((t) => !t.url.startsWith("https://browser.ui/chrome.html") && !t.url.startsWith("https://browser.ui/command.html"));
+  const pages = (await targets()).filter((t) => !UI_PAGES.some((p) => t.url.startsWith(p)));
   if (pages.length !== s.tabs.length) throw new Error(`${pages.length} page targets for ${s.tabs.length} tabs`);
 });
 
 ui.close();
 bar.close();
+toolbars.forEach((t) => t.close());
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

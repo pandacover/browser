@@ -1,5 +1,7 @@
 // Sidebar logic. The Rust host owns all state; it sends {type:"state"} snapshots and this
-// file renders them. User actions are sent back as {cmd: ...} messages.
+// file renders them. User actions are sent back as {cmd: ...} messages. The page cards'
+// toolbars (the sidebar button, back, forward, reload, the omnibox, the window buttons) are
+// ui/toolbar.js.
 
 const host = window.chrome.webview;
 const send = (cmd, extra = {}) => host.postMessage(JSON.stringify({ cmd, ...extra }));
@@ -8,15 +10,8 @@ const $ = (sel) => document.querySelector(sel);
 const tabsEl = $("#tabs");
 const todayEl = $("#today");
 const template = $("#tab-template");
-const address = $("#address");
-const addressText = $("#address-text");
-const siteIcon = $("#site-icon");
-const backBtn = $("#back");
-const forwardBtn = $("#forward");
-const reloadBtn = $("#reload");
-const toggleBtn = $("#toggle-sidebar");
-const copyBtn = $("#copy-link");
-const bookmarkBtn = $("#bookmark");
+const peekToggle = $("#peek-toggle");
+const spaceSelector = $("#space-selector");
 const spaceName = $("#space-name");
 const spaceRename = $("#space-rename");
 const spaceList = $("#space-list");
@@ -26,7 +21,7 @@ const menu = $("#menu");
 const SPACE_COLORS = ["#5b6cf0", "#e5484d", "#30a46c", "#f08c2e", "#8e4ec6", "#0d9fb8", "#d6409f", "#71717a"];
 
 // On macOS the shortcuts use ⌘ (⌃ for spaces), and the window has its own traffic lights
-// at the top left (body.mac hides ours). Hints are written the Windows way and translated here.
+// at the top left (body.mac makes room for them). Hints are written the Windows way and translated here.
 const MAC = /^Mac/.test(navigator.platform);
 const MAC_KEYS = [[/Alt\+Left/g, "⌘["], [/Alt\+Right/g, "⌘]"], [/Alt\+/g, "⌃"], [/Ctrl[+ ]/g, "⌘"], [/\bF5\b/g, "⌘R"]];
 const keys = (hint) => (MAC ? MAC_KEYS.reduce((text, [from, to]) => text.replace(from, to), hint) : hint);
@@ -34,14 +29,10 @@ const keys = (hint) => (MAC ? MAC_KEYS.reduce((text, [from, to]) => text.replace
 let state = { active: null, tabs: [], space: null, spaces: [], sidebar: "docked", maximized: false, commandBar: false };
 const tabEls = new Map(); // tab id -> element
 let drag = null;
-let rendered = false; // tabs that appear after the first render animate in
+// Tabs that appear after the first render animate in, but not when the list is replaced by
+// another space's (that would fade the whole list in on every switch).
+let renderedSpace = null;
 let renameNewSpace = false; // the "+" button was clicked: rename the space it makes
-
-const ICONS = {
-  lock: '<svg viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1.75"/><path d="M5.5 7V5.25a2.5 2.5 0 0 1 5 0V7"/></svg>',
-  info: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7.5v3.5M8 5h0"/></svg>',
-  search: '<svg viewBox="0 0 16 16"><circle cx="7.25" cy="7.25" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>',
-};
 
 host.addEventListener("message", (event) => {
   const msg = event.data;
@@ -58,10 +49,6 @@ host.addEventListener("message", (event) => {
 
 // ------------------------------------------------------------------ rendering
 
-function activeTab() {
-  return state.tabs.find((t) => t.id === state.active) || null;
-}
-
 function currentSpace() {
   return state.spaces.find((s) => s.id === state.space) || null;
 }
@@ -76,43 +63,45 @@ function tabTitle(tab) {
   }
 }
 
-/** The address shows just the site, like "example.com"; the command bar edits the full URL. */
-function displayUrl(url) {
-  try {
-    const u = new URL(url);
-    if (u.protocol === "https:" || u.protocol === "http:") return u.host.replace(/^www\./, "");
-    if (u.protocol === "file:") return decodeURIComponent(u.pathname.split("/").pop() || url);
-  } catch {}
-  return url;
-}
-
 function render() {
   document.body.classList.toggle("peek", state.sidebar === "peek");
-  document.body.classList.toggle("maximized", !!state.maximized);
   document.body.classList.toggle("has-today", state.tabs.some((t) => !t.pinned));
-  $("#win-max").title = state.maximized ? "Restore" : "Maximize";
-  toggleBtn.title = keys(state.sidebar === "docked" ? "Hide sidebar (Ctrl+S)" : "Keep sidebar open (Ctrl+S)");
+  // Where the card toolbar's sidebar button is, for #peek-toggle (and the title row).
+  const root = document.documentElement.style;
+  if (state.cardLeft != null) root.setProperty("--card-left", `${state.cardLeft}px`);
+  if (state.cardTop != null) root.setProperty("--card-top", `${state.cardTop}px`);
   renderSpaces();
   renderTabs();
-  renderToolbar();
 }
 
 function renderSpaces() {
   const space = currentSpace();
   document.documentElement.style.setProperty("--space", space?.color || "");
   if (space && spaceName.textContent !== space.name) spaceName.textContent = space.name;
+  spaceSelector.title = space ? `${space.name}: switch space` : "Switch space";
 
-  // Rebuild only when something changed; it's a handful of buttons.
-  const key = JSON.stringify([state.space, state.spaces]);
-  if (spaceList.dataset.key === key) return;
-  spaceList.dataset.key = key;
+  // Rebuild only when the spaces themselves changed; switching only moves the "current" mark,
+  // so the dots transition and the button under the pointer keeps its hover.
+  const key = JSON.stringify(state.spaces);
+  if (spaceList.dataset.key !== key) {
+    spaceList.dataset.key = key;
+    buildSpaceButtons();
+  }
+  for (const button of spaceList.children) {
+    const current = Number(button.dataset.id) === state.space;
+    button.classList.toggle("current", current);
+    button.setAttribute("aria-selected", current);
+  }
+}
+
+function buildSpaceButtons() {
   spaceList.replaceChildren(
     ...state.spaces.map((s, i) => {
       const button = document.createElement("button");
-      button.className = "space-button" + (s.id === state.space ? " current" : "");
+      button.className = "space-button";
+      button.dataset.id = s.id;
       button.title = i < 9 ? `${s.name} (${keys(`Alt+${i + 1}`)})` : s.name;
       button.setAttribute("role", "tab");
-      button.setAttribute("aria-selected", s.id === state.space);
       button.setAttribute("aria-label", s.name);
       button.style.setProperty("--color", s.color);
       const dot = document.createElement("span");
@@ -133,13 +122,14 @@ function renderTabs() {
   const seen = new Set();
   const shownPair = state.splitShown ? state.tabs.filter((t) => t.split).map((t) => t.id) : [];
   const ordered = [];
+  const animate = renderedSpace !== null && renderedSpace === state.space;
   for (const tab of state.tabs) {
     seen.add(tab.id);
     let el = tabEls.get(tab.id);
     if (!el) {
       el = createTabElement(tab.id);
       tabEls.set(tab.id, el);
-      if (rendered) {
+      if (animate) {
         el.classList.add("entering");
         el.addEventListener("animationend", () => el.classList.remove("entering"), { once: true });
       }
@@ -158,7 +148,11 @@ function renderTabs() {
     el.classList.toggle("away", !!tab.awayFromPin && !tab.unloaded);
     el.classList.toggle("audible", !!tab.audible);
     el.classList.toggle("muted", !!tab.muted);
+    el.classList.toggle("blank", !!tab.newTab);
     el.querySelector(".tab-audio").title = tab.muted ? "Unmute tab" : "Mute tab";
+    const pin = el.querySelector(".tab-pin");
+    pin.title = tab.pinned ? "Unpin tab" : "Pin tab";
+    pin.setAttribute("aria-label", pin.title);
     el.querySelector(".tab-close").title = keys(tab.pinned ? "Unload tab (Ctrl+W)" : "Close tab (Ctrl+W)");
     el.setAttribute("aria-selected", tab.id === state.active);
 
@@ -189,7 +183,7 @@ function renderTabs() {
     }
   }
   tabEls.get(state.active)?.scrollIntoView({ block: "nearest" });
-  rendered = true;
+  renderedSpace = state.space;
 }
 
 function createTabElement(id) {
@@ -211,11 +205,19 @@ function createTabElement(id) {
     e.stopPropagation();
     send("closeTab", { id });
   });
+  el.querySelector(".tab-pin").addEventListener("click", (e) => {
+    e.stopPropagation();
+    send(el.classList.contains("pinned") ? "unpin" : "pin", { id });
+  });
+  el.querySelector(".tab-unsplit").addEventListener("click", (e) => {
+    e.stopPropagation();
+    send("separate");
+  });
   el.addEventListener("auxclick", (e) => {
     if (e.button === 1) send("closeTab", { id }); // middle click
   });
   el.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || e.target.closest(".tab-close, .tab-audio, .tab-home")) return;
+    if (e.button !== 0 || e.target.closest(".tab-close, .tab-audio, .tab-home, .tab-pin, .tab-unsplit")) return;
     send("activate", { id });
     startDrag(e, el, id);
   });
@@ -225,39 +227,6 @@ function createTabElement(id) {
     if (tab) openTabMenu(tab, e.clientX, e.clientY);
   });
   return el;
-}
-
-function renderToolbar() {
-  const tab = activeTab();
-  backBtn.disabled = !tab?.canBack;
-  forwardBtn.disabled = !tab?.canForward;
-  const loading = !!tab?.loading && !tab?.newTab;
-  reloadBtn.classList.toggle("loading", loading);
-  reloadBtn.title = loading ? "Stop" : keys("Reload (F5)");
-
-  const text = tab ? displayUrl(tab.url) : "";
-  if (addressText.textContent !== text) addressText.textContent = text;
-  address.title = `${tab?.url || "Search or enter address"} (${keys("Ctrl+L")})`;
-  copyBtn.disabled = !tab?.url;
-  bookmarkBtn.disabled = !tab?.url;
-  bookmarkBtn.classList.toggle("on", !!state.bookmarked);
-  bookmarkBtn.title = keys(state.bookmarked ? "Remove bookmark (Ctrl+D)" : "Bookmark this page (Ctrl+D)");
-
-  const url = tab?.url || "";
-  let icon = "search";
-  let cls = "";
-  if (url.startsWith("https:")) icon = "lock";
-  else if (url.startsWith("http:")) {
-    icon = "info";
-    cls = "insecure";
-  } else if (url) icon = "info";
-  // Only touch the DOM when the icon changes, so it never redraws for nothing.
-  if (siteIcon.dataset.icon !== icon + cls) {
-    siteIcon.dataset.icon = icon + cls;
-    siteIcon.className = cls;
-    siteIcon.innerHTML = ICONS[icon];
-  }
-  siteIcon.title = icon === "lock" ? "Connection is secure" : url.startsWith("http:") ? "Not secure" : "";
 }
 
 // ------------------------------------------------------------------ tab dragging
@@ -312,10 +281,11 @@ function endDrag() {
 // ------------------------------------------------------------------ menus
 
 /**
- * Show a menu at (x, y). Items: {label, run, disabled?, danger?}, "-" for a line, or
- * {swatches: [colors], selected, pick(color)}.
+ * Show a menu at (x, y). Items: {label, run, disabled?, danger?, color?, checked?, hint?}, "-"
+ * for a line, or {swatches: [colors], selected, pick(color)}. `owner` is the button that opened
+ * it, if any (marked expanded while it's open; clicking it again closes the menu).
  */
-function openMenu(x, y, items) {
+function openMenu(x, y, items, owner = null) {
   menu.replaceChildren(
     ...items.map((item) => {
       if (item === "-") {
@@ -340,9 +310,25 @@ function openMenu(x, y, items) {
         return row;
       }
       const button = document.createElement("button");
-      button.className = "menu-item" + (item.danger ? " danger" : "");
-      button.setAttribute("role", "menuitem");
-      button.textContent = item.label;
+      button.className = "menu-item" + (item.danger ? " danger" : "") + (item.checked ? " checked" : "");
+      button.setAttribute("role", item.checked != null ? "menuitemradio" : "menuitem");
+      if (item.checked != null) button.setAttribute("aria-checked", !!item.checked);
+      if (item.color) {
+        const dot = document.createElement("span");
+        dot.className = "menu-dot";
+        dot.style.setProperty("--color", item.color);
+        button.append(dot);
+      }
+      const label = document.createElement("span");
+      label.className = "menu-label";
+      label.textContent = item.label;
+      button.append(label);
+      if (item.hint) {
+        const hint = document.createElement("span");
+        hint.className = "menu-hint";
+        hint.textContent = item.hint;
+        button.append(hint);
+      }
       button.disabled = !!item.disabled;
       button.addEventListener("click", () => {
         closeMenu();
@@ -352,18 +338,30 @@ function openMenu(x, y, items) {
     }),
   );
   menu.hidden = false;
+  menuOwner = owner;
+  owner?.setAttribute("aria-expanded", "true");
   // Keep it inside the sidebar.
   const r = menu.getBoundingClientRect();
   menu.style.left = `${Math.max(6, Math.min(x, innerWidth - r.width - 6))}px`;
   menu.style.top = `${Math.max(6, Math.min(y, innerHeight - r.height - 6))}px`;
 }
 
+let menuOwner = null;
+// The button whose press just closed its own menu: its click mustn't open it again.
+let closedByOwner = null;
+
 function closeMenu() {
   menu.hidden = true;
+  menuOwner?.setAttribute("aria-expanded", "false");
+  menuOwner = null;
 }
 
 document.addEventListener("pointerdown", (e) => {
-  if (!menu.hidden && !menu.contains(e.target)) closeMenu();
+  closedByOwner = null;
+  if (!menu.hidden && !menu.contains(e.target)) {
+    if (menuOwner?.contains(e.target)) closedByOwner = menuOwner;
+    closeMenu();
+  }
 }, true);
 window.addEventListener("blur", closeMenu);
 $("#tab-list").addEventListener("scroll", closeMenu);
@@ -415,6 +413,36 @@ function openSpaceMenu(space, x, y) {
   ]);
 }
 
+/** The space selector's menu: every space (the current one checked), then rename and new. */
+function openSpaceSelector() {
+  const r = spaceSelector.getBoundingClientRect();
+  const items = state.spaces.map((s, i) => ({
+    label: s.name,
+    color: s.color,
+    checked: s.id === state.space,
+    hint: i < 9 ? keys(`Alt+${i + 1}`) : "",
+    run: () => s.id !== state.space && send("switchSpace", { space: s.id }),
+  }));
+  items.push("-", { label: "Rename space", run: startRename }, { label: "New space", run: newSpace });
+  openMenu(r.left, r.bottom + 4, items, spaceSelector);
+  // Centered under the selector (openMenu keeps it inside the sidebar).
+  const width = menu.getBoundingClientRect().width;
+  menu.style.left = `${Math.max(6, Math.min(r.left + r.width / 2 - width / 2, innerWidth - width - 6))}px`;
+}
+
+spaceSelector.addEventListener("click", () => {
+  if (closedByOwner === spaceSelector) {
+    closedByOwner = null;
+    return;
+  }
+  openSpaceSelector();
+});
+spaceSelector.addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  const space = currentSpace();
+  if (space) openSpaceMenu(space, e.clientX, e.clientY);
+});
+
 function newSpace() {
   renameNewSpace = true;
   send("newSpace");
@@ -426,7 +454,7 @@ function startRename() {
   const space = currentSpace();
   if (!space) return;
   spaceRename.value = space.name;
-  spaceName.hidden = true;
+  spaceSelector.hidden = true;
   spaceRename.hidden = false;
   spaceRename.focus();
   spaceRename.select();
@@ -436,19 +464,13 @@ function endRename(save) {
   if (spaceRename.hidden) return;
   const name = spaceRename.value.trim();
   spaceRename.hidden = true;
-  spaceName.hidden = false;
+  spaceSelector.hidden = false;
   if (save && name && name !== currentSpace()?.name) {
     spaceName.textContent = name;
     send("renameSpace", { space: state.space, name });
   }
 }
 
-spaceName.addEventListener("dblclick", startRename);
-$("#space-header").addEventListener("contextmenu", (e) => {
-  e.preventDefault();
-  const space = currentSpace();
-  if (space) openSpaceMenu(space, e.clientX, e.clientY);
-});
 spaceRename.addEventListener("keydown", (e) => {
   if (e.key === "Enter") endRename(true);
   else if (e.key === "Escape") endRename(false);
@@ -479,44 +501,18 @@ handle.addEventListener("pointerdown", (e) => {
 
 // ------------------------------------------------------------------ buttons
 
-backBtn.addEventListener("click", () => send("back"));
-forwardBtn.addEventListener("click", () => send("forward"));
-reloadBtn.addEventListener("click", () => send(reloadBtn.classList.contains("loading") ? "stop" : "reload"));
-toggleBtn.addEventListener("click", () => send("toggleSidebar"));
-$("#win-min").addEventListener("click", () => send("minimize"));
-$("#win-max").addEventListener("click", () => send("maximize"));
-$("#win-close").addEventListener("click", () => send("close"));
+peekToggle.addEventListener("click", () => send("toggleSidebar"));
 $("#new-tab").addEventListener("click", () => send("newTab"));
 $("#list-fill").addEventListener("dblclick", () => send("newTab"));
 $("#clear-today").addEventListener("click", () => send("clearToday"));
 $("#archive").addEventListener("click", () => send("openArchive"));
 $("#new-space").addEventListener("click", newSpace);
-bookmarkBtn.addEventListener("click", () => send("toggleBookmark"));
 
 // The top row is the window's title bar. WebView2 normally handles `app-region: drag`
 // itself and this page never sees the click; if it does, ask the host to move the window.
 $("#topbar").addEventListener("mousedown", (e) => {
-  if (e.button !== 0 || e.target.closest("button")) return;
+  if (e.button !== 0 || e.target.closest("button, input")) return;
   send(e.detail === 2 ? "maximize" : "dragWindow");
-});
-
-address.addEventListener("click", () => send("openCommandBar"));
-
-copyBtn.addEventListener("click", async () => {
-  const url = activeTab()?.url;
-  if (!url) return;
-  try {
-    await navigator.clipboard.writeText(url);
-  } catch {
-    return;
-  }
-  copyBtn.classList.add("done");
-  copyBtn.title = "Copied";
-  clearTimeout(copyBtn.timer);
-  copyBtn.timer = setTimeout(() => {
-    copyBtn.classList.remove("done");
-    copyBtn.title = "Copy link";
-  }, 1200);
 });
 
 document.addEventListener("keydown", (e) => {

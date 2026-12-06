@@ -2,8 +2,11 @@
 
 A lightweight browser for Windows and macOS: a small native Rust shell around the system's
 web engine, Microsoft Edge WebView2 on Windows and WebKit (Safari's engine) on macOS. Tabs live
-in a vertical sidebar written in HTML/CSS, and the page sits as a rounded card beside it, in a
-window with no standard title bar. (It has no product name yet; the UI deliberately shows none.)
+in a vertical sidebar written in HTML/CSS, and the page sits as a card beside it, in a
+window with no standard title bar. A toolbar across the top of the card holds the sidebar
+button, back, forward, reload, the omnibox (the page's address, with copy link inside it), the
+bookmark star beside it, an extensions button (a placeholder for now) and the window buttons.
+The sidebar's title is the current space, a selector for switching spaces. (It has no product name yet; the UI deliberately shows none.)
 
 Arc-style tab handling: **spaces** (separate sets of tabs, each with a name and color),
 **pinned tabs** above a line and **today tabs** below it, today tabs left unseen for 12 hours
@@ -44,12 +47,13 @@ cargo run
 | `src/win/frame.rs` | Windows: custom window frame (no title bar), hit-testing, the child "panes" that hold webviews, the command bar's popup window |
 | `src/mac/mod.rs` | macOS: the window (tao), WebKit webviews (wry), pane views, the menu bar and its shortcuts (muda), timers |
 | `build.rs`, `app.manifest` | Embeds the Windows app manifest (OS compatibility, DPI awareness, modern dialogs) |
-| `ui/chrome.html` `.css` `.js` | Sidebar: window buttons, current site, bookmark star, space name, pinned and today tabs, tab and space menus, space switcher, archive button (its own webview, at `https://browser.ui/` on Windows and `browser://ui/` on macOS) |
+| `ui/chrome.html` `.css` `.js` | Sidebar: the space selector (its title), pinned and today tabs with their hover buttons, tab and space menus, space dots, archive button (its own webview, at `https://browser.ui/` on Windows and `browser://ui/` on macOS) |
+| `ui/toolbar.html` `.css` `.js` | The toolbar across the top of a page card: the sidebar button (first card), back, forward, reload, the omnibox with copy link, the bookmark star, the extensions placeholder, the window buttons (last card). One webview per card (two in split view), each showing the tab in its card |
 | `ui/command.html` `.css` `.js` | Command bar (Ctrl+T / Ctrl+L): address or search, open tabs, bookmarks and history; also the archive search |
 | `ui/address.js` | Turns typed text into a URL or search |
 | `ui/newtab.html` | New tab page (a quiet clock and date) |
 | `ui/mac-host.js` | macOS: gives the UI pages the `chrome.webview` object they use on Windows, over wry's IPC |
-| `tests/` | `address.test.js` (unit), `ui.mjs` (UI pages, headless, fake host), `e2e.mjs` (drives the real browser, Windows) |
+| `tests/` | `address.test.js` (unit), `ui.mjs` (sidebar, toolbar and command bar pages, headless, fake host), `e2e.mjs` (drives the real browser, Windows) |
 
 ### How it fits together
 
@@ -67,23 +71,56 @@ cargo run
   `pin, unpin, resetPin, setPinHere, clearToday, openArchive, toggleBookmark, splitWith {id}, separate, toggleSplit`,
   `switchSpace, newSpace, renameSpace, spaceColor, deleteSpace, moveToSpace {id, space}`,
   plus `openCommandBar, toggleSidebar, sidebarWidth, minimize, maximize, close, dragWindow` for the window.
+  Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark` (plus
+  `ready, toggleSidebar, minimize, maximize, close, dragWindow, reloadUi`), and gets
+  `{type: "state", tab, bookmarked, inactive, color, sidebarButton, windowButtons, sidebar, maximized}`
+  for the tab in its card. The first card's toolbar has the sidebar button and the last one's
+  (the right card in split view) the window buttons. Its page commands act on that tab, which first becomes the active one (in
+  split view, the other side may be active), so Ctrl+L from either card edits that card's address.
   The command bar sends `present {height}`, `height`, `query {text, seq}` (answered with
   `{type: "suggestions", seq, items}`), `submit {url, newTab}`, `switchTab {id}`, `restore {url}` and `close`.
-- **Split view:** a second card pane sits beside the first. The right-hand tab's webview is moved
-  into it with `SetParentWindow`, and back when the split ends. A split shows whenever one of its
-  tabs is the active tab; a click into the other side makes that side active (`GotFocus`).
+- **Split view:** a second card pane sits right beside the first, a 1 DIP hairline apart (the window's color, so two pages or toolbars of the same color don't merge). The right-hand tab's webview is moved
+  into it (on Windows, its host window is reparented with `SetParent`), and back when the split ends. A split shows whenever one of its
+  tabs is the active tab; a click into the other side makes that side active (`GotFocus`), and so
+  does using its toolbar. Each card has its own toolbar; the inactive side's address is dimmed.
+- **Card toolbars:** each card pane holds a compact toolbar webview along its top (30 DIP) and the tab's
+  page below it, so the two never overlap. The second card's toolbar exists from the start and
+  follows the split's right-hand tab even while the split isn't on screen, so it's drawn when a
+  split shows.
 - **Window frame:** `WM_NCCALCSIZE` removes the title bar but keeps the native resize borders,
-  snapping, shadow and rounded corners. The sidebar's top row is the title bar (`app-region: drag`).
-  The page card is a child window clipped to rounded corners; the 8 px margin around it belongs
+  snapping, shadow and rounded corners. The sidebar's top row is the title bar (`app-region: drag`),
+  and so is the empty space in each card's toolbar. The window buttons are drawn by the last
+  card's toolbar, at its right end.
+  The page card is a child window; the 8 px margin around it belongs
   to the main window, which uses it for resizing, dragging, and (left edge) revealing a hidden sidebar.
+- **Card corners:** a single card has all four corners rounded (8 DIP); in split view only the corners
+  away from the seam are, so the two cards meet square (`rounded_corners` in `src/browser.rs`).
+  On Windows a window region can't anti-alias (it showed jagged pixels), so each corner is a small
+  layered, click-through child window above the cards and below the sidebar, painted in the window's
+  color outside an anti-aliased arc. They're moved in the same batch as the cards. On macOS the
+  card's layer rounds itself (`cornerRadius` with `maskedCorners`). In full screen nothing is rounded.
 - **No flicker:**
   - The UI webviews never stop rendering. A hidden webview drops its picture and shows an empty
-    frame when it comes back, so a hidden sidebar is just moved off the left edge.
+    frame when it comes back, so a hidden sidebar is just moved off the left edge, and in full
+    screen the card toolbars are just moved above their cards.
+  - Switching tabs (or spaces), and closing or unloading the tab on screen: a tab webview that is
+    shown again has no picture until its page draws. So the outgoing tab stays on screen, on top,
+    and the incoming one is shown underneath it. The outgoing one is hidden (or closed) once the
+    incoming page posts `__browser_frame_<n>` (three animation frames), or after 200 ms. This
+    only applies where the incoming tab takes exactly the outgoing one's place (same card, same
+    size). If the cards move meanwhile, the swap ends at once. On Windows each tab has its own
+    host window inside its card pane, which is what lets the host choose which webview is on top.
+    macOS doesn't do this, because tab pages there can't post the frame message.
   - The command bar is a separate popup window. When closed it is cloaked and parked off screen,
-    still rendering. Its webview is always its full maximum height, so a longer result list never
-    needs a new layout.
-  - When the command bar opens, the host only reveals it after the page answers `present` (two
+    still rendering. Chromium's native occlusion tracking may treat such a window as hidden and
+    stop it drawing, so it is turned off (`--disable-features=CalculateNativeWinOcclusion`). This
+    isn't confirmed for WebView2 yet: debug builds log when `present` never arrives. Its
+    webview is always its full maximum height, so a longer result list never needs a new layout.
+  - When the command bar opens, the host only reveals it after the page answers `present` (three
     animation frames after drawing what it was opened with). It never shows stale text.
+  - The sidebar keeps its DOM across space switches: the space dots only move their `current`
+    mark, and tabs fade in only when they open within the space shown, not when another space's
+    list replaces it.
   - Panes move together in one `DeferWindowPos` batch, and window regions and webview bounds are
     only re-set when they change.
   - Hiding the sidebar widens the page first, while the card still clips it to its old size. A
@@ -97,21 +134,26 @@ cargo run
 - **Sidebar toggle (Ctrl+S)** slides, paced by `DwmFlush` so it moves on every screen refresh.
   Hiding: the page grows underneath at once and the sidebar slides away over it. Showing: the page
   makes room and the sidebar slides in. The hover-to-peek slide uses the same animation.
+  The button lives in the first card's toolbar. A slid-out sidebar covers it, so the sidebar
+  draws the same button in the same spot (the host sends where the card starts, `cardLeft` and
+  `cardTop`), and it never leaves the screen.
 - **Command bar** is a top-level popup owned by the main window, so Windows gives it real rounded
   corners and a shadow. Losing activation (clicking the page, Alt+Tab) closes it. It only takes the
   foreground if the browser already has it.
 - **UI edits don't need a rebuild:** `ui/` is served from the source folder in development. Press
   **Ctrl+Shift+F5** in the browser to reload the UI.
-  - The colors in `theme.rs` must match `--strip` (chrome.css), `--panel` (command.css) and `--bg` (newtab.html).
+  - The colors in `theme.rs` must match `--strip` (chrome.css), `--bar` (toolbar.css), `--panel` (command.css) and `--bg` (newtab.html).
 
 ### Spaces, pinned tabs and the archive
 
-- Each **space** has its own pinned and today tabs and remembers which tab it showed. Switch with
-  the dots at the bottom of the sidebar or Alt+1…9; **+** makes a new one (then type its name).
-  Right-click a dot (or the space name) to rename it, change its color or delete it. Deleting a
+- Each **space** has its own pinned and today tabs and remembers which tab it showed. Its name,
+  centered at the top of the sidebar, is a selector: click it to switch spaces, rename this one
+  or make a new one. The dots at the bottom of the sidebar and Alt+1…9 switch too; **+** makes a
+  new one (then type its name). Right-click a dot (or the space name) to rename it, change its
+  color or delete it. Deleting a
   space moves its tabs, pinned ones too, to the archive.
-- **Pinned tabs** sit above the line. Drag a tab across the line, or use its right-click menu, to
-  pin or unpin it. Pinning keeps the page it's on as the tab's own: closing a pinned tab (Ctrl+W)
+- **Pinned tabs** sit above the line. Drag a tab across the line, use the pin button that shows
+  when you hover a tab, or its right-click menu, to pin or unpin it. Pinning keeps the page it's on as the tab's own: closing a pinned tab (Ctrl+W)
   only unloads it, back to that page, and if you wander off, a button on the tab (and the menu)
   takes you back. "Pin this page instead" makes the current page its own.
 - **Today tabs** sit below the line, newest at the top. Ones not on screen for 12 hours are
@@ -122,7 +164,7 @@ cargo run
 
 ### History and bookmarks
 
-Every new address a tab shows is a visit. Ctrl+D (or the star in the address) bookmarks the
+Every new address a tab shows is a visit. Ctrl+D (or the star beside the omnibox) bookmarks the
 page. As you type, the command bar lists matching open tabs, then bookmarks and history: every
 word must appear in the title or address; bookmarks, sites whose name starts with what you typed,
 and pages you visit often and recently rank higher. History keeps 90 days (at most 10,000 pages).
@@ -155,15 +197,19 @@ its own store for the app (`~/Library/WebKit`), which `BROWSER_USER_DATA` doesn'
 
 - Thin overlay scrollbars (Fluent style), password saving and form autofill.
 - A speaker icon on tabs playing sound; click it to mute the tab.
-- Hover the address to copy the page's link.
+- Hovering a tab shows its buttons: separate the split (for a tab in split view), pin or unpin,
+  and close.
+- Hover the omnibox to copy the page's link (the button at its right end).
 
 ### On macOS
 
 The same sidebar, spaces, pinned and today tabs, archive, split view, command bar, history,
 bookmarks and session. What's different:
 
-- **Window:** the native traffic lights sit at the top left of the sidebar (the sidebar's own
-  window buttons are hidden) and hide with it. Drag the sidebar's top row to move the window.
+- **Window:** the native traffic lights sit at the top left of the sidebar (the card toolbar's
+  window buttons are hidden) and hide with it. The slid-out sidebar doesn't repeat the sidebar
+  button there, since the traffic lights are in that corner. Drag the sidebar's top row (or empty space in a
+  card's toolbar) to move the window.
 - **Shortcuts are menu items** with ⌘ (see the table below), which also makes copy, paste,
   undo and select all work in pages. The sidebar's hints show ⌘ too.
 - **Full screen** (⌃⌘F) fills the screen in place. The green button still gives macOS's own
@@ -197,7 +243,7 @@ bookmarks and session. What's different:
 |  | ⌘Q, ⌘M, ⌘H | Quit, minimize, hide (macOS menus) |
 
 In the command bar, the arrow keys pick a result (open tabs, bookmarks and history that match are
-listed under what you typed), Enter opens it and Escape closes the bar. Clicking the site name in the sidebar opens it too.
+listed under what you typed), Enter opens it and Escape closes the bar. Clicking the omnibox in a card's toolbar opens it too.
 
 Right-click a tab to pin or unpin it, open it in split view beside the current tab, move it to
 another space, copy its link or close it. You can also middle-click a tab to close it, drag tabs up and down to reorder them,
@@ -240,13 +286,12 @@ fullscreen checks (they take focus and briefly cover the screen).
 
 ## Not built yet
 
+- Extensions: the toolbar's extensions button is a placeholder and does nothing yet.
 - Settings page, downloads panel (WebView2's built-in download popup works), a list for managing
   bookmarks (for now: search for one, open it, press Ctrl+D), importing from other browsers.
 - Arc extras not done: folders, favorites (tiles shared by all spaces), a separate profile
   (logins) per space, more than two tabs in a split, dragging the split's divider, tinting the
   window in the space's color.
-- Anti-aliased card corners. The card is clipped with a window region, which gives aliased
-  corners. Layered child windows over the corners could fix this; not yet verified.
 - An app icon, waiting for a name.
 - Windows 11 snap layouts when hovering the maximize button (needs native caption buttons).
 - Packaging: a release build reads `ui/` from the source folder unless a `ui/` folder sits next to

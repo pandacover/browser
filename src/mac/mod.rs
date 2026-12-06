@@ -4,7 +4,8 @@
 //! reaches under them, so the sidebar's top row is the title bar. Inside the window a flipped
 //! root view holds the panes, like the child windows on Windows: the page card, the split's
 //! second card, the sidebar, and the command bar on top. Each pane is a layer-backed view (the
-//! cards clip to rounded corners), and each webview is a subview of its pane.
+//! cards clip to rounded corners), and each webview is a subview of its pane: a card holds its
+//! toolbar along the top and its tabs' webviews below it.
 //!
 //! The UI pages talk to the host through `window.chrome.webview` like on Windows; a small
 //! script (`HOST_SHIM`) maps it onto wry's IPC. They're served from `browser://ui/`.
@@ -38,6 +39,7 @@ use objc2_app_kit::{
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowButton,
 };
 use objc2_core_graphics::CGColor;
+use objc2_quartz_core::CACornerMask;
 use objc2_foundation::{
     NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration,
     NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
@@ -56,7 +58,7 @@ use wry::{
 };
 
 use crate::{
-    browser::{self, Command, Event, PageState, Rect, Surface, TabId, TimerId, WindowAction},
+    browser::{self, Command, Corner, Corners, Event, PageState, Rect, Surface, TabId, TimerId, WindowAction},
     theme::{Palette, Rgb},
 };
 
@@ -67,12 +69,16 @@ const SCHEME: &str = "browser";
 pub const UI_ORIGIN: &str = "browser://ui/";
 pub const UI_URL: &str = "browser://ui/chrome.html";
 pub const COMMAND_URL: &str = "browser://ui/command.html";
+pub const TOOLBAR_URL: &str = "browser://ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "browser://ui/newtab.html";
 /// macOS resizes the window from its edges itself, over the webviews.
 pub const TOP_RESIZE_DIP: i32 = 0;
 /// Not used here: it waits for a message from the page, and tab pages get no message channel
 /// on macOS (`window.ipc` only exists in the UI webviews).
 pub const PRERENDER_HIDE: bool = false;
+/// Not used here either, for the same reason: the outgoing tab can't be held until the
+/// incoming one says it has drawn, because tab pages can't say so.
+pub const HOLD_OUTGOING_TABS: bool = false;
 /// WebKit has no favicon API, so after each load the page is asked for its icon link.
 pub const FAVICON_SCRIPT: Option<&str> = Some(
     r#"(() => {
@@ -493,7 +499,7 @@ define_class!(
 );
 
 define_class!(
-    /// Holds webviews: the page cards, the sidebar, the command bar.
+    /// Holds webviews: the page cards (a toolbar and tabs), the sidebar, the command bar.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "BrowserPaneView"]
@@ -549,6 +555,27 @@ impl PaneView {
         if let Some(layer) = self.layer() {
             layer.setCornerRadius(radius);
             layer.setMasksToBounds(true);
+        }
+    }
+
+    /// Round only some corners (in `Corner::ALL` order). Left and right are the same either
+    /// way up; the cards only ever round a left pair, a right pair or all four, so whether the
+    /// layer counts y from the top or the bottom doesn't matter.
+    fn set_rounded_corners(&self, radius: f64, corners: Corners) {
+        self.set_radius(radius);
+        let mut mask = CACornerMask(0);
+        for (corner, on) in Corner::ALL.into_iter().zip(corners) {
+            if on {
+                mask |= match corner {
+                    Corner::TopLeft => CACornerMask::LayerMinXMinYCorner,
+                    Corner::TopRight => CACornerMask::LayerMaxXMinYCorner,
+                    Corner::BottomLeft => CACornerMask::LayerMinXMaxYCorner,
+                    Corner::BottomRight => CACornerMask::LayerMaxXMaxYCorner,
+                };
+            }
+        }
+        if let Some(layer) = self.layer() {
+            layer.setMaskedCorners(mask);
         }
     }
 }
@@ -677,6 +704,8 @@ impl Host {
         let (parent, script) = match surface {
             Surface::Sidebar => (&self.sidebar, HOST_SHIM.to_string()),
             Surface::CommandBar => (&self.command, format!("{HOST_SHIM}\n{COMMAND_BLUR}")),
+            // Along the top of its card, above the tab webviews there.
+            Surface::Toolbar(pane) => (&self.panes[pane], HOST_SHIM.to_string()),
         };
         let dir = ui_dir.to_string();
         let (r, g, b) = background;
@@ -856,9 +885,9 @@ impl Host {
         self.panes[pane].set_color(rgb);
     }
 
-    /// Round card pane `pane`'s corners.
-    pub fn shape_pane(&mut self, pane: usize, _width: i32, _height: i32, radius: i32) {
-        self.panes[pane].set_radius(radius as f64);
+    /// Round card pane `pane`'s corners (in split view, only the ones away from the seam).
+    pub fn shape_pane(&mut self, pane: usize, _width: i32, _height: i32, radius: i32, corners: Corners) {
+        self.panes[pane].set_rounded_corners(radius as f64, corners);
     }
 
     /// Move the card panes and the sidebar together; `split_change` shows or hides the
@@ -1093,6 +1122,9 @@ impl View {
     pub fn set_visible(&self, visible: bool) {
         let _ = self.0.webview.set_visible(visible);
     }
+
+    /// Only needed with `HOLD_OUTGOING_TABS`.
+    pub fn send_to_back(&self) {}
 
     pub fn set_background(&self, (r, g, b): Rgb) {
         let _ = self.0.webview.set_background_color((r, g, b, 255));
