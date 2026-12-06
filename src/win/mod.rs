@@ -64,6 +64,11 @@ pub const TOP_RESIZE_DIP: i32 = 4;
 /// Before the sidebar hides, widen the page and wait until it has drawn at that size
 /// (`Browser::prerender_hide`); otherwise WebView2 flashes its background in the new strip.
 pub const PRERENDER_HIDE: bool = true;
+/// A webview that is shown again has no picture until its page draws, and WebView2 fills it
+/// with its background color meanwhile. So when one tab replaces another, the outgoing tab
+/// stays on top until the incoming one (underneath it) says it has drawn
+/// (`Browser::sync_views`).
+pub const HOLD_OUTGOING_TABS: bool = true;
 /// WebView2 reports favicons itself (`FaviconChanged`), so pages aren't asked.
 pub const FAVICON_SCRIPT: Option<&str> = None;
 
@@ -271,6 +276,14 @@ pub fn start_environment() -> Res<()> {
     unsafe {
         // Thin scrollbars that appear over the page, like Edge's.
         options.set_scroll_bar_style(COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY);
+        // Chromium's native occlusion tracking can mark a window it thinks nobody can see
+        // (cloaked, off screen, covered by other apps) as hidden, and then its pages stop
+        // drawing and their animation frames stop. The closed command bar is such a window
+        // (cloaked and parked off screen, so it can open instantly), and its page must draw
+        // before it is revealed. Not yet confirmed to apply to WebView2's windows: if the
+        // "no present" log line in `Browser::on_timer` never shows up without this, it can go.
+        // Minimizing still stops the tabs drawing (`Browser::on_resize`).
+        options.set_additional_browser_arguments("--disable-features=CalculateNativeWinOcclusion".to_string());
     }
     let options: ICoreWebView2EnvironmentOptions = options.into();
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|hr, env| {
@@ -387,15 +400,32 @@ impl Host {
         self.env = Some(env);
     }
 
-    /// Start creating a webview in `parent`; `make` turns the result into the event to post.
-    fn create_view(&self, parent: HWND, make: impl Fn(Res<View>) -> Event + 'static) -> Res<()> {
-        let Some(env) = &self.env else { return Ok(()) };
+    /// Start creating a webview in `parent` (a tab's own host window, if `tab_host`); `make`
+    /// turns the result into the event to post.
+    fn create_view(&self, parent: HWND, tab_host: bool, make: impl Fn(Res<View>) -> Event + 'static) -> Res<()> {
+        let destroy = |host: HWND| unsafe {
+            let _ = DestroyWindow(host);
+        };
+        let Some(env) = &self.env else {
+            if tab_host {
+                destroy(parent);
+            }
+            return Ok(());
+        };
+        let host = tab_host.then_some(parent);
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
-            let view = hr.and_then(|_| c.ok_or_else(|| Error::from(E_POINTER))).and_then(View::new);
+            let view = hr.and_then(|_| c.ok_or_else(|| Error::from(E_POINTER))).and_then(|c| View::new(c, host));
+            if let (Err(_), Some(host)) = (&view, host) {
+                destroy(host);
+            }
             browser::post(make(view.map_err(|e| e.to_string())));
             Ok(())
         }));
-        unsafe { env.CreateCoreWebView2Controller(parent, &handler) }.map_err(|e| e.to_string())
+        let started = unsafe { env.CreateCoreWebView2Controller(parent, &handler) };
+        if let (Err(_), Some(host)) = (&started, host) {
+            destroy(host);
+        }
+        started.map_err(|e| e.to_string())
     }
 
     pub fn create_ui_view(&self, surface: Surface, _ui_dir: &str, _background: Rgb) -> Res<()> {
@@ -403,16 +433,25 @@ impl Host {
             Surface::Sidebar => self.sidebar_pane,
             Surface::CommandBar => self.command_popup,
         };
-        self.create_view(parent, move |view| Event::UiViewReady(surface, view))
+        self.create_view(parent, false, move |view| Event::UiViewReady(surface, view))
     }
 
-    pub fn create_tab_view(&self, id: TabId, pane: usize, _ui_dir: &str, _background: Rgb) -> Res<()> {
-        self.create_view(self.panes[pane], move |view| Event::TabViewReady(id, view))
+    pub fn create_tab_view(&self, id: TabId, pane: usize, _ui_dir: &str, background: Rgb) -> Res<()> {
+        let host = frame::create_tab_host(self.panes[pane]).map_err(|e| e.to_string())?;
+        frame::set_pane_color(host, background);
+        self.create_view(host, true, move |view| Event::TabViewReady(id, view))
     }
 
-    /// Move a tab's webview into card pane `pane`.
+    /// Move a tab's webview (its host window) into card pane `pane`.
     pub fn move_to_pane(&self, view: &View, pane: usize) -> Res<()> {
-        unsafe { view.controller.SetParentWindow(self.panes[pane]) }.map_err(|e| e.to_string())
+        let Some(host) = view.host else {
+            return unsafe { view.controller.SetParentWindow(self.panes[pane]) }.map_err(|e| e.to_string());
+        };
+        unsafe {
+            SetParent(host, Some(self.panes[pane])).map_err(|e| e.to_string())?;
+            let _ = view.controller.NotifyParentWindowPositionChanged();
+        }
+        Ok(())
     }
 
     /// Device-independent pixels to physical pixels at the window's DPI.
@@ -648,12 +687,15 @@ impl Host {
 pub struct View {
     controller: ICoreWebView2Controller,
     view: ICoreWebView2,
+    /// A tab's own window, which its webview fills (`frame::create_tab_host`). The UI
+    /// webviews have none.
+    host: Option<HWND>,
 }
 
 impl View {
-    fn new(controller: ICoreWebView2Controller) -> Result<View> {
+    fn new(controller: ICoreWebView2Controller, host: Option<HWND>) -> Result<View> {
         let view = unsafe { controller.CoreWebView2()? };
-        Ok(View { controller, view })
+        Ok(View { controller, view, host })
     }
 
     /// Settings and events for the sidebar or the command bar.
@@ -791,16 +833,55 @@ impl View {
 
     /// Bounds relative to the webview's pane (or popup).
     pub fn set_bounds(&self, r: Rect) {
-        let _ = unsafe { self.controller.SetBounds(to_rect(r)) };
+        let Some(host) = self.host else {
+            let _ = unsafe { self.controller.SetBounds(to_rect(r)) };
+            return;
+        };
+        let (w, h) = (r.width().max(0), r.height().max(0));
+        unsafe {
+            let _ = SetWindowPos(host, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            let _ = self.controller.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
+        }
     }
 
-    /// Hidden webviews stop rendering; showing a suspended one resumes it.
+    /// Hidden webviews stop rendering; showing a suspended one resumes it. A tab's host
+    /// window shows and hides with it, at once (WebView2 does its part a moment later).
     pub fn set_visible(&self, visible: bool) {
-        let _ = unsafe { self.controller.SetIsVisible(visible) };
+        unsafe {
+            if visible {
+                let _ = self.controller.SetIsVisible(true);
+            }
+            if let Some(host) = self.host {
+                let _ = ShowWindow(host, if visible { SW_SHOWNA } else { SW_HIDE });
+            }
+            if !visible {
+                let _ = self.controller.SetIsVisible(false);
+            }
+        }
+    }
+
+    /// Put a tab underneath the other tabs in its pane, so one still on screen stays on top.
+    pub fn send_to_back(&self) {
+        if let Some(host) = self.host {
+            unsafe {
+                let _ = SetWindowPos(
+                    host,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
     }
 
     pub fn set_background(&self, rgb: Rgb) {
         set_background(&self.controller, rgb);
+        if let Some(host) = self.host {
+            frame::set_pane_color(host, rgb);
+        }
     }
 
     pub fn focus(&self) {
@@ -808,7 +889,12 @@ impl View {
     }
 
     pub fn close(&self) {
-        let _ = unsafe { self.controller.Close() };
+        unsafe {
+            let _ = self.controller.Close();
+            if let Some(host) = self.host {
+                let _ = DestroyWindow(host);
+            }
+        }
     }
 
     /// The page receives it as a `message` event whose `data` is the parsed JSON.

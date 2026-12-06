@@ -34,7 +34,9 @@ const keys = (hint) => (MAC ? MAC_KEYS.reduce((text, [from, to]) => text.replace
 let state = { active: null, tabs: [], space: null, spaces: [], sidebar: "docked", maximized: false, commandBar: false };
 const tabEls = new Map(); // tab id -> element
 let drag = null;
-let rendered = false; // tabs that appear after the first render animate in
+// Tabs that appear after the first render animate in, but not when the list is replaced by
+// another space's (that would fade the whole list in on every switch).
+let renderedSpace = null;
 let renameNewSpace = false; // the "+" button was clicked: rename the space it makes
 
 const ICONS = {
@@ -102,17 +104,28 @@ function renderSpaces() {
   document.documentElement.style.setProperty("--space", space?.color || "");
   if (space && spaceName.textContent !== space.name) spaceName.textContent = space.name;
 
-  // Rebuild only when something changed; it's a handful of buttons.
-  const key = JSON.stringify([state.space, state.spaces]);
-  if (spaceList.dataset.key === key) return;
-  spaceList.dataset.key = key;
+  // Rebuild only when the spaces themselves changed; switching only moves the "current" mark,
+  // so the dots transition and the button under the pointer keeps its hover.
+  const key = JSON.stringify(state.spaces);
+  if (spaceList.dataset.key !== key) {
+    spaceList.dataset.key = key;
+    buildSpaceButtons();
+  }
+  for (const button of spaceList.children) {
+    const current = Number(button.dataset.id) === state.space;
+    button.classList.toggle("current", current);
+    button.setAttribute("aria-selected", current);
+  }
+}
+
+function buildSpaceButtons() {
   spaceList.replaceChildren(
     ...state.spaces.map((s, i) => {
       const button = document.createElement("button");
-      button.className = "space-button" + (s.id === state.space ? " current" : "");
+      button.className = "space-button";
+      button.dataset.id = s.id;
       button.title = i < 9 ? `${s.name} (${keys(`Alt+${i + 1}`)})` : s.name;
       button.setAttribute("role", "tab");
-      button.setAttribute("aria-selected", s.id === state.space);
       button.setAttribute("aria-label", s.name);
       button.style.setProperty("--color", s.color);
       const dot = document.createElement("span");
@@ -133,13 +146,14 @@ function renderTabs() {
   const seen = new Set();
   const shownPair = state.splitShown ? state.tabs.filter((t) => t.split).map((t) => t.id) : [];
   const ordered = [];
+  const animate = renderedSpace !== null && renderedSpace === state.space;
   for (const tab of state.tabs) {
     seen.add(tab.id);
     let el = tabEls.get(tab.id);
     if (!el) {
       el = createTabElement(tab.id);
       tabEls.set(tab.id, el);
-      if (rendered) {
+      if (animate) {
         el.classList.add("entering");
         el.addEventListener("animationend", () => el.classList.remove("entering"), { once: true });
       }
@@ -189,7 +203,7 @@ function renderTabs() {
     }
   }
   tabEls.get(state.active)?.scrollIntoView({ block: "nearest" });
-  rendered = true;
+  renderedSpace = state.space;
 }
 
 function createTabElement(id) {

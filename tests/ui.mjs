@@ -200,6 +200,19 @@ await check("space header, color and switcher", async () => {
   eq((await lastSent(ui, "switchSpace")).space, 2);
 });
 
+await check("switching spaces neither rebuilds the dots nor fades the list in", async () => {
+  await ui.evaluate(() => document.querySelectorAll(".space-button").forEach((b) => (b.__kept = true)));
+  // Another space: all of its tabs are new to the list.
+  await deliver(ui, { ...baseState, space: 2, active: 7, splitShown: false, tabs: [tab(6, { pinned: true }), tab(7)] });
+  eq(await ui.evaluate(() => [...document.querySelectorAll(".space-button")].map((b) => [!!b.__kept, b.classList.contains("current")])),
+    [[true, false], [true, true]], "dots kept, current moved");
+  eq(await ui.evaluate(() => document.querySelectorAll(".tab.entering").length), 0, "tabs fading in");
+  // A tab opened within the same space still animates in.
+  await deliver(ui, { ...baseState, space: 2, active: 8, splitShown: false, tabs: [tab(6, { pinned: true }), tab(8), tab(7)] });
+  eq(await ui.evaluate(() => [...document.querySelectorAll(".tab.entering")].map((e) => e.dataset.id)), ["8"]);
+  await deliver(ui, baseState);
+});
+
 await check("bookmark star reflects state and toggles", async () => {
   eq(await ui.evaluate(() => document.querySelector("#bookmark").classList.contains("on")), true);
   await ui.evaluate(() => document.querySelector("#bookmark").click());

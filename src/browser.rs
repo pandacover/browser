@@ -58,6 +58,9 @@ const TIMER_PRESENT: TimerId = 4;
 /// Hides the sidebar even if the page never confirmed it had drawn at its new size.
 const TIMER_HIDE: TimerId = 5;
 const HIDE_TIMEOUT_MS: u32 = 150;
+/// Hides the outgoing tab even if the incoming one never confirmed it had drawn.
+const TIMER_SWAP: TimerId = 6;
+const SWAP_TIMEOUT_MS: u32 = 200;
 /// Prefix of the message a page sends (through a script we run) once it has drawn a frame.
 pub const FRAME_MESSAGE: &str = "__browser_frame_";
 const PEEK_TICK_MS: u32 = 10;
@@ -358,6 +361,10 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         saved_session: String::new(),
         hide_pending: None,
         frame_nonce: 0,
+        retiring: Vec::new(),
+        swap_pending: None,
+        retiring_rects: [Rect::default(); 2],
+        closing: Vec::new(),
     };
 
     let mut maximized = false;
@@ -506,6 +513,27 @@ impl Split {
     }
 }
 
+/// A tab's webview that has left the screen but is still showing, on top of the tab that
+/// replaces it, until that one has drawn (`Browser::sync_views`).
+struct Retiring {
+    id: TabId,
+    view: View,
+    pane: usize,
+    bounds: Rect,
+    /// The tab is gone (closed or unloaded): close the view instead of hiding it.
+    close: bool,
+}
+
+/// A script that has the page post `FRAME_MESSAGE` + `nonce` once it has drawn. Three
+/// animation frames: the page lays out (at a new size, or after being shown), draws, and that
+/// frame reaches the screen.
+fn frame_signal_script(nonce: u32) -> String {
+    format!(
+        "requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => \
+         window.chrome?.webview?.postMessage('{FRAME_MESSAGE}{nonce}'))))"
+    )
+}
+
 #[derive(Clone, Copy)]
 struct Slide {
     start: Instant,
@@ -579,6 +607,14 @@ pub struct Browser {
     /// the frame message it waits for).
     hide_pending: Option<u32>,
     frame_nonce: u32,
+    /// Outgoing tabs still on screen, over the incoming ones, until those have drawn.
+    retiring: Vec<Retiring>,
+    /// The nonce of the frame message that ends `retiring`.
+    swap_pending: Option<u32>,
+    /// The card panes `retiring` was set up for; if they change, it ends at once.
+    retiring_rects: [Rect; 2],
+    /// On-screen views of tabs that were just closed, for the next `sync_views`.
+    closing: Vec<Retiring>,
 }
 
 impl Browser {
@@ -654,7 +690,11 @@ impl Browser {
                 }
             }
             Event::TabFramed(msg) => {
-                if self.hide_pending.is_some_and(|n| msg == format!("{FRAME_MESSAGE}{n}")) {
+                let is = |nonce: Option<u32>| nonce.is_some_and(|n| msg == format!("{FRAME_MESSAGE}{n}"));
+                if is(self.swap_pending) {
+                    self.finish_swap();
+                }
+                if is(self.hide_pending) {
                     self.finish_hide();
                 }
             }
@@ -1325,17 +1365,69 @@ impl Browser {
         }
     }
 
-    /// Lay out, show the tabs that should be on screen and hide the rest of `before`.
-    /// New ones are shown before old ones are hidden, so there's never an empty frame.
+    /// Lay out, show the tabs that should be on screen and hide the rest of `before` (and close
+    /// the views in `closing`).
+    ///
+    /// A webview that is shown again has no picture until its page draws, so hiding the old tab
+    /// and showing the new one at once flashes a plain color in between. Where an incoming tab
+    /// takes exactly the place of an outgoing one (same pane, same size: a tab switch, a space
+    /// switch, closing a tab), the incoming one goes underneath and the outgoing one stays on
+    /// screen until the incoming page says it has drawn (`finish_swap`), or `SWAP_TIMEOUT_MS`.
     fn sync_views(&mut self, before: &[TabId]) {
         let after = self.visible_tabs();
         for &id in &after {
             self.ensure_webview(id);
         }
+        // Ends a pending swap first if the cards moved or changed size.
         self.layout();
         let now = Instant::now();
         let secs = now_secs();
         let minimized = self.minimized;
+
+        // Outgoing tabs from a swap still in progress (minus any that are back on screen).
+        let mut prior = std::mem::take(&mut self.retiring);
+        // Tabs coming on screen that aren't on it now (an outgoing tab still showing is).
+        let on_screen = |id: TabId| before.contains(&id) || prior.iter().any(|r| !r.close && r.id == id);
+        let incoming: Vec<(usize, Rect, View)> = self
+            .tabs
+            .iter()
+            .filter(|t| after.contains(&t.id) && !on_screen(t.id))
+            .filter_map(|t| Some((t.pane, t.bounds, t.view.clone()?)))
+            .collect();
+        prior.retain(|r| r.close || !after.contains(&r.id));
+        // Tabs leaving the screen now, and the views of closed tabs.
+        let mut leaving = Vec::new();
+        for &id in before {
+            if after.contains(&id) || prior.iter().any(|r| !r.close && r.id == id) {
+                continue;
+            }
+            if let Some(t) = self.tab(id)
+                && let Some(view) = t.view.clone()
+            {
+                leaving.push(Retiring { id, view, pane: t.pane, bounds: t.bounds, close: false });
+            }
+        }
+        leaving.append(&mut self.closing);
+        // Nothing new on screen (say, a background tab closed): a swap in progress carries on,
+        // still waiting for the tab it was waiting for.
+        let carry_on = incoming.is_empty() && self.swap_pending.is_some() && !prior.is_empty();
+        if carry_on {
+            self.retiring = prior;
+        } else {
+            leaving.append(&mut prior);
+        }
+
+        let replaces = |r: &Retiring, (pane, bounds, _): &(usize, Rect, View)| r.pane == *pane && r.bounds == *bounds;
+        let hold = platform::HOLD_OUTGOING_TABS && !minimized;
+        let (held, done): (Vec<Retiring>, Vec<Retiring>) =
+            leaving.into_iter().partition(|r| hold && incoming.iter().any(|i| replaces(r, i)));
+        let waiting: Vec<View> =
+            incoming.iter().filter(|i| held.iter().any(|r| replaces(r, i))).map(|i| i.2.clone()).collect();
+        // Underneath before it shows, so the outgoing tab stays in front.
+        for v in &waiting {
+            v.send_to_back();
+        }
+
         for tab in self.tabs.iter_mut().filter(|t| after.contains(&t.id)) {
             tab.last_active = now;
             tab.last_used = secs;
@@ -1348,12 +1440,69 @@ impl Browser {
         for tab in self.tabs.iter_mut().filter(|t| before.contains(&t.id) && !after.contains(&t.id)) {
             tab.last_active = now;
             tab.last_used = secs;
-            if let Some(v) = &tab.view {
+        }
+        for r in done {
+            self.retire(r, &after);
+        }
+
+        if carry_on {
+            // `retiring`, its nonce and its timer stay as they are.
+        } else if held.is_empty() {
+            if self.swap_pending.take().is_some() {
+                self.host.kill_timer(TIMER_SWAP);
+            }
+        } else {
+            self.frame_nonce += 1;
+            let nonce = self.frame_nonce;
+            self.swap_pending = Some(nonce);
+            self.retiring = held;
+            self.retiring_rects = self.pane_rects();
+            let script = frame_signal_script(nonce);
+            for v in &waiting {
+                v.eval(&script);
+            }
+            self.host.set_timer(TIMER_SWAP, SWAP_TIMEOUT_MS);
+        }
+        self.ui_dirty = true;
+    }
+
+    /// Take an outgoing tab off the screen: close its view if the tab is gone, otherwise hide it
+    /// (unless it's back on screen, in `visible`).
+    fn retire(&self, r: Retiring, visible: &[TabId]) {
+        if r.close {
+            r.view.close();
+        } else if !visible.contains(&r.id) {
+            // The tab's view now, in case it was replaced meanwhile.
+            if let Some(v) = self.tab(r.id).and_then(|t| t.view.as_ref()) {
                 v.set_visible(false);
                 v.set_memory_target(false);
             }
         }
-        self.ui_dirty = true;
+    }
+
+    /// The incoming tabs have drawn (or took too long): take the outgoing ones away.
+    fn finish_swap(&mut self) {
+        if self.swap_pending.take().is_some() {
+            self.host.kill_timer(TIMER_SWAP);
+        }
+        let visible = self.visible_tabs();
+        for r in std::mem::take(&mut self.retiring) {
+            self.retire(r, &visible);
+        }
+    }
+
+    /// A tab's view is going away. If it's on screen (in `before`), it waits in `closing` so
+    /// the next `sync_views` can keep it there until the tab replacing it has drawn.
+    fn close_view(&mut self, id: TabId, view: View, pane: usize, bounds: Rect, before: &[TabId]) {
+        if before.contains(&id) {
+            self.closing.push(Retiring { id, view, pane, bounds, close: true });
+        } else if let Some(r) = self.retiring.iter_mut().find(|r| r.id == id && !r.close) {
+            // Still showing from a swap in progress: close it when that ends.
+            r.view = view;
+            r.close = true;
+        } else {
+            view.close();
+        }
     }
 
     /// Ctrl+W or a tab's close button. A pinned tab only unloads, back to its own page.
@@ -1381,8 +1530,8 @@ impl Browser {
             }
         }
         self.library.archive(tab.page(), now_secs());
-        if let Some(v) = &tab.view {
-            v.close();
+        if let Some(v) = tab.view.clone() {
+            self.close_view(id, v, tab.pane, tab.bounds, &before);
         }
         for sp in &mut self.spaces {
             if sp.active == Some(id) {
@@ -1404,9 +1553,7 @@ impl Browser {
         let before = self.visible_tabs();
         let Some(tab) = self.tab_mut(id) else { return };
         let Some(pin) = tab.pin.clone() else { return };
-        if let Some(v) = tab.view.take() {
-            v.close();
-        }
+        let old = tab.view.take().map(|v| (v, tab.pane, tab.bounds));
         tab.pending_url = Some(pin.url.clone());
         tab.url = pin.url;
         tab.title = pin.title;
@@ -1421,6 +1568,9 @@ impl Browser {
         tab.suspending = false;
         tab.bounds = Rect::default();
         tab.background = WHITE;
+        if let Some((v, pane, bounds)) = old {
+            self.close_view(id, v, pane, bounds, &before);
+        }
         self.end_split_with(id);
         if self.active == Some(id) {
             self.replace_active(id, &order, &before, false);
@@ -1600,8 +1750,9 @@ impl Browser {
         self.tabs = kept;
         for tab in gone {
             self.library.archive(tab.page(), now);
-            if let Some(v) = &tab.view {
-                v.close();
+            if let Some(v) = tab.view.clone() {
+                // Its tabs are off screen by now, but one may still be leaving it.
+                self.close_view(tab.id, v, tab.pane, tab.bounds, &[]);
             }
         }
         self.spaces.retain(|s| s.id != space);
@@ -1958,13 +2109,7 @@ impl Browser {
                 tab.bounds = bounds;
             }
         }
-        // Three animation frames: the page lays out at the new size, draws, and that frame
-        // reaches the screen.
-        let script = format!(
-            "requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => \
-             window.chrome?.webview?.postMessage('{FRAME_MESSAGE}{nonce}'))))"
-        );
-        view.eval(&script);
+        view.eval(&frame_signal_script(nonce));
         self.host.set_timer(TIMER_HIDE, HIDE_TIMEOUT_MS);
         // Refresh the fill color too, in case the page changed since it loaded.
         self.read_tab_background(id);
@@ -2023,8 +2168,12 @@ impl Browser {
                 }
                 None => Instant::now(),
             };
+            // A slide already under way keeps its own chain of frames going; starting a second
+            // would move the sidebar twice per screen refresh, and wait for each.
+            if self.slide.is_none() {
+                self.host.request_animate();
+            }
             self.slide = Some(Slide { start, showing: out });
-            self.host.request_animate();
         }
         self.layout();
         self.ui_dirty = true;
@@ -2046,10 +2195,14 @@ impl Browser {
     }
 
     fn layout(&mut self) {
+        let rects = self.pane_rects();
+        // Outgoing tabs held on screen only cover the incoming ones while nothing moves.
+        if self.swap_pending.is_some() && (self.minimized || rects != self.retiring_rects) {
+            self.finish_swap();
+        }
         if self.minimized {
             return;
         }
-        let rects = self.pane_rects();
         let radius = if self.fullscreen { 0 } else { self.host.scale(CARD_RADIUS_DIP) };
         let sidebar = self.sidebar_rect();
         let visible = self.visible_tabs();
@@ -2095,6 +2248,7 @@ impl Browser {
             self.minimized = minimized;
             if minimized {
                 self.close_command_bar(false);
+                self.finish_swap();
             }
             // Hidden webviews stop rendering, which saves CPU and battery while minimized.
             for id in self.visible_tabs() {
@@ -2235,8 +2389,19 @@ impl Browser {
                     self.library_saved_at = Instant::now();
                 }
             }
-            TIMER_PRESENT => self.show_command_bar(),
-            TIMER_HIDE => self.finish_hide(),
+            // These three should rarely fire: each means a page never said it had drawn.
+            TIMER_PRESENT => {
+                log("command bar: no \"present\" from its page in time; showing it anyway");
+                self.show_command_bar();
+            }
+            TIMER_HIDE => {
+                log("sidebar hide: the page never said it had drawn at its new size");
+                self.finish_hide();
+            }
+            TIMER_SWAP => {
+                log("tab swap: the incoming tab never said it had drawn; taking the outgoing one away");
+                self.finish_swap();
+            }
             _ => {}
         }
         // Called straight from the timer, outside the event queue.
@@ -2245,7 +2410,8 @@ impl Browser {
 
     fn suspend_idle_tabs(&mut self) {
         let now = Instant::now();
-        let visible = self.visible_tabs();
+        let mut visible = self.visible_tabs();
+        visible.extend(self.retiring.iter().map(|r| r.id));
         let suspend_after = self.suspend_after;
         for tab in &mut self.tabs {
             let idle = now.duration_since(tab.last_active) >= suspend_after;
@@ -2310,6 +2476,9 @@ impl Browser {
     }
 
     fn close_all(self) {
+        for r in self.retiring.iter().chain(&self.closing).filter(|r| r.close) {
+            r.view.close();
+        }
         for tab in &self.tabs {
             if let Some(v) = &tab.view {
                 v.close();

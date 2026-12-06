@@ -70,7 +70,7 @@ cargo run
   The command bar sends `present {height}`, `height`, `query {text, seq}` (answered with
   `{type: "suggestions", seq, items}`), `submit {url, newTab}`, `switchTab {id}`, `restore {url}` and `close`.
 - **Split view:** a second card pane sits beside the first. The right-hand tab's webview is moved
-  into it with `SetParentWindow`, and back when the split ends. A split shows whenever one of its
+  into it (on Windows, its host window is reparented with `SetParent`), and back when the split ends. A split shows whenever one of its
   tabs is the active tab; a click into the other side makes that side active (`GotFocus`).
 - **Window frame:** `WM_NCCALCSIZE` removes the title bar but keeps the native resize borders,
   snapping, shadow and rounded corners. The sidebar's top row is the title bar (`app-region: drag`).
@@ -79,11 +79,24 @@ cargo run
 - **No flicker:**
   - The UI webviews never stop rendering. A hidden webview drops its picture and shows an empty
     frame when it comes back, so a hidden sidebar is just moved off the left edge.
+  - Switching tabs (or spaces), and closing or unloading the tab on screen: a tab webview that is
+    shown again has no picture until its page draws. So the outgoing tab stays on screen, on top,
+    and the incoming one is shown underneath it. The outgoing one is hidden (or closed) once the
+    incoming page posts `__browser_frame_<n>` (three animation frames), or after 200 ms. This
+    only applies where the incoming tab takes exactly the outgoing one's place (same card, same
+    size). If the cards move meanwhile, the swap ends at once. On Windows each tab has its own
+    host window inside its card pane, which is what lets the host choose which webview is on top.
+    macOS doesn't do this, because tab pages there can't post the frame message.
   - The command bar is a separate popup window. When closed it is cloaked and parked off screen,
-    still rendering. Its webview is always its full maximum height, so a longer result list never
-    needs a new layout.
-  - When the command bar opens, the host only reveals it after the page answers `present` (two
+    still rendering. Chromium's native occlusion tracking may treat such a window as hidden and
+    stop it drawing, so it is turned off (`--disable-features=CalculateNativeWinOcclusion`). This
+    isn't confirmed for WebView2 yet: debug builds log when `present` never arrives. Its
+    webview is always its full maximum height, so a longer result list never needs a new layout.
+  - When the command bar opens, the host only reveals it after the page answers `present` (three
     animation frames after drawing what it was opened with). It never shows stale text.
+  - The sidebar keeps its DOM across space switches: the space dots only move their `current`
+    mark, and tabs fade in only when they open within the space shown, not when another space's
+    list replaces it.
   - Panes move together in one `DeferWindowPos` batch, and window regions and webview bounds are
     only re-set when they change.
   - Hiding the sidebar widens the page first, while the card still clips it to its old size. A

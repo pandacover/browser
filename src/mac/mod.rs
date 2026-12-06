@@ -73,6 +73,9 @@ pub const TOP_RESIZE_DIP: i32 = 0;
 /// Not used here: it waits for a message from the page, and tab pages get no message channel
 /// on macOS (`window.ipc` only exists in the UI webviews).
 pub const PRERENDER_HIDE: bool = false;
+/// Not used here either, for the same reason: the outgoing tab can't be held until the
+/// incoming one says it has drawn, because tab pages can't say so.
+pub const HOLD_OUTGOING_TABS: bool = false;
 /// WebKit has no favicon API, so after each load the page is asked for its icon link.
 pub const FAVICON_SCRIPT: Option<&str> = Some(
     r#"(() => {
@@ -1093,6 +1096,9 @@ impl View {
     pub fn set_visible(&self, visible: bool) {
         let _ = self.0.webview.set_visible(visible);
     }
+
+    /// Only needed with `HOLD_OUTGOING_TABS`.
+    pub fn send_to_back(&self) {}
 
     pub fn set_background(&self, (r, g, b): Rgb) {
         let _ = self.0.webview.set_background_color((r, g, b, 255));

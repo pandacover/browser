@@ -51,10 +51,12 @@ host.addEventListener("message", (event) => {
     update(true); // the host sent the suggestions for this text along with it
     query.focus();
     query.select();
-    // Two frames: the first draws the new content, the second runs once it's on screen.
-    requestAnimationFrame(() => requestAnimationFrame(() => {
+    // Three frames, as for the tabs (`frame_signal_script` in browser.rs): the new content is
+    // laid out, drawn, and that frame reaches the screen. Revealing the window any earlier can
+    // show for a moment what it held when it was last closed.
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => {
       if (open) send("present", { height: box.offsetHeight });
-    }));
+    })));
   } else if (msg.type === "suggestions") {
     if (!open || msg.seq !== seq) return;
     suggestions = msg.items || [];

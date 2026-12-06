@@ -78,6 +78,29 @@ pub fn create_pane(parent: HWND) -> Result<HWND> {
     }
 }
 
+/// A tab's own window inside a card pane; its webview fills it. Tabs get one each so the
+/// host decides which of two webviews in a pane is on top (`View::send_to_back`), and can
+/// show or hide a tab in the same instant as another, without waiting on WebView2. Created
+/// hidden; `WS_CLIPSIBLINGS` keeps overlapping tabs from painting over each other.
+pub fn create_tab_host(pane: HWND) -> Result<HWND> {
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            PANE_CLASS,
+            PCWSTR::null(),
+            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            0,
+            0,
+            0,
+            0,
+            Some(pane),
+            None,
+            None,
+            None,
+        )
+    }
+}
+
 /// The color a pane paints where its webview hasn't drawn yet (for example the strip
 /// that appears for a frame when the page grows, before the page has been laid out again).
 pub fn set_pane_color(pane: HWND, rgb: (u8, u8, u8)) {
