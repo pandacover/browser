@@ -179,6 +179,34 @@ pub fn save_library(library: &mut Library) {
     }
 }
 
+/// The user's site notes (05), one Markdown file each.
+fn skills_dir() -> PathBuf {
+    user_data_dir().join("skills")
+}
+
+/// Every `.md` file there: its file name and text, by name.
+pub fn load_skill_files() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = std::fs::read_dir(skills_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
+        .filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(e.path()).ok()?)))
+        .collect();
+    out.sort();
+    out
+}
+
+/// `name` is a checked note name (lowercase letters, digits and dashes).
+pub fn save_skill(name: &str, text: &str) {
+    write_atomic(&skills_dir().join(format!("{name}.md")), text);
+}
+
+/// `file` is a name `load_skill_files` gave.
+pub fn delete_skill_file(file: &str) {
+    let _ = std::fs::remove_file(skills_dir().join(file));
+}
+
 /// Written to a temporary file first, so a crash mid-write never loses what was there.
 /// The profile folder is made if needed (WebView2 makes it on Windows; WebKit keeps its own
 /// data elsewhere, so on macOS nothing else does).

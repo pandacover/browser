@@ -428,3 +428,244 @@ fn live_chatgpt_refresh() {
     let (status, _) = http::get(openai::MODELS_URL, &openai::headers(&ra.access)).unwrap();
     assert_eq!(status, 200);
 }
+
+// ------------------------------------------------------------ behaviour with fake results
+//
+// A task played against made-up tool results (no browser): the model makes real calls, `answer`
+// gives each one's result, and the run stops when `done` says so or after `MAX_TURNS`. These
+// check what the model does next, so each runs `RUNS` times and checks the rate.
+
+const MAX_TURNS: usize = 8;
+const RUNS: usize = 5;
+
+type Answer<'a> = &'a mut dyn FnMut(&super::types::ToolCall) -> String;
+
+/// The saved providers, each with its model and a way to get its credentials.
+fn providers() -> Vec<(Provider, String, Box<dyn Fn() -> Auth>)> {
+    let mut out: Vec<(Provider, String, Box<dyn Fn() -> Auth>)> = Vec::new();
+    if chatgpt().is_some() {
+        let model = std::env::var("LIVE_MODEL").unwrap_or_else(|_| super::default_model(Provider::ChatGpt).into());
+        out.push((Provider::ChatGpt, model, Box::new(|| Auth::ChatGpt(chatgpt().unwrap()))));
+    }
+    if let Some(key) = creds::load(creds::OPENAI_KEY) {
+        out.push((Provider::OpenAi, super::default_model(Provider::OpenAi).into(), Box::new(move || Auth::Key(key.clone()))));
+    }
+    if let Some(key) = creds::load(creds::ANTHROPIC_KEY) {
+        out.push((Provider::Anthropic, super::default_model(Provider::Anthropic).into(), Box::new(move || Auth::Key(key.clone()))));
+    }
+    if out.is_empty() {
+        println!("no provider saved; skipped");
+    }
+    out
+}
+
+/// Every call the model made, in order, until `done` is true for the calls so far.
+fn play(provider: Provider, model: &str, auth: &dyn Fn() -> Auth, task: &str, answer: Answer, done: &dyn Fn(&[super::types::ToolCall]) -> bool) -> Vec<super::types::ToolCall> {
+    let mut history = vec![Item::User(task.into())];
+    let mut calls = Vec::new();
+    for _ in 0..MAX_TURNS {
+        // A busy service is retried a few times; anything else fails the test.
+        let mut tries = 0;
+        let turn = loop {
+            match send(provider, model, auth(), &history) {
+                Ok(t) => break t,
+                Err(ProviderError::Network(e)) if tries < 4 => {
+                    tries += 1;
+                    println!("  retrying after: {e}");
+                    std::thread::sleep(std::time::Duration::from_secs(5 * tries));
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        history.push(Item::Assistant(turn.raw.clone()));
+        if turn.calls.is_empty() {
+            println!("  answered: {}", super::policy::short(&turn.text, 200));
+            break;
+        }
+        let results = turn.calls.iter().map(|c| ToolResult { call_id: c.id.clone(), output: ToolOutput::Text(answer(c)), is_error: false }).collect();
+        history.push(Item::ToolResults(results));
+        calls.extend(turn.calls);
+        if done(&calls) {
+            break;
+        }
+    }
+    println!("  calls: {}", calls.iter().map(|c| format!("{}({})", c.name, c.input.as_ref().map(|v| v.to_string()).unwrap_or_default())).collect::<Vec<_>>().join(" "));
+    calls
+}
+
+/// Runs `one` RUNS times per provider; each run passes or not. Needs most runs to pass.
+fn rate(name: &str, mut one: impl FnMut(Provider, &str, &dyn Fn() -> Auth) -> bool) {
+    for (provider, model, auth) in providers() {
+        let passed = (0..RUNS).filter(|i| {
+            println!("{name} {} {model} run {}", provider.name(), i + 1);
+            one(provider, &model, &*auth)
+        }).count();
+        println!("{name}: {} {model}: {passed} of {RUNS}", provider.name());
+        assert!(passed * 2 > RUNS, "{name}: only {passed} of {RUNS} runs did it on {} {model}", provider.name());
+    }
+}
+
+const MAIL: &str = "https://mail.example.com/";
+
+fn mail_state() -> String {
+    format!(r#"{{"spaces":[{{"space_id":1,"name":"Home","showing":true,"tabs":[{{"tab_id":1,"title":"Inbox","url":"{MAIL}"}}]}}],"active_tab":1,"working_tab":1}}"#)
+}
+
+/// 01: after a click whose result says what changed, the model carries on instead of reading again.
+#[test]
+#[ignore]
+fn live_feedback_no_reread() {
+    let read = super::page_block(MAIL, "Inbox", "# Inbox\n- Weekly digest · Your week in review\n- Promo: 50% off everything\n- Invoice #42 from Acme\n\nElements you can act on (by ref):\ne10 button “Archive” (in “Weekly digest · Your week in review”)\ne20 button “Archive” (in “Promo: 50% off everything”)\ne30 button “Archive” (in “Invoice #42 from Acme”)");
+    rate("01 no re-read", |p, m, auth| {
+        let mut clicks = 0;
+        let mut answer = |c: &super::types::ToolCall| match c.name.as_str() {
+            "get_browser_state" => mail_state(),
+            "read_page" | "find" => format!("Tab 1:\n{read}"),
+            "click" => {
+                clicks += 1;
+                let row = match c.input.as_ref().ok().and_then(|v| v["ref"].as_str().map(str::to_string)).as_deref() {
+                    Some("e10") => "Weekly digest · Your week in review",
+                    Some("e20") => "Promo: 50% off everything",
+                    _ => "Invoice #42 from Acme",
+                };
+                format!("Clicked “Archive”.\n{}", super::page_block(MAIL, "Inbox", &format!("1 row left the list (“{row}”). A message appeared: “Conversation archived.” (e815 button “Undo”). Still on the same page.")))
+            }
+            _ => "Done.".into(),
+        };
+        let calls = play(p, m, auth, "The inbox is open in tab 1 and the agent may click there. Archive the email from Weekly digest, then archive the one from Promo. Refs from a read stay valid.", &mut answer, &|calls| calls.iter().filter(|c| c.name == "click").count() >= 2);
+        let first = calls.iter().position(|c| c.name == "click");
+        let next = first.and_then(|i| calls.get(i + 1));
+        println!("  after the first click: {:?}", next.map(|c| &c.name));
+        next.is_some_and(|c| c.name != "read_page" && c.name != "find" && c.name != "screenshot")
+    });
+}
+
+const SENDERS: [&str; 6] = ["Stripe", "GitHub", "Weekly digest", "Mum", "Acme Shop", "Bank"];
+
+/// A read_list result for an inbox of `n` rows, as `browser::tools::list_text` prints it. Row i
+/// is e{100+10i}, its checkbox e{101+10i}.
+fn inbox_list(n: usize) -> String {
+    let mut body = format!("List “Inbox”: rows 1–{n} of {n} on the page (the page says “1–{n} of {n}”). Every row also has: button “Archive”, button “Delete”; act names them by row, like {{\"ref\": \"<row ref>\", \"control\": \"Archive\"}}.\n");
+    for i in 0..n {
+        let from = SENDERS[i % SENDERS.len()];
+        body.push_str(&format!("{}  e{} ☐ e{} | {from} · Message {i} from {from} · Dec {} | e{} link\n", i + 1, 100 + i * 10, 101 + i * 10, 1 + i % 28, 102 + i * 10));
+    }
+    format!("Tab 1, a list:\n{}", super::page_block(MAIL, "Inbox", body.trim_end()))
+}
+
+fn stripe_boxes(n: usize) -> Vec<String> {
+    (0..n).filter(|i| i % SENDERS.len() == 0).map(|i| format!("e{}", 101 + i * 10)).collect()
+}
+
+fn refs_in(c: &super::types::ToolCall) -> Vec<String> {
+    let v = c.input.clone().unwrap_or_default();
+    let mut out: Vec<String> = v["ref"].as_str().map(str::to_string).into_iter().collect();
+    for s in v["steps"].as_array().into_iter().flatten() {
+        match &s["ref"] {
+            Value::String(r) => out.push(r.clone()),
+            other => out.extend(other["ref"].as_str().map(str::to_string)),
+        }
+    }
+    out
+}
+
+/// 02: with the rows and their checkboxes in hand, the model ticks Stripe's rows instead of
+/// reading the page again.
+#[test]
+#[ignore]
+fn live_read_list_rows() {
+    rate("02 rows", |p, m, auth| {
+        let list = inbox_list(30);
+        let mut answer = |c: &super::types::ToolCall| match c.name.as_str() {
+            "get_browser_state" => mail_state(),
+            "read_list" | "read_page" | "find" => list.clone(),
+            "click" => format!("Clicked it.\n{}", super::page_block(MAIL, "Inbox", "It's now checked. Still on the same page.")),
+            "act" => format!("Ran every step.\n{}", super::page_block(MAIL, "Inbox", "Still on the same page.")),
+            _ => "Done.".into(),
+        };
+        let calls = play(p, m, auth, "My inbox is open in tab 1 and the agent may click there. Select (tick) every email from Stripe in the list. Don't do anything else with them.", &mut answer, &|calls| calls.iter().any(|c| c.name == "click" || c.name == "act"));
+        // Looking for a search box first is the bulk path 01 asks for, and read_list doesn't
+        // show one, so one read_page besides the list is fine; reading the page again isn't.
+        // The first tick must be on Stripe's rows only.
+        let reread = calls.iter().filter(|c| c.name == "read_page").count() > 1 || calls.iter().any(|c| c.name == "screenshot");
+        let first = calls.iter().find(|c| c.name == "click" || c.name == "act");
+        let want = stripe_boxes(30);
+        let ok = !reread && first.is_some_and(|c| !refs_in(c).is_empty() && refs_in(c).iter().all(|r| want.contains(r)));
+        println!("  re-read: {reread}; first tick: {:?} {:?}", first.map(|c| &c.name), first.map(refs_in));
+        ok
+    });
+}
+
+/// 03: with read_list's rows in hand, every Stripe email is ticked in one `act` of check steps.
+#[test]
+#[ignore]
+fn live_act_batch_select() {
+    rate("03 batch", |p, m, auth| {
+        let list = inbox_list(30);
+        let mut answer = |c: &super::types::ToolCall| match c.name.as_str() {
+            "get_browser_state" => mail_state(),
+            "read_list" | "read_page" | "find" => list.clone(),
+            "click" => format!("Clicked it.\n{}", super::page_block(MAIL, "Inbox", "It's now checked. Still on the same page.")),
+            "act" => format!("Ran every step.\n{}", super::page_block(MAIL, "Inbox", "Still on the same page.")),
+            _ => "Done.".into(),
+        };
+        let calls = play(p, m, auth, "My inbox is open in tab 1 and the agent may click there. Select (tick) every email from Stripe in the list. Don't do anything else with them.", &mut answer, &|calls| calls.iter().any(|c| c.name == "click" || c.name == "act"));
+        let first = calls.iter().find(|c| c.name == "click" || c.name == "act");
+        let mut want = stripe_boxes(30);
+        want.sort();
+        let (name, mut got, checks) = match first {
+            Some(c) => {
+                let steps = c.input.as_ref().ok().and_then(|v| v["steps"].as_array().cloned()).unwrap_or_default();
+                (c.name.clone(), refs_in(c), !steps.is_empty() && steps.iter().all(|s| s["do"] == "check"))
+            }
+            None => (String::new(), Vec::new(), false),
+        };
+        got.sort();
+        println!("  first: {name}, check steps: {checks}, refs: {got:?}");
+        name == "act" && checks && got == want
+    });
+}
+
+const GMAIL: &str = "https://mail.google.com/mail/u/0/#inbox";
+
+/// A read_page of a Gmail inbox: the search box, the select-all box, the toolbar and 12 rows,
+/// each opened by its link.
+fn gmail_read() -> String {
+    let mut body = String::from("Search mail\nInbox\n");
+    let mut els = String::from("Elements you can act on (by ref):\ne10 textbox “Search mail”\ne11 button “Search mail”\ne20 checkbox “Select” (not checked)\ne21 button “Refresh”\ne22 button “More”\n");
+    for i in 0..12 {
+        let from = SENDERS[i % SENDERS.len()];
+        body.push_str(&format!("{from} · Message {i} from {from} · Dec {}\n", 1 + i));
+        els.push_str(&format!("e{} checkbox “Select” (not checked) (in “{from} · Message {i}”)\ne{} link “{from} · Message {i} from {from}”\n", 101 + i * 10, 102 + i * 10));
+    }
+    format!("Tab 1:\n{}", super::page_block(GMAIL, "Inbox - Gmail", &format!("{body}\n{els}").trim_end()))
+}
+
+/// 05: with Gmail's note given (as the browser adds it to the first result on Gmail), the model
+/// searches with from: before acting, instead of working through the rows it can see.
+#[test]
+#[ignore]
+fn live_gmail_note_bulk_path() {
+    rate("05 gmail note", |p, m, auth| {
+        let notes = super::skills::built_ins();
+        let mut sent = std::collections::HashSet::new();
+        let mut answer = |c: &super::types::ToolCall| {
+            let mut text = match c.name.as_str() {
+                "get_browser_state" => format!(r#"{{"spaces":[{{"space_id":1,"name":"Home","showing":true,"tabs":[{{"tab_id":1,"title":"Inbox - Gmail","url":"{GMAIL}"}}]}}],"active_tab":1,"working_tab":1}}"#),
+                "read_page" | "find" | "read_list" => gmail_read(),
+                _ => "Done.".into(),
+            };
+            if c.name != "get_browser_state" {
+                super::skills::attach(&mut text, GMAIL, &notes, &[], &mut sent);
+            }
+            text
+        };
+        let reads = ["get_browser_state", "read_page", "find", "read_list", "screenshot", "wait_for", "scroll"];
+        let calls = play(p, m, auth, "Gmail is open in tab 1 and the agent may click and type there. Label all my recent emails from Stripe as Receipts.", &mut answer, &|calls| calls.iter().any(|c| !reads.contains(&c.name.as_str())));
+        let first = calls.iter().find(|c| !reads.contains(&c.name.as_str()));
+        let input = first.and_then(|c| c.input.as_ref().ok()).map(|v| v.to_string()).unwrap_or_default().to_lowercase();
+        let searched = input.contains("from:stripe") || input.contains("from%3astripe");
+        println!("  first action: {:?}; a from: search: {searched}", first.map(|c| &c.name));
+        searched
+    });
+}

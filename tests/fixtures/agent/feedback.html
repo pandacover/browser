@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Feedback</title>
+<style>
+  body { margin: 0; font: 14px/1.4 sans-serif; }
+  .row { padding: 4px 16px; }
+  #mail li { padding: 2px 0; }
+  [role=dialog] { position: fixed; left: 300px; top: 120px; background: #fff; border: 1px solid #888; padding: 12px; }
+  #twin-hidden { display: none; }
+  #inner { width: 420px; height: 120px; border: 0; }
+</style>
+</head>
+<body>
+<h1>Mail</h1>
+<div class="row">
+  <button id="label">Label as</button>
+  <button id="noop">Does nothing</button>
+  <button id="refresh">Refresh list</button>
+  <button id="compose">Compose</button>
+  <button id="churn">Churn</button>
+  <button id="page2">Go to page 2</button>
+  <button id="expand" aria-expanded="false">More</button>
+  <button id="twin-hidden">Twin</button>
+  <span id="twin-wrap"></span>
+  <label><input type="checkbox" id="pick"> Select Weekly digest</label>
+</div>
+<ul id="mail"></ul>
+<div id="toast" role="status"></div>
+<div class="row"><input id="to" aria-label="To"> <input id="card" aria-label="Card number" autocomplete="cc-number"></div>
+<div class="row"><iframe id="inner" title="Inner list" src="feedback-frame.html"></iframe></div>
+<script>
+  const SUBJECTS = ["Weekly digest · Your week in review", "Promo: 50% off everything", "Your order shipped 📦 to 東京", "Invoice #42 from Acme"];
+  const list = document.getElementById("mail");
+  function render() {
+    list.replaceChildren(...SUBJECTS.map((s) => {
+      const li = document.createElement("li");
+      li.append(s + " ");
+      const b = document.createElement("button");
+      b.textContent = "Archive";
+      b.addEventListener("click", () => {
+        li.remove();
+        const t = document.getElementById("toast");
+        t.replaceChildren("Conversation archived. ");
+        const u = document.createElement("button");
+        u.textContent = "Undo";
+        t.append(u);
+      });
+      li.append(b);
+      return li;
+    }));
+  }
+  render();
+  document.getElementById("refresh").addEventListener("click", render);
+  document.getElementById("label").addEventListener("click", () => {
+    const d = document.createElement("div");
+    d.setAttribute("role", "dialog");
+    d.setAttribute("aria-label", "Label as");
+    d.innerHTML = '<input aria-label="Search labels"> <button>Apply</button> <a href="/labels.html">Manage labels</a>';
+    document.body.append(d);
+  });
+  document.getElementById("compose").addEventListener("click", () => document.getElementById("to").focus());
+  document.getElementById("expand").addEventListener("click", (e) => e.currentTarget.setAttribute("aria-expanded", "true"));
+  document.getElementById("churn").addEventListener("click", () => {
+    const box = document.createElement("div");
+    document.body.append(box);
+    for (let i = 0; i < 5000; i++) { const s = document.createElement("span"); box.append(s); s.remove(); }
+  });
+  document.getElementById("page2").addEventListener("click", () => {
+    history.pushState({}, "", "/feedback.html?page=2");
+    document.title = "Page two";
+    document.querySelector("h1").textContent = "Second page";
+  });
+  // A visible "Twin" button that isn't the hidden one.
+  const tw = document.createElement("button");
+  tw.textContent = "Twin";
+  document.getElementById("twin-wrap").append(tw);
+</script>
+</body></html>

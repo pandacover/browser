@@ -80,7 +80,11 @@ the new text applies to new chats only. That's fine.
 
 Add two entry points to `ui/agent-page.js`:
 
-- `watch({ ref })`: called right before an action (from `touch_run`). It records a baseline and
+- `watch({ ref })`: called right before an action. Rust doesn't call it as a separate eval: it
+  passes `watch: true` to `locate` (or `focusEditable` for a key), which takes the baseline in
+  the same call that finds the target and returns its `token`, so the baseline can't land after
+  a DevTools click. A new watch replaces the old one, and one left unread stops after two
+  minutes. It records a baseline and
   starts a `MutationObserver` on the document (subtree, childList, attributes limited to
   `aria-checked`, `checked`, `aria-selected`, `aria-expanded`, `aria-pressed`, `disabled`,
   `open`, `hidden`, `value`). The baseline is:
@@ -109,6 +113,13 @@ Add two entry points to `ui/agent-page.js`:
   "quiet": false }
 ```
 
+`target` lists only what changed (and `gone`). The result also carries `mutations` (records
+counted), `capped` (the detail cap was hit), `dialogClosed` (the name of a dialog that closed),
+and `heading` (the first heading) when the URL changed. A token that isn't the current watch's
+(the tab loaded a new document, or the watch was used up) gives `{fresh: true, url, title,
+heading}`. Rows count as removed or added when a row-like node (the selector above) leaves or
+joins the page; a row re-rendered as new nodes with the same text counts as neither.
+
 `quiet: true` means nothing observable changed. That's worth telling the model too ("Nothing
 on the page changed"), since it usually means the click missed.
 
@@ -121,11 +132,13 @@ so the model can act on a new dialog's buttons without reading.
 
 In `src/browser/tools.rs`:
 
-- `touch_run` calls `watch` (one extra `eval`, no wait) before acting.
+- `locate` / `focusEditable` start the watch (above); `Settle` carries its `token`.
 - The `Stage::Settle` branch of `advance`, and the non-settling `touch_done` path, call
-  `changes` and pass its result to a new `fn format_changes(&mut self, v: &Value) -> String`.
-  `Settle` gains a `changes_req: u64` so the result is matched like other script results.
-- `format_changes` writes plain sentences under 600 characters, for example:
+  `changes` in a new `Stage::Changes { summary, url, detail }`, matched like other script
+  results. Its result goes to `describe_changes(v, before_url, &mut seen)`, a free function so
+  it's unit-tested. If the page doesn't answer (an error, or the script timeout), the action
+  still happened: the result is the action's own summary plus whether the tab's URL changed.
+- `describe_changes` writes plain sentences under 600 characters, for example:
 
 ```
 Clicked “Archive”. Changed: 1 row left the list (“Weekly digest · …”). A message appeared:
@@ -139,9 +152,12 @@ Clicked “Archive”. Changed: 1 row left the list (“Weekly digest · …”)
 
 ### A lost ref
 
-`refFor` stores a short fingerprint per ref (role, name, tag, the row's text) in a bounded map
-next to `byRef`. When `lookup` misses, `target` searches the current page for elements with the
-same role and name (and, if there was one, the same row text). It fails with:
+`describe` (and `brief`, for elements named in results) stores a short fingerprint per ref
+(role, name, the row's text) in a bounded map next to `byRef`; `refFor` itself doesn't know the
+name. When `lookup` misses, `target` searches the current page for elements with the same role
+and name, and, if the old element was in a row, the same row text: another row's "Archive" is
+a different button, so a deleted row gives no candidates. A hidden target looks for a visible
+twin the same way. It fails with:
 
 ```json
 { "ok": false, "error": "That element is no longer on the page.",

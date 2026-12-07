@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Checks</title>
+<style>
+  body { margin: 0; font: 14px sans-serif; }
+  .row { padding: 6px 16px; }
+  #cover { position: fixed; left: 0; top: 0; width: 400px; height: 60px; background: rgba(0,0,0,.4); }
+  [role=switch] { width: 40px; height: 20px; }
+  [role=checkbox] { display: inline-block; width: 14px; height: 14px; border: 1px solid #555; }
+</style></head>
+<body>
+<div id="cover">Cookie banner</div>
+<div class="row" style="margin-top: 20px"><button id="under">Under the banner</button></div>
+<div style="height: 50px"></div>
+<div class="row"><input type="checkbox" id="native" aria-label="Native box"></div>
+<div class="row"><div role="checkbox" aria-checked="false" tabindex="0" id="aria" aria-label="Aria box"></div></div>
+<div class="row"><button role="switch" aria-checked="true" id="sw" aria-label="Wi-Fi"></button></div>
+<div class="row"><label id="lab"><input type="checkbox" id="wrapped"> Wrapped box</label></div>
+<div class="row"><div role="checkbox" aria-checked="false" tabindex="0" id="stuck" aria-label="Stuck box"></div></div>
+<div class="row"><button id="plain">Plain button</button><button id="gone">Going away</button></div>
+<script>
+  window.__changes = 0;
+  const aria = document.getElementById("aria");
+  aria.addEventListener("click", () => { aria.setAttribute("aria-checked", String(aria.getAttribute("aria-checked") !== "true")); });
+  const sw = document.getElementById("sw");
+  sw.addEventListener("click", () => { sw.setAttribute("aria-checked", String(sw.getAttribute("aria-checked") !== "true")); });
+  for (const id of ["native", "wrapped"]) document.getElementById(id).addEventListener("change", () => window.__changes++);
+  // A box whose page ignores clicks.
+  document.getElementById("stuck").addEventListener("click", (e) => e.preventDefault());
+</script>
+</body></html>

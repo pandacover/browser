@@ -16,7 +16,10 @@
 // chooseModel {model} | effort {effort} | newChat | openChat {id} | deleteChat {id} |
 // deleteAllChats | keepChats {keep} | continue | close | open | showMe | openLink {url} |
 // size {width, height} (dock) | focusPage | memoryOpen | memoryClose | memoryEdit {file, index, text} |
-// memoryDelete {file, index} | memorySetEnabled {on} | memoryForgetAll | memoryUndo {id}.
+// memoryDelete {file, index} | memorySetEnabled {on} | memoryForgetAll | memoryUndo {id} | notes |
+// closeNotes | noteSave {name, text, seq} | noteOff {name, off} | noteDelete {name}.
+// While Settings' site notes are open, state.notes is {list:[{name, title, builtIn, copy,
+// learned, on, matches, text}], errors:[{file, error}], template, saved, failed, error}.
 // Keys never come back from the host: setup only shows "…4f2a".
 
 const host = window.chrome.webview;
@@ -59,6 +62,9 @@ let setupChoice = ""; // which key form is open
 let allChats = false; // the chat menu shows every saved chat, not just the 20 newest
 const MENU_CHATS = 20;
 let openSites = new Set(); // site groups open in the memory view
+let noteEdit = null; // the site note being edited: {name ("" for a new one), text}
+let noteSeq = 0;
+let noteWaiting = 0; // the save the host hasn't answered yet
 
 // ------------------------------------------------------------------ helpers
 
@@ -134,6 +140,7 @@ function askHtml(a) {
   return `<div class="ask ${a.warn ? "warn" : ""}" data-ask="${a.id}">
     <div class="ask-head"><span class="ico">${a.warn ? I.warn : I.hand}</span><div><h3>${esc(a.title)}</h3><p>${esc(a.body)}</p></div></div>
     ${a.url ? `<div class="url">${esc(a.url)}</div>` : ""}
+    ${a.items && a.items.length ? `<ul class="items">${a.items.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
     <div class="actions"><button class="btn-primary" data-approve="yes">${esc(a.yes)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button><button class="btn-quiet" data-approve="no">${esc(a.no)}<kbd>Esc</kbd></button></div>
   </div>`;
 }
@@ -302,6 +309,48 @@ function renderMemory() {
   }
 }
 
+// ------------------------------------------------------------------ site notes
+
+// Site notes (05): the list, and a plain editor for one note. The host checks a note when it's
+// saved; a refused save keeps the editor open with the reason.
+function renderNotes() {
+  const n = state.notes;
+  if (noteWaiting && n.saved === noteWaiting) {
+    noteEdit = null;
+    noteWaiting = 0;
+  }
+  const failed = noteWaiting && n.failed === noteWaiting ? n.error : "";
+  let html;
+  if (noteEdit) {
+    html = `<div class="notes-head"><h1>${noteEdit.name ? "Edit note" : "New note"}</h1></div>
+      <p class="lead">A header (name, title, match: the addresses it's for), then short lines of advice. At most 4,000 characters.</p>
+      <textarea class="note-text" spellcheck="false" aria-label="Note"></textarea>
+      ${failed ? `<div class="setup-error error" role="alert">${esc(failed)}</div>` : ""}
+      <div class="actions"><button type="button" class="btn-primary" data-note-save="1">Save</button><button type="button" class="btn-quiet" data-note-cancel="1">Cancel</button></div>`;
+  } else {
+    const kind = (x) => [x.builtIn ? "Built in" : x.copy ? "Your copy of a built-in" : "Yours", x.learned ? "learned" : "", x.on ? "On" : "Off"].filter(Boolean).join(" · ");
+    const rows = n.list.map((x) => `<div class="note"><div class="t"><b>${esc(x.title)}</b><span>${esc(kind(x))}</span></div>
+      <div class="note-actions"><button type="button" class="link" data-note-edit="${esc(x.name)}">Edit</button><button type="button" class="link" data-note-off="${esc(x.name)}">${x.on ? "Turn off" : "Turn on"}</button>${x.builtIn ? "" : `<button type="button" class="link" data-note-delete="${esc(x.name)}">${x.copy ? "Reset" : "Delete"}</button>`}</div></div>`);
+    const errors = (n.errors || []).map((e) => `<li>${esc(e.file)}: ${esc(e.error)}</li>`).join("");
+    html = `<div class="notes-head"><h1>Site notes</h1><button type="button" class="btn-quiet solo" data-act="closeNotes">Done</button></div>
+      <p class="lead">Advice for a site, given to the agent the first time it works there in a chat.</p>
+      <div class="note-list">${rows.join("")}</div>
+      ${errors ? `<ul class="errors">${errors}</ul>` : ""}
+      <div class="back-row"><button type="button" class="btn-quiet solo" data-note-new="1">${I.plus}New note</button></div>`;
+  }
+  const box = $("#notes");
+  if (box._html !== html) {
+    box.innerHTML = html;
+    box._html = html;
+    const ta = box.querySelector("textarea");
+    if (ta) {
+      ta.value = noteEdit.text;
+      ta.addEventListener("input", () => (noteEdit.text = ta.value));
+      ta.focus();
+    }
+  }
+}
+
 /** A note was edited: blank deletes it, a change saves it. */
 function memoryCommit(el) {
   const text = el.value.trim();
@@ -318,21 +367,42 @@ function confirmForget(anchor) {
   ]);
 }
 
+function noteClick(d) {
+  const n = state.notes;
+  const find = (name) => n.list.find((x) => x.name === name);
+  if (d.noteEdit) noteEdit = { name: d.noteEdit, text: find(d.noteEdit)?.text || "" };
+  else if (d.noteNew) noteEdit = { name: "", text: n.template || "" };
+  else if (d.noteCancel) {
+    noteEdit = null;
+    noteWaiting = 0;
+  } else if (d.noteSave) {
+    noteWaiting = ++noteSeq + Date.now();
+    send("noteSave", { name: noteEdit.name, text: noteEdit.text, seq: noteWaiting });
+    return;
+  } else if (d.noteOff) send("noteOff", { name: d.noteOff, off: !!find(d.noteOff)?.on });
+  else if (d.noteDelete) send("noteDelete", { name: d.noteDelete });
+  render();
+}
+
 // ------------------------------------------------------------------ panel
 
 function renderPanel() {
   const s = state;
   const setup = !!s.setup;
-  // The memory view gives way to a question the agent is asking.
+  // A question from a task in progress always shows, over the memory view and the notes.
   const memory = !setup && !!s.memory && !s.ask;
+  const notes = !setup && !memory && !!s.notes && !s.ask;
+  if (!notes) noteEdit = null;
   $("#title").textContent = setup ? "Agent" : memory ? "Memory" : s.chat.title || "Agent";
   $("#new-chat").disabled = s.phase !== "idle" || !s.chat.rows.length;
   $("#setup").hidden = !setup;
   $("#memory").hidden = !memory;
-  $("#transcript").hidden = setup || memory;
-  $("#composer").hidden = setup || memory;
+  $("#notes").hidden = !notes;
+  $("#transcript").hidden = setup || memory || notes;
+  $("#composer").hidden = setup || memory || notes;
   if (setup) return renderSetup();
   if (memory) return renderMemory();
+  if (notes) return renderNotes();
   renderTranscript();
 
   const tab = s.current;
@@ -483,7 +553,8 @@ function modelMenu() {
     items.push("-", { heading: "Effort" });
     for (const e of s.efforts) items.push({ label: e[0].toUpperCase() + e.slice(1), on: e === s.effort, run: () => send("effort", { effort: e }) });
   }
-  items.push("-", { label: "Change what runs the agent", icon: I.swap, run: () => send("changeProvider") });
+  items.push("-", { label: "Site notes", icon: I.read, run: () => send("notes") });
+  items.push({ label: "Change what runs the agent", icon: I.swap, run: () => send("changeProvider") });
   openMenu($("#model"), items);
 }
 
@@ -590,6 +661,7 @@ document.addEventListener("click", (e) => {
   } else if (d.use) send("useProvider", { provider: d.use });
   else if (d.forget) send("forget", { provider: d.forget });
   else if (d.act === "useChatGPT") send("useProvider", { provider: "chatgpt" });
+  else if (d.noteEdit || d.noteNew || d.noteCancel || d.noteSave || d.noteOff || d.noteDelete) noteClick(d);
   else if (d.act) send(d.act);
 });
 

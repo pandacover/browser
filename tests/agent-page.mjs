@@ -603,6 +603,429 @@ await check("strict CSP / Trusted Types page: read, act and draw the pointer wit
   await P.page.context().close();
 });
 
+// ================================================================== 01: what an action changed
+const FB = await open("feedback.html");
+await FB.page.waitForFunction(() => document.getElementById("inner").contentDocument?.querySelector("#inbox button"));
+const fbSnap = async () => okCall(FB, "snapshot", { maxElements: 1000 });
+/** What Rust does around an action: locate with a watch, act, let the page settle, ask what changed. */
+async function acted(P, ref, act = (r) => okCall(P, "click", { ref: r }), wait = 30) {
+  const l = await okCall(P, "locate", { ref, watch: true });
+  ok(typeof l.token === "string" && l.token, `locate gives a watch token: ${JSON.stringify(l)}`);
+  await act(ref);
+  await P.page.waitForTimeout(wait);
+  return okCall(P, "changes", { token: l.token });
+}
+
+await check("01: a click that removes a row and shows a status toast says both, with the Undo button's ref", async () => {
+  const s = await fbSnap();
+  const archive = s.elements.filter((e) => e.name === "Archive")[0].ref;
+  const c = await acted(FB, archive);
+  eq([c.quiet, c.url, c.title], [false, `${ORIGIN}/feedback.html`, "Feedback"]);
+  eq([c.list.removed, c.list.added], [1, 0], "list");
+  ok(c.list.removedText[0].startsWith("Weekly digest · Your week in review"), JSON.stringify(c.list));
+  eq(c.target.gone, true, "the target went with its row");
+  eq(c.message.text, "Conversation archived. Undo");
+  eq(c.message.controls.map((x) => [x.role, x.name]), [["button", "Undo"]]);
+  const l = await okCall(FB, "locate", { ref: c.message.controls[0].ref });
+  eq(l.name, "Undo", "the control's ref works without a read");
+});
+
+await check("01: a button that opens a dialog gives the dialog's name and its controls with refs (links too)", async () => {
+  const s = await fbSnap();
+  const c = await acted(FB, byName(s, "Label as").ref);
+  eq(c.dialog.name, "Label as");
+  eq(c.dialog.controls.map((x) => [x.role, x.name]), [["textbox", "Search labels"], ["button", "Apply"], ["link", "Manage labels"]]);
+  eq(c.dialog.controls[2].href, `${ORIGIN}/labels.html`);
+  await js(FB, () => document.querySelector("[role=dialog]").remove());
+});
+
+await check("01: a checkbox reports its new state and the page's checked count", async () => {
+  const s = await fbSnap();
+  const c = await acted(FB, byName(s, "Select Weekly digest").ref);
+  eq([c.target.checked, c.checkedCount], [true, { before: 0, after: 1 }]);
+  const d = await acted(FB, byName(s, "Select Weekly digest").ref);
+  eq([d.target.checked, d.checkedCount], [false, { before: 1, after: 0 }]);
+});
+
+await check("01: aria-expanded and focus moving elsewhere are reported", async () => {
+  const s = await fbSnap();
+  eq((await acted(FB, byName(s, "More").ref)).target.expanded, true);
+  const c = await acted(FB, byName(s, "Compose").ref);
+  eq([c.focus.role, c.focus.name], ["textbox", "To"]);
+});
+
+await check("01: a click that changes nothing is quiet (focus landing on the clicked button doesn't count)", async () => {
+  const s = await fbSnap();
+  const c = await acted(FB, byName(s, "Does nothing").ref);
+  eq([c.quiet, c.mutations, c.list, c.dialog, c.message, c.focus], [true, 0, undefined, undefined, undefined, undefined]);
+});
+
+await check("01: typing reports the value, but never a payment field's", async () => {
+  const s = await fbSnap();
+  const to = await acted(FB, byName(s, "To").ref, (r) => okCall(FB, "type", { ref: r, text: "ada@example.com" }), 0);
+  eq(to.target.value, "ada@example.com");
+  const card = await acted(FB, byName(s, "Card number").ref, (r) => okCall(FB, "type", { ref: r, text: "4111111111111111" }), 0);
+  eq(card.target.value, "[hidden]");
+  ok(!JSON.stringify(card).includes("4111"), "card number leaked");
+});
+
+await check("01: a same-document navigation (pushState) gives the new URL, title and first heading", async () => {
+  const s = await fbSnap();
+  const c = await acted(FB, byName(s, "Go to page 2").ref);
+  eq([c.url, c.title, c.heading], [`${ORIGIN}/feedback.html?page=2`, "Page two", "Second page"]);
+});
+
+await check("01: a row inside a same-origin frame is watched in that frame's document", async () => {
+  const s = await fbSnap();
+  const c = await acted(FB, s.elements.filter((e) => e.name === "Remove")[0].ref);
+  eq([c.list.removed, c.list.removedText], [1, ["Frame row one Remove"]]);
+});
+
+await check("01: 10,000 mutations: changes stays fast, keeps counting and caps the detail", async () => {
+  const s = await fbSnap();
+  const l = await okCall(FB, "locate", { ref: byName(s, "Churn").ref, watch: true });
+  await okCall(FB, "click", { ref: byName(s, "Churn").ref });
+  await FB.page.waitForTimeout(30);
+  const t0 = Date.now();
+  const timing = await evalScript(FB, `${SRC}\n;(function () { var t = performance.now(); var r = window.${NAME}.changes({ token: ${JSON.stringify(l.token)} }); return JSON.stringify({ ms: performance.now() - t, r: r }); })()`);
+  const { ms, r } = JSON.parse(timing);
+  ok(ms < 50, `changes took ${ms} ms`);
+  ok(Date.now() - t0 < 2000, "round trip");
+  ok(r.mutations >= 10000 && r.capped === true, JSON.stringify(r));
+  eq([r.quiet, r.list], [false, undefined]);
+});
+
+await check("01: a stale token or a second changes() is harmless; a new watch replaces the old one", async () => {
+  const s = await fbSnap();
+  const a = await okCall(FB, "locate", { ref: byName(s, "Does nothing").ref, watch: true });
+  const b = await okCall(FB, "locate", { ref: byName(s, "Compose").ref, watch: true });
+  ok(a.token !== b.token, "tokens differ");
+  const old = await okCall(FB, "changes", { token: a.token });
+  eq([old.fresh, old.url], [true, FB.page.url()]);
+  await okCall(FB, "changes", { token: b.token });
+  eq((await okCall(FB, "changes", { token: b.token })).fresh, true, "used up");
+});
+
+await check("01: a re-rendered row's stale ref comes back with its replacement (same name and row)", async () => {
+  const s = await fbSnap();
+  const old = s.elements.filter((e) => e.name === "Archive");
+  await js(FB, () => document.getElementById("refresh").click());
+  const r = await call(FB, "click", { ref: old[1].ref });
+  eq(r.error, "That element is no longer on the page.");
+  eq(r.candidates.length, 1);
+  // The first test archived "Weekly digest", so old[1] was the shipping row; the refresh put all four back.
+  eq([r.candidates[0].role, r.candidates[0].name, r.candidates[0].row], ["button", "Archive", "Your order shipped 📦 to 東京 Archive"]);
+  const fresh = await okCall(FB, "snapshot", { maxElements: 1000 });
+  eq(r.candidates[0].ref, fresh.elements.filter((e) => e.name === "Archive")[2].ref, "it's the new button in that row");
+  eq((await call(FB, "locate", { ref: old[0].ref })).candidates.length, 1, "locate too");
+});
+
+await check("01: a ref whose row was deleted gets no candidates, though other rows have the same button", async () => {
+  const s = await fbSnap();
+  const archive = s.elements.filter((e) => e.name === "Archive")[0];
+  await js(FB, () => document.querySelector("#mail li").remove());
+  eq(await call(FB, "click", { ref: archive.ref }), { ok: false, error: ERR_GONE });
+});
+
+await check("01: a hidden element with a visible twin of the same name points at the twin", async () => {
+  const s = await okCall(FB, "find", { query: "Twin" });
+  const visible = s.elements[0].ref;
+  await js(FB, () => { document.getElementById("twin-hidden").style.display = "inline"; });
+  const both = await okCall(FB, "find", { query: "Twin" });
+  const hiddenRef = both.elements.find((e) => e.ref !== visible).ref;
+  await js(FB, () => { document.getElementById("twin-hidden").style.display = "none"; });
+  const r = await call(FB, "click", { ref: hiddenRef });
+  eq([r.error, r.candidates.map((c) => c.ref)], ["That element is hidden on the page right now.", [visible]]);
+});
+
+await check("01: unicode is never cut inside a character", async () => {
+  await js(FB, () => {
+    const li = document.createElement("li");
+    li.textContent = "x".repeat(78) + "😀😀 tail";
+    const b = document.createElement("button");
+    b.textContent = "Archive";
+    b.onclick = () => li.remove();
+    li.append(b);
+    document.getElementById("mail").append(li);
+  });
+  const s = await fbSnap();
+  const archive = s.elements.filter((e) => e.name === "Archive").pop().ref;
+  const c = await acted(FB, archive);
+  const text = c.list.removedText[0];
+  ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(text) && !/(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text), `split surrogate: ${JSON.stringify(text)}`);
+});
+
+await check("01: after a real navigation, changes says the page is fresh and gives its heading; old refs have no candidates", async () => {
+  const s = await fbSnap();
+  const l = await okCall(FB, "locate", { ref: byName(s, "Label as").ref, watch: true });
+  await FB.page.goto(`${ORIGIN}/news.html`, { waitUntil: "load" });
+  const c = await okCall(FB, "changes", { token: l.token });
+  eq([c.fresh, c.url, c.title, c.heading], [true, `${ORIGIN}/news.html`, "City council approves new park", "City council approves new park"]);
+  eq(await call(FB, "click", { ref: byName(s, "Label as").ref }), { ok: false, error: ERR_GONE });
+});
+await FB.page.context().close();
+
+// ================================================================== 02: reading at scale
+const G = await open("gmail.html", { width: 1200, height: 800 });
+const ROW_NAMES = ["Archive", "Delete", "Mark as read", "Snooze"];
+
+await check("02: read_list finds the Gmail-like grid without site code: 50 rows, header, totals, shared buttons", async () => {
+  const r = await okCall(G, "rows");
+  eq([r.list.name, r.list.count, r.list.total, r.rows.length, r.next], ["Inbox", 50, "1–50 of 2,345", 50, undefined]);
+  for (const n of ROW_NAMES) ok(r.list.common.some((c) => c.role === "button" && c.name === n), `${n} is common: ${JSON.stringify(r.list.common)}`);
+  const row = r.rows[0];
+  eq(row.text, "Stripe · Your receipt from Acme #0 · Dec 1");
+  eq([row.controls[0].role, row.controls[0].checked, row.controls[1].role, row.controls[1].name], ["checkbox", false, "link", "Your receipt from Acme #0"]);
+  ok(row.controls.length <= 6, "at most 6 own controls");
+  eq(row.shared.length, r.list.common.length, "a ref per common control");
+  const k = r.list.common.findIndex((c) => c.name === "Archive");
+  eq((await okCall(G, "locate", { ref: row.shared[k] })).name, "Archive", "shared refs are in the header's order");
+  eq(r.rows[6].text, "Café Ünïcode ☕ · Message 6 about things · Dec 7", "unicode");
+  eq(new Set(r.rows.map((x) => x.ref)).size, 50, "row refs are unique");
+});
+
+await check("02: read_list and a read of the 50-row grid each take well under a second", async () => {
+  for (const fn of ["rows", "snapshot"]) {
+    const { ms } = JSON.parse(await evalScript(G, `${SRC}
+;(function () { var t = performance.now(); window.${NAME}.${fn}({}); return JSON.stringify({ ms: performance.now() - t }); })()`));
+    console.log(`     ${fn}: ${ms.toFixed(1)} ms`);
+    ok(ms < 1000, `${fn} took ${ms} ms`);
+  }
+});
+
+await check("02: read_list from/limit pages through rows; within a row's control finds its list", async () => {
+  const a = await okCall(G, "rows", { limit: 10 });
+  eq([a.rows.length, a.rows[0].i, a.next], [10, 0, 10]);
+  const b = await okCall(G, "rows", { from: 45, limit: 10 });
+  eq([b.rows.length, b.rows[0].i, b.next], [5, 45, undefined]);
+  eq((await okCall(G, "rows", { from: 99 })).rows.length, 0, "past the end");
+  const w = await okCall(G, "rows", { within: a.rows[3].controls[0].ref, limit: 2 });
+  eq([w.list.name, w.list.count], ["Inbox", 50]);
+  const nav = await okCall(G, "snapshot", { maxElements: 1000 });
+  const navList = await okCall(G, "rows", { within: byName(nav, "Receipts").ref });
+  eq([navList.list.count, navList.rows.map((x) => x.text)], [4, ["Inbox", "Receipts", "Work", "Newsletters"]]);
+  eq(await call(G, "rows", { within: "e99999999" }), { ok: false, error: ERR_GONE });
+});
+
+await check("02: read_page reads a long element list in parts that don't overlap", async () => {
+  const first = await okCall(G, "snapshot");
+  ok(first.next && /^s[a-z0-9]+:\d+:\d+$/.test(first.next), `cursor: ${first.next}`);
+  eq(first.elements.length, 250);
+  const second = await okCall(G, "snapshot", { from: first.next });
+  ok(second.elements.length > 0, "more elements");
+  const a = new Set(first.elements.map((e) => e.ref));
+  ok(second.elements.every((e) => !a.has(e.ref)), "no element twice");
+  ok(!second.changed, "same snapshot");
+  eq(await call(G, "snapshot", { from: "garbage" }), { ok: false, error: "That isn't a cursor read_page gave. Read the page again without from." });
+});
+
+await check("02: read_page within an element reads only it", async () => {
+  const s = await okCall(G, "snapshot", { maxElements: 1000 });
+  const nav = await okCall(G, "find", { query: "", role: "navigation" });
+  const n = await okCall(G, "snapshot", { within: nav.elements[0].ref });
+  eq(n.elements.map((e) => e.name), ["Inbox", "Receipts", "Work", "Newsletters"]);
+  ok(!n.text.includes("Stripe") && n.text.includes("Receipts"), n.text);
+  ok(s.elements.length > n.elements.length, "smaller than the page");
+});
+
+await check("02: find by role, within, with a higher limit and a count of the rest", async () => {
+  const all = await okCall(G, "find", { query: "", role: "checkbox", limit: 200 });
+  eq([all.elements.length, all.more], [51, undefined], "50 rows and select-all");
+  const few = await okCall(G, "find", { query: "", role: "checkbox", limit: 5 });
+  eq([few.elements.length, few.more], [5, 46]);
+  const grid = await okCall(G, "find", { query: "", role: "grid" });
+  const inGrid = await okCall(G, "find", { query: "", role: "checkbox", within: grid.elements[0].ref, limit: 200 });
+  eq(inGrid.elements.length, 50);
+  const rows = await okCall(G, "find", { query: "stripe", role: "row", limit: 200 });
+  eq([rows.elements.length, rows.elements[0].role], [13, "row"]);
+  eq((await okCall(G, "find", { query: "Archive", role: "button", limit: 200 })).elements.length, 50);
+  eq(await call(G, "find", { query: " " }), { ok: false, error: "Give some text to look for." });
+  eq((await okCall(G, "find", { query: "x", limit: 1000 })).elements.length <= 200, true);
+});
+await G.page.context().close();
+
+await check("02: a ul of results beats the nav list; each row has its link and button", async () => {
+  const P = await open("results.html");
+  const r = await okCall(P, "rows");
+  eq([r.list.count, r.rows[0].text, r.rows[0].controls.map((c) => c.role)], [15, "Result title 1 · Snippet text for result 1.", ["link"]]);
+  eq(r.list.common.map((c) => c.name), ["Save"]);
+  eq(r.list.name, "Search results", "named by the heading before it");
+  await P.page.context().close();
+});
+
+await check("02: a table's header row is left out and gives the column names", async () => {
+  const P = await open("table.html");
+  const r = await okCall(P, "rows");
+  eq([r.list.count, r.list.columns, r.list.name, r.rows[1].text], [8, ["Name", "Status", "Actions"], "People", "Grace · Away"]);
+  const f = await okCall(P, "find", { query: "", role: "form" });
+  const inForm = await okCall(P, "snapshot", { within: f.elements[0].ref });
+  eq(inForm.elements.map((e) => e.name), ["Invite email", "Invite"]);
+  await P.page.context().close();
+});
+
+await check("02: a list inside a same-origin frame is read through a ref inside it", async () => {
+  const P = await open("feedback.html");
+  await P.page.waitForFunction(() => document.getElementById("inner").contentDocument?.querySelector("#inbox button"));
+  const s = await okCall(P, "snapshot", { maxElements: 1000 });
+  const r = await okCall(P, "rows", { within: s.elements.find((e) => e.name === "Remove").ref });
+  eq(r.rows.map((x) => x.text), ["Frame row one", "Frame row two"]);
+  await P.page.context().close();
+});
+
+/** What Rust does for read_list with more: scroll, wait for the list to settle, take the new rows; repeat. */
+async function readMore(P, args, rounds = 12) {
+  const got = [];
+  for (let i = 0; i < rounds && got.length < (args.limit || 50); i++) {
+    const sc = await okCall(P, "rows", { ...args, phase: "scroll" });
+    let t;
+    for (let w = 0; w < 20; w++) {
+      await P.page.waitForTimeout(120);
+      t = await okCall(P, "rows", { ...args, phase: "take" });
+      if (!t.settling) break;
+    }
+    got.push(...t.rows);
+    if (!t.rows.length && t.list.atBottom) break;
+  }
+  return got;
+}
+
+await check("02: more scrolls a virtualised list and returns rows not returned before, then stops at the end", async () => {
+  const P = await open("virtual.html");
+  const first = await okCall(P, "rows");
+  eq([first.list.count, first.rows[0].text, first.list.scrolls], [20, "Item 1", true]);
+  const more = await readMore(P, { limit: 1000 }, 40);
+  const texts = more.map((r) => r.text);
+  ok(texts.includes("Item 150") && texts.includes("Item 200"), `reached the end: ${texts.slice(-3)}`);
+  const refs = new Set([...first.rows, ...more].map((r) => r.ref));
+  eq(refs.size, first.rows.length + more.length, "no node twice");
+  await P.page.context().close();
+});
+
+await check("02: more on a list that only appends returns just the new rows", async () => {
+  const P = await open("gmail.html");
+  const first = await okCall(P, "rows");
+  await js(P, () => {
+    const tb = document.getElementById("rows");
+    document.querySelector("main").style.cssText = "height: 400px; overflow-y: auto";
+    document.querySelector("main").addEventListener("scroll", (e) => {
+      const m = e.target;
+      if (m.scrollTop + m.clientHeight >= m.scrollHeight - 2 && tb.children.length < 70) setTimeout(() => {
+        for (let i = 0; i < 20; i++) { const tr = tb.children[0].cloneNode(true); tr.dataset.id = "x" + i; tr.children[3].textContent = "Later " + i; tb.append(tr); }
+      }, 80);
+    });
+  });
+  const more = await readMore(P, { limit: 50 });
+  eq(more.length, 20);
+  ok(more.every((r) => r.text.startsWith("Later ")), more[0].text);
+  await P.page.context().close();
+});
+
+await check("02: a 300k-character page is read in parts that fit together exactly; a big change re-collects", async () => {
+  const P = await open("long.html");
+  const full = await js(P, () => document.body.innerText.length);
+  ok(full > 290000, `page is ${full} chars`);
+  let r = await okCall(P, "snapshot"), text = r.text, els = r.elements.map((e) => e.name), parts = 1;
+  ok(r.truncated && r.text.length <= 12000, "first part");
+  while (r.next) {
+    r = await okCall(P, "snapshot", { from: r.next });
+    ok(!r.changed, "nothing changed");
+    text += r.text; els.push(...r.elements.map((e) => e.name)); parts++;
+  }
+  const whole = await okCall(P, "snapshot", { maxChars: 1000000, maxElements: 5000 });
+  ok(text === whole.text, `parts joined are the whole text (${text.length} vs ${whole.text.length}, first difference at ${[...text].findIndex((c, i) => c !== whole.text[i])})`);
+  ok(JSON.stringify(els) === JSON.stringify(whole.elements.map((e) => e.name)), `every element once, in order (${els.length})`);
+  eq(els.length, 600);
+  ok(parts >= 25, `${parts} parts`);
+  const a = await okCall(P, "snapshot");
+  await js(P, () => { const box = document.getElementById("box"); for (let i = 0; i < 300; i++) box.prepend(document.createElement("hr")); });
+  const b = await okCall(P, "snapshot", { from: a.next });
+  eq(b.changed, true, "re-collected after a big change");
+  await P.page.context().close();
+});
+
+// ================================================================== 03: batch actions
+const C = await open("checks.html");
+const cSnap = await okCall(C, "snapshot", { maxElements: 1000 });
+const cRef = (name) => byName(cSnap, name).ref;
+const isChecked = (id) => js(C, (id) => { const e = document.getElementById(id); return e.type === "checkbox" ? e.checked : e.getAttribute("aria-checked") === "true"; }, id);
+
+await check("03: setChecked ticks and unticks native, ARIA, switch and label-wrapped boxes, and skips ones already right", async () => {
+  for (const [name, id] of [["Native box", "native"], ["Aria box", "aria"], ["Wrapped box", "wrapped"]]) {
+    eq(await okCall(C, "setChecked", { ref: cRef(name), checked: true }), { ok: true, checked: true }, name);
+    eq(await isChecked(id), true, `${name} is ticked`);
+    eq(await okCall(C, "setChecked", { ref: cRef(name), checked: true }), { ok: true, checked: true, skipped: true }, `${name} again`);
+    eq(await okCall(C, "setChecked", { ref: cRef(name), checked: false }), { ok: true, checked: false }, `${name} off`);
+    eq(await isChecked(id), false);
+  }
+  eq(await js(C, () => window.__changes), 4, "change events on native boxes, one per real change");
+  eq(await okCall(C, "setChecked", { ref: cRef("Wi-Fi"), checked: true }), { ok: true, checked: true, skipped: true }, "a switch already on");
+  eq(await okCall(C, "setChecked", { ref: cRef("Wi-Fi"), checked: false }), { ok: true, checked: false });
+  eq(await call(C, "setChecked", { ref: cRef("Stuck box"), checked: true }), { ok: false, error: "It didn't change: the page ignored the click.", checked: false });
+  eq(await call(C, "setChecked", { ref: cRef("Plain button"), checked: true }), { ok: false, error: "That isn't a checkbox, switch or radio button." });
+});
+
+await check("03: locateMany describes every target at once without scrolling, with gone and covered ones", async () => {
+  await js(C, () => window.scrollTo(0, 0));
+  const goneRef = cRef("Going away");
+  await js(C, () => document.getElementById("gone").remove());
+  const r = await okCall(C, "locateMany", { watch: true, steps: [{ ref: cRef("Native box") }, { ref: goneRef }, { ref: cRef("Under the banner") }, { ref: cRef("Wi-Fi") }, {}, { ref: "" }] });
+  ok(typeof r.token === "string", "watch token");
+  eq(r.targets.length, 6);
+  eq([r.targets[0].ok, r.targets[0].role, r.targets[0].name, r.targets[0].checked], [true, "checkbox", "Native box", false]);
+  eq([r.targets[1].ok, r.targets[1].error], [false, ERR_GONE]);
+  eq([r.targets[2].ok, r.targets[2].obscured], [true, "Cookie banner"]);
+  eq([r.targets[3].role, r.targets[3].checked], ["switch", false]);
+  eq([r.targets[4].ok, r.targets[4].focused], [true, true], "no ref: the focused element (for press)");
+  eq(r.targets[5].ok, true, "an empty ref also means the focused element");
+  eq(await js(C, () => scrollY), 0, "nothing scrolled");
+});
+
+await check("03: settled says whether the page has been quiet, and a box's state", async () => {
+  const l = await okCall(C, "locateMany", { watch: true, steps: [{ ref: cRef("Aria box") }] });
+  await okCall(C, "setChecked", { ref: cRef("Aria box"), checked: true });
+  const now = await okCall(C, "settled", { token: l.token, ref: cRef("Aria box") });
+  eq([now.quiet, now.checked], [false, true], "just changed");
+  await C.page.waitForTimeout(200);
+  eq((await okCall(C, "settled", { token: l.token })).quiet, true, "quiet after 120 ms");
+  eq((await okCall(C, "settled", { token: "nope" })).fresh, true, "another document or watch");
+  await okCall(C, "setChecked", { ref: cRef("Aria box"), checked: false });
+});
+
+await check("03: restoreChecks puts boxes back (the Undo of a check batch), skipping gone ones", async () => {
+  await okCall(C, "setChecked", { ref: cRef("Native box"), checked: true });
+  const r = await okCall(C, "restoreChecks", { items: [{ ref: cRef("Native box"), checked: false }, { ref: cRef("Aria box"), checked: true }, { ref: "e9999999", checked: true }] });
+  eq(r, { ok: true, restored: 2, missing: 1 });
+  eq([await isChecked("native"), await isChecked("aria")], [false, true]);
+  await okCall(C, "setChecked", { ref: cRef("Aria box"), checked: false });
+});
+await C.page.context().close();
+
+await check("03: a row control by name ({ref: row, control}), and rows that re-render after each check", async () => {
+  const P = await open("gmail.html?rerender=1", { width: 1200, height: 800 });
+  const list = await okCall(P, "rows", { limit: 6 });
+  const archive = list.list.common.findIndex((c) => c.name === "Archive");
+  const byControl = await okCall(P, "locate", { ref: list.rows[0].ref, control: "Archive" });
+  eq(byControl.name, "Archive");
+  eq((await okCall(P, "locate", { ref: list.rows[0].ref, control: "archive" })).name, "Archive", "case doesn't matter");
+  eq(await call(P, "locate", { ref: list.rows[0].ref, control: "Frobnicate" }), { ok: false, error: "That row has no control named “Frobnicate”." });
+  ok(archive >= 0, "Archive is common");
+  // A batch of checks, as Rust runs it: locateMany, then each step located and set in turn.
+  const steps = list.rows.slice(0, 5).map((r) => ({ ref: r.controls[0].ref }));
+  const many = await okCall(P, "locateMany", { watch: true, steps });
+  ok(many.targets.every((t) => t.ok && t.role === "checkbox" && t.checked === false && t.row), JSON.stringify(many.targets[0]));
+  for (const st of steps) {
+    await okCall(P, "locate", st);
+    eq(await okCall(P, "setChecked", { ...st, checked: true }), { ok: true, checked: true });
+  }
+  eq(await js(P, () => window.__mail.slice(0, 6).map((m) => m.checked)), [true, true, true, true, true, false]);
+  const c = await okCall(P, "changes", { token: many.token });
+  eq(c.checkedCount, { before: 0, after: 5 });
+  // The old refs are gone now (every row was replaced), but each names its new box.
+  const again = await call(P, "setChecked", { ...steps[0], checked: true });
+  eq([again.ok, again.candidates?.length], [false, 1]);
+  await P.page.context().close();
+});
+
 await check("no page errors on any fixture", async () => eq(pageErrors, []));
 
 await W.page.context().close();

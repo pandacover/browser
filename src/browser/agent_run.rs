@@ -182,6 +182,16 @@ pub(super) struct AgentUi {
     draft: Option<String>,
     draft_seq: u64,
     focus_seq: u64,
+    /// Site notes (05): all of them, the user's files that couldn't be read, and the panel's
+    /// list (open, the last save it took or refused, and why).
+    skills: Vec<crate::agent::skills::Skill>,
+    skill_errors: Vec<(String, String)>,
+    /// The file each of the user's notes was read from, by name.
+    skill_files: Vec<(String, String)>,
+    notes_open: bool,
+    notes_saved: u64,
+    notes_failed: u64,
+    notes_error: String,
     /// The name `ui/agent-page.js` installs itself under, random per run of the browser.
     pub script_id: String,
     /// Something finished outside the event that started it (a tab loaded, a tab closed):
@@ -201,6 +211,13 @@ impl AgentUi {
         let store = if cfg!(test) { None } else { Some(ChatStore::new(session::user_data_dir().join("chats"))) };
         let memory = if cfg!(test) { None } else { Some(Memory::new(session::user_data_dir().join("memory"))) };
         let mut a = AgentUi {
+            skills: Vec::new(),
+            skill_errors: Vec::new(),
+            skill_files: Vec::new(),
+            notes_open: false,
+            notes_saved: 0,
+            notes_failed: 0,
+            notes_error: String::new(),
             open: false,
             ready: [false; 2],
             views: [None, None],
@@ -261,6 +278,7 @@ impl AgentUi {
             settings,
             grants,
         };
+        a.reload_skills();
         a.restore_chats();
         a
     }
@@ -541,6 +559,14 @@ impl AgentUi {
         }
     }
 
+    /// A running step's progress ("7 of 24").
+    pub fn set_row_detail(&mut self, id: u64, detail: String) {
+        if let Some(r) = self.row_mut(id) {
+            r.detail = detail;
+            self.dirty = true;
+        }
+    }
+
     fn row_mut(&mut self, id: u64) -> Option<&mut Row> {
         self.chat.rows.iter_mut().rev().find(|r| r.id == id)
     }
@@ -618,6 +644,7 @@ impl AgentUi {
     fn current_step(&self) -> String {
         let running = self.chat.rows.iter().rev().find(|r| matches!(r.kind, RowKind::Step { state: StepState::Running, .. }));
         let text = match (running, self.phase) {
+            (Some(r), _) if !r.detail.is_empty() => format!("{} · {}", r.text, r.detail),
             (Some(r), _) => r.text.clone(),
             (None, Phase::Thinking) if !self.live_tool.is_empty() => self.live_tool.clone(),
             (None, Phase::Thinking) => "thinking".into(),
@@ -832,6 +859,17 @@ impl Browser {
                 false,
                 String::new(),
             ),
+            Approval::SensitiveMany { origin, items } => (
+                sensitive_many_title(&policy::site_name(origin), items),
+                "These could buy, send, delete or sign in, so the agent always asks first. Allowing covers exactly these.".to_string(),
+                "Allow".to_string(),
+                true,
+                String::new(),
+            ),
+        };
+        let items = match &ask.approval {
+            Approval::SensitiveMany { items, .. } => sensitive_many_items(items),
+            _ => Vec::new(),
         };
         let no = if matches!(ask.approval, Approval::CheckIn { .. }) { "Stop here" } else { "Not now" };
         json!({
@@ -842,6 +880,7 @@ impl Browser {
             "no": no,
             "warn": warn,
             "url": url,
+            "items": items,
             "tab": ask.tab.map(|t| self.tab_json(t)),
         })
     }
@@ -896,6 +935,7 @@ impl Browser {
             "draftSeq": a.draft_seq,
             "focus": a.focus_seq,
             "keys": { "toggle": actions::shortcut("Ctrl+J") },
+            "notes": a.notes_json(self.active.and_then(|t| self.tab(t)).map_or("", |t| t.url.as_str())),
         })
     }
 
@@ -926,6 +966,7 @@ impl Browser {
                 self.agent_start(&text("text"), tab);
             }
             "stop" => self.stop_agent("Stopped."),
+            cmd @ ("notes" | "closeNotes" | "noteSave" | "noteOff" | "noteDelete") => self.notes_message(cmd, &msg),
             "approve" => {
                 if let Some(id) = msg["id"].as_u64() {
                     self.approve(id, msg["yes"].as_bool().unwrap_or(false));
@@ -1293,11 +1334,15 @@ impl Browser {
         self.agent.add_row(RowKind::User, &text, "");
         let tab = tab.or(self.active).filter(|&t| self.tab(t).is_some() && !self.agent.is_signin_tab(t));
         self.agent.tab = tab;
-        let context = match tab.and_then(|t| self.tab(t)) {
+        let mut context = match tab.and_then(|t| self.tab(t)) {
             Some(t) if t.url == NEW_TAB_URL || t.url.is_empty() => format!("\n\n(The user is on tab {}, a new tab page.)", t.id),
             Some(t) => format!("\n\n{}", agent::page_block(&t.url, &t.title, &format!("The tab the user is on: tab {}.", t.id))),
             None => String::new(),
         };
+        // The site's notes (05), so the first plan is right.
+        if let Some(url) = tab.and_then(|t| self.tab(t)).map(|t| t.url.clone()) {
+            self.agent.site_note(&url, &mut context);
+        }
         // Memory for the site the task starts on and any site the user names.
         let mut hosts: Vec<String> = tab.and_then(|t| self.tab(t)).and_then(|t| policy::parse_url(&t.url).map(|u| u.host.to_string())).into_iter().collect();
         hosts.extend(policy::hosts_in(&text));
@@ -1667,7 +1712,8 @@ impl Browser {
         self.agent.cancel.store(true, Ordering::Relaxed);
         self.agent.run += 1;
         if let Some(op) = self.agent.op.take() {
-            self.finish_call(&op.call.id, op.row, Outcome::Failed("Stopped by the user.".into()));
+            let msg = tools::stopped_text(op.act);
+            self.finish_call(&op.call.id, op.row, Outcome::Failed(msg));
         }
         if let Some(ask) = self.agent.ask.take() {
             if !matches!(ask.approval, Approval::CheckIn { .. }) {
@@ -1800,9 +1846,48 @@ impl Browser {
     }
 }
 
+/// The verb every item of a batch's question starts with ("Click"), if they share one.
+fn common_verb(items: &[String]) -> Option<&str> {
+    let verb = items.first()?.split_once(" “")?.0;
+    items.iter().all(|i| i.starts_with(&format!("{verb} “"))).then_some(verb)
+}
+
+/// A batch's question: "Click these 3 on mail.google.com?" when every item is the same kind of
+/// action, else "Allow these 3 actions on mail.google.com?".
+fn sensitive_many_title(site: &str, items: &[String]) -> String {
+    match common_verb(items) {
+        Some(verb) => format!("{verb} these {} on {site}?", items.len()),
+        None => format!("Allow these {} actions on {site}?", items.len()),
+    }
+}
+
+/// The items as the question lists them: without the verb the title already says, up to 10,
+/// then "and N more".
+fn sensitive_many_items(items: &[String]) -> Vec<String> {
+    let verb = common_verb(items).map(|v| format!("{v} "));
+    let mut out: Vec<String> = items.iter().take(10).map(|i| verb.as_deref().and_then(|v| i.strip_prefix(v)).unwrap_or(i).to_string()).collect();
+    if items.len() > 10 {
+        out.push(format!("and {} more", items.len() - 10));
+    }
+    out
+}
+
+mod notes;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_question_lists_its_items() {
+        let items: Vec<String> = (1..=12).map(|i| format!("Click “Delete” in “Mail {i}”")).collect();
+        assert_eq!(sensitive_many_title("mail.google.com", &items[..3]), "Click these 3 on mail.google.com?");
+        let shown = sensitive_many_items(&items);
+        assert_eq!((shown.len(), shown[0].as_str(), shown[10].as_str()), (11, "“Delete” in “Mail 1”", "and 2 more"));
+        let mixed = vec!["Click “Send”".to_string(), "Type into “Card”".to_string()];
+        assert_eq!(sensitive_many_title("a.com", &mixed), "Allow these 2 actions on a.com?");
+        assert_eq!(sensitive_many_items(&mixed), mixed);
+    }
 
     #[test]
     fn script_names_are_identifiers() {
@@ -2022,3 +2107,4 @@ mod tests {
         assert!(matches!(a.chat.rows.last().unwrap().kind, RowKind::Memory { undone: true, .. }));
     }
 }
+
