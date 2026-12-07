@@ -603,6 +603,168 @@ await check("strict CSP / Trusted Types page: read, act and draw the pointer wit
   await P.page.context().close();
 });
 
+// ================================================================== 01: what an action changed
+const FB = await open("feedback.html");
+await FB.page.waitForFunction(() => document.getElementById("inner").contentDocument?.querySelector("#inbox button"));
+const fbSnap = async () => okCall(FB, "snapshot", { maxElements: 1000 });
+/** What Rust does around an action: locate with a watch, act, let the page settle, ask what changed. */
+async function acted(P, ref, act = (r) => okCall(P, "click", { ref: r }), wait = 30) {
+  const l = await okCall(P, "locate", { ref, watch: true });
+  ok(typeof l.token === "string" && l.token, `locate gives a watch token: ${JSON.stringify(l)}`);
+  await act(ref);
+  await P.page.waitForTimeout(wait);
+  return okCall(P, "changes", { token: l.token });
+}
+
+await check("01: a click that removes a row and shows a status toast says both, with the Undo button's ref", async () => {
+  const s = await fbSnap();
+  const archive = s.elements.filter((e) => e.name === "Archive")[0].ref;
+  const c = await acted(FB, archive);
+  eq([c.quiet, c.url, c.title], [false, `${ORIGIN}/feedback.html`, "Feedback"]);
+  eq([c.list.removed, c.list.added], [1, 0], "list");
+  ok(c.list.removedText[0].startsWith("Weekly digest · Your week in review"), JSON.stringify(c.list));
+  eq(c.target.gone, true, "the target went with its row");
+  eq(c.message.text, "Conversation archived. Undo");
+  eq(c.message.controls.map((x) => [x.role, x.name]), [["button", "Undo"]]);
+  const l = await okCall(FB, "locate", { ref: c.message.controls[0].ref });
+  eq(l.name, "Undo", "the control's ref works without a read");
+});
+
+await check("01: a button that opens a dialog gives the dialog's name and its controls with refs (links too)", async () => {
+  const s = await fbSnap();
+  const c = await acted(FB, byName(s, "Label as").ref);
+  eq(c.dialog.name, "Label as");
+  eq(c.dialog.controls.map((x) => [x.role, x.name]), [["textbox", "Search labels"], ["button", "Apply"], ["link", "Manage labels"]]);
+  eq(c.dialog.controls[2].href, `${ORIGIN}/labels.html`);
+  await js(FB, () => document.querySelector("[role=dialog]").remove());
+});
+
+await check("01: a checkbox reports its new state and the page's checked count", async () => {
+  const s = await fbSnap();
+  const c = await acted(FB, byName(s, "Select Weekly digest").ref);
+  eq([c.target.checked, c.checkedCount], [true, { before: 0, after: 1 }]);
+  const d = await acted(FB, byName(s, "Select Weekly digest").ref);
+  eq([d.target.checked, d.checkedCount], [false, { before: 1, after: 0 }]);
+});
+
+await check("01: aria-expanded and focus moving elsewhere are reported", async () => {
+  const s = await fbSnap();
+  eq((await acted(FB, byName(s, "More").ref)).target.expanded, true);
+  const c = await acted(FB, byName(s, "Compose").ref);
+  eq([c.focus.role, c.focus.name], ["textbox", "To"]);
+});
+
+await check("01: a click that changes nothing is quiet (focus landing on the clicked button doesn't count)", async () => {
+  const s = await fbSnap();
+  const c = await acted(FB, byName(s, "Does nothing").ref);
+  eq([c.quiet, c.mutations, c.list, c.dialog, c.message, c.focus], [true, 0, undefined, undefined, undefined, undefined]);
+});
+
+await check("01: typing reports the value, but never a payment field's", async () => {
+  const s = await fbSnap();
+  const to = await acted(FB, byName(s, "To").ref, (r) => okCall(FB, "type", { ref: r, text: "ada@example.com" }), 0);
+  eq(to.target.value, "ada@example.com");
+  const card = await acted(FB, byName(s, "Card number").ref, (r) => okCall(FB, "type", { ref: r, text: "4111111111111111" }), 0);
+  eq(card.target.value, "[hidden]");
+  ok(!JSON.stringify(card).includes("4111"), "card number leaked");
+});
+
+await check("01: a same-document navigation (pushState) gives the new URL, title and first heading", async () => {
+  const s = await fbSnap();
+  const c = await acted(FB, byName(s, "Go to page 2").ref);
+  eq([c.url, c.title, c.heading], [`${ORIGIN}/feedback.html?page=2`, "Page two", "Second page"]);
+});
+
+await check("01: a row inside a same-origin frame is watched in that frame's document", async () => {
+  const s = await fbSnap();
+  const c = await acted(FB, s.elements.filter((e) => e.name === "Remove")[0].ref);
+  eq([c.list.removed, c.list.removedText], [1, ["Frame row one Remove"]]);
+});
+
+await check("01: 10,000 mutations: changes stays fast, keeps counting and caps the detail", async () => {
+  const s = await fbSnap();
+  const l = await okCall(FB, "locate", { ref: byName(s, "Churn").ref, watch: true });
+  await okCall(FB, "click", { ref: byName(s, "Churn").ref });
+  await FB.page.waitForTimeout(30);
+  const t0 = Date.now();
+  const timing = await evalScript(FB, `${SRC}\n;(function () { var t = performance.now(); var r = window.${NAME}.changes({ token: ${JSON.stringify(l.token)} }); return JSON.stringify({ ms: performance.now() - t, r: r }); })()`);
+  const { ms, r } = JSON.parse(timing);
+  ok(ms < 50, `changes took ${ms} ms`);
+  ok(Date.now() - t0 < 2000, "round trip");
+  ok(r.mutations >= 10000 && r.capped === true, JSON.stringify(r));
+  eq([r.quiet, r.list], [false, undefined]);
+});
+
+await check("01: a stale token or a second changes() is harmless; a new watch replaces the old one", async () => {
+  const s = await fbSnap();
+  const a = await okCall(FB, "locate", { ref: byName(s, "Does nothing").ref, watch: true });
+  const b = await okCall(FB, "locate", { ref: byName(s, "Compose").ref, watch: true });
+  ok(a.token !== b.token, "tokens differ");
+  const old = await okCall(FB, "changes", { token: a.token });
+  eq([old.fresh, old.url], [true, FB.page.url()]);
+  await okCall(FB, "changes", { token: b.token });
+  eq((await okCall(FB, "changes", { token: b.token })).fresh, true, "used up");
+});
+
+await check("01: a re-rendered row's stale ref comes back with its replacement (same name and row)", async () => {
+  const s = await fbSnap();
+  const old = s.elements.filter((e) => e.name === "Archive");
+  await js(FB, () => document.getElementById("refresh").click());
+  const r = await call(FB, "click", { ref: old[1].ref });
+  eq(r.error, "That element is no longer on the page.");
+  eq(r.candidates.length, 1);
+  // The first test archived "Weekly digest", so old[1] was the shipping row; the refresh put all four back.
+  eq([r.candidates[0].role, r.candidates[0].name, r.candidates[0].row], ["button", "Archive", "Your order shipped 📦 to 東京 Archive"]);
+  const fresh = await okCall(FB, "snapshot", { maxElements: 1000 });
+  eq(r.candidates[0].ref, fresh.elements.filter((e) => e.name === "Archive")[2].ref, "it's the new button in that row");
+  eq((await call(FB, "locate", { ref: old[0].ref })).candidates.length, 1, "locate too");
+});
+
+await check("01: a ref whose row was deleted gets no candidates, though other rows have the same button", async () => {
+  const s = await fbSnap();
+  const archive = s.elements.filter((e) => e.name === "Archive")[0];
+  await js(FB, () => document.querySelector("#mail li").remove());
+  eq(await call(FB, "click", { ref: archive.ref }), { ok: false, error: ERR_GONE });
+});
+
+await check("01: a hidden element with a visible twin of the same name points at the twin", async () => {
+  const s = await okCall(FB, "find", { query: "Twin" });
+  const visible = s.elements[0].ref;
+  await js(FB, () => { document.getElementById("twin-hidden").style.display = "inline"; });
+  const both = await okCall(FB, "find", { query: "Twin" });
+  const hiddenRef = both.elements.find((e) => e.ref !== visible).ref;
+  await js(FB, () => { document.getElementById("twin-hidden").style.display = "none"; });
+  const r = await call(FB, "click", { ref: hiddenRef });
+  eq([r.error, r.candidates.map((c) => c.ref)], ["That element is hidden on the page right now.", [visible]]);
+});
+
+await check("01: unicode is never cut inside a character", async () => {
+  await js(FB, () => {
+    const li = document.createElement("li");
+    li.textContent = "x".repeat(78) + "😀😀 tail";
+    const b = document.createElement("button");
+    b.textContent = "Archive";
+    b.onclick = () => li.remove();
+    li.append(b);
+    document.getElementById("mail").append(li);
+  });
+  const s = await fbSnap();
+  const archive = s.elements.filter((e) => e.name === "Archive").pop().ref;
+  const c = await acted(FB, archive);
+  const text = c.list.removedText[0];
+  ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(text) && !/(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text), `split surrogate: ${JSON.stringify(text)}`);
+});
+
+await check("01: after a real navigation, changes says the page is fresh and gives its heading; old refs have no candidates", async () => {
+  const s = await fbSnap();
+  const l = await okCall(FB, "locate", { ref: byName(s, "Label as").ref, watch: true });
+  await FB.page.goto(`${ORIGIN}/news.html`, { waitUntil: "load" });
+  const c = await okCall(FB, "changes", { token: l.token });
+  eq([c.fresh, c.url, c.title, c.heading], [true, `${ORIGIN}/news.html`, "City council approves new park", "City council approves new park"]);
+  eq(await call(FB, "click", { ref: byName(s, "Label as").ref }), { ok: false, error: ERR_GONE });
+});
+await FB.page.context().close();
+
 await check("no page errors on any fixture", async () => eq(pageErrors, []));
 
 await W.page.context().close();

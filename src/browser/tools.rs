@@ -105,8 +105,11 @@ pub(super) enum Stage {
     Locate,
     /// Acting on the target `locate` described.
     Touch(Value),
-    /// After a click or Enter: a navigation may start; wait for it to finish.
-    Settle { since: Instant, summary: String, url: String },
+    /// After a click or Enter: a navigation may start; wait for it to finish. `token` is the
+    /// page script's watch on the action (`changes` reads it afterwards).
+    Settle { since: Instant, summary: String, url: String, token: String },
+    /// Asking the page what the action changed (`changes`). `url`: the tab's before it.
+    Changes { summary: String, url: String, detail: String },
     /// Waiting to look again.
     Sleep(Instant),
 }
@@ -760,20 +763,21 @@ impl Browser {
                 self.start_act()
             }
             Stage::Run | Stage::Locate | Stage::Touch(_) => now < deadline || self.op_fail("The page didn't respond in time."),
-            Stage::Settle { since, summary, url } => {
+            // The action itself happened: without an answer, say what's known.
+            Stage::Changes { summary, url, detail } => now < deadline || {
+                let text = self.changes_text(tab_id, &summary, &url, &Value::Null);
+                self.op_done(ToolOutput::Text(text), Some(detail))
+            },
+            Stage::Settle { since, summary, url, token } => {
                 let loading = tab.loading;
                 if (loading && now < deadline) || now.duration_since(since) < SETTLE {
                     return true;
                 }
-                let now_url = tab.url.clone();
                 let mut text = summary;
-                if now_url != url {
-                    text.push_str(&format!(" The tab is now on {now_url}."));
-                }
                 if loading {
                     text.push_str(" The page is still loading.");
                 }
-                self.op_done(ToolOutput::Text(text), None)
+                self.ask_changes(&token, text, url, String::new())
             }
             Stage::Sleep(until) => {
                 if now < until {
@@ -826,9 +830,9 @@ impl Browser {
             }
             Act::Touch { name, input, .. } => {
                 if name == "press_key" {
-                    self.op_script("focusEditable", json!({}), Stage::Locate)
+                    self.op_script("focusEditable", json!({ "watch": true }), Stage::Locate)
                 } else {
-                    self.op_script("locate", json!({ "ref": input["ref"] }), Stage::Locate)
+                    self.op_script("locate", json!({ "ref": input["ref"], "watch": true }), Stage::Locate)
                 }
             }
         }
@@ -865,11 +869,17 @@ impl Browser {
         let Some(op) = self.agent.op.as_mut() else { return false };
         op.req = 0;
         let (stage, act, tab) = (op.stage.clone(), op.act.clone(), op.tab);
+        if let Stage::Changes { summary, url, detail } = stage {
+            // The action happened either way; a page that can't answer just says less.
+            let v = result.map(|s| page_value(&s)).unwrap_or(Value::Null);
+            let text = self.changes_text(tab, &summary, &url, &v);
+            return self.op_done(ToolOutput::Text(text), Some(detail));
+        }
         let value: Value = match result {
             Ok(s) => page_value(&s),
             Err(e) => return self.op_fail(&format!("The page couldn't run that: {e}")),
         };
-        let script_error = || value["error"].as_str().unwrap_or("The page script couldn't run on this page.").to_string();
+        let script_error = || page_error(&value);
         match (stage, act) {
             (Stage::Locate, Act::Screenshot) => {
                 let req = self.agent.next_request();
@@ -1015,14 +1025,15 @@ impl Browser {
     /// The act itself finished (a script result, or DevTools' empty answer).
     fn touch_done(&mut self, name: &str, input: &Value, loc: &Value, value: &Value) -> bool {
         if value["ok"] == false {
-            return self.op_fail(value["error"].as_str().unwrap_or("That didn't work on this page."));
+            return self.op_fail(&page_error(value));
         }
         let label = policy::short(loc["name"].as_str().unwrap_or_default(), 60);
         let what = if label.is_empty() { "it".to_string() } else { format!("“{label}”") };
+        let token = loc["token"].as_str().unwrap_or_default().to_string();
+        let url = self.agent.op.as_ref().and_then(|op| self.tab(op.tab)).map(|t| t.url.clone()).unwrap_or_default();
         let settle = |b: &mut Browser, summary: String, row: Option<String>| {
-            let url = b.agent.op.as_ref().and_then(|op| b.tab(op.tab)).map(|t| t.url.clone()).unwrap_or_default();
             if let Some(op) = b.agent.op.as_mut() {
-                op.stage = Stage::Settle { since: Instant::now(), summary, url };
+                op.stage = Stage::Settle { since: Instant::now(), summary, url: url.clone(), token: token.clone() };
                 op.deadline = Instant::now() + SETTLE_MAX;
             }
             if let Some(text) = row {
@@ -1043,14 +1054,39 @@ impl Browser {
                 } else {
                     let detail = if label.is_empty() { String::new() } else { format!("In {what}") };
                     let text = if value["sensitive"].is_string() { format!("{into} (The page hides this field's value.)") } else { into };
-                    self.op_done(ToolOutput::Text(text), Some(detail))
+                    self.ask_changes(&token, text, url, detail)
                 }
             }
             _ => {
                 let chose = value["label"].as_str().unwrap_or_default();
-                self.op_done(ToolOutput::Text(format!("Chose “{chose}” in {what}.")), None)
+                self.ask_changes(&token, format!("Chose “{chose}” in {what}."), url, String::new())
             }
         }
+    }
+
+    /// Ask the page what the action changed (01), then finish with `summary` and that.
+    fn ask_changes(&mut self, token: &str, summary: String, url: String, detail: String) -> bool {
+        let loaded = self.agent.op.as_ref().and_then(|op| self.tab(op.tab)).is_some_and(|t| t.view.is_some());
+        if token.is_empty() || !loaded {
+            let tab = self.agent.op.as_ref().map_or(0, |op| op.tab);
+            let text = self.changes_text(tab, &summary, &url, &Value::Null);
+            return self.op_done(ToolOutput::Text(text), Some(detail));
+        }
+        self.op_script("changes", json!({ "token": token }), Stage::Changes { summary, url, detail })
+    }
+
+    /// An action's result: what it did, then what changed on the page, fenced as page data. Without
+    /// an answer from the page, only whether the tab went somewhere else.
+    fn changes_text(&mut self, tab: TabId, summary: &str, before_url: &str, v: &Value) -> String {
+        if v["ok"] != true {
+            let now_url = self.tab(tab).map(|t| t.url.clone()).unwrap_or_default();
+            if now_url != before_url && !now_url.is_empty() {
+                return format!("{summary} The tab is now on {now_url}. This is a new page; read it before acting on it.");
+            }
+            return summary.to_string();
+        }
+        let body = describe_changes(v, before_url, &mut self.agent.grants.seen);
+        format!("{summary}\n{}", agent::page_block(v["url"].as_str().unwrap_or_default(), v["title"].as_str().unwrap_or_default(), &body))
     }
 
     fn op_done(&mut self, output: ToolOutput, detail: Option<String>) -> bool {
@@ -1242,6 +1278,138 @@ fn page_target(name: &str, input: &Value, loc: &Value) -> (String, Target) {
         _ => format!("Press {key} on"),
     };
     (verb, target)
+}
+
+/// What changed after an action, from the page script's `changes`, in a few plain sentences (at
+/// most `CHANGES_MAX` characters). Links it names go into `seen`, as links read on a page do.
+const CHANGES_MAX: usize = 600;
+
+pub(super) fn describe_changes(v: &Value, before_url: &str, seen: &mut std::collections::HashSet<String>) -> String {
+    let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let url = s(v, "url");
+    let quote = |t: &str, n: usize| format!("“{}”", policy::short(t, n));
+    // One element: `e815 button “Undo”`, with a link's address.
+    let element = |e: &Value, links: &mut Vec<String>| {
+        let mut line = format!("{} {} {}", s(e, "ref"), s(e, "role"), quote(&s(e, "name"), 60));
+        let href = s(e, "href");
+        if href.starts_with("http://") || href.starts_with("https://") {
+            line.push_str(&format!(" → {}", policy::short(&href, 100)));
+            links.push(policy::link_key(&href).to_string());
+        }
+        line
+    };
+    let elements = |list: &Value, links: &mut Vec<String>| list.as_array().into_iter().flatten().map(|e| element(e, links)).collect::<Vec<_>>().join(", ");
+    // Sentences in order of importance, each with the links it names.
+    let mut parts: Vec<(String, Vec<String>)> = Vec::new();
+    let new_page = v["fresh"] == true || (!url.is_empty() && policy::link_key(&url) != policy::link_key(before_url));
+    if new_page {
+        let heading = s(v, "heading");
+        let heading = if heading.is_empty() { String::new() } else { format!(", heading {}", quote(&heading, 80)) };
+        let what = if policy::link_key(&url) == policy::link_key(before_url) { "The page loaded again".to_string() } else { format!("The tab is now on {}", policy::short(&url, 200)) };
+        parts.push((format!("{what} ({}{heading}). This is a new page; read it before acting on it.", quote(&s(v, "title"), 80)), Vec::new()));
+    }
+    if v["dialog"].is_object() {
+        let mut links = Vec::new();
+        let controls = elements(&v["dialog"]["controls"], &mut links);
+        let controls = if controls.is_empty() { String::new() } else { format!(" ({controls})") };
+        parts.push((format!("A dialog opened: {}{controls}.", quote(&s(&v["dialog"], "name"), 60)), links));
+    }
+    if !s(v, "dialogClosed").is_empty() {
+        parts.push((format!("The dialog {} closed.", quote(&s(v, "dialogClosed"), 60)), Vec::new()));
+    }
+    if v["message"].is_object() {
+        let mut links = Vec::new();
+        let controls = elements(&v["message"]["controls"], &mut links);
+        let controls = if controls.is_empty() { String::new() } else { format!(" ({controls})") };
+        parts.push((format!("A message appeared: {}{controls}.", quote(&s(&v["message"], "text"), 160)), links));
+    }
+    let t = &v["target"];
+    if t["gone"] == true {
+        parts.push(("It's no longer on the page.".into(), Vec::new()));
+    } else if t.is_object() {
+        match &t["checked"] {
+            Value::Bool(c) => parts.push((format!("It's now {}.", if *c { "checked" } else { "unchecked" }), Vec::new())),
+            Value::String(m) if m == "mixed" => parts.push(("It's now partly checked.".into(), Vec::new())),
+            _ => {}
+        }
+        if let Value::Bool(e) = t["expanded"] {
+            parts.push((format!("It's now {}.", if e { "expanded" } else { "collapsed" }), Vec::new()));
+        }
+        if t["value"].is_string() {
+            parts.push((format!("Its value is now {}.", quote(&s(t, "value"), 80)), Vec::new()));
+        }
+        if let Value::Bool(d) = t["disabled"] {
+            parts.push((format!("It's now {}.", if d { "disabled" } else { "enabled" }), Vec::new()));
+        }
+    }
+    let list = &v["list"];
+    let removed = list["removed"].as_u64().unwrap_or(0);
+    if removed > 0 {
+        let texts: Vec<String> = list["removedText"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|t| quote(t, 60)).collect();
+        let texts = if texts.is_empty() { String::new() } else { format!(" ({})", texts.join(", ")) };
+        let rows = if removed == 1 { "1 row".to_string() } else { format!("{removed} rows") };
+        parts.push((format!("{rows} left the list{texts}."), Vec::new()));
+    }
+    match list["added"].as_u64().unwrap_or(0) {
+        0 => {}
+        1 => parts.push(("1 row was added to the list.".into(), Vec::new())),
+        n => parts.push((format!("{n} rows were added to the list."), Vec::new())),
+    }
+    if v["checkedCount"].is_object() {
+        let c = &v["checkedCount"];
+        parts.push((format!("Checked boxes on the page: {} → {}.", c["before"].as_u64().unwrap_or(0), c["after"].as_u64().unwrap_or(0)), Vec::new()));
+    }
+    if v["focus"].is_object() {
+        let mut links = Vec::new();
+        let e = element(&v["focus"], &mut links);
+        parts.push((format!("Focus is on {e}."), links));
+    }
+    if parts.is_empty() {
+        let n = v["mutations"].as_u64().unwrap_or(0);
+        let line = if v["quiet"] == true || n == 0 {
+            "Nothing on the page changed.".to_string()
+        } else {
+            format!("Something on the page changed ({n} updates), but no list, dialog, message or focus.")
+        };
+        parts.push((line, Vec::new()));
+    }
+    let tail = if new_page { "" } else { " Still on the same page." };
+    let room = CHANGES_MAX - tail.chars().count();
+    let mut out = String::new();
+    for (sentence, links) in parts {
+        let sep = usize::from(!out.is_empty());
+        let left = room.saturating_sub(out.chars().count() + sep);
+        if left < 20 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if sentence.chars().count() > left {
+            out.push_str(&policy::short(&sentence, left));
+            seen.extend(links);
+            break;
+        }
+        out.push_str(&sentence);
+        seen.extend(links);
+    }
+    out.push_str(tail);
+    out
+}
+
+/// A page script's error, with the elements that look like a lost ref's (01): the agent doesn't
+/// act on them by itself, since what the user allowed was a target.
+pub(super) fn page_error(v: &Value) -> String {
+    let base = v["error"].as_str().unwrap_or("The page script couldn't run on this page.").to_string();
+    let Some(c) = v["candidates"].as_array().filter(|c| !c.is_empty()) else { return base };
+    let s = |e: &Value, k: &str| e[k].as_str().unwrap_or_default().to_string();
+    if let [e] = c.as_slice() {
+        let row = s(e, "row");
+        let row = if row.is_empty() { String::new() } else { format!(" in “{}”", policy::short(&row, 60)) };
+        return format!("{base} The same “{}” {}{row} is now {}. Check it's the one you meant before using it.", policy::short(&s(e, "name"), 60), s(e, "role"), s(e, "ref"));
+    }
+    let list: Vec<String> = c.iter().map(|e| format!("{} {} “{}”", s(e, "ref"), s(e, "role"), policy::short(&s(e, "name"), 60))).collect();
+    format!("{base} Elements like it now: {}. Check which one you meant before using it.", list.join(", "))
 }
 
 /// What a script or DevTools call returned: the engine's JSON, in which a page call's result is
@@ -1462,6 +1630,92 @@ mod tests {
         assert_eq!(page_value(r#"{"data":"iVBOR"}"#), json!({ "data": "iVBOR" }));
         assert_eq!(page_value(""), Value::Null);
         assert_eq!(page_value(r#""null""#), Value::Null);
+    }
+
+    fn seen() -> std::collections::HashSet<String> {
+        std::collections::HashSet::new()
+    }
+
+    #[test]
+    fn changes_after_a_navigation_say_to_read_the_new_page() {
+        let mut s = seen();
+        let v = json!({ "ok": true, "fresh": true, "url": "https://b.com/x", "title": "B", "heading": "Welcome" });
+        let t = describe_changes(&v, "https://a.com/", &mut s);
+        assert!(t.contains("https://b.com/x") && t.contains("“B”") && t.contains("“Welcome”"), "{t}");
+        assert!(t.contains("This is a new page; read it before acting on it."), "{t}");
+        assert!(!t.contains("Still on the same page"), "{t}");
+        // A same-document navigation (pushState) is a new page too; a #fragment isn't.
+        let v = json!({ "ok": true, "url": "https://a.com/?page=2", "title": "Two", "heading": "Second", "mutations": 3, "quiet": false });
+        assert!(describe_changes(&v, "https://a.com/", &mut s).contains("new page"));
+        let v = json!({ "ok": true, "url": "https://a.com/#s2", "title": "A", "mutations": 0, "quiet": true });
+        assert!(!describe_changes(&v, "https://a.com/", &mut s).contains("new page"));
+        // The same address reloaded as a new document.
+        let v = json!({ "ok": true, "fresh": true, "url": "https://a.com/", "title": "A", "heading": "" });
+        assert!(describe_changes(&v, "https://a.com/", &mut s).contains("read it before acting on it"));
+    }
+
+    #[test]
+    fn changes_name_a_dialog_a_message_and_the_target() {
+        let mut s = seen();
+        let v = json!({ "ok": true, "url": "https://mail.example.com/", "title": "Inbox", "quiet": false, "mutations": 12,
+            "dialog": { "name": "Label as", "controls": [{ "ref": "e812", "role": "textbox", "name": "Search labels" }, { "ref": "e813", "role": "link", "name": "Manage", "href": "https://mail.example.com/labels#x" }] },
+            "message": { "text": "Conversation archived.", "controls": [{ "ref": "e815", "role": "button", "name": "Undo" }] },
+            "target": { "gone": false, "checked": true },
+            "list": { "removed": 1, "added": 0, "removedText": ["Weekly digest · …"] },
+            "checkedCount": { "before": 3, "after": 4 },
+            "focus": { "ref": "e820", "role": "textbox", "name": "To" } });
+        let t = describe_changes(&v, "https://mail.example.com/", &mut s);
+        for want in ["A dialog opened: “Label as” (e812 textbox “Search labels”, e813 link “Manage”", "A message appeared: “Conversation archived.” (e815 button “Undo”)",
+            "1 row left the list (“Weekly digest · …”)", "It's now checked.", "Checked boxes on the page: 3 → 4.", "Focus is on e820 textbox “To”.", "Still on the same page."] {
+            assert!(t.contains(want), "{want} not in {t}");
+        }
+        // Links it shows may be opened like links read on a page.
+        assert!(s.contains("https://mail.example.com/labels"));
+        let v = json!({ "ok": true, "url": "https://a.com/", "title": "A", "quiet": false, "mutations": 1, "target": { "gone": true }, "list": { "removed": 2, "added": 1, "removedText": ["a", "b"] }, "dialogClosed": "Labels" });
+        let t = describe_changes(&v, "https://a.com/", &mut s);
+        assert!(t.contains("It's no longer on the page.") && t.contains("2 rows left the list (“a”, “b”)") && t.contains("1 row was added") && t.contains("The dialog “Labels” closed."), "{t}");
+    }
+
+    #[test]
+    fn quiet_and_unspecific_changes() {
+        let mut s = seen();
+        let quiet = json!({ "ok": true, "url": "https://a.com/", "title": "A", "quiet": true, "mutations": 0 });
+        assert_eq!(describe_changes(&quiet, "https://a.com/", &mut s), "Nothing on the page changed. Still on the same page.");
+        let busy = json!({ "ok": true, "url": "https://a.com/", "title": "A", "quiet": false, "mutations": 40 });
+        assert!(describe_changes(&busy, "https://a.com/", &mut s).starts_with("Something on the page changed (40 updates)"));
+        let typed = json!({ "ok": true, "url": "https://a.com/", "title": "A", "quiet": false, "mutations": 0, "target": { "gone": false, "value": "ada@example.com" } });
+        assert!(describe_changes(&typed, "https://a.com/", &mut s).contains("Its value is now “ada@example.com”."));
+    }
+
+    #[test]
+    fn changes_stay_under_600_characters() {
+        let mut s = seen();
+        let long = "x".repeat(300);
+        let controls: Vec<Value> = (0..6).map(|i| json!({ "ref": format!("e{i}"), "role": "button", "name": long, "href": format!("https://a.com/{i}") })).collect();
+        let v = json!({ "ok": true, "url": "https://a.com/", "title": "A", "quiet": false, "mutations": 5,
+            "dialog": { "name": long, "controls": controls }, "message": { "text": long, "controls": [] },
+            "list": { "removed": 3, "added": 0, "removedText": [long, long, long] }, "focus": { "ref": "e9", "role": "textbox", "name": long } });
+        let t = describe_changes(&v, "https://a.com/", &mut s);
+        assert!(t.chars().count() <= 600, "{} chars: {t}", t.chars().count());
+        assert!(t.ends_with("Still on the same page."), "{t}");
+    }
+
+    #[test]
+    fn a_lost_ref_names_its_replacement() {
+        let v = json!({ "ok": false, "error": "That element is no longer on the page.", "candidates": [{ "ref": "e921", "role": "button", "name": "Archive", "row": "Weekly digest · …" }] });
+        assert_eq!(page_error(&v), "That element is no longer on the page. The same “Archive” button in “Weekly digest · …” is now e921. Check it's the one you meant before using it.");
+        let v = json!({ "ok": false, "error": "That element is hidden on the page right now.", "candidates": [{ "ref": "e1", "role": "button", "name": "Twin" }, { "ref": "e2", "role": "button", "name": "Twin" }] });
+        assert_eq!(page_error(&v), "That element is hidden on the page right now. Elements like it now: e1 button “Twin”, e2 button “Twin”. Check which one you meant before using it.");
+        assert_eq!(page_error(&json!({ "ok": false, "error": "Nope." })), "Nope.");
+        assert_eq!(page_error(&json!(null)), "The page script couldn't run on this page.");
+    }
+
+    #[test]
+    fn the_system_prompt_no_longer_says_to_reread_after_every_click() {
+        let p = crate::agent::system_prompt("Anthropic");
+        assert!(!p.contains("read it again after navigating or clicking"));
+        assert!(p.contains("Refs stay valid while their element is on the page."));
+        assert!(p.contains("first look for the site's own way to do them together"));
     }
 
     #[test]

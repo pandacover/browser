@@ -32,7 +32,9 @@
   var ERR = {
     noRef: "Give the ref of an element from the last page read.",
     gone: "That element is no longer on the page. Read the page again.",
+    goneTwin: "That element is no longer on the page.",
     notVisible: "That element is hidden on the page right now. Read the page again.",
+    hiddenTwin: "That element is hidden on the page right now.",
     password: "The agent never types into password fields.",
     passwordTouch: "The agent never touches password fields.",
     disabled: "That element is disabled.",
@@ -59,14 +61,23 @@
 
   var W = window, D = document;
   var MAX_REFS = 5000;
-  var state = { seq: 0, byEl: new WeakMap(), byRef: new Map(), passwords: new WeakSet() };
+  // prints: what each ref was (role, name, its row's text), to find it again once its node is
+  // replaced (01). watch: the one action being watched (01).
+  var state = { seq: 0, byEl: new WeakMap(), byRef: new Map(), passwords: new WeakSet(), prints: new Map(), watch: null, watchSeq: 0 };
   var pointerUi = null;
   var lastScroll = -1e9; // when the page (or a box in it) last scrolled, for `moving`
 
   // ------------------------------------------------------------------ small helpers
   function Fail(message, extra) { this.message = message; this.extra = extra; }
   function fail(message, extra) { throw new Fail(message, extra); }
-  function cut(s, n) { s = String(s == null ? "" : s); return s.length > n ? s.slice(0, n - 1) + "\u2026" : s; }
+  // Never cuts between the two halves of a character outside the BMP (an emoji).
+  function cut(s, n) {
+    s = String(s == null ? "" : s);
+    if (s.length <= n) return s;
+    var end = n - 1, c = s.charCodeAt(end - 1);
+    if (c >= 0xd800 && c <= 0xdbff) end--;
+    return s.slice(0, end) + "\u2026";
+  }
   function collapse(s) { return String(s == null ? "" : s).replace(/\s+/g, " ").trim(); }
   function norm(s) { return collapse(s).toLowerCase(); }
   function round(n) { return Math.round(n * 100) / 100; }
@@ -440,7 +451,7 @@
   function target(a) {
     if (a.ref == null || a.ref === "") fail(ERR.noRef);
     var el = lookup(a.ref);
-    if (!el) fail(ERR.gone);
+    if (!el) lost(a.ref, null, ERR.goneTwin, ERR.gone);
     return el;
   }
 
@@ -483,7 +494,58 @@
     }
     d.inView = inView(el);
     if (sens) d.sensitive = sens;
+    remember(d.ref, el, role, name);
     return d;
+  }
+
+  // ------------------------------------------------------------------ finding a lost ref again
+  var ROW_SEL = "tr,[role=row],li,[role=listitem],[role=option],article";
+  var ROW_TEXT = 80;
+  function rowOf(el) { return el && el.closest ? el.closest(ROW_SEL) : null; }
+  function rowText(row) { return row ? cut(collapse(String(row.textContent || "").slice(0, 600)), ROW_TEXT) : ""; }
+
+  function remember(ref, el, role, name) {
+    state.prints["delete"](ref);
+    state.prints.set(ref, { role: role, name: name, row: rowText(rowOf(el)) });
+    if (state.prints.size > MAX_REFS) {
+      var it = state.prints.keys();
+      for (var i = state.prints.size - Math.floor(MAX_REFS * 0.9); i > 0; i--) state.prints["delete"](it.next().value);
+    }
+  }
+
+  // A short description of an element for results that point at it (a dialog's controls).
+  function brief(el) {
+    var role = roleOf(el), name = accName(el), d = { ref: refFor(el), role: role, name: name };
+    var t = tagOf(el);
+    if (t === "a" || t === "area") {
+      var href = typeof el.href === "string" ? el.href : el.href && el.href.baseVal;
+      if (href) d.href = /^\s*javascript:/i.test(href) ? "javascript:" : cut(href, 300);
+    }
+    remember(d.ref, el, role, name);
+    return d;
+  }
+
+  // Elements on the page now that look like the one a ref was: same role and name, and the
+  // same row text if it was in a row (another row's "Archive" button is not the same button).
+  function twins(print, except) {
+    var els = collect({ maxChars: 0, text: false, elements: true }).els, out = [];
+    for (var i = 0; i < els.length && out.length < 3; i++) {
+      var el = els[i];
+      if (el === except || roleOf(el) !== print.role || accName(el) !== print.name) continue;
+      var row = rowText(rowOf(el));
+      if (print.row && row !== print.row) continue;
+      var d = brief(el);
+      if (row) d.row = row;
+      out.push(d);
+    }
+    return out;
+  }
+
+  // Fails for a ref that's gone or hidden, naming its likely replacements when there are any.
+  function lost(ref, el, withTwins, without) {
+    var p = state.prints.get(String(ref)), c = p ? twins(p, el) : [];
+    if (c.length) fail(withTwins, { candidates: c });
+    fail(without);
   }
 
   // ------------------------------------------------------------------ reading the page
@@ -936,7 +998,7 @@
   // ------------------------------------------------------------------ actions
   function locate(a) {
     var el = target(a);
-    if (!shown(el)) fail(ERR.notVisible);
+    if (!shown(el)) lost(a.ref, el, ERR.hiddenTwin, ERR.notVisible);
     var wasMoving = moving();
     scrollIntoView(el);
     var p = aim(el), role = roleOf(el), name = accName(el), sens = sensitivity(el, role, name);
@@ -955,13 +1017,14 @@
       res.obscured = cut(collapse(attr(hit, "aria-label") || textOf(hit)) || tagOf(hit), 80);
     }
     if (wasMoving) res.moving = true;
+    if (a.watch) res.token = startWatch(el);
     return res;
   }
 
   function click(a) {
     var el = target(a);
     if (isPasswordField(el)) fail(ERR.passwordTouch);
-    if (!shown(el)) fail(ERR.notVisible);
+    if (!shown(el)) lost(a.ref, el, ERR.hiddenTwin, ERR.notVisible);
     if (isDisabled(el)) fail(ERR.disabled);
     scrollIntoView(el);
     var r = pointerClick(el);
@@ -1037,7 +1100,7 @@
   function scroll(a) {
     if (a.ref != null && a.ref !== "") {
       var el = target(a);
-      if (!shown(el)) fail(ERR.notVisible);
+      if (!shown(el)) lost(a.ref, el, ERR.hiddenTwin, ERR.notVisible);
       scrollIntoView(el);
       var r = scrollState(pickScroller(null));
       r.ok = true;
@@ -1128,14 +1191,182 @@
     return { ok: true, found: a.gone ? !present : present, present: present };
   }
 
-  function focusEditable() {
+  function focusEditable(a) {
     var el = deepActive();
+    var token = a.watch ? startWatch(el) : null;
     var res = { ok: true, editable: !!el && el !== el.ownerDocument.body && isEditable(el) };
     if (el) {
       res.tag = tagOf(el);
       var sens = sensitivity(el, roleOf(el), accName(el));
       if (sens) res.sensitive = sens;
     }
+    if (token) res.token = token;
+    return res;
+  }
+
+  // ------------------------------------------------------------------ what an action changed
+  // watch() takes a baseline right before an action and observes the page; changes() says, once
+  // the action has settled, what's different. Rust calls watch through locate / focusEditable
+  // ({watch: true}), so the baseline is taken in the same call that finds the target.
+  var WATCH_ATTRS = ["aria-checked", "checked", "aria-selected", "aria-expanded", "aria-pressed", "disabled", "open", "hidden", "value"];
+  var DIALOG_SEL = "dialog[open],[role=dialog],[role=alertdialog]";
+  var LIVE_SEL = "[role=status],[role=alert],[aria-live]";
+  var MAX_RECORDS = 2000; // mutation records looked at in detail; the rest are only counted
+  var WATCH_MAX_MS = 120000;
+
+  function watchDocs(el) {
+    var docs = [D], d = el && el.ownerDocument;
+    if (d && d !== D) docs.push(d);
+    return docs;
+  }
+  function queryAll(docs, sel) {
+    var out = [];
+    docs.forEach(function (d) { var l = d.querySelectorAll(sel); for (var i = 0; i < l.length; i++) out.push(l[i]); });
+    return out;
+  }
+  function openDialogs(docs) { return queryAll(docs, DIALOG_SEL).filter(shown); }
+  function liveTexts(docs) {
+    var m = new Map();
+    queryAll(docs, LIVE_SEL).forEach(function (e) { m.set(e, collapse(e.textContent)); });
+    return m;
+  }
+  function checkedCount(docs) {
+    var n = 0;
+    queryAll(docs, "input[type=checkbox],[role=checkbox],[role=switch]").forEach(function (e) {
+      if (tagOf(e) === "input" ? e.checked : attr(e, "aria-checked") === "true") n++;
+    });
+    return n;
+  }
+  function targetState(el) {
+    if (!el || !el.isConnected) return null;
+    var d = describe(el), s = {};
+    if ("checked" in d) s.checked = d.checked;
+    if ("expanded" in d) s.expanded = d.expanded;
+    if ("value" in d) s.value = d.value;
+    s.disabled = !!d.disabled;
+    return s;
+  }
+  function controlsIn(box, max) {
+    var out = [];
+    eachEl(box, function (e) {
+      if (out.length >= max) return false;
+      if (isInteractive(e, tagOf(e), styleOf(e)) && shown(e)) out.push(brief(e));
+    });
+    return out;
+  }
+  function firstHeading(docs) {
+    var h = queryAll([docs[0]], "h1,[role=heading][aria-level='1']")[0] || queryAll([docs[0]], "h2,h3,[role=heading]")[0];
+    return h ? cut(collapse(textOf(h)), 120) : "";
+  }
+
+  function stopWatch() {
+    var w = state.watch;
+    if (!w) return;
+    state.watch = null;
+    clearTimeout(w.timer);
+    w.observers.forEach(function (o) { o.disconnect(); });
+  }
+
+  function startWatch(el) {
+    stopWatch();
+    var docs = watchDocs(el), row = rowOf(el);
+    var w = {
+      token: "w" + (++state.watchSeq) + Math.random().toString(36).slice(2, 8),
+      el: el || null, docs: docs, url: String(location.href), title: String(D.title || ""),
+      dialogs: openDialogs(docs), live: liveTexts(docs), row: row, rowText: rowText(row),
+      focus: deepActive(), checked: checkedCount(docs), state: targetState(el),
+      count: 0, looked: 0, capped: false, removed: [], added: [], observers: [],
+    };
+    var host = function () { return pointerUi && pointerUi.host; };
+    var rowLike = function (n) { return n.nodeType === 1 && n !== host() && matches(n, ROW_SEL); };
+    w.take = function (records) {
+      w.count += records.length;
+      for (var i = 0; i < records.length; i++) {
+        if (w.looked >= MAX_RECORDS) { w.capped = true; return; }
+        w.looked++;
+        var r = records[i];
+        if (r.type !== "childList") continue;
+        for (var j = 0; j < r.removedNodes.length; j++) if (rowLike(r.removedNodes[j])) w.removed.push({ el: r.removedNodes[j], text: rowText(r.removedNodes[j]) });
+        for (j = 0; j < r.addedNodes.length; j++) if (rowLike(r.addedNodes[j])) w.added.push(rowText(r.addedNodes[j]));
+      }
+    };
+    docs.forEach(function (d) {
+      var MO = (d.defaultView || W).MutationObserver;
+      if (!MO) return;
+      var o = new MO(function (records) {
+        var h = host();
+        w.take(h ? records.filter(function (r) { return r.target !== h && !Array.prototype.some.call(r.addedNodes, function (n) { return n === h; }); }) : records);
+      });
+      o.observe(d, { subtree: true, childList: true, attributes: true, attributeFilter: WATCH_ATTRS });
+      w.observers.push(o);
+    });
+    w.timer = setTimeout(function () { if (state.watch === w) stopWatch(); }, WATCH_MAX_MS);
+    state.watch = w;
+    return w.token;
+  }
+
+  function watch(a) {
+    var el = a.ref != null && a.ref !== "" ? lookup(a.ref) : null;
+    return { ok: true, token: startWatch(el) };
+  }
+
+  function changes(a) {
+    var w = state.watch;
+    var res = { ok: true, url: String(location.href), title: String(D.title || "") };
+    if (!w || w.token !== a.token) {
+      // A new document (the tab navigated), or a watch that was used up or replaced.
+      res.fresh = true;
+      res.heading = firstHeading([D]);
+      return res;
+    }
+    w.observers.forEach(function (o) { w.take(o.takeRecords()); });
+    stopWatch();
+    var docs = w.docs, quiet = w.count === 0;
+    if (res.url !== w.url) { res.heading = firstHeading(docs); quiet = false; }
+    if (res.title !== w.title) quiet = false;
+    // A dialog that opened, or the one that closed.
+    var now = openDialogs(docs);
+    var fresh = now.filter(function (d) { return w.dialogs.indexOf(d) < 0; });
+    if (fresh.length) {
+      var dlg = fresh[fresh.length - 1];
+      res.dialog = { name: accName(dlg) || firstHeading([dlg]), controls: controlsIn(dlg, 6) };
+    } else {
+      var closed = w.dialogs.filter(function (d) { return now.indexOf(d) < 0; });
+      if (closed.length) res.dialogClosed = cut(accName(closed[0]), 80);
+    }
+    // A live region that says something new (a toast).
+    var live = liveTexts(docs), msg = null;
+    live.forEach(function (text, el) { if (text && text !== w.live.get(el) && shown(el)) msg = el; });
+    if (msg) {
+      var controls = controlsIn(msg, 3);
+      if (!controls.length && msg.parentElement) controls = controlsIn(msg.parentElement, 3);
+      res.message = { text: cut(live.get(msg), 200), controls: controls };
+    }
+    // The target itself.
+    if (w.el) {
+      var after = targetState(w.el), t = {}, changed = false;
+      if (!after || !shown(w.el)) { t.gone = true; changed = true; }
+      else {
+        t.gone = false;
+        ["checked", "expanded", "value", "disabled"].forEach(function (k) {
+          if (w.state && after[k] !== w.state[k] && after[k] !== undefined) { t[k] = after[k]; changed = true; }
+        });
+      }
+      if (changed) res.target = t;
+    }
+    // Rows that left or joined a list (a row re-rendered as new nodes counts as neither).
+    var removed = w.removed.map(function (r) { return r.text; });
+    if (w.row && (!w.row.isConnected || !shown(w.row)) && !w.removed.some(function (r) { return r.el === w.row; })) removed.push(w.rowText);
+    var added = w.added.slice();
+    removed = removed.filter(function (t) { var i = added.indexOf(t); if (i < 0) return true; added.splice(i, 1); return false; });
+    if (removed.length || added.length) res.list = { removed: removed.length, added: added.length, removedText: removed.slice(0, 3) };
+    var checked = checkedCount(docs);
+    if (checked !== w.checked) res.checkedCount = { before: w.checked, after: checked };
+    var f = deepActive();
+    if (f && f !== w.focus && f !== D.body && f !== D.documentElement && !(w.el && contains(w.el, f))) res.focus = brief(f);
+    res.mutations = w.count;
+    if (w.capped) res.capped = true;
+    res.quiet = quiet && !res.dialog && !res.dialogClosed && !res.message && !res.target && !res.list && !res.checkedCount && !res.focus;
     return res;
   }
 
@@ -1277,6 +1508,8 @@
     select: entry(select),
     check: entry(check),
     focusEditable: entry(focusEditable),
+    watch: entry(watch),
+    changes: entry(changes),
     pointer: entry(pointer),
     pointerHide: entry(pointerHide),
   };

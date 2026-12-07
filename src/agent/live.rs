@@ -242,3 +242,105 @@ fn live_chatgpt_refresh() {
     let (status, _) = http::get(openai::MODELS_URL, &openai::headers(&ra.access)).unwrap();
     assert_eq!(status, 200);
 }
+
+// ------------------------------------------------------------ behaviour with fake results
+//
+// A task played against made-up tool results (no browser): the model makes real calls, `answer`
+// gives each one's result, and the run stops when `done` says so or after `MAX_TURNS`. These
+// check what the model does next, so each runs `RUNS` times and checks the rate.
+
+const MAX_TURNS: usize = 8;
+const RUNS: usize = 5;
+
+type Answer<'a> = &'a mut dyn FnMut(&super::types::ToolCall) -> String;
+
+/// The saved providers, each with its model and a way to get its credentials.
+fn providers() -> Vec<(Provider, String, Box<dyn Fn() -> Auth>)> {
+    let mut out: Vec<(Provider, String, Box<dyn Fn() -> Auth>)> = Vec::new();
+    if chatgpt().is_some() {
+        let model = std::env::var("LIVE_MODEL").unwrap_or_else(|_| super::default_model(Provider::ChatGpt).into());
+        out.push((Provider::ChatGpt, model, Box::new(|| Auth::ChatGpt(chatgpt().unwrap()))));
+    }
+    if let Some(key) = creds::load(creds::OPENAI_KEY) {
+        out.push((Provider::OpenAi, super::default_model(Provider::OpenAi).into(), Box::new(move || Auth::Key(key.clone()))));
+    }
+    if let Some(key) = creds::load(creds::ANTHROPIC_KEY) {
+        out.push((Provider::Anthropic, super::default_model(Provider::Anthropic).into(), Box::new(move || Auth::Key(key.clone()))));
+    }
+    if out.is_empty() {
+        println!("no provider saved; skipped");
+    }
+    out
+}
+
+/// Every call the model made, in order, until `done` is true for the calls so far.
+fn play(provider: Provider, model: &str, auth: &dyn Fn() -> Auth, task: &str, answer: Answer, done: &dyn Fn(&[super::types::ToolCall]) -> bool) -> Vec<super::types::ToolCall> {
+    let mut history = vec![Item::User(task.into())];
+    let mut calls = Vec::new();
+    for _ in 0..MAX_TURNS {
+        let turn = match send(provider, model, auth(), &history) {
+            Ok(t) => t,
+            Err(e) => panic!("{e:?}"),
+        };
+        history.push(Item::Assistant(turn.raw.clone()));
+        if turn.calls.is_empty() {
+            println!("  answered: {}", super::policy::short(&turn.text, 200));
+            break;
+        }
+        let results = turn.calls.iter().map(|c| ToolResult { call_id: c.id.clone(), output: ToolOutput::Text(answer(c)), is_error: false }).collect();
+        history.push(Item::ToolResults(results));
+        calls.extend(turn.calls);
+        if done(&calls) {
+            break;
+        }
+    }
+    println!("  calls: {}", calls.iter().map(|c| format!("{}({})", c.name, c.input.as_ref().map(|v| v.to_string()).unwrap_or_default())).collect::<Vec<_>>().join(" "));
+    calls
+}
+
+/// Runs `one` RUNS times per provider; each run passes or not. Needs most runs to pass.
+fn rate(name: &str, mut one: impl FnMut(Provider, &str, &dyn Fn() -> Auth) -> bool) {
+    for (provider, model, auth) in providers() {
+        let passed = (0..RUNS).filter(|i| {
+            println!("{name} {} {model} run {}", provider.name(), i + 1);
+            one(provider, &model, &*auth)
+        }).count();
+        println!("{name}: {} {model}: {passed} of {RUNS}", provider.name());
+        assert!(passed * 2 > RUNS, "{name}: only {passed} of {RUNS} runs did it on {} {model}", provider.name());
+    }
+}
+
+const MAIL: &str = "https://mail.example.com/";
+
+fn mail_state() -> String {
+    format!(r#"{{"spaces":[{{"space_id":1,"name":"Home","showing":true,"tabs":[{{"tab_id":1,"title":"Inbox","url":"{MAIL}"}}]}}],"active_tab":1,"working_tab":1}}"#)
+}
+
+/// 01: after a click whose result says what changed, the model carries on instead of reading again.
+#[test]
+#[ignore]
+fn live_feedback_no_reread() {
+    let read = super::page_block(MAIL, "Inbox", "# Inbox\n- Weekly digest · Your week in review\n- Promo: 50% off everything\n- Invoice #42 from Acme\n\nElements you can act on (by ref):\ne10 button “Archive” (in “Weekly digest · Your week in review”)\ne20 button “Archive” (in “Promo: 50% off everything”)\ne30 button “Archive” (in “Invoice #42 from Acme”)");
+    rate("01 no re-read", |p, m, auth| {
+        let mut clicks = 0;
+        let mut answer = |c: &super::types::ToolCall| match c.name.as_str() {
+            "get_browser_state" => mail_state(),
+            "read_page" | "find" => format!("Tab 1:\n{read}"),
+            "click" => {
+                clicks += 1;
+                let row = match c.input.as_ref().ok().and_then(|v| v["ref"].as_str().map(str::to_string)).as_deref() {
+                    Some("e10") => "Weekly digest · Your week in review",
+                    Some("e20") => "Promo: 50% off everything",
+                    _ => "Invoice #42 from Acme",
+                };
+                format!("Clicked “Archive”.\n{}", super::page_block(MAIL, "Inbox", &format!("1 row left the list (“{row}”). A message appeared: “Conversation archived.” (e815 button “Undo”). Still on the same page.")))
+            }
+            _ => "Done.".into(),
+        };
+        let calls = play(p, m, auth, "The inbox is open in tab 1 and the agent may click there. Archive the email from Weekly digest, then archive the one from Promo. Refs from a read stay valid.", &mut answer, &|calls| calls.iter().filter(|c| c.name == "click").count() >= 2);
+        let first = calls.iter().position(|c| c.name == "click");
+        let next = first.and_then(|i| calls.get(i + 1));
+        println!("  after the first click: {:?}", next.map(|c| &c.name));
+        next.is_some_and(|c| c.name != "read_page" && c.name != "find" && c.name != "screenshot")
+    });
+}
