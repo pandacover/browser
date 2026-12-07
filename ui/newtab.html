@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <title>New Tab</title>
   <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="composer.css">
   <style>
     /* --page (tokens.css) must match Palette::page in src/theme.rs. */
     html, body {
@@ -141,11 +142,14 @@
   </main>
 
   <script src="address.js"></script>
+  <script src="composer.js"></script>
   <script>
     // The new tab page. Enter (or send) asks the agent ({cmd:"ask", text}) or goes to a site or
     // a search ({cmd:"go", text}); Tab or the Ask/Go switch picks which, and text that looks
     // like an address picks Go until you choose. The host sends {type:"ntp", tiles:[{title,
     // url, favicon}]} for the chips; clicking one posts {cmd:"go", text: url}.
+    // The composer's menus (ui/composer.js): "/" runs a saved prompt, "@" mentions a tab, space
+    // or bookmark; asking sends {cmd:"ask", text, mentions?}. The host answers composerItems.
     const text = document.getElementById("text");
     const send = document.getElementById("send");
     const chips = document.getElementById("chips");
@@ -158,6 +162,15 @@
       if (window.chrome?.webview?.postMessage) window.chrome.webview.postMessage(json);
       else window.ipc?.postMessage(json);
     }
+
+    // Before the box's own key handling: an open menu takes Enter, Tab, Esc and the arrows,
+    // and Tab fills a saved prompt's {blanks} before it switches Ask and Go.
+    const composer = Composer.attach(text, {
+      post: (cmd, extra) => post({ cmd, ...extra }),
+      placement: "below",
+      anchor: document.getElementById("ask-box"),
+      onChange: () => refresh(),
+    });
 
     function looksLikeAddress(value) {
       const t = value.trim();
@@ -172,17 +185,20 @@
     }
 
     function refresh() {
-      if (!chosen) setMode(looksLikeAddress(text.value) ? "go" : "ask");
+      if (!chosen) setMode(looksLikeAddress(text.value) && !composer.hasMentions() ? "go" : "ask");
       send.disabled = !text.value.trim();
       // Grow with what's typed, up to max-height.
       text.style.height = "auto";
       text.style.height = `${text.scrollHeight}px`;
+      composer.paint();
     }
 
     function submit() {
       const value = text.value.trim();
       if (!value) return;
-      post({ cmd: mode === "go" ? "go" : "ask", text: value });
+      if (mode === "go") return post({ cmd: "go", text: value });
+      const { mentions } = composer.value();
+      post(mentions.length ? { cmd: "ask", text: value, mentions } : { cmd: "ask", text: value });
     }
 
     text.addEventListener("input", refresh);
@@ -255,6 +271,7 @@
         }
       }
       if (msg && msg.type === "ntp") renderTiles(msg.tiles);
+      else if (msg && msg.type === "composerItems") composer.receive(msg);
     }
     window.chrome?.webview?.addEventListener?.("message", receive);
     // macOS: window.ipc only posts; the host calls `__browserReceive(data)` (View::post_json).

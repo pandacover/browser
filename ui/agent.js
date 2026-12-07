@@ -3,13 +3,19 @@
 //
 // The host sends {type:"state", mode:"panel"|"dock", setup, provider, models, effort, efforts,
 // chat:{id, title, rows}, live:{text, note, tool}, phase:"idle"|"thinking"|"acting"|"asking",
-// step, ask, tab, current, here, lastRun, dockText, history, draft, draftSeq, focus, keys}.
+// step, ask, tab, current, here, lastRun, dockText, history, draft, draftSeq, focus, keys,
+// prompts:[{id, name, text}], attached:[{id, kind, label}], chips:{rowId: [{kind, label}]},
+// historyAuto, historyTold}.
 // Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step", text, detail, state?, undo?, link?}.
+// The composer's / and @ menus are ui/composer.js; it asks composerItems {kind, query, seq} and
+// gets {type:"composerItems", seq, kind, items}.
 //
-// We send: ready | send {text} | stop | approve {id, yes} | undo {id} | setup {provider, key} |
+// We send: ready | send {text, mentions?, history?} | stop | approve {id, yes} | undo {id} | setup {provider, key} |
 // signIn | cancelSignIn | changeProvider | closeSetup | useProvider {provider} | forget {provider} |
 // chooseModel {model} | effort {effort} | newChat | openChat {id} | close | open | showMe |
-// openLink {url} | size {width, height} (dock) | focusPage.
+// openLink {url} | size {width, height} (dock) | focusPage | composerItems {kind, query, seq} |
+// promptUsed {id} | promptSave {name, text} | promptEdit {id, name, text} | promptDelete {id} |
+// promptImport {text} | historyAuto {on} | historyTold | detach {id}.
 // Keys never come back from the host: setup only shows "…4f2a".
 
 const host = window.chrome.webview;
@@ -48,6 +54,9 @@ let lastFocus = 0;
 let unfolded = new Set(); // step groups the user opened
 let folded = new Set(); // ...or closed
 let setupChoice = ""; // which key form is open
+let historyOn = null; // the Recent history chip for this message (null: the setting decides)
+let historyNote = false; // its one-line explanation is showing
+let sheet = null; // {kind:"form", id?, focus} | {kind:"manage", paste}
 
 // ------------------------------------------------------------------ helpers
 
@@ -155,7 +164,11 @@ function renderTranscript() {
       continue;
     }
     const key = `r${r.id}`;
-    if (r.kind === "user") blocks.push({ key, html: `<div class="msg-user">${esc(r.text)}</div>` });
+    if (r.kind === "user") {
+      const chips = (s.chips && s.chips[r.id]) || [];
+      const chipHtml = chips.length ? `<div class="msg-chips">${chips.map((c) => `<span class="mchip" data-kind="${esc(c.kind)}">${esc(c.label)}</span>`).join("")}</div>` : "";
+      blocks.push({ key, html: `<div class="msg-user-wrap"><div class="msg-user">${esc(r.text)}</div>${chipHtml}<button type="button" class="save-prompt" data-save="${r.id}">Save as prompt</button></div>` });
+    }
     else if (r.kind === "text") blocks.push({ key, html: `<div class="msg-agent">${rich(r.text)}</div>` });
     else if (r.kind === "note") blocks.push({ key, html: `<div class="divider-note">${esc(r.text)}</div>` });
     else if (r.kind === "notice") blocks.push({ key, html: `<div class="notice">${I.shield}<span>${esc(r.text)}</span></div>` });
@@ -250,8 +263,7 @@ function renderPanel() {
   renderTranscript();
 
   const tab = s.current;
-  const ctx = $("#ctx-row");
-  ctx.hidden = !tab || !tab.url;
+  $("#ctx").hidden = !tab || !tab.url;
   if (tab && tab.url) {
     const html = `${favicon(tab)}<span>${esc(tab.title)}</span>`;
     if ($("#ctx")._html !== html) {
@@ -259,6 +271,9 @@ function renderPanel() {
       $("#ctx")._html = html;
     }
   }
+  renderAttached();
+  renderHistoryChip();
+  renderSheet();
   const busy = s.phase !== "idle";
   const input = $("#input");
   input.placeholder = busy ? "Add to the task while it works" : s.chat.rows.length ? "Ask a follow-up" : "Ask about this page, or tell the agent what to do";
@@ -274,7 +289,7 @@ function renderPanel() {
   }
   if (s.draft && s.draftSeq !== lastDraftSeq) {
     lastDraftSeq = s.draftSeq;
-    input.value = s.draft;
+    composer.setText(s.draft);
     fit();
   }
 }
@@ -283,6 +298,7 @@ function fit() {
   const input = $("#input");
   input.style.height = "auto";
   input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
+  composer.paint();
   if (state) {
     $("#send").disabled = !input.value.trim();
     $("#send").hidden = state.phase !== "idle" && !input.value.trim();
@@ -291,11 +307,162 @@ function fit() {
 
 function submit() {
   const input = $("#input");
-  const text = input.value.trim();
+  const { text: raw, mentions } = composer.value();
+  const text = raw.trim();
   if (!text) return;
-  send("send", { text });
-  input.value = "";
+  const extra = { text };
+  if (mentions.length) extra.mentions = mentions;
+  if (historyChipOn()) extra.history = true;
+  send("send", extra);
+  composer.clear();
+  historyOn = null;
+  historyNote = false;
   fit();
+  if (state) renderHistoryChip();
+}
+
+// ------------------------------------------------------------------ context row: attached things, history
+
+/** What the user started from on a page (a selection, a link…): chips with a remove button. */
+function renderAttached() {
+  const list = state.attached || [];
+  const html = list.map((a) => `<span class="ctx attached-chip" data-kind="${esc(a.kind)}"><span>${esc(a.label)}</span><button type="button" class="ctx-x" data-detach="${a.id}" aria-label="Remove">${I.x}</button></span>`).join("");
+  const box = $("#attached");
+  if (box._html !== html) {
+    box.innerHTML = html;
+    box._html = html;
+  }
+}
+
+const historyChipOn = () => (historyOn === null ? !!(state && state.historyAuto) : historyOn);
+
+function renderHistoryChip() {
+  const on = historyChipOn();
+  const chip = $("#history-chip");
+  const html = `${I.history}<span>Recent history</span>`;
+  if (chip._html !== html) {
+    chip.innerHTML = html;
+    chip._html = html;
+  }
+  chip.setAttribute("aria-pressed", String(on));
+  $("#history-note").hidden = !(on && historyNote);
+}
+
+// ------------------------------------------------------------------ saved prompts: the form and the list
+
+function openPromptForm(p = {}) {
+  closeMenu();
+  sheet = { kind: "form", id: p.id || null, name: p.name || "", text: p.text || "", focus: p.focus || "name" };
+  renderSheet(true);
+}
+
+function openManage() {
+  closeMenu();
+  sheet = { kind: "manage", paste: false, error: "" };
+  renderSheet(true);
+}
+
+function closeSheet() {
+  sheet = null;
+  renderSheet();
+  $("#input").focus();
+}
+
+function renderSheet(fresh = false) {
+  const box = $("#sheet");
+  box.hidden = !sheet;
+  if (!sheet) {
+    box._html = "";
+    return;
+  }
+  let html;
+  if (sheet.kind === "form") {
+    html = `<form id="pform" class="pform">
+      <h3>${sheet.id ? "Edit prompt" : "Save as prompt"}</h3>
+      <label>Name<input name="name" maxlength="60" spellcheck="false" autocomplete="off"></label>
+      <label>Text<textarea name="text" rows="6"></textarea></label>
+      <p class="fine">Write <b>{something}</b> for a blank to fill in each time. Tab moves to the next one.</p>
+      <div class="actions"><button type="button" class="btn-quiet solo" data-pact="cancel">Cancel</button><button type="submit" class="btn-primary solo">Save</button></div>
+    </form>`;
+  } else {
+    const prompts = (state && state.prompts) || [];
+    const rows = prompts.length
+      ? prompts.map((p) => `<div class="prow" data-id="${esc(p.id)}"><div class="pt"><b>${esc(p.name)}</b><span>${esc(String(p.text).split("\n")[0])}</span></div><div class="pacts"><button type="button" data-pact="rename">Rename</button><button type="button" data-pact="edit">Edit</button><button type="button" data-pact="copy">Copy as text</button><button type="button" data-pact="delete">Delete</button></div></div>`).join("")
+      : `<p class="pempty">No saved prompts yet. Hover a message you sent and choose Save as prompt, or type / and pick New prompt.</p>`;
+    html = `<div class="pman">
+      <header><h3>Saved prompts</h3><button type="button" class="tb" data-pact="close" aria-label="Close">${I.x}</button></header>
+      <div class="plist">${rows}</div>
+      <div class="ppaste">${sheet.paste
+        ? `<textarea name="paste" rows="4" placeholder="/prompt Name&#10;What to do…" spellcheck="false"></textarea><div class="perr" role="alert">${esc(sheet.error)}</div><div class="actions"><button type="button" class="btn-quiet solo" data-pact="unpaste">Cancel</button><button type="button" class="btn-primary solo" data-pact="import">Add</button></div>`
+        : `<button type="button" class="btn-quiet solo" data-pact="paste">Paste prompt</button>`}</div>
+    </div>`;
+  }
+  if (!fresh && box._html === html) return;
+  const keep = box.querySelector('textarea[name="paste"]')?.value;
+  box.innerHTML = html;
+  box._html = html;
+  if (sheet.kind === "form") {
+    const f = box.querySelector("#pform");
+    f.name.value = sheet.name;
+    f.text.value = sheet.text;
+    if (fresh) (sheet.focus === "text" ? f.text : f.name).focus();
+  } else if (sheet.paste) {
+    const t = box.querySelector('textarea[name="paste"]');
+    if (keep != null) t.value = keep;
+    if (fresh) t.focus();
+  }
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const t = document.createElement("textarea");
+    t.value = text;
+    document.body.append(t);
+    t.select();
+    const ok = document.execCommand("copy");
+    t.remove();
+    return ok;
+  }
+}
+
+function promptAction(act, el) {
+  const id = el.closest(".prow")?.dataset.id;
+  const p = id && ((state && state.prompts) || []).find((x) => x.id === id);
+  if (act === "cancel" || act === "close") return closeSheet();
+  if (act === "paste") {
+    sheet.paste = true;
+    sheet.error = "";
+    return renderSheet(true);
+  }
+  if (act === "unpaste") {
+    sheet.paste = false;
+    return renderSheet(true);
+  }
+  if (act === "import") {
+    const t = $('#sheet textarea[name="paste"]');
+    if (!Composer.promptFromText(t.value)) {
+      sheet.error = "That isn't a copied prompt. It starts with /prompt and a name.";
+      return renderSheet();
+    }
+    send("promptImport", { text: t.value.replace(/\r\n?/g, "\n") });
+    sheet.paste = false;
+    sheet.error = "";
+    return renderSheet(true);
+  }
+  if (!p) return;
+  if (act === "rename" || act === "edit") return openPromptForm({ id: p.id, name: p.name, text: p.text, focus: act === "edit" ? "text" : "name" });
+  if (act === "delete") return send("promptDelete", { id: p.id });
+  if (act === "copy") {
+    copyText(Composer.promptToText(p.name, p.text)).then((ok) => {
+      if (ok) {
+        el.textContent = "Copied";
+        setTimeout(() => (el.textContent = "Copy as text"), 1200);
+      }
+    });
+  }
 }
 
 // ------------------------------------------------------------------ dock
@@ -383,7 +550,8 @@ function modelMenu() {
     items.push("-", { heading: "Effort" });
     for (const e of s.efforts) items.push({ label: e[0].toUpperCase() + e.slice(1), on: e === s.effort, run: () => send("effort", { effort: e }) });
   }
-  items.push("-", { label: "Change what runs the agent", icon: I.swap, run: () => send("changeProvider") });
+  items.push("-", { label: "Use recent history automatically", on: !!s.historyAuto, icon: I.history, run: () => send("historyAuto", { on: !s.historyAuto }) });
+  items.push({ label: "Change what runs the agent", icon: I.swap, run: () => send("changeProvider") });
   openMenu($("#model"), items);
 }
 
@@ -430,6 +598,8 @@ host.addEventListener("message", (e) => {
   if (msg && msg.type === "state") {
     state = msg;
     render();
+  } else if (msg && msg.type === "composerItems") {
+    composer.receive(msg);
   }
 });
 
@@ -458,13 +628,34 @@ document.addEventListener("click", (e) => {
   } else if (d.use) send("useProvider", { provider: d.use });
   else if (d.forget) send("forget", { provider: d.forget });
   else if (d.act === "useChatGPT") send("useProvider", { provider: "chatgpt" });
-  else if (d.act) send(d.act);
+  else if (d.save) {
+    const row = state.chat.rows.find((r) => r.id === Number(d.save));
+    if (row) openPromptForm({ text: row.text });
+  } else if (d.pact) promptAction(d.pact, el);
+  else if (d.detach) send("detach", { id: Number(d.detach) });
+  else if (el.id === "history-chip") {
+    historyOn = !historyChipOn();
+    if (historyOn && !state.historyTold && !historyNote) {
+      historyNote = true;
+      send("historyTold");
+    }
+    renderHistoryChip();
+  } else if (d.act) send(d.act);
 });
 
 document.addEventListener("submit", (e) => {
   e.preventDefault();
   const form = e.target;
   if (form.id === "composer") return submit();
+  if (form.id === "pform") {
+    const name = form.name.value.trim();
+    const text = form.text.value.trim();
+    if (!name) return form.name.focus();
+    if (!text) return form.text.focus();
+    if (sheet && sheet.id) send("promptEdit", { id: sheet.id, name, text });
+    else send("promptSave", { name, text });
+    return closeSheet();
+  }
   if (form.dataset.key) {
     const input = form.querySelector('input[name="key"]');
     const key = input.value.trim();
@@ -472,6 +663,20 @@ document.addEventListener("submit", (e) => {
     send("setup", { provider: form.dataset.key, key });
     input.value = "";
   }
+});
+
+// Attached before the input's own listeners: while a menu is open it takes Enter, Tab, Esc
+// and the arrows.
+const composer = Composer.attach($("#input"), {
+  post: send,
+  placement: "above",
+  anchor: $("#composer"),
+  commands: [{ name: "new", label: "New chat", run: () => send("newChat") }],
+  extras: [
+    { label: "New prompt…", run: () => openPromptForm() },
+    { label: "Manage prompts", run: () => openManage() },
+  ],
+  onChange: fit,
 });
 
 $("#input").addEventListener("input", fit);
@@ -503,6 +708,12 @@ document.addEventListener("keydown", (e) => {
     closeMenu();
     return;
   }
+  if (e.key === "Escape" && sheet) {
+    e.preventDefault();
+    closeSheet();
+    return;
+  }
+  if (sheet && e.target.closest?.("#sheet")) return;
   const ask = state && state.ask;
   const typing = e.target.closest?.("textarea, input");
   if (ask && e.key === "Enter" && !typing) {

@@ -38,6 +38,11 @@ pub struct Settings {
     pub chatgpt_client_id: Option<String>,
     /// Providers the user has been told receive what the agent reads.
     pub told: Vec<Provider>,
+    /// Send recent history that matches each message (the composer's Recent history chip on
+    /// by default).
+    pub history_auto: bool,
+    /// The Recent history chip has explained itself.
+    pub history_told: bool,
 }
 
 pub const EFFORTS: [&str; 3] = ["low", "medium", "high"];
@@ -52,6 +57,8 @@ impl Default for Settings {
             host_id: String::new(),
             chatgpt_client_id: None,
             told: Vec::new(),
+            history_auto: false,
+            history_told: false,
         }
     }
 }
@@ -73,6 +80,8 @@ impl Settings {
             host_id: v["hostId"].as_str().unwrap_or_default().to_string(),
             chatgpt_client_id: v["chatgptClientId"].as_str().map(str::to_string),
             told: strings("told").filter_map(|p| Provider::from_name(&p)).collect(),
+            history_auto: v["historyAuto"].as_bool().unwrap_or(false),
+            history_told: v["historyTold"].as_bool().unwrap_or(false),
         }
     }
 
@@ -86,6 +95,8 @@ impl Settings {
             "hostId": self.host_id,
             "chatgptClientId": self.chatgpt_client_id,
             "told": self.told.iter().map(|p| p.name()).collect::<Vec<_>>(),
+            "historyAuto": self.history_auto,
+            "historyTold": self.history_told,
         })
         .to_string()
     }
@@ -269,6 +280,8 @@ mod tests {
         s.set_model(Provider::Anthropic, "claude-sonnet-5-5");
         s.told.push(Provider::Anthropic);
         s.chatgpt_client_id = Some("oaiapp_1".into());
+        s.history_auto = true;
+        s.history_told = true;
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(s.model_for(Provider::Anthropic), "claude-sonnet-5-5");
         assert_eq!(s.model_for(Provider::OpenAi), default_model(Provider::OpenAi));

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::library::Library;
+use crate::{library::Library, prompts::Prompts};
 
 /// Folder under %LOCALAPPDATA% (Windows) or ~/Library/Application Support (macOS) that holds
 /// the profile.
@@ -162,6 +162,21 @@ pub fn load_agent() -> Option<String> {
 
 pub fn save_agent(json: &str) {
     write_atomic(&user_data_dir().join("agent.json"), json);
+}
+
+/// Saved prompts (`prompts.json`, see `prompts.rs`). A file that can't be read as prompts is
+/// moved aside to `prompts.bad.json` rather than overwritten by the next save.
+pub fn load_prompts() -> Prompts {
+    let path = user_data_dir().join("prompts.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return Prompts::default() };
+    Prompts::from_json(&text).unwrap_or_else(|| {
+        let _ = std::fs::rename(&path, user_data_dir().join("prompts.bad.json"));
+        Prompts::default()
+    })
+}
+
+pub fn save_prompts(prompts: &Prompts) {
+    write_atomic(&user_data_dir().join("prompts.json"), &prompts.to_json());
 }
 
 pub fn load_library() -> Library {

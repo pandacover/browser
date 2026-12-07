@@ -46,10 +46,12 @@ cargo run
 | `src/main.rs` | Picks the platform and starts it |
 | `src/browser.rs` | The browser itself, the same on both systems: tabs, spaces, pinning, archiving, split view, layout and the sidebar slide, UI messaging, tab sleeping, fullscreen. Everything native goes through `platform::Host` (the window, its panes, timers) and `platform::View` (one webview) |
 | `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop) |
+| `src/browser/context.rs` | What a message points at besides its words (`@` mentions of tabs, spaces and bookmarks; a selection, link, image or item from a page) and the blocks the model gets for them, and the recent-history block |
 | `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
 | `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
 | `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`) |
 | `src/library.rs` | History, bookmarks and archived tabs, and the search over them (unit tested) |
+| `src/prompts.rs` | Saved prompts (`prompts.json`): saving, renaming, most recently used first, sharing as text |
 | `src/session.rs` | Profile folder; saving and restoring spaces, tabs, the split, sidebar and window placement; where the library is kept |
 | `src/theme.rs` | Light/dark palette shared with the CSS |
 | `src/win/mod.rs` | Windows: Win32 window and message loop, WebView2 setup and events, keyboard shortcuts |
@@ -60,6 +62,7 @@ cargo run
 | `ui/toolbar.html` `.css` `.js` | The toolbar across the top of a page card: the sidebar button (first card), back, forward, reload, the omnibox with copy link, the bookmark star, Split, the Agent button and the window buttons (last card). One webview per card (two in split view), each showing the tab in its card |
 | `ui/command.html` `.css` `.js` | Command bar (Ctrl+T / Ctrl+L): address or search, ask the agent, open tabs, actions, bookmarks and history; also the archive search |
 | `ui/address.js` | Turns typed text into a URL or search |
+| `ui/composer.js` `.css` | The composer's `/` (saved prompts) and `@` (mentions) menus and mention chips, shared by the agent panel, the command bar and the new tab page |
 | `ui/newtab.html` | New tab page: "Where to next?", one box to ask the agent or go to a site, and a few recent sites |
 | `ui/agent.html` `.css` `.js` | The agent: the panel beside the page, and the dock over the page while it works with the panel closed (one page, two modes) |
 | `ui/agent-page.js` | Injected into web pages for the agent: reads the page, finds and locates elements, types, scrolls, and draws the agent's pointer |
@@ -93,8 +96,8 @@ cargo run
   split view, the other side may be active), so Ctrl+L from either card edits that card's address.
   The command bar sends `present {height}`, `height`, `query {text, seq}` (answered with
   `{type: "suggestions", seq, items}`), `submit {url, newTab}`, `switchTab {id}`, `restore {url}`,
-  `ask {text}` (to the agent), `runAction {name}` (one of the `actions` it was opened with) and `close`.
-  The new tab page sends `{cmd: "ask" | "go", text}` and gets `{type: "ntp", tiles}`; no other web page can send messages.
+  `ask {text, mentions?}` (to the agent), `composerItems {kind, query, seq}` and `promptUsed {id}` (its `/` and `@` menus), `runAction {name}` (one of the `actions` it was opened with) and `close`.
+  The new tab page sends `{cmd: "ask" | "go", text}` (asking may add `mentions`), `composerItems` and `promptUsed`, and gets `{type: "ntp", tiles}` and `{type: "composerItems", …}`; no other web page can send messages.
 - **Split view:** a second card pane sits right beside the first, a 1 DIP hairline apart (the window's color, so two pages or toolbars of the same color don't merge). The right-hand tab's webview is moved
   into it (on Windows, its host window is reparented with `SetParent`), and back when the split ends. A split shows whenever one of its
   tabs is the active tab; a click into the other side makes that side active (`GotFocus`), and so
@@ -193,6 +196,14 @@ cargo run
   It never touches password fields, the ChatGPT sign-in tab, or the browser's own pages. Enter
   answers yes to a question, Esc no.
 - **Chats:** the chat menu (the panel's title) starts a new chat or reopens one of the last 20.
+- **The composer:** `/` at the start runs a saved prompt (its `{blanks}` selected in turn; Tab
+  moves on) or a command (`/new`); hover a message you sent to **Save as prompt**, and **Manage
+  prompts** to rename, edit, copy as text, delete or paste one (`prompts.json` in the profile).
+  `@` mentions a tab, a space or a bookmark: the agent gets its id, not a guess, and still reads
+  a mentioned page through `read_page`. **Recent history** under the box sends the titles and
+  addresses of pages from the last 7 days that match the message, for one message (or always:
+  **Use recent history automatically** in the model menu). The same `/` and `@` work in the
+  command bar and on the new tab page.
 
 ### Spaces, pinned tabs and the archive
 

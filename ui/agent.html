@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <title>Agent</title>
   <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="composer.css">
   <link rel="stylesheet" href="agent.css">
 </head>
 <body>
@@ -28,7 +29,8 @@
     <div id="setup" class="setup" hidden></div>
     <div id="transcript" class="transcript" role="log" aria-live="polite" hidden></div>
     <form id="composer" class="composer" autocomplete="off" hidden>
-      <div id="ctx-row" class="ctx-row" hidden><span class="ctx" id="ctx"></span></div>
+      <div id="ctx-row" class="ctx-row"><span class="ctx" id="ctx" hidden></span><span id="attached" class="attached"></span><button type="button" id="history-chip" class="ctx toggle" aria-pressed="false" title="Send the titles and addresses of recent pages that match your message"></button></div>
+      <div id="history-note" class="history-note" hidden>Sends the titles and addresses of pages you visited in the last 7 days that match your message.</div>
       <textarea id="input" rows="2" spellcheck="true" aria-label="Message the agent"></textarea>
       <div class="row">
         <button id="model" type="button" class="model" aria-haspopup="menu"></button>
@@ -37,11 +39,13 @@
         <button id="send" type="submit" class="send" aria-label="Send" disabled></button>
       </div>
     </form>
+    <div id="sheet" class="sheet" hidden></div>
     <div id="menu" class="menu" role="menu" hidden></div>
   </section>
 
   <section id="dock" class="dock" hidden></section>
 
+  <script src="composer.js"></script>
   <script src="agent.js"></script>
 </body>
 </html>

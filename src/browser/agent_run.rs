@@ -19,7 +19,9 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{
-    AGENT_BUSY, AGENT_PANEL_DIP, Browser, Rect, Surface, TIMER_AGENT, TabId, log, post_from_worker,
+    AGENT_BUSY, AGENT_PANEL_DIP, Browser, Rect, Surface, TIMER_AGENT, TabId,
+    context::{self, Context, SpaceFacts, SpaceId, TabFacts, World},
+    log, now_secs, post_from_worker,
     tools::{self, Op, Outcome, Stage, TICK_MS, Undo},
 };
 use crate::{
@@ -33,6 +35,7 @@ use crate::{
         worker::{self, Auth, Job, WorkerEvent},
     },
     platform::{NEW_TAB_URL, View},
+    prompts::Prompts,
     session,
 };
 
@@ -43,6 +46,12 @@ const MAX_PAST_CHATS: usize = 20;
 const DOCK_LINGER: Duration = Duration::from_secs(8);
 /// The dock's size (CSS pixels) until its page says how big it is.
 const DOCK_DEFAULT: (i32, i32) = (380, 52);
+/// Recent history sent with a message (when the user asks for it): this many days, at most
+/// this many pages.
+const HISTORY_DAYS: u64 = 7;
+const HISTORY_PAGES: usize = 20;
+/// The `@` menu lists at most this many bookmarks.
+const MENTION_BOOKMARKS: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Phase {
@@ -132,6 +141,14 @@ pub(super) struct AgentUi {
     /// Something finished outside the event that started it (a tab loaded, a tab closed):
     /// carry on at the end of this batch of events.
     kick: bool,
+    /// Saved prompts (`prompts.json`).
+    pub prompts: Prompts,
+    /// What the next message is about, besides its words: a selection, link, image or item the
+    /// user started from on a page. Chips in the composer's context row; (id, what).
+    pub attached: Vec<(u64, Context)>,
+    next_attached: u64,
+    /// The chips shown under a user message in the transcript, by row.
+    chips: HashMap<u64, Vec<Value>>,
 }
 
 impl AgentUi {
@@ -187,6 +204,10 @@ impl AgentUi {
             focus_seq: 0,
             script_id: format!("_ag{}", oauth::random_token(12).replace('-', "_")),
             kick: false,
+            prompts: session::load_prompts(),
+            attached: Vec::new(),
+            next_attached: 0,
+            chips: HashMap::new(),
             settings,
             grants,
         }
@@ -557,6 +578,15 @@ impl Browser {
             "draftSeq": a.draft_seq,
             "focus": a.focus_seq,
             "keys": { "toggle": actions::shortcut("Ctrl+J") },
+            "prompts": a.prompts.to_ui(),
+            "attached": a.attached.iter().map(|(id, c)| {
+                let mut chip = c.chip(self);
+                chip["id"] = json!(id);
+                chip
+            }).collect::<Vec<_>>(),
+            "chips": a.chips.iter().filter(|(row, _)| a.chat.rows.iter().any(|r| r.id == **row)).map(|(row, c)| (row.to_string(), json!(c))).collect::<serde_json::Map<_, _>>(),
+            "historyAuto": a.settings.history_auto,
+            "historyTold": a.settings.history_told,
         })
     }
 
@@ -584,7 +614,33 @@ impl Browser {
             "send" => {
                 let tab = self.active;
                 self.agent.draft = None;
-                self.agent_start(&text("text"), tab);
+                let mut context: Vec<Context> = std::mem::take(&mut self.agent.attached).into_iter().map(|(_, c)| c).collect();
+                context.extend(Context::mentions(&msg["mentions"]));
+                let history = msg["history"].as_bool().unwrap_or(false);
+                self.agent_start(&text("text"), tab, context, history);
+            }
+            "composerItems" | "promptUsed" | "promptSave" | "promptEdit" | "promptDelete" | "promptImport" => {
+                if let Some(reply) = self.on_composer_message(&msg) {
+                    if let Some(v) = &self.agent.views[i] {
+                        v.post_json(&reply.to_string());
+                    }
+                }
+            }
+            "historyAuto" => {
+                self.agent.settings.history_auto = msg["on"].as_bool().unwrap_or(false);
+                self.agent.save_settings();
+                self.agent.dirty = true;
+            }
+            "historyTold" if !self.agent.settings.history_told => {
+                self.agent.settings.history_told = true;
+                self.agent.save_settings();
+                self.agent.dirty = true;
+            }
+            "historyTold" => {}
+            "detach" => {
+                let id = msg["id"].as_u64().unwrap_or(0);
+                self.agent.attached.retain(|(a, _)| *a != id);
+                self.agent.dirty = true;
             }
             "stop" => self.stop_agent("Stopped."),
             "approve" => {
@@ -714,11 +770,12 @@ impl Browser {
         self.set_agent_open(true);
     }
 
-    /// The command bar's "Ask the agent: …".
-    pub(super) fn ask_from_command_bar(&mut self, text: &str) {
+    /// The command bar's "Ask the agent: …", with what it mentioned.
+    pub(super) fn ask_from_command_bar(&mut self, text: &str, mentions: Vec<Context>) {
         self.set_agent_open(true);
         let tab = self.active;
-        self.agent_start(text, tab);
+        let history = self.agent.settings.history_auto;
+        self.agent_start(text, tab, mentions, history);
     }
 
     /// The new tab page asked something ("ask") or picked somewhere to go ("go"). Only the new
@@ -737,7 +794,15 @@ impl Browser {
         match msg["cmd"].as_str().unwrap_or_default() {
             "ask" => {
                 self.set_agent_open(true);
-                self.agent_start(&text, Some(id));
+                let history = self.agent.settings.history_auto;
+                self.agent_start(&text, Some(id), Context::mentions(&msg["mentions"]), history);
+            }
+            "composerItems" | "promptUsed" => {
+                if let Some(reply) = self.on_composer_message(&msg) {
+                    if let Some(view) = self.tab(id).and_then(|t| t.view.clone()) {
+                        view.post_json(&reply.to_string());
+                    }
+                }
             }
             "go" => {
                 if let Some(url) = tools::address_to_url(&text) {
@@ -857,8 +922,10 @@ impl Browser {
     // ------------------------------------------------------------ the conversation
 
     /// The user asked something (panel, new tab page, command bar). `tab`: the tab they asked
-    /// from, where the agent starts.
-    fn agent_start(&mut self, text: &str, tab: Option<TabId>) {
+    /// from, where the agent starts. `context`: what the message points at (its `@` mentions,
+    /// a selection or link it started from), resolved now into blocks after the text.
+    /// `history`: add recent history that matches the message.
+    pub(super) fn agent_start(&mut self, text: &str, tab: Option<TabId>, context: Vec<Context>, history: bool) {
         let text = text.trim().to_string();
         if text.is_empty() {
             return;
@@ -867,15 +934,41 @@ impl Browser {
         if self.agent.needs_setup() {
             self.agent.draft = Some(text);
             self.agent.draft_seq += 1;
+            // Mentions are in the text as words; what the user started from stays attached.
+            for c in context.into_iter().filter(|c| !matches!(c, Context::Tab { .. } | Context::Space { .. } | Context::Bookmark { .. })) {
+                self.attach(c);
+            }
             self.set_agent_open(true);
             return;
         }
         self.agent.grants.user_hosts.extend(policy::hosts_in(&text));
         self.agent.dock_until = None;
+        // What the message points at, and recent history: blocks after its text.
+        let chips: Vec<Value> = context.iter().map(|c| c.chip(self)).collect();
+        let mut extra = context::build(None, &context, self);
+        if history {
+            let rows: Vec<(u64, String, String)> = self
+                .library
+                .recent_matching(&text, now_secs(), HISTORY_DAYS, HISTORY_PAGES)
+                .into_iter()
+                .map(|v| (v.last, v.page.title.clone(), v.page.url.clone()))
+                .collect();
+            extra.seen.extend(rows.iter().map(|(_, _, url)| policy::link_key(url).to_string()));
+            let block = context::history_block(&rows);
+            if !block.is_empty() {
+                extra.text.push_str("\n\n");
+                extra.text.push_str(&block);
+            }
+        }
+        self.agent.grants.user_hosts.extend(extra.hosts);
+        self.agent.grants.seen.extend(extra.seen);
         if self.agent.busy() {
             // Goes with the next request.
-            self.agent.add_row(RowKind::User, &text, "");
-            self.agent.pending.push(text);
+            let row = self.agent.add_row(RowKind::User, &text, "");
+            if !chips.is_empty() {
+                self.agent.chips.insert(row, chips);
+            }
+            self.agent.pending.push(format!("{text}{}", extra.text));
             self.agent_changed();
             return;
         }
@@ -897,20 +990,20 @@ impl Browser {
         if self.agent.chat.title.is_empty() {
             self.agent.chat.title = policy::short(&text, 48);
         }
-        self.agent.add_row(RowKind::User, &text, "");
+        let row = self.agent.add_row(RowKind::User, &text, "");
+        if !chips.is_empty() {
+            self.agent.chips.insert(row, chips);
+        }
         let tab = tab.or(self.active).filter(|&t| self.tab(t).is_some() && !self.agent.is_signin_tab(t));
         self.agent.tab = tab;
-        let context = match tab.and_then(|t| self.tab(t)) {
-            Some(t) if t.url == NEW_TAB_URL || t.url.is_empty() => format!("\n\n(The user is on tab {}, a new tab page.)", t.id),
-            Some(t) => format!("\n\n{}", agent::page_block(&t.url, &t.title, &format!("The tab the user is on: tab {}.", t.id))),
-            None => String::new(),
-        };
+        let here = context::build(tab, &[], self).text;
         let mut message = std::mem::take(&mut self.agent.pending).join("\n\n");
         if !message.is_empty() {
             message.push_str("\n\n");
         }
         message.push_str(&text);
-        message.push_str(&context);
+        message.push_str(&here);
+        message.push_str(&extra.text);
         self.agent.checkpoint = self.agent.chat.history.len();
         self.agent.chat.history.push(Item::User(message));
         self.agent.steps = 0;
@@ -1310,6 +1403,90 @@ impl Browser {
             self.agent.tab = None;
             self.agent.dirty = true;
         }
+    }
+
+    // ------------------------------------------------------------ the composer: prompts, mentions
+
+    /// Something for the next message to be about (a selection, a link…): a chip in the
+    /// composer's context row until it's sent or removed.
+    pub(super) fn attach(&mut self, c: Context) {
+        if self.agent.attached.iter().any(|(_, a)| *a == c) {
+            return;
+        }
+        self.agent.next_attached += 1;
+        self.agent.attached.push((self.agent.next_attached, c));
+        self.agent.dirty = true;
+    }
+
+    /// The composer's messages, from the panel, the command bar or the new tab page (the last
+    /// two only send composerItems and promptUsed). Returns the reply, if any.
+    pub(super) fn on_composer_message(&mut self, msg: &Value) -> Option<Value> {
+        let s = |k: &str| msg[k].as_str().unwrap_or_default();
+        let p = &mut self.agent.prompts;
+        let changed = match s("cmd") {
+            "composerItems" => {
+                let items = match s("kind") {
+                    "prompt" => p.to_ui(),
+                    "mention" => Value::Array(self.mention_items(s("query"))),
+                    _ => return None,
+                };
+                return Some(json!({ "type": "composerItems", "seq": msg["seq"], "kind": s("kind"), "items": items }));
+            }
+            "promptUsed" => p.used(s("id"), now_secs()),
+            "promptSave" => p.add(s("name"), s("text"), now_secs()).is_some(),
+            "promptEdit" => p.edit(s("id"), s("name"), s("text")),
+            "promptDelete" => p.delete(s("id")),
+            "promptImport" => p.import(s("text"), now_secs()).is_some(),
+            _ => false,
+        };
+        if changed {
+            session::save_prompts(&self.agent.prompts);
+            self.agent.dirty = true;
+        }
+        None
+    }
+
+    /// What `@` can point at: the tab the user is on, the other tabs in this space, the spaces,
+    /// and bookmarks matching what's typed after the `@`. Never the sign-in tab or new tab pages.
+    fn mention_items(&self, query: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        let usable = |t: &&super::Tab| !self.agent.is_signin_tab(t.id) && t.url != NEW_TAB_URL && !t.url.is_empty();
+        let here = self.active.and_then(|id| self.tab(id)).filter(|t| usable(t) && t.space == self.space);
+        let tab = |t: &super::Tab, here: bool| {
+            json!({ "kind": "tab", "id": t.id, "title": if t.title.is_empty() { &t.url } else { &t.title }, "url": t.url, "favicon": t.favicon, "here": here })
+        };
+        if let Some(t) = here {
+            out.push(tab(t, true));
+        }
+        for t in self.tabs.iter().filter(|t| t.space == self.space && Some(t.id) != self.active).filter(usable) {
+            out.push(tab(t, false));
+        }
+        for sp in &self.spaces {
+            let tabs = self.tabs.iter().filter(|t| t.space == sp.id).count();
+            out.push(json!({ "kind": "space", "id": sp.id, "name": sp.name, "color": sp.color, "tabs": tabs, "current": sp.id == self.space }));
+        }
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let marks = self.library.bookmarks.iter().filter(|b| {
+            let hay = format!("{} {}", b.title.to_lowercase(), b.url.to_lowercase());
+            words.iter().all(|w| hay.contains(w.as_str()))
+        });
+        for b in marks.take(MENTION_BOOKMARKS) {
+            out.push(json!({ "kind": "bookmark", "url": b.url, "title": b.title, "favicon": b.favicon }));
+        }
+        out
+    }
+}
+
+/// The browser as `context::build` sees it.
+impl World for Browser {
+    fn tab(&self, id: TabId) -> Option<TabFacts> {
+        let t = Browser::tab(self, id)?;
+        Some(TabFacts { url: t.url.clone(), title: t.title.clone(), new_tab: t.url == NEW_TAB_URL || t.url.is_empty(), signin: self.agent.is_signin_tab(id) })
+    }
+
+    fn space(&self, id: SpaceId) -> Option<SpaceFacts> {
+        let sp = self.spaces.iter().find(|s| s.id == id)?;
+        Some(SpaceFacts { name: sp.name.clone(), tabs: self.tabs.iter().filter(|t| t.space == id).count() })
     }
 }
 

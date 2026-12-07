@@ -6,8 +6,11 @@
 // While you type we ask it for matching bookmarks and history ({cmd:"query", text, seq}) and it
 // answers {type:"suggestions", seq, items}.
 // We answer "present" once the opened state is on screen (the host reveals the window then),
-// and submit {url, newTab} | switchTab {id} | restore {url} | ask {text} | runAction {name} |
-// close. "height" keeps the window fitted to us.
+// and submit {url, newTab} | switchTab {id} | restore {url} | ask {text, mentions?} |
+// runAction {name} | close. "height" keeps the window fitted to us.
+// The composer's menus (ui/composer.js): "/" at the start runs a saved prompt and "@" mentions
+// a tab, space or bookmark, shown in place of the results. "@" only opens a menu at the start,
+// once there's a mention, or on the "Ask the agent" row, so name@example.com still navigates.
 
 const host = window.chrome.webview;
 const send = (cmd, extra = {}) => host.postMessage(JSON.stringify({ cmd, ...extra }));
@@ -58,6 +61,18 @@ let items = []; // the rows that can be chosen, in order
 let rowEls = []; // their elements (group headings sit between them)
 let selected = 0;
 
+// Before the input's own listeners: while its menu is open it takes the arrows, Enter and Esc.
+const composer = Composer.attach(query, {
+  post: send,
+  inline: box,
+  gate: (kind, text) => kind === "prompt" || text.trimStart().startsWith("@") || composer.hasMentions() || items[selected]?.kind === "ask",
+  onChange: () => update(),
+  onMenu: (open) => {
+    results.hidden = open;
+    reportHeight();
+  },
+});
+
 host.addEventListener("message", (event) => {
   const msg = event.data;
   if (msg.type === "open") {
@@ -69,7 +84,7 @@ host.addEventListener("message", (event) => {
     suggestions = msg.suggestions || [];
     actions = Array.isArray(msg.actions) ? msg.actions : [];
     seq++;
-    query.value = initialText;
+    composer.setText(initialText);
     query.placeholder = PLACEHOLDERS[mode] || PLACEHOLDER;
     update(true); // the host sent the suggestions for this text along with it
     query.focus();
@@ -84,10 +99,12 @@ host.addEventListener("message", (event) => {
     if (!open || msg.seq !== seq) return;
     suggestions = msg.items || [];
     update(true);
+  } else if (msg.type === "composerItems") {
+    composer.receive(msg);
   } else if (msg.type === "closed") {
     // Hidden by now: reset for next time.
     open = false;
-    query.value = "";
+    composer.clear();
     items = [];
     suggestions = [];
     actions = [];
@@ -203,9 +220,11 @@ function update(fromHost = false) {
     // Skip the lists while the box still holds the current page's address, since
     // everything would "match" it.
     if (text !== initialText.trim()) {
-      // Words, not an address: the agent can take them as a request.
-      if (isSearch) {
-        items.push({
+      // Words, not an address: the agent can take them as a request. With a mention or a
+      // saved prompt in it, that's surely what it is: asking comes first.
+      const forAgent = composer.hasMentions() || composer.prompted();
+      if (isSearch || forAgent) {
+        items[forAgent ? "unshift" : "push"]({
           kind: "ask",
           key: "ask",
           text,
@@ -340,7 +359,10 @@ function choose(item) {
   open = false;
   if (item.kind === "tab") send("switchTab", { id: item.id });
   else if (item.kind === "archived") send("restore", { url: item.url });
-  else if (item.kind === "ask") send("ask", { text: item.text });
+  else if (item.kind === "ask") {
+    const { mentions } = composer.value();
+    send("ask", mentions.length ? { text: item.text, mentions } : { text: item.text });
+  }
   else if (item.kind === "action") send("runAction", { name: item.name });
   else send("submit", { url: item.url, newTab: mode === "newTab" });
 }

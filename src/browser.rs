@@ -29,6 +29,7 @@
 //! event synchronously.
 
 mod agent_run;
+mod context;
 mod tools;
 
 use std::{
@@ -1244,7 +1245,15 @@ impl Browser {
             "ask" => {
                 let text = msg["text"].as_str().unwrap_or_default().to_string();
                 self.close_command_bar(false);
-                self.ask_from_command_bar(&text);
+                self.ask_from_command_bar(&text, context::Context::mentions(&msg["mentions"]));
+            }
+            // The composer's / and @ menus (ui/composer.js).
+            "composerItems" | "promptUsed" => {
+                if let Some(reply) = self.on_composer_message(&msg) {
+                    if let Some(view) = &self.command {
+                        view.post_json(&reply.to_string());
+                    }
+                }
             }
             "runAction" => {
                 let name = msg["name"].as_str().unwrap_or_default().to_string();
