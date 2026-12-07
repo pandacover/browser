@@ -94,6 +94,29 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .steps-head .spin svg { animation: spin .9s linear infinite; }
 .steps.folded .steps-head { margin-bottom: 0; }
 .steps.folded .step { display: none; }
+/* A fan-out's workers (09), under its step. */
+.fanout { margin-top: 4px; }
+.fan-toggle { padding: 2px 0; color: var(--muted); font-size: var(--t-xs); font-weight: 500; }
+.fan-toggle:hover { color: var(--text); }
+.fan-list { list-style: none; margin: 4px 0 0 -6px; padding: 0; display: flex; flex-direction: column; gap: 1px; }
+.fan-item { display: flex; align-items: center; gap: 2px; }
+.fan-open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: var(--r-s); text-align: left; font-size: var(--t-xs); }
+.fan-open:hover:not(:disabled) { background: var(--field); }
+.fan-open:disabled { cursor: default; }
+.fan-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--faint); }
+.fan-item[data-state="done"] .fan-dot { background: var(--text-soft); box-shadow: none; }
+.fan-item[data-state="run"] .fan-dot { background: var(--accent); box-shadow: none; animation: pulse 1.2s ease-in-out infinite; }
+.fan-item[data-state="needs"] .fan-dot, .fan-item[data-state="fail"] .fan-dot { background: var(--warn); box-shadow: none; }
+.fan-title { flex: none; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.fan-sum { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.fan-item[data-state="queued"] .fan-title { color: var(--muted); }
+.fan-stop { flex: none; width: 24px; height: 24px; display: grid; place-items: center; border-radius: var(--r-s); color: var(--muted); }
+.fan-stop .sq { width: 8px; height: 8px; border-radius: 2px; background: currentColor; }
+.fan-stop:hover { background: var(--field); color: var(--text); }
+.ask-item { margin: 0 0 8px; color: var(--muted); font-size: var(--t-xs); font-weight: 500; }
+.worker-bar { flex: none; display: flex; align-items: center; gap: 10px; margin: 0 12px 12px; padding: 10px 12px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-soft); font-size: var(--t-s); }
+.worker-bar[hidden] { display: none; }
+.worker-bar .wb-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .step { position: relative; display: flex; gap: 12px; padding: 0 0 12px; }
 .step::before { content: ""; position: absolute; left: 11.5px; top: 27px; bottom: 3px; width: 1px; background: var(--line); }
 .step:last-child { padding-bottom: 0; }
@@ -105,9 +128,9 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .step.fail .node { color: var(--warn); }
 .step .what { flex: 1; min-width: 0; padding-top: 3px; color: var(--text-soft); font-size: var(--t-s); line-height: 1.45; overflow-wrap: anywhere; }
 .step .what small { display: block; margin-top: 2px; color: var(--muted); font-size: var(--t-xs); }
-.step.run .what span { background: linear-gradient(90deg, var(--text-soft) 30%, var(--faint) 50%, var(--text-soft) 70%) 0 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 1.6s linear infinite; }
-.step.declined .what span { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--faint); }
-.step.skipped .what span { color: var(--muted); }
+.step.run .what > span { background: linear-gradient(90deg, var(--text-soft) 30%, var(--faint) 50%, var(--text-soft) 70%) 0 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 1.6s linear infinite; }
+.step.declined .what > span { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--faint); }
+.step.skipped .what > span { color: var(--muted); }
 .undo { flex: none; align-self: flex-start; height: 24px; padding: 0 9px; border-radius: 999px; box-shadow: inset 0 0 0 1px var(--line); color: var(--text-soft); font-size: var(--t-xs); font-weight: 500; transition: background-color 120ms; }
 .undo:hover { background: var(--field); }
 

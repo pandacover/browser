@@ -2256,6 +2256,81 @@ await check("agent: the task list shows each task's state, switches, stops one o
   await page.close();
 });
 
+// Sub-agents (09): one step row runs a worker per item.
+const fanRows = [
+  { id: 1, kind: "user", text: "Check these 5 postings", detail: "" },
+  { id: 5, kind: "step", text: "Running 5 workers", detail: "2 of 5 done · 2 working", state: "run", undo: false,
+    fanout: { done: 2, working: 2, total: 5, items: [
+      { title: "Platform lead <b>x</b>", state: "done", summary: "salary: $160–190k · remote: yes", task: 7 },
+      { title: "Staff engineer", state: "fail", summary: "The page needs a sign-in.", task: 8 },
+      { title: "Data lead", state: "run", summary: "Reading “Data lead”", task: 9 },
+      { title: "Infra lead", state: "needs", summary: "Needs your OK", task: 10 },
+      { title: "Eng manager", state: "queued", summary: "Waiting", task: null },
+    ] } },
+];
+
+await check("agent: a fan-out's step lists every item with its worker; an item opens it, Stop stops one", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ phase: "acting", chat: { id: 1, title: "Check postings", rows: fanRows } }));
+  eq(await page.evaluate(() => document.querySelector(".step.run .what small").textContent), "2 of 5 done · 2 working");
+  // Folded until asked for.
+  eq(await page.evaluate(() => document.querySelectorAll(".fan-item").length), 0);
+  eq(await page.evaluate(() => document.querySelector(".fan-toggle").textContent.trim()), "Show workers");
+  await page.click(".fan-toggle");
+  const items = () => page.evaluate(() => [...document.querySelectorAll(".fan-item")].map((li) => [li.dataset.state, li.querySelector(".fan-title").textContent, li.querySelector(".fan-sum").textContent]));
+  eq(await items(), [
+    ["done", "Platform lead <b>x</b>", "salary: $160–190k · remote: yes"],
+    ["fail", "Staff engineer", "The page needs a sign-in."],
+    ["run", "Data lead", "Reading “Data lead”"],
+    ["needs", "Infra lead", "Needs your OK"],
+    ["queued", "Eng manager", "Waiting"],
+  ]);
+  eq(await page.evaluate(() => document.querySelectorAll(".fan-item b").length), 0, "titles are text");
+  eq(await page.evaluate(() => document.querySelector(".fan-toggle").textContent.trim()), "Hide workers");
+  await page.click(".fan-item[data-state=done] .fan-open");
+  eq((await sent(page)).pop(), { cmd: "focusTask", id: 7 });
+  // Only one still working (or asking) can be stopped; one waiting to start can't be opened.
+  eq(await page.evaluate(() => [...document.querySelectorAll(".fan-item")].map((li) => !!li.querySelector(".fan-stop"))), [false, false, true, true, false]);
+  eq(await page.evaluate(() => document.querySelector(".fan-item[data-state=queued] .fan-open").disabled), true);
+  await page.click(".fan-item[data-state=run] .fan-stop");
+  eq((await sent(page)).pop(), { cmd: "stopTask", id: 9 });
+  // The list stays open as the state changes, and stays with the row once the run is over.
+  const over = [fanRows[0], { ...fanRows[1], state: "done", text: "Ran 5 workers", detail: "3 done · 2 didn't finish", fanout: { ...fanRows[1].fanout, working: 0, done: 5 } }];
+  await deliver(page, agentState({ chat: { id: 1, title: "Check postings", rows: over } }));
+  await page.click(".steps-head");
+  eq(await page.evaluate(() => document.querySelectorAll(".fan-item").length), 5);
+  await page.close();
+});
+
+await check("agent: a worker's question shows in its task with its item, and can be allowed for the whole batch", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const ask = { kind: "ask", id: 41, title: "Click “Apply”?", body: "This could buy, send, delete or sign in on jobs.example, so the agent always asks first.",
+    buttons: [{ answer: "once", label: "Allow" }, { answer: "batch", label: "Allow for all 5 in this batch" }], no: "Not now", more: null, warn: true, url: "", items: [],
+    preview: "", context: "", warning: "", tab: null, worker: 10, item: "Infra <i>lead</i>" };
+  await deliver(page, agentState({ phase: "acting", chat: { id: 1, title: "Check postings", rows: fanRows }, ask }));
+  eq(await page.evaluate(() => document.querySelector(".ask .ask-item").textContent), "For Infra <i>lead</i>");
+  eq(await page.evaluate(() => [...document.querySelectorAll(".ask [data-answer]")].map((b) => b.dataset.answer)), ["once", "batch", "no"]);
+  await page.click('.ask [data-answer="batch"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 41, answer: "batch" });
+  // A question of its own has no item line.
+  await deliver(page, agentState({ phase: "asking", chat: { id: 1, title: "Check postings", rows: fanRows }, ask: { ...ask, id: 42, worker: undefined, item: undefined } }));
+  eq(await page.evaluate(() => document.querySelector(".ask .ask-item")), null);
+  await page.close();
+});
+
+await check("agent: a worker opens read-only, with a way back to its task", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const rows = [{ id: 1, kind: "user", text: "Data lead", detail: "" }, { id: 2, kind: "step", text: "Reading “Data lead”", detail: "", state: "run", undo: false }];
+  await deliver(page, agentState({ phase: "acting", chat: { id: 9, title: "Data lead", rows }, worker: { parent: 3, item: "Data lead", parentTitle: "Check postings" } }));
+  eq(await page.evaluate(() => [document.querySelector("#composer").hidden, document.querySelector("#worker-bar").hidden]), [true, false]);
+  eq(await page.evaluate(() => document.querySelector("#worker-bar .wb-text").textContent), "A worker of “Check postings”");
+  await page.click("#worker-bar button");
+  eq((await sent(page)).pop(), { cmd: "focusTask", id: 3 });
+  await deliver(page, agentState({ chat: { id: 1, title: "Check postings", rows: fanRows } }));
+  eq(await page.evaluate(() => [document.querySelector("#composer").hidden, document.querySelector("#worker-bar").hidden]), [false, true]);
+  await page.close();
+});
+
 await check("agent: Run in background from the Send menu or Alt+Enter; the panel reports its focus for Esc", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState());

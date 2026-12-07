@@ -55,7 +55,8 @@ Contracts several specs rely on. Change one here and in every spec that names it
 - **Tasks (08):** per-run state lives in `Task { id, chat, run, … , parent, origin,
   unattended }` (`agent_run/tasks.rs`). `AgentUi.t` is the current task; code for another one
   runs in `Browser::with_task(id, …)`, and a new one starts with `Browser::start_task(Start
-  { .. })`. Sub-agents (09) are tasks with a parent; routines (19) and outside agents (21) are
+  { .. })`. Sub-agents (09) are tasks with a parent (they take no running slot, aren't listed
+  or saved, and their questions show in the parent); routines (19) and outside agents (21) are
   tasks with an origin (`Origin`, only `User` so far). Agent tabs belong to one task, live in
   an "Agent" group per space, and are parked off-screen but visible so they keep rendering.
   A background task acts only in tabs it holds; no task acts in a tab another busy task holds.

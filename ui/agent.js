@@ -99,6 +99,7 @@ let lastFocus = 0;
 let unfolded = new Set(); // step groups the user opened
 let shown = new Set(); // notes about ignored page text the user opened
 let folded = new Set(); // ...or closed
+let fanOpen = new Set(); // fan-out steps whose workers are shown
 let setupChoice = ""; // which key form is open
 let allChats = false; // the chat menu shows every saved chat, not just the 20 newest
 const MENU_CHATS = 20;
@@ -188,7 +189,23 @@ const STEP_ICON = { run: I.spinner, done: I.check, fail: I.warn, declined: I.x, 
 function stepHtml(r) {
   const undo = r.undo ? `<button class="undo" data-undo="${r.id}">Undo</button>` : "";
   const detail = r.detail ? `<small>${esc(r.detail)}</small>` : "";
-  return `<div class="step ${esc(r.state)}"><span class="node">${STEP_ICON[r.state] || I.check}</span><span class="what"><span>${esc(r.text)}</span>${detail}</span>${undo}</div>`;
+  return `<div class="step ${esc(r.state)}"><span class="node">${STEP_ICON[r.state] || I.check}</span><span class="what"><span>${esc(r.text)}</span>${detail}${fanoutHtml(r)}</span>${undo}</div>`;
+}
+
+/** A fan-out's workers (09), one line per item: open one to watch it, stop one still going. */
+function fanoutHtml(r) {
+  const f = r.fanout;
+  if (!f || !f.items) return "";
+  const open = fanOpen.has(r.id);
+  const toggle = `<button type="button" class="fan-toggle" data-fan-toggle="${r.id}" aria-expanded="${open}">${open ? "Hide workers" : "Show workers"}</button>`;
+  if (!open) return `<div class="fanout">${toggle}</div>`;
+  const items = f.items.map((it) => {
+    const task = it.task == null ? "" : Number(it.task);
+    const going = task !== "" && (it.state === "run" || it.state === "needs");
+    const stop = going ? `<button type="button" class="fan-stop" data-fan-stop="${task}" title="Stop this one" aria-label="Stop ${esc(it.title)}"><span class="sq"></span></button>` : "";
+    return `<li class="fan-item" data-state="${esc(it.state)}"><button type="button" class="fan-open" data-fan-open="${task}" ${task === "" ? "disabled" : ""}><span class="fan-dot"></span><span class="fan-title">${esc(it.title)}</span><span class="fan-sum">${esc(it.summary)}</span></button>${stop}</li>`;
+  }).join("");
+  return `<div class="fanout">${toggle}<ul class="fan-list">${items}</ul></div>`;
 }
 
 /** A file the agent saved or downloaded; a click offers Open and Show in folder. */
@@ -216,8 +233,10 @@ function askHtml(a) {
   const more = a.more
     ? `<details class="more"><summary>More</summary><button class="btn-quiet danger" data-answer="${esc(a.more.answer)}">${esc(a.more.label)}</button></details>`
     : "";
+  // A worker's question (09) says which item it's about.
+  const item = a.item ? `<p class="ask-item">For ${esc(a.item)}</p>` : "";
   return `<div class="ask ${a.warn ? "warn" : ""}" data-ask="${a.id}">
-    <div class="ask-head"><span class="ico">${a.warn ? I.warn : I.hand}</span><div><h3>${esc(a.title)}</h3><p>${esc(a.body)}</p></div></div>
+    ${item}<div class="ask-head"><span class="ico">${a.warn ? I.warn : I.hand}</span><div><h3>${esc(a.title)}</h3><p>${esc(a.body)}</p></div></div>
     ${a.context ? `<p class="context">${esc(a.context)}</p>` : ""}
     ${a.url ? `<div class="url">${esc(a.url)}</div>` : ""}
     ${a.items && a.items.length ? `<ul class="items">${a.items.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
@@ -798,7 +817,14 @@ function renderPanel() {
   $("#notes").hidden = !notes;
   const view = setup || sites || tools || folders || memory || notes;
   $("#transcript").hidden = view;
-  $("#composer").hidden = view;
+  // A worker (09) is read-only: no composer, a way back to its task instead.
+  const worker = !view && s.worker;
+  $("#composer").hidden = view || !!worker;
+  $("#worker-bar").hidden = !worker;
+  if (worker) {
+    $("#worker-bar .wb-text").textContent = `A worker of “${worker.parentTitle || "a task"}”`;
+    $("#worker-bar button").dataset.fanOpen = worker.parent;
+  }
   if (view) $("#outputs").hidden = true;
   if (setup) return renderSetup();
   if (sites) return renderSites();
@@ -1374,6 +1400,12 @@ document.addEventListener("click", (e) => {
     $("#input").focus();
   } else if (d.settings) send("openSettings", { page: d.settings });
   else if (d.answer) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), answer: d.answer });
+  else if (d.fanToggle) {
+    const id = Number(d.fanToggle);
+    if (!fanOpen.delete(id)) fanOpen.add(id);
+    render();
+  } else if (d.fanOpen) send("focusTask", { id: Number(d.fanOpen) });
+  else if (d.fanStop) send("stopTask", { id: Number(d.fanStop) });
   else if (d.remove) send("setSite", { site: d.remove, level: null });
   else if (d.act === "closeSites") closeSites();
   else if (d.act === "closeTools") closeTools();
