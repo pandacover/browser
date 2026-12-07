@@ -46,6 +46,7 @@ const ICONS = {
   sound: '<svg viewBox="0 0 16 16"><path d="M2.75 6.25v3.5h2.5L8.5 12.5v-9L5.25 6.25zM10.75 5.75a3.2 3.2 0 0 1 0 4.5"/></svg>',
   moon: '<svg viewBox="0 0 16 16"><path d="M12.75 9.6A5 5 0 0 1 6.4 3.25a5 5 0 1 0 6.35 6.35z"/></svg>',
   x: '<svg viewBox="0 0 16 16"><path d="M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5"/></svg>',
+  shield: '<svg viewBox="0 0 16 16"><path d="M8 2l5 2v3.75c0 3-2.1 5.15-5 6.25-2.9-1.1-5-3.25-5-6.25V4z"/></svg>',
   rename: '<svg viewBox="0 0 16 16"><path d="M9.75 3.75l2.5 2.5M3 13l.6-2.9 7.4-7.4a1.4 1.4 0 0 1 2 0l.3.3a1.4 1.4 0 0 1 0 2l-7.4 7.4z"/></svg>',
   plus: '<svg viewBox="0 0 16 16"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>',
   trash: '<svg viewBox="0 0 16 16"><path d="M2.75 4.5h10.5M6.25 4.5V3.25h3.5V4.5M4.25 4.5l.6 8.25a1 1 0 0 0 1 .9h4.3a1 1 0 0 0 1-.9l.6-8.25"/></svg>',
@@ -497,6 +498,8 @@ function openTabMenu(tab, x, y, owner = null) {
   if (tab.url && !tab.newTab) items.push({ label: "Copy link", icon: ICONS.copy, hint: shortcut("Ctrl+Shift+C"), run: () => copyLink(tab.url) });
   if (tab.audible || tab.muted) items.push({ label: tab.muted ? "Unmute tab" : "Mute tab", icon: ICONS.sound, run: () => send("toggleMute", { id: tab.id }) });
   items.push({ label: "Ask the agent", icon: ICONS.agent, hint: shortcut("Ctrl+J"), run: () => send("askAboutTab", { id: tab.id }) });
+  // A web page's site: what the agent may do there (the host says which level applies now).
+  if (tab.agentSite != null) items.push({ label: "Agent on this site", icon: ICONS.shield, run: () => openSiteMenu(tab, x, y, owner) });
   const others = state.spaces.map((s, i) => [s, i]).filter(([s]) => s.id !== state.space);
   if (others.length) {
     items.push("-", { heading: "Move to space" });
@@ -513,6 +516,21 @@ function openTabMenu(tab, x, y, owner = null) {
     } });
   } else {
     items.push({ label: "Close tab", icon: ICONS.x, danger: true, hint: shortcut("Ctrl+W"), run: () => send("closeTab", { id: tab.id }) });
+  }
+  openMenu(owner ? { below: owner.closest(".tab") } : { x, y }, items, owner);
+}
+
+const SITE_LEVELS = [["ask", "Ask first"], ["act", "Can act"], ["read", "Read only"], ["blocked", "No access"]];
+
+/** The tab menu's "Agent on this site": the levels, in the same place as the tab menu was. */
+function openSiteMenu(tab, x, y, owner) {
+  let host = "";
+  try {
+    host = new URL(tab.url).hostname.replace(/^www\./, "");
+  } catch {}
+  const items = [{ heading: `Agent on ${host}` }];
+  for (const [level, label] of SITE_LEVELS) {
+    items.push({ label, checked: tab.agentSite === level, run: () => send("agentSite", { id: tab.id, level: level === "ask" ? null : level }) });
   }
   openMenu(owner ? { below: owner.closest(".tab") } : { x, y }, items, owner);
 }

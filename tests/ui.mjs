@@ -442,6 +442,33 @@ await check("pinned tab menu offers unpinning, going back to its page and removi
   eq(await ui.evaluate(() => document.querySelector("#menu").hidden), true, "Escape closes it");
 });
 
+await check("tab menu: Agent on this site shows the site's level and sends the choice", async () => {
+  await deliver(ui, { ...baseState, tabs: [...baseState.tabs.map((t) => (t.id === 5 ? { ...t, url: "https://www.t5.example/a", agentSite: "ask" } : t.id === 3 ? { ...t, agentSite: "read" } : t)),
+    tab(9, { newTab: true, url: "", agentSite: null })] });
+  await ui.click('.tab[data-id="5"]', { button: "right" });
+  const labels = await menuLabels();
+  eq(labels.slice(labels.indexOf("Ask the agent"), labels.indexOf("Ask the agent") + 2), ["Ask the agent", "Agent on this site"]);
+  await clickMenu("Agent on this site");
+  eq(await ui.evaluate(() => document.querySelector("#menu").hidden), false, "the levels replace the menu");
+  eq(await ui.evaluate(() => document.querySelector("#menu .menu-heading").textContent), "Agent on t5.example");
+  eq(await menuLabels(), ["Ask first", "Can act", "Read only", "No access"]);
+  const checked = () => ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].map((b) => b.getAttribute("aria-checked")));
+  eq(await checked(), ["true", "false", "false", "false"]);
+  await ui.evaluate(() => (window.__sent.length = 0));
+  await clickMenu("No access");
+  eq(await sent(ui), [{ cmd: "agentSite", id: 5, level: "blocked" }], "no activate");
+  await ui.click('.tab[data-id="3"]', { button: "right" });
+  await clickMenu("Agent on this site");
+  eq(await checked(), ["false", "false", "true", "false"]);
+  await clickMenu("Ask first");
+  eq((await sent(ui)).pop(), { cmd: "agentSite", id: 3, level: null });
+  // Not for a page that isn't a web site.
+  await ui.click('.tab[data-id="9"]', { button: "right" });
+  eq((await menuLabels()).includes("Agent on this site"), false);
+  await ui.keyboard.press("Escape");
+  await deliver(ui, baseState);
+});
+
 await check("tab states: Asleep (not on hover or the active tab), aging, and the Back pill", async () => {
   await deliver(ui, { ...baseState, tabs: [...baseState.tabs, tab(6, { suspended: true }), tab(7, { aging: true }), tab(8, { suspended: true, pinned: false })], active: 8 });
   await ui.mouse.move(0, 0);
@@ -1118,22 +1145,322 @@ await check("agent: Enter sends; while it works Esc stops; a question takes Ente
   await page.evaluate(() => document.activeElement.blur());
   await page.keyboard.press("Escape");
   eq((await sent(page)).pop(), { cmd: "stop" });
-  const ask = { id: 9, title: "Let the agent click and type on example.org?", body: "It asks once for each site.", yes: "Allow on example.org", no: "Not now", warn: false, url: "", tab: null };
+  const ask = { id: 9, title: "Open this address?", body: "The agent wrote this address itself.", buttons: [{ answer: "once", label: "Open it" }], no: "Not now", more: null, warn: false, url: "https://example.org/?q=1", tab: null };
   await deliver(page, agentState({ phase: "asking", ask, chat: { id: 1, title: "", rows: steps } }));
   eq(await page.evaluate(() => document.querySelector(".ask h3").textContent), ask.title);
   await page.keyboard.press("Enter");
-  eq((await sent(page)).pop(), { cmd: "approve", id: 9, yes: true });
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "once" });
   await page.keyboard.press("Escape");
-  eq((await sent(page)).pop(), { cmd: "approve", id: 9, yes: false });
-  await page.click('[data-approve="yes"]');
-  eq((await sent(page)).pop(), { cmd: "approve", id: 9, yes: true });
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "no" });
+  await page.click('[data-answer="once"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "once" });
+  eq(await page.evaluate(() => document.querySelectorAll(".ask details").length), 0, "no More for other questions");
+  await page.close();
+});
+
+const siteAsk = { id: 9, title: "Let the agent click and type on example.org?", body: "Allow keeps it for this site.",
+  buttons: [{ answer: "always", label: "Allow" }, { answer: "task", label: "Only this task" }], no: "Not now",
+  more: { answer: "never", label: "Never on example.org" }, warn: false, url: "", tab: null };
+
+await check("agent: the site question answers Allow, Only this task, Not now, or (under More) Never", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ phase: "asking", ask: siteAsk, chat: { id: 1, title: "", rows: steps } }));
+  const shown = () => page.evaluate(() => [...document.querySelectorAll(".ask button")].filter((b) => b.getClientRects().length).map((b) => b.firstChild.textContent));
+  eq(await shown(), ["Allow", "Only this task", "Not now"]);
+  await page.click('[data-answer="task"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "task" });
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "always" }, "Enter is the first answer");
+  await page.keyboard.press("Escape");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "no" });
+  await page.click(".ask details summary");
+  eq(await shown(), ["Allow", "Only this task", "Not now", "Never on example.org"]);
+  await page.click('[data-answer="never"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "never" });
+  await page.close();
+});
+
+const sitesState = (over = {}) => agentState({
+  sites: [{ site: "github.com", level: "act" }, { site: "http://localhost:3000", level: "read" }, { site: "mybank.com", level: "blocked" }],
+  switches: { history: true, navigate: false, act: true }, siteError: "", ...over,
+});
+
+await check("agent: Site permissions lists, changes and removes sites, adds one, and sets the switches", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, sitesState());
+  await page.click("#model");
+  await page.click("#menu button:has-text('Site permissions')");
+  const view = () => page.evaluate(() => ["#sites", "#transcript", "#composer"].map((s) => document.querySelector(s).hidden));
+  eq(await view(), [false, true, true]);
+  eq(await page.evaluate(() => document.querySelector("#title").textContent), "Site permissions");
+  const rows = () => page.evaluate(() => [...document.querySelectorAll(".site-row")].map((r) => [r.querySelector(".site-name").textContent, r.querySelector("select").value]));
+  eq(await rows(), [["github.com", "act"], ["http://localhost:3000", "read"], ["mybank.com", "blocked"]]);
+  eq(await page.evaluate(() => [...document.querySelector(".site-row select").options].map((o) => o.textContent)), ["Can act", "Read only", "No access"]);
+  await page.selectOption('.site-row[data-site="github.com"] select', "read");
+  eq((await sent(page)).pop(), { cmd: "setSite", site: "github.com", level: "read" });
+  await page.click('.site-row[data-site="mybank.com"] .remove');
+  eq((await sent(page)).pop(), { cmd: "setSite", site: "mybank.com", level: null });
+  // Adding: the level starts at No access; the host checks what was typed.
+  eq(await page.evaluate(() => document.querySelector("#site-level").value), "blocked");
+  await page.fill("#site-input", "Example.com/path");
+  await page.selectOption("#site-level", "read");
+  await page.click("#site-add");
+  eq((await sent(page)).pop(), { cmd: "setSite", site: "Example.com/path", level: "read" });
+  // Refused: the text stays, with why.
+  await deliver(page, sitesState({ siteError: "That isn't a site address. Type one like example.com." }));
+  eq(await page.evaluate(() => [document.querySelector("#site-input").value, document.querySelector(".site-error").textContent, document.querySelector(".site-error").getAttribute("role")]),
+    ["Example.com/path", "That isn't a site address. Type one like example.com.", "alert"]);
+  await page.press("#site-input", "Enter");
+  eq((await sent(page)).pop(), { cmd: "setSite", site: "Example.com/path", level: "read" });
+  // Accepted: cleared.
+  await deliver(page, sitesState({ sites: [...sitesState().sites, { site: "example.com", level: "read" }] }));
+  eq(await page.evaluate(() => [document.querySelector("#site-input").value, document.querySelectorAll(".site-error").length]), ["", 0]);
+  eq((await rows()).length, 4);
+  // Switches.
+  eq(await page.evaluate(() => [...document.querySelectorAll('#sites input[type="checkbox"]')].map((c) => [c.name, c.checked, c.closest("label").textContent.trim()])),
+    [["history", true, "Search my history and archive"], ["navigate", false, "Open sites I didn't name"], ["act", true, "Click and type on pages"]]);
+  await page.click('#sites input[name="navigate"]');
+  eq((await sent(page)).pop(), { cmd: "setSwitch", name: "navigate", on: true });
+  await page.click('#sites input[name="act"]');
+  eq((await sent(page)).pop(), { cmd: "setSwitch", name: "act", on: false });
+  eq(await page.evaluate(() => document.querySelector("#sites .sites-note").textContent), "Sites not listed: the agent asks before clicking or typing, and can read them.");
+  // Nothing listed.
+  await deliver(page, sitesState({ sites: [] }));
+  eq(await page.evaluate(() => document.querySelector(".sites-empty").textContent), "No sites yet. The agent asks the first time it wants to click or type on one.");
+  await page.click('#sites [data-act="closeSites"]');
+  eq(await view(), [true, false, false]);
+  await page.close();
+});
+
+await check("agent: Esc leaves Site permissions; setup takes over from it", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, sitesState());
+  await page.click("#model");
+  await page.click("#menu button:has-text('Site permissions')");
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press("Escape");
+  eq(await page.evaluate(() => document.querySelector("#sites").hidden), true);
+  await page.click("#model");
+  await page.click("#menu button:has-text('Site permissions')");
+  await deliver(page, sitesState({ setup: { waiting: false, error: null, back: true, hints: {} } }));
+  eq(await page.evaluate(() => [document.querySelector("#sites").hidden, document.querySelector("#setup").hidden]), [true, false]);
+  await page.close();
+});
+
+const linearTools = [
+  { name: "search_issues", title: "Searching issues", on: true, readOnly: true, destructive: false },
+  { name: "create_issue", title: "Creating an issue", on: true, readOnly: false, destructive: false },
+  { name: "delete_issue", title: "Deleting an issue", on: false, readOnly: false, destructive: true },
+];
+const server = (over) => ({ kind: "remote", url: "https://mcp.example/mcp", enabled: true, askEveryTime: false, disabledTools: [], status: "ready", error: "", toolCount: 0, tools: [], skipped: [], ...over });
+const mcpState = (over = {}) => agentState({
+  mcp: {
+    servers: [
+      server({ id: "linear", name: "Linear", toolCount: 2, tools: linearTools, disabledTools: ["delete_issue"] }),
+      server({ id: "notion", name: "Notion", status: "signin" }),
+      server({ id: "notes", name: "Notes", kind: "local", command: "npx", args: ["-y", "notes"], envNames: ["API_TOKEN"], status: "failed", error: "Couldn't find \"npx\" on this computer." }),
+      server({ id: "jira", name: "Jira", enabled: false, status: "off" }),
+    ],
+    error: "", changed: false,
+  },
+  ...over,
+});
+
+await check("agent: Tools and connections lists servers and their status, and changes them", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, mcpState());
+  await page.click("#model");
+  await page.click("#menu button:has-text('Tools and connections')");
+  eq((await sent(page)).pop(), { cmd: "mcpRefresh" }, "servers never tried get tried");
+  const view = () => page.evaluate(() => ["#tools", "#transcript", "#composer", "#sites"].map((s) => document.querySelector(s).hidden));
+  eq(await view(), [false, true, true, true]);
+  eq(await page.evaluate(() => document.querySelector("#title").textContent), "Tools and connections");
+  const rows = () => page.evaluate(() => [...document.querySelectorAll(".mcp-server")].map((r) => [r.querySelector(".site-name").textContent, r.querySelector(".mcp-status").textContent, r.querySelector("[data-mcp-on]").checked]));
+  eq(await rows(), [
+    ["Linear", "Connected · 2 tools", true],
+    ["Notion", "Needs sign-in", true],
+    ["Notes", "Failed: Couldn't find \"npx\" on this computer.", true],
+    ["Jira", "Off", false],
+  ]);
+  await page.click('.mcp-server[data-server="notion"] [data-mcp-signin]');
+  eq((await sent(page)).pop(), { cmd: "mcpSignIn", id: "notion" });
+  await page.click('.mcp-server[data-server="linear"] [data-mcp-on]');
+  eq((await sent(page)).pop(), { cmd: "mcpSet", id: "linear", enabled: false });
+  await page.click('.mcp-server[data-server="jira"] [data-mcp-on]');
+  eq((await sent(page)).pop(), { cmd: "mcpSet", id: "jira", enabled: true });
+  // ⋯ → Tools: each tool with its own switch, and "Ask before every tool".
+  await page.click('[data-mcp-more="linear"]');
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].map((b) => b.innerText.trim())), ["Tools", "Sign in", "Sign out", "Remove"]);
+  await page.click("#menu button:has-text('Tools')");
+  const tools = () => page.evaluate(() => [...document.querySelectorAll('.mcp-server[data-server="linear"] .mcp-tools .switch')].map((l) => [l.querySelector("span").textContent, l.querySelector("input").checked, l.querySelector("small")?.textContent ?? ""]));
+  eq(await tools(), [["Searching issues", true, "reads only"], ["Creating an issue", true, ""], ["Deleting an issue", false, "can delete"], ["Ask before every tool", false, ""]]);
+  await page.click('[data-mcp-tool="delete_issue"]');
+  eq((await sent(page)).pop(), { cmd: "mcpTool", id: "linear", tool: "delete_issue", on: true });
+  await page.click('.mcp-server[data-server="linear"] [data-mcp-every]');
+  eq((await sent(page)).pop(), { cmd: "mcpSet", id: "linear", askEveryTime: true });
+  // A local server has no sign-in.
+  await page.click('[data-mcp-more="notes"]');
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].map((b) => b.innerText.trim())), ["Tools", "Remove"]);
+  await page.click("#menu button:has-text('Remove')");
+  eq((await sent(page)).pop(), { cmd: "mcpRemove", id: "notes" });
+  // Changes in a chat under way: they apply to the next one.
+  await deliver(page, mcpState({ mcp: { ...mcpState().mcp, changed: true } }));
+  eq(await page.evaluate(() => document.querySelector(".mcp-changed").textContent.trim()), "New tools apply to your next chat. New chat");
+  await page.click(".mcp-changed button");
+  eq((await sent(page)).pop(), { cmd: "newChat" });
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press("Escape");
+  eq(await view(), [true, false, false, true]);
+  // No servers.
+  await deliver(page, mcpState({ mcp: { servers: [], error: "", changed: false } }));
+  await page.click("#model");
+  await page.click("#menu button:has-text('Tools and connections')");
+  eq(await page.evaluate(() => document.querySelector("#mcp-list").textContent.trim()), "No servers yet. Add one to give the agent its tools.");
+  await page.close();
+});
+
+await check("agent: adding a remote or local server sends it once, masks secrets, and keeps the form on an error", async () => {
+  const page = await newPage("agent.html", 380, 900);
+  await deliver(page, mcpState());
+  await page.click("#model");
+  await page.click("#menu button:has-text('Tools and connections')");
+  eq(await page.evaluate(() => [document.querySelector("#mcp-remote").hidden, document.querySelector("#mcp-local").hidden]), [true, true]);
+  await page.click('[data-add-kind="remote"]');
+  eq(await page.evaluate(() => [document.querySelector("#mcp-remote").hidden, document.activeElement.name, document.querySelector('#mcp-remote [name="token"]').type]), [false, "url", "password"]);
+  await page.fill('#mcp-remote [name="url"]', "https://mcp.linear.app/mcp");
+  await page.fill('#mcp-remote [name="token"]', "lin_secret");
+  await page.click("#mcp-remote button");
+  eq((await sent(page)).pop(), { cmd: "mcpAdd", kind: "remote", url: "https://mcp.linear.app/mcp", name: "", token: "lin_secret" });
+  // Refused: the form stays, with why.
+  await deliver(page, mcpState({ mcp: { ...mcpState().mcp, error: "Type the server's address, starting with https://." } }));
+  eq(await page.evaluate(() => [document.querySelector("#mcp-remote").hidden, document.querySelector('#mcp-remote [name="url"]').value, document.querySelector("#tools .site-error").textContent]),
+    [false, "https://mcp.linear.app/mcp", "Type the server's address, starting with https://."]);
+  // Accepted: the form closes, empty.
+  await page.click("#mcp-remote button");
+  await deliver(page, mcpState());
+  eq(await page.evaluate(() => [document.querySelector("#mcp-remote").hidden, document.querySelector('#mcp-remote [name="token"]').value]), [true, ""]);
+  // A local command, with the warning, and its environment values masked.
+  await page.click('[data-add-kind="local"]');
+  eq(await page.evaluate(() => document.querySelector("#mcp-local .mcp-warn").textContent), "This program runs on your computer with your permissions. Only add commands you trust.");
+  eq(await page.evaluate(() => getComputedStyle(document.querySelector('#mcp-local [name="env"]')).webkitTextSecurity), "disc");
+  await page.fill('#mcp-local [name="command"]', "npx");
+  await page.fill('#mcp-local [name="args"]', '-y "@scope/notes server"');
+  await page.fill('#mcp-local [name="env"]', "API_TOKEN=abc");
+  await page.click("#mcp-local button");
+  eq((await sent(page)).pop(), { cmd: "mcpAdd", kind: "local", command: "npx", args: '-y "@scope/notes server"', env: "API_TOKEN=abc", name: "" });
+  // An empty form sends nothing.
+  await deliver(page, mcpState());
+  const before = (await sent(page)).length;
+  await page.click('[data-add-kind="remote"]');
+  await page.click("#mcp-remote button");
+  eq((await sent(page)).length, before);
+  await page.close();
+});
+
+await check("agent: a connected tool asks Allow for this chat, Just this once, or No", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const ask = { id: 12, title: "Let Linear make changes?", body: "Creating an issue — title “Crash on save”", buttons: [{ answer: "task", label: "Allow for this chat" }, { answer: "once", label: "Just this once" }],
+    no: "No", more: null, warn: false, url: "", tab: null };
+  await deliver(page, mcpState({ phase: "asking", ask, chat: { id: 1, title: "", rows: steps } }));
+  const shown = () => page.evaluate(() => [...document.querySelectorAll(".ask button")].filter((b) => b.getClientRects().length).map((b) => b.firstChild.textContent));
+  eq(await shown(), ["Allow for this chat", "Just this once", "No"]);
+  eq(await page.evaluate(() => document.querySelector(".ask-head p").textContent), "Creating an issue — title “Crash on save”");
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 12, answer: "task" });
+  await page.click('[data-answer="once"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 12, answer: "once" });
+  await page.keyboard.press("Escape");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 12, answer: "no" });
+  // A question closes the view to show itself.
+  await deliver(page, mcpState({ phase: "acting", chat: { id: 1, title: "", rows: steps } }));
+  await page.click("#model");
+  await page.click("#menu button:has-text('Tools and connections')");
+  await deliver(page, mcpState({ phase: "asking", ask: { ...ask, id: 13 }, chat: { id: 1, title: "", rows: steps } }));
+  eq(await page.evaluate(() => [document.querySelector("#tools").hidden, document.querySelector("#transcript").hidden]), [true, false]);
+  await page.close();
+});
+
+const googleServer = (google, over = {}) => server({ id: "google", name: "Google", kind: "google", enabled: false, status: "off", google, ...over });
+const googleState = (google, over = {}, extra = {}) => agentState({
+  mcp: { servers: [googleServer(google, over), server({ id: "linear", name: "Linear", toolCount: 2, tools: linearTools })], error: "", changed: false },
+  ...extra,
+});
+
+await check("agent: Google connects through the user's own client, then says who is connected", async () => {
+  const page = await newPage("agent.html", 380, 900);
+  await deliver(page, googleState({ clientSet: false, connected: false, account: "", granted: [] }));
+  await page.click("#model");
+  await page.click("#menu button:has-text('Tools and connections')");
+  const row = () => page.evaluate(() => {
+    const r = document.querySelector('.mcp-server[data-server="google"]');
+    return [r.querySelector(".mcp-status").textContent, !!r.querySelector("[data-google-connect]"), r.querySelector("[data-mcp-on]")?.checked ?? null];
+  });
+  // Not set up: first, its own row; no switch until it's connected.
+  eq(await page.evaluate(() => document.querySelector(".mcp-server").dataset.server), "google");
+  eq(await row(), ["Gmail and Calendar · Not connected", true, null]);
+  eq(await page.evaluate(() => document.querySelector("#google-setup").hidden), true);
+  // Connect without a client: the three steps and two fields, the secret masked.
+  await page.click("[data-google-connect]");
+  eq(await page.evaluate(() => [document.querySelector("#google-setup").hidden, document.activeElement.name, document.querySelector('#google-setup [name="clientSecret"]').type]), [false, "clientId", "password"]);
+  eq(await page.evaluate(() => [...document.querySelectorAll("#google-setup ol li")].length), 3);
+  eq(await page.evaluate(() => [...document.querySelectorAll("#google-setup [data-link]")].map((b) => new URL(b.dataset.link).host)), ["console.cloud.google.com", "console.cloud.google.com", "console.cloud.google.com", "console.cloud.google.com"]);
+  await page.click("#google-setup button:has-text('Gmail API')");
+  eq((await sent(page)).pop(), { cmd: "openLink", url: "https://console.cloud.google.com/apis/library/gmail.googleapis.com" });
+  // Half filled: nothing goes.
+  const before = (await sent(page)).length;
+  await page.fill('#google-setup [name="clientId"]', "1-abc.apps.googleusercontent.com");
+  await page.click("#google-setup .btn-primary");
+  eq((await sent(page)).length, before);
+  await page.fill('#google-setup [name="clientSecret"]', "GOCSPX-shh");
+  await page.click("#google-setup .btn-primary");
+  eq((await sent(page)).pop(), { cmd: "googleSetup", clientId: "1-abc.apps.googleusercontent.com", clientSecret: "GOCSPX-shh" });
+  // Refused: it stays, with why.
+  await deliver(page, agentState({ mcp: { ...googleState({ clientSet: false, connected: false }).mcp, error: "The client ID ends with .apps.googleusercontent.com." } }));
+  eq(await page.evaluate(() => [document.querySelector("#google-setup").hidden, document.querySelector("#tools .site-error").textContent]), [false, "The client ID ends with .apps.googleusercontent.com."]);
+  // Accepted: it closes, empty, while Google's page is open.
+  await page.click("#google-setup .btn-primary");
+  await deliver(page, googleState({ clientSet: true, connected: false, account: "", granted: [] }, { status: "signingIn" }));
+  eq(await page.evaluate(() => [document.querySelector("#google-setup").hidden, document.querySelector('#google-setup [name="clientSecret"]').value]), [true, ""]);
+  eq(await row(), ["Signing in…", false, null]);
+  // Set up but signed out: Connect goes straight to Google's page.
+  await deliver(page, googleState({ clientSet: true, connected: false, account: "", granted: [] }));
+  await page.click("[data-google-connect]");
+  eq((await sent(page)).pop(), { cmd: "mcpSignIn", id: "google" });
+  // Connected: who, with what; its switch; no Remove.
+  const connected = { clientSet: true, connected: true, account: "tester@example.com", granted: ["Gmail", "Calendar"] };
+  await deliver(page, googleState(connected, { enabled: true, status: "ready", toolCount: 10 }));
+  eq(await row(), ["Connected as tester@example.com · Gmail, Calendar", false, true]);
+  await page.click('[data-mcp-more="google"]');
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].map((b) => b.innerText.trim())), ["Tools", "Change OAuth client…", "Disconnect"]);
+  await page.click("#menu button:has-text('Disconnect')");
+  eq((await sent(page)).pop(), { cmd: "mcpSignOut", id: "google" });
+  await page.click('.mcp-server[data-server="google"] [data-mcp-on]');
+  eq((await sent(page)).pop(), { cmd: "mcpSet", id: "google", enabled: false });
+  await deliver(page, googleState({ ...connected, granted: ["Gmail"] }, { enabled: false, status: "off" }));
+  eq(await row(), ["Connected as tester@example.com · Gmail · Off", false, false]);
+  // Its sign-in ended at Google: Connect again.
+  await deliver(page, googleState(connected, { enabled: true, status: "signin" }));
+  eq(await row(), ["Needs sign-in", true, true]);
+  await page.close();
+});
+
+await check("agent: working in Gmail's pages offers to connect Google, which opens its setup", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const offer = { id: 9, kind: "notice", text: "Connect Google to do this in one step instead of email by email.", detail: "", link: { label: "Connect", url: "#google" } };
+  await deliver(page, googleState({ clientSet: false, connected: false }, {}, { chat: { id: 1, title: "", rows: [...steps, offer] } }));
+  eq(await page.evaluate(() => document.querySelector(".notice.offer").textContent.trim()), "Connect Google to do this in one step instead of email by email. Connect");
+  await page.click(".notice.offer button");
+  eq((await sent(page)).pop(), { cmd: "mcpRefresh" });
+  eq(await page.evaluate(() => [document.querySelector("#tools").hidden, document.querySelector("#google-setup").hidden]), [false, false]);
+  await page.keyboard.press("Escape");
+  eq(await page.evaluate(() => document.querySelector("#tools").hidden), true);
   await page.close();
 });
 
 await check("agent: a batch's question lists each sensitive item (escaped)", async () => {
   const page = await newPage("agent.html", 380, 760);
   const items = ["“Delete” in “Weekly digest · …”", "“Delete” in “<b>Promo</b>”", "and 6 more"];
-  const ask = { id: 4, title: "Click these 8 on mail.example.com?", body: "Allowing covers exactly these.", yes: "Allow", no: "Not now", warn: true, url: "", tab: null, items };
+  const ask = { id: 4, title: "Click these 8 on mail.example.com?", body: "Allowing covers exactly these.", buttons: [{ answer: "once", label: "Allow" }], no: "Not now", more: null, warn: true, url: "", tab: null, items };
   await deliver(page, agentState({ phase: "asking", ask, chat: { id: 1, title: "", rows: steps } }));
   eq(await page.evaluate(() => [...document.querySelectorAll(".ask .items li")].map((l) => l.textContent)), items);
   eq(await page.evaluate(() => document.querySelector(".ask .items b")), null, "page text is never markup");
@@ -1185,7 +1512,7 @@ await check("agent: site notes are listed, turned off, edited, reset and added f
   await page.click("#notes [data-note-cancel]");
   eq(await page.evaluate(() => document.querySelector("#notes textarea")), null);
   // A question from a running task isn't hidden behind the notes.
-  const ask = { id: 9, title: "Click these 2 on mail.example.com?", body: "", yes: "Allow", no: "Not now", warn: true, url: "", tab: null };
+  const ask = { id: 9, title: "Click these 2 on mail.example.com?", body: "", buttons: [{ answer: "once", label: "Allow" }], no: "Not now", more: null, warn: true, url: "", tab: null };
   await deliver(page, agentState({ notes, phase: "asking", ask }));
   eq(await page.evaluate(() => [document.querySelector("#notes").hidden, document.querySelector(".ask h3")?.textContent]), [true, ask.title]);
   await deliver(page, agentState({ notes }));
@@ -1224,7 +1551,7 @@ await check("agent: a question about sending shows the request, the text, and a 
   const page = await newPage("agent.html", 380, 760);
   const ask = {
     id: 9, title: "Type text from mail.example into form.example?", body: "The agent read this on mail.example. Typing it on form.example would share it with that site.",
-    yes: "Type it", no: "Not now", warn: true, url: "", tab: null,
+    buttons: [{ answer: "once", label: "Type it" }], no: "Not now", more: null, warn: true, url: "", tab: null,
     preview: "Your sign-in code is <b>482913</b>…", context: "You asked: “Fill in the delivery form”",
     warning: "It came after the agent read text on reviews.example that looked like instructions.",
   };
@@ -1301,10 +1628,13 @@ await check("agent dock: at the size it asks for, every button is on screen (bus
   await deliver(page, agentState({ mode: "dock", phase: "idle", dockText: "Done. Found two options and put them side by side.", tab }));
   await fitDock(page);
   eq(await allInside(page, ".dock button"), [true, true]);
-  const ask = { id: 9, title: "Click “Place order”?", body: "This could buy, send, delete or sign in on example.org, so the agent always asks first.", yes: "Allow", no: "Not now", warn: true, url: "", tab };
+  const ask = { id: 9, title: "Click “Place order”?", body: "This could buy, send, delete or sign in on example.org, so the agent always asks first.", buttons: [{ answer: "once", label: "Allow" }], no: "Not now", more: null, warn: true, url: "", tab };
   await deliver(page, agentState({ mode: "dock", phase: "asking", ask, tab }));
   await fitDock(page);
   eq(await allInside(page, ".dock button"), [true, true, true, true]);
+  await deliver(page, agentState({ mode: "dock", phase: "asking", ask: { ...siteAsk, tab }, tab }));
+  await fitDock(page);
+  eq((await allInside(page, ".dock button")).every(Boolean), true, "the site question's three answers");
   await page.close();
 });
 
@@ -1317,34 +1647,33 @@ await check("agent dock: in a card only 160 wide the buttons still fit", async (
   await deliver(page, agentState({ mode: "dock", phase: "idle", dockText: "Done.", tab }));
   await fitDock(page, 160);
   eq(await allInside(page, ".dock button"), [true]);
-  const ask = { id: 9, title: "Let the agent click and type on example.org?", body: "It asks once for each site.", yes: "Allow on example.org", no: "Not now", warn: false, url: "", tab };
-  await deliver(page, agentState({ mode: "dock", phase: "asking", ask, tab }));
+  await deliver(page, agentState({ mode: "dock", phase: "asking", ask: { ...siteAsk, tab }, tab }));
   await fitDock(page, 160);
   eq((await allInside(page, ".dock button")).every(Boolean), true);
   await page.close();
 });
 
 await check("agent: a long task checks in: Keep going and Stop here (Enter, Esc), in the panel and the dock", async () => {
-  const checkIn = { id: 41, title: "Still working: 100 steps so far.", body: "About 40 emails labelled.", yes: "Keep going", no: "Stop here", warn: false, url: "", tab: null };
+  const checkIn = { id: 41, title: "Still working: 100 steps so far.", body: "About 40 emails labelled.", buttons: [{ answer: "once", label: "Keep going" }], no: "Stop here", more: null, warn: false, url: "", tab: null };
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState({ phase: "asking", ask: checkIn, chat: { id: 1, title: "Label emails", rows: steps } }));
   eq(await page.evaluate(() => [document.querySelector(".ask h3").textContent, document.querySelector(".ask p").textContent]),
     ["Still working: 100 steps so far.", "About 40 emails labelled."]);
   eq(await page.evaluate(() => [...document.querySelectorAll(".ask .actions button")].map((b) => b.firstChild.textContent)), ["Keep going", "Stop here"]);
   await page.keyboard.press("Enter");
-  eq((await sent(page)).pop(), { cmd: "approve", id: 41, yes: true });
+  eq((await sent(page)).pop(), { cmd: "approve", id: 41, answer: "once" });
   await page.keyboard.press("Escape");
-  eq((await sent(page)).pop(), { cmd: "approve", id: 41, yes: false });
-  await page.click('[data-approve="no"]');
-  eq((await sent(page)).pop(), { cmd: "approve", id: 41, yes: false });
+  eq((await sent(page)).pop(), { cmd: "approve", id: 41, answer: "no" });
+  await page.click('[data-answer="no"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 41, answer: "no" });
   await page.close();
   const dock = await newPage("agent.html", 380, 52);
   await deliver(dock, agentState({ mode: "dock", phase: "asking", ask: checkIn, tab: { id: 2, title: "Inbox", url: "https://mail.example/", favicon: "" } }));
   await fitDock(dock);
   eq(await dock.evaluate(() => document.querySelector(".dock .ask h3").textContent), "Still working: 100 steps so far.");
   eq((await allInside(dock, ".dock button")).every(Boolean), true);
-  await dock.click('.dock [data-approve="yes"]');
-  eq((await sent(dock)).pop(), { cmd: "approve", id: 41, yes: true });
+  await dock.click('.dock [data-answer="once"]');
+  eq((await sent(dock)).pop(), { cmd: "approve", id: 41, answer: "once" });
   await dock.close();
 });
 
@@ -1488,7 +1817,7 @@ await check("agent: the memory view edits, deletes, switches off, forgets and go
   eq(await page.evaluate(() => [...document.querySelectorAll("#memory button")].some((b) => b.textContent === "Forget everything")), false);
 
   // A question from the agent comes first.
-  const ask = { id: 4, title: "Send this email?", body: "To a@example.com", yes: "Send", no: "Don't send", warn: false };
+  const ask = { id: 4, title: "Send this email?", body: "To a@example.com", buttons: [{ answer: "once", label: "Send" }], no: "Don't send", more: null, warn: false };
   await deliver(page, agentState({ phase: "asking", ask, chat: { id: 1, title: "Now", rows: steps }, memory: memoryState() }));
   eq((await shown()).transcript, true);
   eq((await shown()).memory, false);
@@ -1583,7 +1912,7 @@ await check("agent: Take over and Hand back in the header; a paused task says so
 });
 
 const handoff = (tab = null) => ({ kind: "handoff", id: 12, title: "The agent needs you on accounts.google.com", body: "Sign in with your account, then press Done.",
-  yes: "Done", no: "Not now", warn: false, url: "", tab });
+  buttons: [{ answer: "once", label: "Done" }], no: "Not now", more: null, warn: false, url: "", tab });
 
 await check("agent: the hand-off card has Show me, Done and Stop; Esc stops instead of saying no", async () => {
   const page = await newPage("agent.html", 380, 760);
@@ -1593,14 +1922,14 @@ await check("agent: the hand-off card has Show me, Done and Stop; Esc stops inst
   eq(await shown(page, "#takeover"), false, "no Take over on a hand-off:");
   await page.click('.ask [data-act="showMe"]');
   eq((await sent(page)).pop(), { cmd: "showMe" });
-  await page.click('.ask [data-approve="yes"]');
-  eq((await sent(page)).pop(), { cmd: "approve", id: 12, yes: true });
+  await page.click('.ask [data-answer="once"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 12, answer: "once" });
   await page.evaluate(() => document.activeElement.blur());
   await page.keyboard.press("Escape");
   eq((await sent(page)).pop(), { cmd: "stop" });
   await page.click('.ask [data-act="stop"]');
   eq((await sent(page)).pop(), { cmd: "stop" });
-  eq((await sent(page)).filter((m) => m.cmd === "approve" && !m.yes), [], "never a no:");
+  eq((await sent(page)).filter((m) => m.cmd === "approve" && m.answer === "no"), [], "never a no:");
   await page.close();
 });
 

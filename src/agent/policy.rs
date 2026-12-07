@@ -14,19 +14,132 @@
 //! - Typing text read on one site into another asks first: it's a way out for what the agent
 //!   read (a page can ask it to paste your mail into a form elsewhere). Text the user wrote,
 //!   or read on the same site, doesn't ask.
+//! - Each site can have a level the user set (`Rule`): Can act, Read only or No access. A site
+//!   with No access is never read, opened or acted on, and its tabs' titles and paths aren't
+//!   sent. Three switches turn off history search, opening sites the user didn't name, and
+//!   clicking and typing anywhere. These are checked before everything else.
 
 use std::collections::{BTreeSet, HashSet};
 
 use super::reads::Reads;
 
+/// What the user lets the agent do on a site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    /// Read, click and type (sensitive targets still ask).
+    Act,
+    /// Read only; clicking and typing are refused.
+    Read,
+    /// Nothing: not read, not opened, not acted on.
+    Blocked,
+}
+
+impl Level {
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Act => "act",
+            Level::Read => "read",
+            Level::Blocked => "blocked",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Level> {
+        match s {
+            "act" => Some(Level::Act),
+            "read" => Some(Level::Read),
+            "blocked" => Some(Level::Blocked),
+            _ => None,
+        }
+    }
+}
+
+/// A level for a site: `site` is a host ("github.com", which covers its subdomains too) or an
+/// exact origin ("https://github.com", "http://localhost:3000"). See `stored_site`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub site: String,
+    pub level: Level,
+}
+
+/// What the agent may do anywhere. All on unless the user turns them off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Switches {
+    /// search_history and search_archive.
+    pub history: bool,
+    /// navigate and open_tab to sites the user didn't name, allow or have open.
+    pub navigate: bool,
+    /// click, type_text, select_option and press_key anywhere (and tools that change things, 12).
+    pub act: bool,
+}
+
+impl Default for Switches {
+    fn default() -> Self {
+        Switches { history: true, navigate: true, act: true }
+    }
+}
+
+impl Switches {
+    /// Set one by its name; false if there's no such switch.
+    pub fn set(&mut self, name: &str, on: bool) -> bool {
+        match name {
+            "history" => self.history = on,
+            "navigate" => self.navigate = on,
+            "act" => self.act = on,
+            _ => return false,
+        }
+        true
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Grants {
-    /// Sites (origins) the user let the agent click and type on. Kept across conversations.
-    pub sites: BTreeSet<String>,
+    /// The user's levels per site, sorted by site, one per site. Kept across conversations.
+    pub rules: Vec<Rule>,
+    /// Origins the user let the agent click and type on for this task only ("Only this task").
+    pub task_sites: BTreeSet<String>,
+    pub switches: Switches,
     /// Links on pages the agent read in this conversation.
     pub seen: HashSet<String>,
     /// Hosts the user named in this conversation.
     pub user_hosts: HashSet<String>,
+    /// Hosts of the user's open tabs, refreshed before each navigation check.
+    pub open_hosts: HashSet<String>,
+    /// Connected servers the user let make changes in this conversation ("Allow for this chat").
+    pub mcp_chat: BTreeSet<String>,
+}
+
+impl Grants {
+    /// The level the user set for a page's origin, if any (None: ask).
+    pub fn level(&self, origin: &str) -> Option<Level> {
+        level_for(origin, &self.rules)
+    }
+
+    /// Set (or with None remove) the rule for `site`, which must already be in stored form.
+    pub fn set_rule(&mut self, site: &str, level: Option<Level>) {
+        self.rules.retain(|r| r.site != site);
+        if let Some(level) = level {
+            self.rules.push(Rule { site: site.to_string(), level });
+            self.rules.sort_by(|a, b| a.site.cmp(&b.site));
+        }
+    }
+
+    /// Set the level of the site a page is on (the tab menu, "Never on …"): the rule for its
+    /// host (without "www."), which also replaces an exact rule for this origin. None goes back
+    /// to asking. Returns the site the rule is for.
+    pub fn set_site(&mut self, origin: &str, level: Option<Level>) -> Option<String> {
+        let u = parse_url(origin)?;
+        let site = normalize_site(&u.host).ok()?;
+        if let Some(exact) = stored_site(&u.origin) {
+            self.set_rule(&exact, None);
+        }
+        self.set_rule(&site, level);
+        Some(site)
+    }
+
+    /// A page's URL is on a site the agent may not access.
+    pub fn blocked(&self, url: &str) -> bool {
+        self.level(&origin_of(url)) == Some(Level::Blocked)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +162,11 @@ pub enum Approval {
     Handoff { what: String, origin: String },
     /// Type text the agent read on one site (`from`) into another (`to`): the start of it.
     CrossSite { from: String, to: String, preview: String },
+    /// A connected server's tool that may change something. `every`: the answer only covers
+    /// this call (the user wants to be asked every time).
+    McpServer { server: String, name: String, what: String, every: bool },
+    /// A tool the server says can destroy something: asked every time.
+    McpDestructive { server: String, name: String, what: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -142,9 +260,24 @@ pub fn check_navigate(url: &str, g: &Grants, ui_origin: &str, new_tab_url: &str)
     if u.scheme != "https" && u.scheme != "http" {
         return Decision::Deny(format!("{}: addresses can't be opened by the agent.", u.scheme));
     }
+    let level = g.level(&u.origin);
+    if level == Some(Level::Blocked) {
+        return Decision::Deny(not_allowed(&u.origin));
+    }
     let bare = (u.rest.is_empty() || u.rest == "/") && !u.userinfo && plain_host(&u.host);
     let seen = g.seen.contains(link_key(url));
-    let allowed_site = !u.userinfo && (g.sites.contains(&u.origin) || g.user_hosts.iter().any(|h| host_matches(&u.host, h)));
+    let host = ascii_host(&u.host).unwrap_or_else(|| u.host.clone());
+    let allowed_site = !u.userinfo
+        && (level.is_some() || g.task_sites.contains(&u.origin) || g.user_hosts.iter().any(|h| host_matches(&host, h)));
+    if !g.switches.navigate {
+        // Only where the user sent it: named, allowed, open in a tab, or linked from a page.
+        let open = !u.userinfo && g.open_hosts.iter().any(|h| host_matches(&host, h));
+        return if seen || allowed_site || open {
+            Decision::Run
+        } else {
+            Decision::Deny("The user turned off opening sites they didn't name.".into())
+        };
+    }
     if bare || seen || allowed_site {
         Decision::Run
     } else {
@@ -173,11 +306,26 @@ pub fn check_page(origin: &str, verb: &str, target: &Target, g: &Grants, signin_
     if origin.is_empty() {
         return Decision::Deny("This page can't be acted on.".into());
     }
+    if !g.switches.act {
+        return Decision::Deny("The user turned off clicking and typing for the agent.".into());
+    }
+    let level = g.level(origin);
+    match level {
+        Some(Level::Blocked) => return Decision::Deny(not_allowed(origin)),
+        Some(Level::Read) => {
+            return Decision::Deny(format!("{} is read only for the agent. Tell the user what to do there.", site_name(origin)));
+        }
+        _ => {}
+    }
     if target.sensitive.is_some() {
         let label = if target.label.is_empty() { "this".to_string() } else { format!("“{}”", short(&target.label, 60)) };
         return Decision::Ask(Approval::Sensitive { origin: origin.into(), what: format!("{verb} {label}") });
     }
-    if g.sites.contains(origin) { Decision::Run } else { Decision::Ask(Approval::Site { origin: origin.into() }) }
+    if level == Some(Level::Act) || g.task_sites.contains(origin) {
+        Decision::Run
+    } else {
+        Decision::Ask(Approval::Site { origin: origin.into() })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -199,7 +347,7 @@ pub fn check_batch(origin: &str, steps: &[(String, Target, String)], g: &Grants,
             return BatchDecision::Deny { step: if signin_tab || origin.is_empty() { 0 } else { i }, why };
         }
     }
-    if !g.sites.contains(origin) {
+    if !(g.level(origin) == Some(Level::Act) || g.task_sites.contains(origin)) {
         return BatchDecision::Ask(Approval::Site { origin: origin.into() });
     }
     let mut items: Vec<String> = Vec::new();
@@ -253,6 +401,239 @@ pub fn site_name(origin: &str) -> String {
     parse_url(origin).map(|u| u.host.trim_start_matches("www.").to_string()).unwrap_or_else(|| origin.to_string())
 }
 
+fn not_allowed(origin: &str) -> String {
+    format!("Not allowed on {} (No access).", site_name(origin))
+}
+
+/// Reading a page (read_page, find, screenshot, wait_for, scroll) on `origin`, before the page
+/// script is even called.
+pub fn check_read(origin: &str, g: &Grants) -> Decision {
+    if g.level(origin) == Some(Level::Blocked) { Decision::Deny(not_allowed(origin)) } else { Decision::Run }
+}
+
+/// search_history and search_archive.
+pub fn check_history(g: &Grants) -> Decision {
+    if g.switches.history { Decision::Run } else { Decision::Deny("The user turned off history search for the agent.".into()) }
+}
+
+/// The level of the most specific rule for a page's origin: an exact origin beats a host, a
+/// longer host beats a shorter one, and equally specific rules give the strictest level.
+pub fn level_for(origin: &str, rules: &[Rule]) -> Option<Level> {
+    let u = parse_url(origin)?;
+    let exact = stored_site(&u.origin)?;
+    let host = ascii_host(&u.host)?;
+    let mut best: Option<(usize, Level)> = None;
+    for r in rules {
+        let specific = if r.site.contains("://") {
+            if r.site != exact {
+                continue;
+            }
+            usize::MAX
+        } else if host_matches(&host, &r.site) {
+            r.site.len()
+        } else {
+            continue;
+        };
+        best = match best {
+            Some((s, l)) if s > specific => Some((s, l)),
+            Some((s, l)) if s == specific => Some((s, l.max(r.level))),
+            _ => Some((specific, r.level)),
+        };
+    }
+    best.map(|(_, level)| level)
+}
+
+const NOT_A_SITE: &str = "That isn't a site address. Type one like example.com.";
+
+/// A site the user typed, in stored form: a host ("github.com": lowercase, punycode, no
+/// "www.", no scheme, port or path), or an origin when it says `http:` or a port
+/// ("http://intranet", "https://example.com:8443").
+pub fn normalize_site(input: &str) -> Result<String, String> {
+    let s = input.trim();
+    if s.is_empty() || s.contains(char::is_whitespace) {
+        return Err(NOT_A_SITE.into());
+    }
+    let (scheme, rest) = match s.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
+        None => ("https".to_string(), s),
+    };
+    if scheme != "https" && scheme != "http" {
+        return Err(NOT_A_SITE.into());
+    }
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let authority = authority.strip_prefix("*.").unwrap_or(authority);
+    let (host, port) = split_authority(authority, &scheme).ok_or(NOT_A_SITE)?;
+    if scheme == "http" || port.is_some() {
+        return Ok(origin_string(&scheme, &host, port));
+    }
+    // "www.github.com" means the site; a host rule covers www and the rest.
+    Ok(match host.strip_prefix("www.") {
+        Some(site) if site.contains('.') => site.to_string(),
+        _ => host,
+    })
+}
+
+/// A site as saved in `agent.json` (or an origin from a page), checked and in canonical form
+/// without changing which kind it is: hosts stay hosts, origins stay exact origins.
+pub fn stored_site(s: &str) -> Option<String> {
+    let s = s.trim();
+    match s.split_once("://") {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if scheme != "https" && scheme != "http" {
+                return None;
+            }
+            let authority = rest.strip_suffix('/').unwrap_or(rest);
+            if authority.contains(['/', '?', '#']) {
+                return None;
+            }
+            let (host, port) = split_authority(authority, &scheme)?;
+            Some(origin_string(&scheme, &host, port))
+        }
+        None => match split_authority(s, "https")? {
+            (host, None) => Some(host),
+            _ => None,
+        },
+    }
+}
+
+/// `host[:port]`, checked: the host in ASCII form, and the port unless it's the scheme's default.
+fn split_authority(authority: &str, scheme: &str) -> Option<(String, Option<u16>)> {
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        match &authority[end + 1..] {
+            "" => (&authority[..=end], None),
+            rest => (&authority[..=end], Some(rest.strip_prefix(':')?)),
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    let port = match port {
+        None => None,
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => Some(p.parse::<u16>().ok().filter(|&n| n > 0)?),
+        Some(_) => return None,
+    };
+    let default = if scheme == "http" { 80 } else { 443 };
+    Some((ascii_host(host)?, port.filter(|&p| p != default)))
+}
+
+fn origin_string(scheme: &str, host: &str, port: Option<u16>) -> String {
+    match port {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
+/// A host in the form page addresses use: lowercase, international labels in punycode
+/// ("xn--…"), no trailing dot. None unless it's a host name, an IPv4 address or a bracketed
+/// IPv6 address. (Lowercasing is all the mapping done: no full IDNA normalization.)
+fn ascii_host(host: &str) -> Option<String> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if let Some(v6) = host.strip_prefix('[') {
+        let inner = v6.strip_suffix(']')?;
+        let ok = !inner.is_empty() && inner.contains(':') && inner.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+        return ok.then(|| format!("[{}]", inner.to_ascii_lowercase()));
+    }
+    let mut labels = Vec::new();
+    for label in host.split('.') {
+        let lower: String = label.chars().flat_map(char::to_lowercase).collect();
+        let ascii = if lower.is_ascii() { lower } else { format!("xn--{}", punycode(&lower)?) };
+        let ok = !ascii.is_empty()
+            && ascii.len() <= 63
+            && ascii.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !ascii.starts_with('-')
+            && !ascii.ends_with('-');
+        if !ok {
+            return None;
+        }
+        labels.push(ascii);
+    }
+    let host = labels.join(".");
+    (host.len() <= 253).then_some(host)
+}
+
+/// Punycode (RFC 3492) for one label.
+fn punycode(label: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    const T_MIN: u32 = 1;
+    const T_MAX: u32 = 26;
+    fn digit(d: u32) -> char {
+        if d < 26 { (b'a' + d as u8) as char } else { (b'0' + (d - 26) as u8) as char }
+    }
+    fn adapt(delta: u32, points: u32, first: bool) -> u32 {
+        let mut delta = if first { delta / 700 } else { delta / 2 };
+        delta += delta / points;
+        let mut k = 0;
+        while delta > ((BASE - T_MIN) * T_MAX) / 2 {
+            delta /= BASE - T_MIN;
+            k += BASE;
+        }
+        k + (BASE - T_MIN + 1) * delta / (delta + 38)
+    }
+    let chars: Vec<u32> = label.chars().map(|c| c as u32).collect();
+    let mut out: String = label.chars().filter(char::is_ascii).collect();
+    let basic = out.len() as u32;
+    let mut handled = basic;
+    if basic > 0 {
+        out.push('-');
+    }
+    let (mut n, mut delta, mut bias) = (128u32, 0u32, 72u32);
+    while (handled as usize) < chars.len() {
+        let m = *chars.iter().filter(|&&c| c >= n).min()?;
+        delta = delta.checked_add((m - n).checked_mul(handled + 1)?)?;
+        n = m;
+        for &c in &chars {
+            if c < n {
+                delta = delta.checked_add(1)?;
+            }
+            if c == n {
+                let mut q = delta;
+                let mut k = BASE;
+                loop {
+                    let t = if k <= bias { T_MIN } else if k >= bias + T_MAX { T_MAX } else { k - bias };
+                    if q < t {
+                        break;
+                    }
+                    out.push(digit(t + (q - t) % (BASE - t)));
+                    q = (q - t) / (BASE - t);
+                    k += BASE;
+                }
+                out.push(digit(q));
+                bias = adapt(delta, handled + 1, handled == basic);
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    Some(out)
+}
+
+/// A call to a connected server's tool. Annotations are the server's hints, read strictly
+/// (`mcp::hints`): only a tool marked read-only runs without asking, and only while the user
+/// trusts the server's hints (no "Ask before every tool"). A tool marked destructive asks every
+/// time; any other asks once per server per conversation.
+pub fn check_mcp(server: &str, name: &str, what: &str, read_only: bool, destructive: bool, ask_every: bool, g: &Grants) -> Decision {
+    let (server, name, what) = (server.to_string(), name.to_string(), what.to_string());
+    if destructive {
+        return Decision::Ask(Approval::McpDestructive { server, name, what });
+    }
+    if ask_every {
+        return Decision::Ask(Approval::McpServer { server, name, what, every: true });
+    }
+    if read_only || g.mcp_chat.contains(&server) {
+        return Decision::Run;
+    }
+    Decision::Ask(Approval::McpServer { server, name, what, every: false })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,7 +676,7 @@ mod tests {
         assert_eq!(nav("https://gist.github.com/x?y=1", &g), Decision::Run);
         assert!(matches!(nav("https://secret@github.com/x", &g), Decision::Ask(_)));
         assert!(matches!(nav("https://notgithub.com/x", &g), Decision::Ask(_)));
-        g.sites.insert("https://shop.com".into());
+        g.set_rule("https://shop.com", Some(Level::Act));
         assert_eq!(nav("https://shop.com/cart", &g), Decision::Run);
         // Never other schemes or the browser's own pages.
         assert!(matches!(nav("javascript:alert(1)", &g), Decision::Deny(_)));
@@ -311,7 +692,7 @@ mod tests {
         let buy = Target { label: "Place order".into(), sensitive: Some("purchase".into()), password: false };
         let pw = Target { password: true, ..Default::default() };
         assert_eq!(check_page("https://shop.com", "Click", &plain, &g, false), Decision::Ask(Approval::Site { origin: "https://shop.com".into() }));
-        g.sites.insert("https://shop.com".into());
+        g.set_rule("https://shop.com", Some(Level::Act));
         assert_eq!(check_page("https://shop.com", "Click", &plain, &g, false), Decision::Run);
         // Allowed site or not, a sensitive target asks every time.
         assert_eq!(
@@ -332,7 +713,7 @@ mod tests {
         let steps = |v: Vec<(String, Target)>| v.into_iter().map(|(verb, t)| (verb, t, String::new())).collect::<Vec<_>>();
         // A site not allowed yet: one question for the site, however many steps.
         assert_eq!(check_batch(o, &steps(vec![plain("Select"), plain("Select")]), &g, false, None), BatchDecision::Ask(Approval::Site { origin: o.into() }));
-        g.sites.insert(o.into());
+        g.set_rule(o, Some(Level::Act));
         assert_eq!(check_batch(o, &steps(vec![plain("Select"), plain("Select")]), &g, false, None), BatchDecision::Run);
         // Sensitive steps are merged into one question that lists each.
         let batch = vec![(plain("Select").0, plain("Select").1, String::new()), del("Weekly digest"), del("Promo"), del("Weekly digest")];
@@ -351,7 +732,7 @@ mod tests {
         assert_eq!(step, 1);
         assert!(why.contains("password"));
         // Deny wins over asking for the site.
-        g.sites.clear();
+        g.rules.clear();
         assert!(matches!(check_batch(o, &[(plain("x").0, plain("x").1, String::new()), pw], &g, false, None), BatchDecision::Deny { step: 1, .. }));
         assert!(matches!(check_batch(o, &steps(vec![plain("x")]), &g, true, None), BatchDecision::Deny { step: 0, .. }));
     }
@@ -390,5 +771,226 @@ mod tests {
         assert!(hosts_in("version 1.2 is out, e.g. today").is_empty());
         assert_eq!(site_name("https://www.github.com"), "github.com");
         assert_eq!(short("abcdef", 4), "abc…");
+    }
+
+    fn rules(list: &[(&str, Level)]) -> Grants {
+        let mut g = Grants::default();
+        for (site, level) in list {
+            g.set_rule(site, Some(*level));
+        }
+        g
+    }
+
+    #[test]
+    fn the_most_specific_rule_decides() {
+        use Level::*;
+        let g = rules(&[
+            ("google.com", Blocked),
+            ("mail.google.com", Act),
+            ("https://docs.google.com", Read),
+            ("http://localhost:3000", Act),
+            ("[::1]", Read),
+            ("192.168.1.10", Blocked),
+        ]);
+        // A longer host beats a shorter one; host rules cover subdomains.
+        assert_eq!(g.level("https://mail.google.com"), Some(Act));
+        assert_eq!(g.level("https://x.mail.google.com"), Some(Act));
+        assert_eq!(g.level("https://google.com"), Some(Blocked));
+        assert_eq!(g.level("https://www.google.com"), Some(Blocked));
+        assert_eq!(g.level("http://maps.google.com:8080"), Some(Blocked));
+        assert_eq!(g.level("https://notgoogle.com"), None);
+        assert_eq!(g.level("https://google.com.evil.net"), None);
+        // An exact origin beats any host, but only for that scheme and port.
+        assert_eq!(g.level("https://docs.google.com"), Some(Read));
+        assert_eq!(g.level("https://docs.google.com:443"), Some(Read), "the default port is the same origin");
+        assert_eq!(g.level("http://docs.google.com"), Some(Blocked));
+        assert_eq!(g.level("https://docs.google.com:8443"), Some(Blocked));
+        assert_eq!(g.level("https://a.docs.google.com"), Some(Blocked), "an origin rule doesn't cover subdomains");
+        assert_eq!(g.level("http://localhost:3000"), Some(Act));
+        assert_eq!(g.level("http://localhost:3001"), None);
+        assert_eq!(g.level("https://localhost:3000"), None);
+        assert_eq!(g.level("http://[::1]:8080"), Some(Read));
+        assert_eq!(g.level("http://192.168.1.10"), Some(Blocked));
+        assert_eq!(g.level("http://192.168.1.100"), None);
+        assert_eq!(g.level(""), None);
+        assert_eq!(g.level("https://browser.ui"), None);
+        assert!(g.blocked("https://www.google.com/search?q=x"));
+        assert!(!g.blocked("https://mail.google.com/mail/u/0/"));
+    }
+
+    #[test]
+    fn equally_specific_rules_give_the_strictest_level() {
+        // Only a hand-edited file can hold two rules for one site (`set_rule` keeps one).
+        let mut g = Grants::default();
+        g.rules = vec![Rule { site: "a.com".into(), level: Level::Act }, Rule { site: "a.com".into(), level: Level::Blocked }];
+        assert_eq!(g.level("https://a.com"), Some(Level::Blocked));
+        g.rules.reverse();
+        assert_eq!(g.level("https://a.com"), Some(Level::Blocked));
+        g.rules = vec![Rule { site: "a.com".into(), level: Level::Read }, Rule { site: "a.com".into(), level: Level::Act }];
+        assert_eq!(g.level("https://a.com"), Some(Level::Read));
+    }
+
+    #[test]
+    fn set_rule_keeps_one_per_site_sorted() {
+        let mut g = rules(&[("b.com", Level::Act), ("a.com", Level::Read)]);
+        g.set_rule("b.com", Some(Level::Blocked));
+        assert_eq!(g.rules, vec![Rule { site: "a.com".into(), level: Level::Read }, Rule { site: "b.com".into(), level: Level::Blocked }]);
+        g.set_rule("a.com", None);
+        assert_eq!(g.rules.len(), 1);
+        assert_eq!(g.level("https://a.com"), None);
+    }
+
+    #[test]
+    fn typed_sites_are_normalized() {
+        let n = |s: &str| normalize_site(s);
+        let ok = |s: &str| Ok::<String, String>(s.to_string());
+        assert_eq!(n("GitHub.com"), ok("github.com"));
+        assert_eq!(n("  https://GitHub.com/pandacover?tab=1#x "), ok("github.com"));
+        assert_eq!(n("www.github.com"), ok("github.com"));
+        assert_eq!(n("*.example.com"), ok("example.com"));
+        assert_eq!(n("example.com."), ok("example.com"));
+        assert_eq!(n("mail.google.com/mail"), ok("mail.google.com"));
+        // http: or a port keeps the origin.
+        assert_eq!(n("http://Example.com/x"), ok("http://example.com"));
+        assert_eq!(n("http://www.example.com"), ok("http://www.example.com"), "an origin stays exact");
+        assert_eq!(n("example.com:8443"), ok("https://example.com:8443"));
+        assert_eq!(n("https://example.com:443/"), ok("example.com"), "the default port isn't a port");
+        assert_eq!(n("http://example.com:80"), ok("http://example.com"));
+        assert_eq!(n("http://localhost:3000/app"), ok("http://localhost:3000"));
+        assert_eq!(n("localhost"), ok("localhost"));
+        assert_eq!(n("[::1]:8080"), ok("https://[::1]:8080"));
+        assert_eq!(n("192.168.1.1"), ok("192.168.1.1"));
+        // International names in the form page addresses use (punycode).
+        assert_eq!(n("Bücher.de"), ok("xn--bcher-kva.de"));
+        assert_eq!(n("https://münchen.de/"), ok("xn--mnchen-3ya.de"));
+        assert_eq!(n("xn--bcher-kva.de"), ok("xn--bcher-kva.de"));
+        for bad in ["", "   ", "not a site", "ftp://x.com", "javascript:alert(1)", "a..com", "-a.com", "a-.com", "user@x.com", "https://user@x.com", "x.com:99999", "x.com:0", "x.com:abc", "*", "*.", "https://", "a_b.com", &format!("{}.com", "a".repeat(64))] {
+            assert!(n(bad).is_err(), "{bad:?} should be refused, got {:?}", n(bad));
+        }
+    }
+
+    #[test]
+    fn punycode_matches_rfc_3492() {
+        assert_eq!(normalize_site("他们为什么不说中文.cn"), Ok("xn--ihqwcrb4cv8a8dqg056pqjye.cn".into()));
+        // A page whose address still has the Unicode form matches the same rule.
+        let site = normalize_site("bücher.de").unwrap();
+        let g = rules(&[(&site, Level::Read)]);
+        assert_eq!(g.level("https://xn--bcher-kva.de"), Some(Level::Read));
+        assert_eq!(g.level("https://shop.bücher.de"), Some(Level::Read));
+    }
+
+    #[test]
+    fn saved_sites_keep_their_kind() {
+        assert_eq!(stored_site("https://github.com").as_deref(), Some("https://github.com"));
+        assert_eq!(stored_site("HTTPS://GitHub.com:443/").as_deref(), Some("https://github.com"));
+        assert_eq!(stored_site("http://localhost:3000").as_deref(), Some("http://localhost:3000"));
+        assert_eq!(stored_site("GitHub.com").as_deref(), Some("github.com"));
+        assert_eq!(stored_site("www.github.com").as_deref(), Some("www.github.com"), "a saved host isn't widened");
+        assert_eq!(stored_site("bücher.de").as_deref(), Some("xn--bcher-kva.de"));
+        for bad in ["", "ftp://x.com", "a..com", "https://", "x y.com", "https://a.com/path"] {
+            assert_eq!(stored_site(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn reading_follows_the_level() {
+        let g = rules(&[("mybank.com", Level::Blocked), ("news.example", Level::Read), ("github.com", Level::Act)]);
+        assert_eq!(check_read("https://www.mybank.com", &g), Decision::Deny("Not allowed on mybank.com (No access).".into()));
+        assert_eq!(check_read("https://news.example", &g), Decision::Run);
+        assert_eq!(check_read("https://github.com", &g), Decision::Run);
+        assert_eq!(check_read("https://unlisted.org", &g), Decision::Run);
+    }
+
+    #[test]
+    fn acting_follows_the_level_and_the_switch() {
+        let plain = Target { label: "Next".into(), ..Default::default() };
+        let buy = Target { label: "Buy".into(), sensitive: Some("purchase".into()), password: false };
+        let mut g = rules(&[("mybank.com", Level::Blocked), ("news.example", Level::Read), ("github.com", Level::Act)]);
+        let page = |o: &str, t: &Target, g: &Grants| check_page(o, "Click", t, g, false);
+        assert_eq!(page("https://mybank.com", &plain, &g), Decision::Deny("Not allowed on mybank.com (No access).".into()));
+        assert_eq!(page("https://news.example", &plain, &g), Decision::Deny("news.example is read only for the agent. Tell the user what to do there.".into()));
+        assert_eq!(page("https://gist.github.com", &plain, &g), Decision::Run);
+        assert!(matches!(page("https://github.com", &buy, &g), Decision::Ask(Approval::Sensitive { .. })), "sensitive still asks on Can act sites");
+        // Read only and No access refuse even a sensitive target (no question at all).
+        assert!(matches!(page("https://news.example", &buy, &g), Decision::Deny(_)));
+        assert!(matches!(page("https://mybank.com", &buy, &g), Decision::Deny(_)));
+        // Unlisted: ask; once allowed for the task, run.
+        assert_eq!(page("https://shop.com", &plain, &g), Decision::Ask(Approval::Site { origin: "https://shop.com".into() }));
+        g.task_sites.insert("https://shop.com".into());
+        assert_eq!(page("https://shop.com", &plain, &g), Decision::Run);
+        assert!(matches!(page("https://shop.com", &buy, &g), Decision::Ask(Approval::Sensitive { .. })));
+        // A rule set during the task wins over "Only this task".
+        g.set_rule("shop.com", Some(Level::Read));
+        assert!(matches!(page("https://shop.com", &plain, &g), Decision::Deny(_)));
+        // The switch stops clicking and typing everywhere, Can act sites too.
+        g.switches.act = false;
+        assert_eq!(page("https://github.com", &plain, &g), Decision::Deny("The user turned off clicking and typing for the agent.".into()));
+        // The fixed limits come first whatever the level.
+        g.switches.act = true;
+        let pw = Target { password: true, ..Default::default() };
+        assert!(matches!(check_page("https://github.com", "Type into", &pw, &g, false), Decision::Deny(m) if m.contains("password")));
+        assert!(matches!(check_page("https://github.com", "Click", &plain, &g, true), Decision::Deny(m) if m.contains("sign-in")));
+    }
+
+    #[test]
+    fn navigation_follows_levels_and_the_switch() {
+        let mut g = rules(&[("mybank.com", Level::Blocked), ("news.example", Level::Read), ("https://shop.com", Level::Act)]);
+        let nav = |url: &str, g: &Grants| check_navigate(url, g, UI, NTP);
+        // No access: not even a plain address.
+        assert_eq!(nav("https://www.mybank.com/", &g), Decision::Deny("Not allowed on mybank.com (No access).".into()));
+        assert!(matches!(nav("https://mybank.com/login?x=1", &g), Decision::Deny(_)));
+        // Read only and Can act sites open freely, paths and all.
+        assert_eq!(nav("https://news.example/story?id=4", &g), Decision::Run);
+        assert_eq!(nav("https://shop.com/cart?id=4", &g), Decision::Run);
+        // ...but not with a user name in the address.
+        assert!(matches!(nav("https://secret@news.example/", &g), Decision::Ask(_)));
+        // An "Only this task" site opens too.
+        g.task_sites.insert("https://forum.org".into());
+        assert_eq!(nav("https://forum.org/t/1", &g), Decision::Run);
+        // With the switch off, a site the user didn't name, allow or have open is refused
+        // instead of asked, plain address or not.
+        g.switches.navigate = false;
+        let off = Decision::Deny("The user turned off opening sites they didn't name.".into());
+        assert_eq!(nav("https://unnamed.com/", &g), off);
+        assert_eq!(nav("https://unnamed.com/?q=1", &g), off);
+        assert_eq!(nav("https://news.example/story", &g), Decision::Run);
+        assert_eq!(nav("https://forum.org/t/2", &g), Decision::Run);
+        g.user_hosts.insert("named.com".into());
+        assert_eq!(nav("https://www.named.com/x", &g), Decision::Run);
+        g.open_hosts.insert("open.com".into());
+        assert_eq!(nav("https://open.com/page", &g), Decision::Run);
+        g.seen.insert("https://linked.com/a".into());
+        assert_eq!(nav("https://linked.com/a", &g), Decision::Run);
+        assert!(matches!(nav("https://mybank.com/", &g), Decision::Deny(m) if m.contains("No access")));
+        assert_eq!(nav(NTP, &g), Decision::Run);
+    }
+
+    #[test]
+    fn history_switch() {
+        let mut g = Grants::default();
+        assert_eq!(check_history(&g), Decision::Run);
+        g.switches.history = false;
+        assert_eq!(check_history(&g), Decision::Deny("The user turned off history search for the agent.".into()));
+        let mut s = Switches::default();
+        assert!(s.set("navigate", false) && !s.navigate && s.history && s.act);
+        assert!(!s.set("everything", false));
+    }
+
+    #[test]
+    fn connected_tools_follow_their_hints_and_the_user() {
+        let mut g = Grants::default();
+        let ask = |every| Decision::Ask(Approval::McpServer { server: "linear".into(), name: "Linear".into(), what: "Create issue".into(), every });
+        let check = |g: &Grants, read_only, destructive, ask_every| check_mcp("linear", "Linear", "Create issue", read_only, destructive, ask_every, g);
+        assert_eq!(check(&g, true, false, false), Decision::Run);
+        assert_eq!(check(&g, false, false, false), ask(false));
+        assert!(matches!(check(&g, false, true, false), Decision::Ask(Approval::McpDestructive { .. })));
+        // "Allow for this chat" covers its writes, never what's destructive.
+        g.mcp_chat.insert("linear".into());
+        assert_eq!(check(&g, false, false, false), Decision::Run);
+        assert!(matches!(check(&g, false, true, false), Decision::Ask(Approval::McpDestructive { .. })));
+        assert_eq!(check_mcp("jira", "Jira", "x", false, false, false, &g), Decision::Ask(Approval::McpServer { server: "jira".into(), name: "Jira".into(), what: "x".into(), every: false }));
+        // "Ask before every tool": its hints aren't trusted, and nothing is remembered.
+        assert_eq!(check(&g, true, false, true), ask(true));
+        assert_eq!(check(&g, false, false, true), ask(true));
     }
 }

@@ -96,6 +96,8 @@ pub(super) enum Undo {
     Mute(TabId),
     /// A batch of checks (03): each box's ref and the state to put it back to.
     Checks(TabId, Vec<Value>),
+    /// Labels changed in Gmail (on a worker thread: it waits on Google).
+    Google(crate::agent::google::Inverse),
 }
 
 /// What a page call does.
@@ -231,6 +233,11 @@ pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String
         "wait_for" => pair("Waiting".into(), "Waited".into()),
         "ask_user_to" => pair(format!("Waiting for you: {}", s("what")), format!("Done by you: {}", s("what"))),
         other => {
+            // A connected server's tool: "Linear · Creating issue".
+            if let Some(t) = agent::mcp::find(b.agent.chat_tools(), other) {
+                let label = format!("{} · {}", t.server_name, t.title);
+                return (label.clone(), label);
+            }
             let label = actions::find(other).map_or(other, |a| a.label).to_string();
             (label.clone(), label)
         }
@@ -264,7 +271,12 @@ impl Browser {
                 return false;
             }
         };
+        self.offer_google(&input);
         let Some(action) = actions::find(&call.name).filter(|a| a.tool) else {
+            // A connected server's tool?
+            if let Some(going) = self.start_mcp_call(&call, row, &input) {
+                return going;
+            }
             self.finish_call(&call.id, row, Outcome::Failed(format!("There's no tool called {}.", call.name)));
             return false;
         };
@@ -274,6 +286,12 @@ impl Browser {
         }
         if action.name == "ask_user_to" {
             return self.hand_off(call, row, &input);
+        }
+        if matches!(action.name, "search_history" | "search_archive") {
+            if let Decision::Deny(m) = policy::check_history(&self.agent.grants) {
+                self.finish_call(&call.id, row, Outcome::Failed(m));
+                return false;
+            }
         }
         let page_act = match action.name {
             "read_page" => {
@@ -310,6 +328,13 @@ impl Browser {
         match action.risk {
             Risk::Navigate => {
                 let url = input["url"].as_str().unwrap_or_default();
+                let open: std::collections::HashSet<String> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| !self.agent.is_signin_tab(t.id))
+                    .filter_map(|t| policy::parse_url(&t.url).map(|u| u.host))
+                    .collect();
+                self.agent.grants.open_hosts = open;
                 match policy::check_navigate(url, &self.agent.grants, UI_ORIGIN, NEW_TAB_URL) {
                     Decision::Run => self.run_now(call, row, &input),
                     Decision::Ask(a) => self.agent_ask(call, row, a, None),
@@ -337,6 +362,9 @@ impl Browser {
         if call.name == "act" {
             let act = Act::Batch(Box::new(Batch::new(&input, Some(approval))));
             return self.begin_page(call, row, &input, act);
+        }
+        if actions::find(&call.name).is_none() {
+            return self.run_mcp_call(call, row);
         }
         if let Some(Risk::Page) = actions::find(&call.name).map(|a| a.risk) {
             let act = Act::Touch { name: call.name.clone(), input: input.clone(), approved: Some(approval), relocated: false };
@@ -599,6 +627,9 @@ impl Browser {
                 if !self.library.archive.iter().any(|a| a.page.url == url) {
                     return Outcome::Failed("No archived tab has that URL. Search the archive for it first.".into());
                 }
+                if let Decision::Deny(m) = policy::check_read(&policy::origin_of(&url), &self.agent.grants) {
+                    return Outcome::Failed(m);
+                }
                 self.library.unarchive(&url);
                 let new = self.open_tab(url, true, None);
                 self.agent.tab = Some(new);
@@ -707,6 +738,13 @@ impl Browser {
                     v.toggle_mute();
                 }
             }
+            Undo::Google(inv) => {
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::agent::google::Session::google().undo(&inv) {
+                        super::post_from_worker(crate::agent::worker::WorkerEvent::Mcp(crate::agent::mcp::manager::Event::UndoFailed(e)));
+                    }
+                });
+            }
         }
         self.ui_dirty = true;
     }
@@ -723,6 +761,9 @@ impl Browser {
                     .filter(|&id| !self.agent.is_signin_tab(id))
                     .filter_map(|id| self.tab(id))
                     .map(|t| {
+                        if self.agent.grants.blocked(&t.url) {
+                            return blocked_tab(t.id, &t.url, t.pin.is_some());
+                        }
                         let new_tab = t.url == NEW_TAB_URL || t.url.is_empty();
                         json!({
                             "tab_id": t.id,
@@ -763,6 +804,8 @@ impl Browser {
                 all
             }
         };
+        // Pages on sites the agent may not access aren't mentioned at all.
+        let found: Vec<_> = found.into_iter().filter(|s| !self.agent.grants.blocked(&s.page.url)).collect();
         if found.is_empty() {
             return "Nothing matches.".into();
         }
@@ -885,6 +928,16 @@ impl Browser {
         }
         if url.starts_with(UI_ORIGIN) || !(url.starts_with("http://") || url.starts_with("https://")) {
             return self.op_fail("This page is part of the browser itself (or has no address); the agent can't act on it.");
+        }
+        // The site's level, before the page script is even called.
+        let origin = policy::origin_of(&url);
+        if let Decision::Deny(m) = policy::check_read(&origin, &self.agent.grants) {
+            return self.op_fail(&m);
+        }
+        if matches!(act, Act::Touch { .. } | Act::Batch(_)) {
+            if let Decision::Deny(m) = policy::check_page(&origin, "", &Target::default(), &self.agent.grants, self.agent.is_signin_tab(tab_id)) {
+                return self.op_fail(&m);
+            }
         }
         let input = op.call.input.clone().unwrap_or_default();
         let given = |k: &str| (!input[k].is_null()).then(|| input[k].clone());
@@ -1852,6 +1905,12 @@ fn found_refs(v: &Value) -> Value {
 
 /// What a script or DevTools call returned: the engine's JSON, in which a page call's result is
 /// itself a JSON string (`page_call`).
+/// A tab on a site with No access, as get_browser_state lists it: the model can tell a tab is
+/// there, but not its title or path.
+fn blocked_tab(id: TabId, url: &str, pinned: bool) -> Value {
+    json!({ "tab_id": id, "url": policy::origin_of(url), "title": "(blocked site)", "pinned": pinned })
+}
+
 fn page_value(raw: &str) -> Value {
     match serde_json::from_str(raw).unwrap_or(Value::Null) {
         Value::String(inner) => serde_json::from_str(&inner).unwrap_or(Value::Null),
@@ -2069,7 +2128,7 @@ mod tests {
         let site = Approval::Site { origin: FORM.into() };
         assert_eq!(decide(&grants, &reads, Some(&cross)), Decision::Ask(site.clone()));
         assert_eq!(decide(&grants, &reads, Some(&site)), Decision::Run);
-        grants.sites.insert(FORM.into());
+        grants.set_rule(FORM, Some(policy::Level::Act));
         assert_eq!(decide(&grants, &reads, None), Decision::Run);
         // A field the page rules refuse stays refused, whatever the text.
         let pw = Target { password: true, ..Default::default() };
@@ -2091,6 +2150,12 @@ mod tests {
         assert_eq!((verb.as_str(), t.label.as_str()), ("Press Enter on", "Enter"));
         let (_, t) = page_target("click", &json!({}), &json!({ "name": "Next" }));
         assert_eq!(t, Target { label: "Next".into(), ..Default::default() });
+    }
+
+    #[test]
+    fn blocked_tabs_show_only_their_origin() {
+        let v = blocked_tab(7, "https://www.mybank.com:8443/accounts/123?sort=desc#top", true);
+        assert_eq!(v, serde_json::json!({ "tab_id": 7, "url": "https://www.mybank.com:8443", "title": "(blocked site)", "pinned": true }));
     }
 
     #[test]
@@ -2246,7 +2311,7 @@ mod tests {
 
     #[test]
     fn the_system_prompt_no_longer_says_to_reread_after_every_click() {
-        let p = crate::agent::system_prompt("Anthropic");
+        let p = crate::agent::system_prompt("Anthropic", false, false);
         assert!(!p.contains("read it again after navigating or clicking"));
         assert!(p.contains("Refs stay valid while their element is on the page."));
         assert!(p.contains("first look for the site's own way to do them together"));

@@ -16,6 +16,8 @@
 
 mod steer;
 
+mod connections;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
@@ -37,7 +39,7 @@ use crate::{
         self, Chat, EFFORTS, Row, RowKind, Settings, StepState, anthropic,
         budget::{self, Budget, Verdict},
         chats::{self, ChatStore, Keep},
-        creds,
+        creds, mcp,
         memory::{self, Memory},
         oauth::{self, Tokens},
         openai,
@@ -50,6 +52,8 @@ use crate::{
     session,
 };
 
+/// What the model is told when the user says no.
+const NO: &str = "The user said no. Don't try another way around it; ask them what they'd like instead.";
 const MAX_PAST_CHATS: usize = 20;
 /// How often a running chat is saved, at most.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
@@ -79,10 +83,54 @@ pub(super) enum Phase {
     Asking,
 }
 
+/// An answer to a question. Site questions take all of them; the others are yes (`Once`,
+/// `Task` or `Always`) or `No`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Answer {
+    No,
+    /// Run this call; save nothing.
+    Once,
+    /// Can act on this origin until the task ends.
+    Task,
+    /// Can act on this origin, saved.
+    Always,
+    /// No access to this site, saved; the call is declined.
+    Never,
+}
+
+impl Answer {
+    /// From the panel's `approve` message: `answer`, or the first form's `yes` (which was "Allow
+    /// on this site", saved).
+    pub fn from_message(msg: &Value) -> Answer {
+        match msg["answer"].as_str() {
+            Some("once") => Answer::Once,
+            Some("task") => Answer::Task,
+            Some("always") => Answer::Always,
+            Some("never") => Answer::Never,
+            Some(_) => Answer::No,
+            None if msg["yes"] == true => Answer::Always,
+            None => Answer::No,
+        }
+    }
+
+    fn yes(self) -> bool {
+        !matches!(self, Answer::No | Answer::Never)
+    }
+}
+
 pub(super) struct SignIn {
-    /// The tab the sign-in page opened in.
+    /// The tab the sign-in page opened in (None until its page is known).
     pub tab: Option<TabId>,
     cancel: Arc<AtomicBool>,
+    purpose: SignInFor,
+}
+
+/// Whose sign-in it is.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum SignInFor {
+    ChatGpt,
+    /// A connected server (its id).
+    Mcp(String),
 }
 
 /// A question to the user, and the call waiting on it.
@@ -181,6 +229,8 @@ pub(super) struct AgentUi {
     dock_shown: bool,
     pub signin: Option<SignIn>,
     setup_error: String,
+    /// Why the site typed in Site permissions wasn't added.
+    site_error: String,
     /// The user asked to change what runs the agent.
     setup_open: bool,
     /// Messages sent while it works (and notes like "the user undid…"), sent with the next request.
@@ -208,6 +258,18 @@ pub(super) struct AgentUi {
     steer: steer::Steer,
     /// Our own last `focus_content` into a tab (Windows: it raises the same focus event as a click).
     focus_by_us: Option<(TabId, Instant)>,
+    /// Connected servers: their status, tools and connections.
+    mcp: mcp::manager::Manager,
+    /// A connected tool's call under way (its call id and row).
+    mcp_call: Option<(String, u64)>,
+    /// A chat's first request is waiting (until then) for its servers' listings.
+    tools_wait: Option<Instant>,
+    /// What went wrong in Tools and connections.
+    mcp_error: String,
+    /// The servers changed since this chat's tools were fixed.
+    mcp_changed: bool,
+    /// Google's client and account as the view shows them (`google::Session::summary`).
+    google: Value,
 }
 
 impl AgentUi {
@@ -215,7 +277,7 @@ impl AgentUi {
         // Tests never read the real profile.
         let saved = if cfg!(test) { None } else { session::load_agent() };
         let settings = saved.map(|t| Settings::from_json(&t)).unwrap_or_default();
-        let grants = Grants { sites: settings.sites.clone(), ..Default::default() };
+        let grants = Grants { rules: settings.rules.clone(), switches: settings.switches, ..Default::default() };
         let provider = settings.provider.unwrap_or(Provider::Anthropic);
         let model = settings.model_for(provider);
         // Tests never read or write the real profile's chats.
@@ -280,6 +342,7 @@ impl AgentUi {
             dock_shown: false,
             signin: None,
             setup_error: String::new(),
+            site_error: String::new(),
             setup_open: false,
             pending: Vec::new(),
             draft: None,
@@ -289,6 +352,12 @@ impl AgentUi {
             kick: false,
             steer: steer::Steer::default(),
             focus_by_us: None,
+            mcp: Default::default(),
+            mcp_call: None,
+            tools_wait: None,
+            mcp_error: String::new(),
+            mcp_changed: false,
+            google: Value::Null,
             settings,
             grants,
             watch: Watch::default(),
@@ -507,6 +576,7 @@ impl AgentUi {
         self.grants.user_hosts.clear();
         self.memory_hosts.clear();
         self.watch.new_chat();
+        self.grants.mcp_chat.clear();
         self.last_run = None;
         self.dirty = true;
     }
@@ -612,6 +682,7 @@ impl AgentUi {
             }
         }
         self.tokens = creds::load(creds::CHATGPT).and_then(|t| Tokens::from_json(&t));
+        self.google = agent::google::Session::google().summary();
         self.dirty = true;
     }
 
@@ -628,7 +699,8 @@ impl AgentUi {
     }
 
     fn save_settings(&mut self) {
-        self.settings.sites = self.grants.sites.clone();
+        self.settings.rules = self.grants.rules.clone();
+        self.settings.switches = self.grants.switches;
         session::save_agent(&self.settings.to_json());
     }
 
@@ -646,6 +718,38 @@ impl AgentUi {
         self.models(p).into_iter().find(|(m, _)| m == id).map_or_else(|| id.to_string(), |(_, l)| l)
     }
 
+    /// The answer to a site question: what it changes. Returns the message to decline the call
+    /// with, or None to run it; settings need saving if `rules` changed.
+    fn answer_site(&mut self, origin: &str, answer: Answer) -> Option<String> {
+        match answer {
+            Answer::No => Some(NO.into()),
+            Answer::Once => None,
+            Answer::Task => {
+                self.grants.task_sites.insert(origin.to_string());
+                None
+            }
+            Answer::Always => {
+                let site = policy::stored_site(origin).unwrap_or_else(|| origin.to_string());
+                self.grants.set_rule(&site, Some(policy::Level::Act));
+                None
+            }
+            Answer::Never => {
+                self.grants.set_site(origin, Some(policy::Level::Blocked));
+                Some(format!("The user blocked the agent on {}.", policy::site_name(origin)))
+            }
+        }
+    }
+
+    /// The browser is quitting: connected local servers stop.
+    pub fn shutdown(&mut self) {
+        self.mcp.shutdown();
+    }
+
+    /// A task (one message and everything it led to) ended: what was allowed for it ends too.
+    fn end_task(&mut self) {
+        self.grants.task_sites.clear();
+    }
+
     /// Put the current conversation away and start a new one.
     fn new_chat(&mut self, provider: Provider, model: String) {
         self.save_chat(true);
@@ -658,6 +762,8 @@ impl AgentUi {
         self.grants.user_hosts.clear();
         self.memory_hosts.clear();
         self.watch.new_chat();
+        self.grants.mcp_chat.clear();
+        self.end_task();
         self.last_run = None;
         self.dirty = true;
     }
@@ -852,13 +958,20 @@ impl Browser {
         let (title, body, yes, warn, url) = match &ask.approval {
             Approval::Site { origin } => {
                 let site = policy::site_name(origin);
-                (
-                    format!("Let the agent click and type on {site}?"),
-                    "It asks once for each site. It still asks before anything that buys, sends or deletes.".to_string(),
-                    format!("Allow on {site}"),
-                    false,
-                    String::new(),
-                )
+                return json!({
+                    "id": ask.row,
+                    "title": format!("Let the agent click and type on {site}?"),
+                    "body": "Allow keeps it for this site; you can change it in Site permissions. It still asks before anything that buys, sends or deletes.",
+                    "buttons": [
+                        { "answer": "always", "label": "Allow" },
+                        { "answer": "task", "label": "Only this task" },
+                    ],
+                    "no": "Not now",
+                    "more": { "answer": "never", "label": format!("Never on {site}") },
+                    "warn": false,
+                    "url": "",
+                    "tab": ask.tab.map(|t| self.tab_json(t)),
+                });
             }
             Approval::Sensitive { origin, what } => (
                 format!("{what}?"),
@@ -909,6 +1022,28 @@ impl Browser {
                     String::new(),
                 )
             }
+            Approval::McpServer { name, what, every: false, .. } => {
+                return json!({
+                    "id": ask.row,
+                    "title": format!("Let {name} make changes?"),
+                    "body": what,
+                    "buttons": [
+                        { "answer": "task", "label": "Allow for this chat" },
+                        { "answer": "once", "label": "Just this once" },
+                    ],
+                    "no": "No",
+                    "more": null,
+                    "warn": false,
+                    "url": "",
+                    "tab": null,
+                });
+            }
+            Approval::McpServer { name, what, every: true, .. } => {
+                (format!("Let {name} do this?"), what.clone(), "Allow".to_string(), false, String::new())
+            }
+            Approval::McpDestructive { name, what, .. } => {
+                (format!("Let {name} do this?"), format!("{what}. {name} says this can't be undone."), "Allow".to_string(), true, String::new())
+            }
         };
         // Questions about sending something show what the user asked for, and a warning if a
         // page tried to give the agent instructions earlier in the task.
@@ -930,8 +1065,9 @@ impl Browser {
             "id": ask.row,
             "title": title,
             "body": body,
-            "yes": yes,
+            "buttons": [{ "answer": "once", "label": yes }],
             "no": no,
+            "more": null,
             "warn": warn,
             "url": url,
             "items": items,
@@ -994,6 +1130,10 @@ impl Browser {
             "focus": a.focus_seq,
             "keys": { "toggle": actions::shortcut("Ctrl+J") },
             "notes": a.notes_json(self.active.and_then(|t| self.tab(t)).map_or("", |t| t.url.as_str())),
+            "sites": a.grants.rules.iter().map(|r| json!({ "site": r.site, "level": r.level.name() })).collect::<Vec<_>>(),
+            "switches": { "history": a.grants.switches.history, "navigate": a.grants.switches.navigate, "act": a.grants.switches.act },
+            "siteError": a.site_error,
+            "mcp": a.mcp_json(),
         })
     }
 
@@ -1033,7 +1173,7 @@ impl Browser {
             cmd @ ("notes" | "closeNotes" | "noteSave" | "noteOff" | "noteDelete") => self.notes_message(cmd, &msg),
             "approve" => {
                 if let Some(id) = msg["id"].as_u64() {
-                    self.approve(id, msg["yes"].as_bool().unwrap_or(false));
+                    self.approve(id, Answer::from_message(&msg));
                 }
             }
             "undo" => {
@@ -1043,15 +1183,7 @@ impl Browser {
             }
             "setup" => self.setup_key(&text("provider"), &text("key")),
             "signIn" => self.start_sign_in(),
-            "cancelSignIn" => {
-                if let Some(s) = self.agent.signin.take() {
-                    s.cancel.store(true, Ordering::Relaxed);
-                    if let Some(tab) = s.tab {
-                        self.discard_tab(tab);
-                    }
-                }
-                self.agent.dirty = true;
-            }
+            "cancelSignIn" => self.cancel_sign_in(),
             "changeProvider" => {
                 self.agent.setup_open = true;
                 self.agent.setup_error.clear();
@@ -1175,9 +1307,56 @@ impl Browser {
                 }
             }
             "focusPage" => self.focus_content(),
+            "setSite" => {
+                let level = msg["level"].as_str().and_then(policy::Level::from_name);
+                let typed = text("site");
+                let site = match self.agent.grants.rules.iter().find(|r| r.site == typed) {
+                    Some(r) => Ok(r.site.clone()),
+                    None => policy::normalize_site(&typed),
+                };
+                match site {
+                    Ok(site) => {
+                        self.agent.grants.set_rule(&site, level);
+                        self.agent.site_error.clear();
+                        self.agent.save_settings();
+                        self.ui_dirty = true;
+                    }
+                    Err(e) => self.agent.site_error = e,
+                }
+                self.agent.dirty = true;
+            }
+            "setSwitch" => {
+                let on = msg["on"].as_bool().unwrap_or(true);
+                if self.agent.grants.switches.set(&text("name"), on) {
+                    self.agent.save_settings();
+                }
+                self.agent.dirty = true;
+            }
             "newChat" | "openChat" | "deleteChat" | "deleteAllChats" | "continue" => {}
+            other if self.on_mcp_message(other, &msg) => {}
             other => log(&format!("unknown agent command: {other}")),
         }
+    }
+
+    /// The tab menu's "Agent on this site": the level for the site the tab is on (None: ask).
+    pub(super) fn set_tab_site(&mut self, id: TabId, level: Option<policy::Level>) {
+        let Some(url) = self.tab(id).map(|t| t.url.clone()) else { return };
+        if !(url.starts_with("https://") || url.starts_with("http://")) || url.starts_with(super::UI_ORIGIN) {
+            return;
+        }
+        if self.agent.grants.set_site(&policy::origin_of(&url), level).is_some() {
+            self.agent.save_settings();
+            self.agent_changed();
+        }
+    }
+
+    /// The level the tab menu shows for a tab's site: "act", "read", "blocked", "ask", or null
+    /// for a page that isn't a web site.
+    pub(super) fn tab_site_level(&self, url: &str) -> Value {
+        if !(url.starts_with("https://") || url.starts_with("http://")) || url.starts_with(super::UI_ORIGIN) {
+            return Value::Null;
+        }
+        json!(self.agent.grants.level(&policy::origin_of(url)).map_or("ask", policy::Level::name))
     }
 
     /// "Ask the agent" from a tab's menu: open the panel about that tab.
@@ -1255,10 +1434,11 @@ impl Browser {
     }
 
     fn start_sign_in(&mut self) {
-        if let Some(tab) = self.agent.signin.as_ref().and_then(|s| s.tab) {
+        if let Some(tab) = self.agent.signin.as_ref().filter(|s| s.purpose == SignInFor::ChatGpt).and_then(|s| s.tab) {
             self.activate(tab);
             return;
         }
+        self.cancel_sign_in();
         if self.agent.settings.host_id.is_empty() {
             self.agent.settings.host_id = oauth::new_host_id();
             self.agent.save_settings();
@@ -1268,7 +1448,7 @@ impl Browser {
         match worker::sign_in(client.as_deref(), &self.agent.settings.host_id, cancel.clone(), post_from_worker) {
             Ok(url) => {
                 let tab = self.open_tab(url, true, self.active);
-                self.agent.signin = Some(SignIn { tab: Some(tab), cancel });
+                self.agent.signin = Some(SignIn { tab: Some(tab), cancel, purpose: SignInFor::ChatGpt });
                 self.agent.setup_error.clear();
             }
             Err(e) => self.agent.setup_error = format!("Couldn't start signing in: {e}"),
@@ -1277,6 +1457,9 @@ impl Browser {
     }
 
     fn on_sign_in(&mut self, result: Result<Tokens, String>) {
+        if self.agent.signin.as_ref().is_none_or(|s| s.purpose != SignInFor::ChatGpt) {
+            return;
+        }
         let Some(s) = self.agent.signin.take() else { return };
         if let Some(tab) = s.tab {
             self.discard_tab(tab);
@@ -1402,8 +1585,7 @@ impl Browser {
         let tab = tab.or(self.active).filter(|&t| self.tab(t).is_some() && !self.agent.is_signin_tab(t));
         self.agent.tab = tab;
         let mut context = match tab.and_then(|t| self.tab(t)) {
-            Some(t) if t.url == NEW_TAB_URL || t.url.is_empty() => format!("\n\n(The user is on tab {}, a new tab page.)", t.id),
-            Some(t) => format!("\n\n{}", agent::page_block(&t.url, &t.title, &format!("The tab the user is on: tab {}.", t.id))),
+            Some(t) => tab_context(t.id, &t.url, &t.title, self.agent.grants.blocked(&t.url)),
             None => String::new(),
         };
         // The site's notes (05), so the first plan is right.
@@ -1437,14 +1619,30 @@ impl Browser {
             a.add_row(RowKind::Error { link: Some(("Set up".into(), "#setup".into())) }, "The agent isn't set up.", "");
             return self.finish_run();
         };
+        if !self.mcp_tools_ready() {
+            return;
+        }
+        let a = &mut self.agent;
         let model = a.chat.model.clone();
-        let system = agent::system_prompt(provider.company());
+        let connected = a.chat.mcp_tools();
+        let system = agent::system_prompt(provider.company(), !connected.is_empty(), connected.iter().any(|t| t.server == agent::google::ID));
         let body = match provider {
-            Provider::Anthropic if a.chat.trim_here => {
-                anthropic::body_trimmed_here(&model, &a.settings.effort, &system, &actions::anthropic_tools(), &a.chat.history)
+            Provider::Anthropic => {
+                let mut tools = actions::anthropic_tools();
+                tools.extend(mcp::anthropic_tools(connected));
+                if a.chat.trim_here {
+                    anthropic::body_trimmed_here(&model, &a.settings.effort, &system, &tools, &a.chat.history)
+                } else {
+                    anthropic::body(&model, &a.settings.effort, &system, &tools, &a.chat.history)
+                }
             }
-            Provider::Anthropic => anthropic::body(&model, &a.settings.effort, &system, &actions::anthropic_tools(), &a.chat.history),
-            _ => openai::body(&model, &system, &actions::openai_tools(), &a.chat.history),
+            _ => {
+                let mut body = openai::body(&model, &system, &actions::openai_tools(), &a.chat.history);
+                if let Some(list) = body["tools"].as_array_mut() {
+                    list.extend(mcp::openai_namespaces(connected));
+                }
+                body
+            }
         };
         a.run += 1;
         a.cancel = Arc::new(AtomicBool::new(false));
@@ -1466,7 +1664,8 @@ impl Browser {
                     Live::Text(t) => self.agent.live_text.push_str(&t),
                     Live::Note(n) => self.agent.live_note = n,
                     Live::Tool(name) => {
-                        let label = actions::find(&name).map_or(name.as_str(), |a| a.label).to_string();
+                        let connected = mcp::find(self.agent.chat.mcp_tools(), &name).map(|t| format!("{} · {}", t.server_name, t.title));
+                        let label = connected.unwrap_or_else(|| actions::find(&name).map_or(name.as_str(), |a| a.label).to_string());
                         self.agent.live_tool = label;
                         self.ui_dirty = true;
                     }
@@ -1493,6 +1692,7 @@ impl Browser {
                 self.agent.memory_result(run, result);
                 self.agent_changed();
             }
+            WorkerEvent::Mcp(ev) => self.on_mcp(ev),
             WorkerEvent::Models { provider, models } => {
                 if provider == Provider::ChatGpt {
                     let current = self.agent.settings.model_for(provider);
@@ -1614,7 +1814,7 @@ impl Browser {
     /// Run the next tool call of the turn, or send the results back once all are in.
     pub(super) fn next_call(&mut self) {
         loop {
-            if self.agent.phase == Phase::Idle || self.agent.op.is_some() || self.agent.ask.is_some() || self.agent.holds_calls() {
+            if self.agent.phase == Phase::Idle || self.agent.op.is_some() || self.agent.ask.is_some() || self.agent.holds_calls() || self.agent.mcp_call.is_some() {
                 return;
             }
             if self.agent.steer.now {
@@ -1721,7 +1921,7 @@ impl Browser {
         true
     }
 
-    fn approve(&mut self, id: u64, yes: bool) {
+    fn approve(&mut self, id: u64, answer: Answer) {
         if self.agent.ask.as_ref().is_none_or(|a| a.row != id) {
             return;
         }
@@ -1730,7 +1930,7 @@ impl Browser {
         self.agent_changed();
         if let Approval::CheckIn { .. } = ask.approval {
             // The call waits at the front of the queue.
-            if yes {
+            if answer.yes() {
                 self.agent.budget.grant();
                 return self.next_call();
             }
@@ -1740,29 +1940,42 @@ impl Browser {
             self.push_pending();
             return self.send_request();
         }
-        if yes && matches!(ask.approval, Approval::Handoff { .. }) {
+        if answer.yes() && matches!(ask.approval, Approval::Handoff { .. }) {
             self.handoff_done(ask);
-        } else if yes {
-            match &ask.approval {
-                Approval::Site { origin } => {
-                    self.agent.grants.sites.insert(origin.clone());
+            return self.next_call();
+        }
+        let declined = match &ask.approval {
+            Approval::Site { origin } => {
+                let rules = self.agent.grants.rules.clone();
+                let declined = self.agent.answer_site(origin, answer);
+                if self.agent.grants.rules != rules {
                     self.agent.save_settings();
                 }
-                Approval::Url { url } => {
-                    self.agent.grants.seen.insert(policy::link_key(url).to_string());
-                }
-                Approval::CrossSite { to, .. } => {
-                    let text = ask.call.input.as_ref().ok().and_then(|i| i["text"].as_str()).unwrap_or_default();
-                    self.agent.watch.reads.allow(to, text);
-                }
-                _ => {}
+                declined
             }
-            if self.run_approved(ask.call, ask.row, ask.approval) {
-                return;
+            _ if !answer.yes() => Some(NO.to_string()),
+            Approval::McpServer { server, every: false, .. } if answer == Answer::Task => {
+                self.agent.grants.mcp_chat.insert(server.clone());
+                None
             }
-        } else {
-            let msg = "The user said no. Don't try another way around it; ask them what they'd like instead.";
-            self.finish_call(&ask.call.id, ask.row, Outcome::Declined(msg.into()));
+            Approval::Url { url } => {
+                self.agent.grants.seen.insert(policy::link_key(url).to_string());
+                None
+            }
+            Approval::CrossSite { to, .. } => {
+                let text = ask.call.input.as_ref().ok().and_then(|i| i["text"].as_str()).unwrap_or_default();
+                self.agent.watch.reads.allow(to, text);
+                None
+            }
+            _ => None,
+        };
+        match declined {
+            None => {
+                if self.run_approved(ask.call, ask.row, ask.approval) {
+                    return;
+                }
+            }
+            Some(msg) => self.finish_call(&ask.call.id, ask.row, Outcome::Declined(msg)),
         }
         self.next_call();
     }
@@ -1786,7 +1999,7 @@ impl Browser {
     /// Esc: "Not now" to a question on screen, otherwise stop.
     pub(super) fn agent_escape(&mut self) {
         match self.agent.ask.as_ref().filter(|a| !matches!(a.approval, Approval::Handoff { .. })).map(|a| a.row) {
-            Some(id) => self.approve(id, false),
+            Some(id) => self.approve(id, Answer::No),
             // A hand-off has no "Not now": Esc stops.
             None => self.stop_agent("Stopped."),
         }
@@ -1819,6 +2032,9 @@ impl Browser {
                 self.finish_call(&ask.call.id, ask.row, Outcome::Declined("Stopped by the user.".into()));
             }
         }
+        if let Some((id, row)) = self.agent.mcp_call.take() {
+            self.finish_call(&id, row, Outcome::Failed("Stopped by the user.".into()));
+        }
         self.agent.queue.clear();
         self.agent.chat.close_calls("The user stopped the agent before this ran.");
         self.push_pending();
@@ -1829,11 +2045,14 @@ impl Browser {
     fn finish_run(&mut self) {
         let tab = self.agent.tab;
         let a = &mut self.agent;
+        a.end_task();
         a.phase = Phase::Idle;
         a.queue.clear();
         a.op = None;
         a.ask = None;
         a.steer = steer::Steer::default();
+        a.mcp_call = None;
+        a.tools_wait = None;
         a.live_text.clear();
         a.live_note.clear();
         a.live_tool.clear();
@@ -1916,6 +2135,10 @@ impl Browser {
         if self.agent.op.is_some() {
             self.agent_continue();
         }
+        // A chat's first request gave up waiting for a server's listing.
+        if self.agent.tools_wait.is_some_and(|until| Instant::now() >= until) && self.agent.phase == Phase::Thinking {
+            self.send_request();
+        }
     }
 
     pub(super) fn on_tab_loaded_for_agent(&mut self, id: TabId) {
@@ -1941,10 +2164,11 @@ impl Browser {
     /// A tab closed or unloaded.
     pub(super) fn agent_tab_gone(&mut self, id: TabId) {
         if self.agent.is_signin_tab(id) {
-            if let Some(s) = self.agent.signin.take() {
-                s.cancel.store(true, Ordering::Relaxed);
+            if let Some(s) = self.agent.signin.as_mut() {
+                // The tab is going already.
+                s.tab = None;
             }
-            self.agent.dirty = true;
+            self.cancel_sign_in();
         }
         if self.agent.op.as_ref().is_some_and(|o| o.tab == id) {
             let op = self.agent.op.take().expect("checked above");
@@ -1989,9 +2213,97 @@ fn sensitive_many_items(items: &[String]) -> Vec<String> {
 
 mod notes;
 
+/// The tab the user asked from, as the first message says it. A tab on a site with No access
+/// is named only by its origin.
+fn tab_context(id: TabId, url: &str, title: &str, blocked: bool) -> String {
+    if url == NEW_TAB_URL || url.is_empty() {
+        format!("\n\n(The user is on tab {id}, a new tab page.)")
+    } else if blocked {
+        format!("\n\n(The user is on tab {id}, on {}, a site the agent has no access to.)", policy::origin_of(url))
+    } else {
+        format!("\n\n{}", agent::page_block(url, title, &format!("The tab the user is on: tab {id}.")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn agent() -> AgentUi {
+        let mut a = AgentUi::load();
+        // Not the profile's own rules or servers.
+        a.grants = Grants::default();
+        a.settings.mcp_servers.clear();
+        a
+    }
+
+    #[test]
+    fn site_answers_store_or_scope() {
+        let mut a = agent();
+        let o = "https://www.shop.com";
+        // Once: runs, nothing kept.
+        assert_eq!(a.answer_site(o, Answer::Once), None);
+        assert!(a.grants.rules.is_empty() && a.grants.task_sites.is_empty());
+        assert_eq!(a.grants.level(o), None);
+        // Only this task: runs, kept for the task.
+        assert_eq!(a.answer_site(o, Answer::Task), None);
+        assert!(a.grants.task_sites.contains(o));
+        assert!(a.grants.rules.is_empty());
+        assert_eq!(policy::check_page(o, "Click", &Default::default(), &a.grants, false), policy::Decision::Run);
+        // ...and ends with it.
+        a.end_task();
+        assert!(a.grants.task_sites.is_empty());
+        assert!(matches!(policy::check_page(o, "Click", &Default::default(), &a.grants, false), policy::Decision::Ask(_)));
+        // Always: saved as Can act for exactly this origin.
+        assert_eq!(a.answer_site(o, Answer::Always), None);
+        assert_eq!(a.grants.rules, vec![policy::Rule { site: o.into(), level: policy::Level::Act }]);
+        a.end_task();
+        assert_eq!(a.grants.level(o), Some(policy::Level::Act));
+        assert_eq!(a.grants.level("https://other.shop.com"), None);
+        // Never: No access for the whole site, the call declined.
+        let msg = a.answer_site(o, Answer::Never);
+        assert_eq!(msg.as_deref(), Some("The user blocked the agent on shop.com."));
+        assert_eq!(a.grants.level(o), Some(policy::Level::Blocked));
+        assert_eq!(a.grants.level("https://other.shop.com"), Some(policy::Level::Blocked));
+        assert_eq!(a.grants.rules, vec![policy::Rule { site: "shop.com".into(), level: policy::Level::Blocked }], "the narrower Allow is gone");
+        // No: declined, nothing kept.
+        let mut b = agent();
+        assert!(b.answer_site(o, Answer::No).is_some());
+        assert!(b.grants.rules.is_empty() && b.grants.task_sites.is_empty());
+    }
+
+    #[test]
+    fn a_new_chat_ends_the_task_grants() {
+        let mut a = agent();
+        a.answer_site("https://a.com", Answer::Task);
+        a.new_chat(Provider::Anthropic, "m".into());
+        assert!(a.grants.task_sites.is_empty());
+    }
+
+    #[test]
+    fn the_first_message_names_a_blocked_tab_by_origin_only() {
+        let c = tab_context(4, "https://mybank.com/accounts/123", "Balance: 5,000", true);
+        assert_eq!(c, "\n\n(The user is on tab 4, on https://mybank.com, a site the agent has no access to.)");
+        let c = tab_context(4, "https://news.example/a", "Story", false);
+        assert!(c.contains("<page url=\"https://news.example/a\" title=\"Story\">"));
+        assert!(tab_context(1, NEW_TAB_URL, "", true).contains("new tab page"));
+    }
+
+    #[test]
+    fn approve_messages() {
+        let m = |v: Value| Answer::from_message(&v);
+        assert_eq!(m(json!({ "answer": "once" })), Answer::Once);
+        assert_eq!(m(json!({ "answer": "task" })), Answer::Task);
+        assert_eq!(m(json!({ "answer": "always" })), Answer::Always);
+        assert_eq!(m(json!({ "answer": "never" })), Answer::Never);
+        assert_eq!(m(json!({ "answer": "no" })), Answer::No);
+        assert_eq!(m(json!({ "answer": "sure" })), Answer::No);
+        // The first form.
+        assert_eq!(m(json!({ "yes": true })), Answer::Always);
+        assert_eq!(m(json!({ "yes": false })), Answer::No);
+        assert_eq!(m(json!({})), Answer::No);
+        assert!(Answer::Once.yes() && Answer::Task.yes() && Answer::Always.yes() && !Answer::Never.yes() && !Answer::No.yes());
+    }
 
     #[test]
     fn a_batch_question_lists_its_items() {
@@ -2143,8 +2455,8 @@ mod tests {
         assert!(c.chat.rows.is_empty(), "no notice before there's anything to use");
 
         // The system prompt and tools are the same with memory on or off.
-        let on = anthropic::body("claude-opus-5-5", "low", &agent::system_prompt("Anthropic"), &[], &a.chat.history);
-        let off = anthropic::body("claude-opus-5-5", "low", &agent::system_prompt("Anthropic"), &[], &b.chat.history);
+        let on = anthropic::body("claude-opus-5-5", "low", &agent::system_prompt("Anthropic", false, false), &[], &a.chat.history);
+        let off = anthropic::body("claude-opus-5-5", "low", &agent::system_prompt("Anthropic", false, false), &[], &b.chat.history);
         assert_eq!(on["system"], off["system"]);
         assert_eq!(on["tools"], off["tools"]);
     }

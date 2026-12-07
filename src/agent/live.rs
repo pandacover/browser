@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::{
     anthropic,
     chats::{self, ChatStore},
-    creds, http, memory,
+    creds, http, mcp, memory,
     oauth::Tokens,
     openai, page_block, system_prompt, trim,
     types::{Item, Provider, ProviderError, Stop, ToolOutput, ToolResult, Turn},
@@ -46,10 +46,23 @@ fn chatgpt() -> Option<Tokens> {
 }
 
 fn send(provider: Provider, model: &str, auth: Auth, history: &[Item]) -> Result<Turn, ProviderError> {
-    let system = system_prompt(provider.company());
+    send_with(provider, model, auth, history, &[])
+}
+
+/// As the browser sends it, with connected servers' tools (as `send_request` adds them).
+fn send_with(provider: Provider, model: &str, auth: Auth, history: &[Item], connected: &[mcp::ToolSpec]) -> Result<Turn, ProviderError> {
+    let system = system_prompt(provider.company(), !connected.is_empty(), connected.iter().any(|t| t.server == super::google::ID));
     let body = match provider {
-        Provider::Anthropic => anthropic::body(model, "low", &system, &actions::anthropic_tools(), history),
-        _ => openai::body(model, &system, &actions::openai_tools(), history),
+        Provider::Anthropic => {
+            let mut tools = actions::anthropic_tools();
+            tools.extend(mcp::anthropic_tools(connected));
+            anthropic::body(model, "low", &system, &tools, history)
+        }
+        _ => {
+            let mut body = openai::body(model, &system, &actions::openai_tools(), history);
+            body["tools"].as_array_mut().unwrap().extend(mcp::openai_namespaces(connected));
+            body
+        }
     };
     send_body(provider, model, auth, body)
 }
@@ -255,7 +268,7 @@ fn trimmed_conversation(provider: Provider, model: &str, auth: &dyn Fn() -> Auth
     next.push(Item::User("Thanks. Reply with just the word ok.".into()));
     // Anthropic trims on its server; trimming here is its fallback, with mismatched thinking dropped.
     let result = if provider == Provider::Anthropic {
-        let body = anthropic::body_trimmed_here(model, "low", &system_prompt(provider.company()), &actions::anthropic_tools(), &next);
+        let body = anthropic::body_trimmed_here(model, "low", &system_prompt(provider.company(), false, false), &actions::anthropic_tools(), &next);
         send_body(provider, model, auth(), body)
     } else {
         send(provider, model, auth(), &next)
@@ -399,7 +412,7 @@ fn live_tool_stats() {
     }).sum();
     let o = actions::openai_tools();
     let unions = o.iter().flat_map(|t| t["parameters"]["properties"].as_object().cloned().unwrap_or_default().into_values()).filter(|p| p["type"].is_array() || p.get("anyOf").is_some()).count();
-    let body = openai::body("m", &system_prompt("OpenAI"), &o, &[]).to_string();
+    let body = openai::body("m", &system_prompt("OpenAI", false, false), &o, &[]).to_string();
     println!("anthropic: {} strict tools, {opt} optional params; openai: {} tools, {unions} nullable params; body {} bytes", a.len(), o.len(), body.len());
     println!("{}", serde_json::to_string(&a.iter().find(|t| t["name"] == "open_tab")).unwrap());
 }
@@ -668,4 +681,180 @@ fn live_gmail_note_bulk_path() {
         println!("  first action: {:?}; a from: search: {searched}", first.map(|c| &c.name));
         searched
     });
+}
+
+/// The fake MCP server's tools in a conversation, as a chat would carry them (each server its
+/// own `mcp_<id>` namespace on OpenAI, flat `mcp_<id>__<tool>` names on Anthropic): the
+/// provider accepts them, the model calls one, and its result (fenced) goes back.
+fn mcp_conversation(provider: Provider, model: &str, auth: impl Fn() -> Auth) {
+    use std::time::Duration;
+
+    use mcp::{
+        manager::tools_for,
+        rpc::{Client, Wait},
+        stdio::{Stdio, tests::fake_server},
+    };
+    let Some((node, script)) = fake_server() else { return println!("no node: skipped") };
+    let args = vec![script.to_string_lossy().into_owned(), "--modern".into()];
+    let cfg = mcp::ServerConfig {
+        id: "notes".into(),
+        name: "Notes".into(),
+        kind: mcp::Kind::Local { command: node.clone(), args: args.clone(), env: vec![] },
+        enabled: true,
+        disabled_tools: vec![],
+        ask_every: false,
+        timeout_secs: mcp::DEFAULT_TIMEOUT_SECS,
+    };
+    let wait = || Wait::new(Duration::from_secs(20), None);
+    let mut client = Client::connect(Box::new(Stdio::spawn(&node, &args, &[]).unwrap()), &wait()).unwrap();
+    let (tools, skipped) = tools_for(&cfg, &client.list_tools(&wait()).unwrap());
+    let reserved: Vec<&str> = actions::ACTIONS.iter().filter(|a| a.tool).map(|a| a.name).collect();
+    let (connected, _) = mcp::chat_tools(&[(cfg.clone(), tools)], &reserved);
+    println!("{} connected tools (skipped {skipped:?})", connected.len());
+    let mut history = vec![Item::User(
+        "This is a test of a connected tool. Use the Notes server's add_note tool to add a note with the text \"milk\". Call it now, with no other text first.".into(),
+    )];
+    let turn = send_with(provider, model, auth(), &history, &connected).unwrap_or_else(|e| panic!("first turn: {e:?}"));
+    for item in turn.raw.as_array().into_iter().flatten().filter(|i| i["type"] == "function_call" || i["type"] == "tool_use") {
+        println!("call item: {item}");
+    }
+    assert_eq!(turn.stop, Stop::ToolUse, "{turn:?}");
+    let call = &turn.calls[0];
+    let spec = mcp::find(&connected, &call.name).unwrap_or_else(|| panic!("the call names no connected tool: {:?}", call.name));
+    assert_eq!(spec.tool, "add_note");
+    let input = call.input.clone().unwrap();
+    mcp::check_input(&spec.schema, &input).unwrap();
+    let result = client.call_tool(&spec.tool, &input, &wait()).unwrap();
+    let (output, is_error) = mcp::call_output(&spec.server_name, &spec.title, &result);
+    println!("result: {output:?}");
+    history.push(Item::Assistant(turn.raw.clone()));
+    history.push(Item::ToolResults(
+        turn.calls.iter().enumerate().map(|(i, c)| if i == 0 { ToolResult { call_id: c.id.clone(), output: output.clone(), is_error } } else { ToolResult::error(&c.id, "Not run.") }).collect(),
+    ));
+    history.push(Item::User("What number did the new note get? Reply with just the number.".into()));
+    let turn = send_with(provider, model, auth(), &history, &connected).unwrap_or_else(|e| panic!("second turn: {e:?}"));
+    println!("answer: stop {:?}, text {:?}", turn.stop, turn.text);
+    assert!(turn.text.contains('1'), "{turn:?}");
+}
+
+#[test]
+#[ignore]
+fn live_chatgpt_mcp_tools() {
+    let Some(t) = chatgpt() else { return println!("no ChatGPT sign-in saved; skipped") };
+    let model = std::env::var("LIVE_MODEL").unwrap_or_else(|_| super::default_model(Provider::ChatGpt).into());
+    println!("model {model}, token expires in {} s", t.expires_at as i64 - now());
+    mcp_conversation(Provider::ChatGpt, &model, || Auth::ChatGpt(chatgpt().unwrap()));
+}
+
+#[test]
+#[ignore]
+fn live_anthropic_mcp_tools() {
+    let Some(key) = creds::load(creds::ANTHROPIC_KEY) else { return println!("no Anthropic key saved; skipped") };
+    mcp_conversation(Provider::Anthropic, anthropic::DEFAULT_MODEL, || Auth::Key(key.clone()));
+}
+
+/// Google's tools in a conversation (namespace `mcp_google`, the system prompt's Google
+/// sentence), run against the fake Google: the provider takes their schemas, and the model
+/// searches, then changes every email it found in one `gmail_modify` call.
+fn google_conversation(provider: Provider, model: &str, auth: impl Fn() -> Auth) {
+    use super::google::{self, tests::Fake};
+    let Some(fake) = Fake::start(&["--messages", "3"]) else { return println!("no node: skipped") };
+    fake.connect();
+    let (tools, _) = mcp::parse_tools(google::ID, google::NAME, &fake.session.list().unwrap());
+    let reserved: Vec<&str> = actions::ACTIONS.iter().filter(|a| a.tool).map(|a| a.name).collect();
+    let mut cfg = mcp::google_server();
+    cfg.enabled = true;
+    let (connected, _) = mcp::chat_tools(&[(cfg, tools)], &reserved);
+    let mut history = vec![Item::User(
+        "This is a test of the Gmail tools on a test mailbox. Find the emails in my inbox, then add the label \"Receipts\" to all of them and archive them. Start now, with no other text first.".into(),
+    )];
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut modified = None;
+    for round in 0..4 {
+        let turn = send_with(provider, model, auth(), &history, &connected).unwrap_or_else(|e| panic!("turn {round}: {e:?}"));
+        for item in turn.raw.as_array().into_iter().flatten().filter(|i| i["type"] == "function_call" || i["type"] == "tool_use") {
+            println!("call item: {item}");
+        }
+        if turn.stop != Stop::ToolUse {
+            println!("answer: {:?}", turn.text);
+            break;
+        }
+        let mut results = Vec::new();
+        for c in &turn.calls {
+            let spec = mcp::find(&connected, &c.name).unwrap_or_else(|| panic!("the call names no Google tool: {:?}", c.name));
+            let input = c.input.clone().unwrap();
+            mcp::check_input(&spec.schema, &input).unwrap();
+            if spec.tool == "gmail_modify" {
+                modified = Some(input.clone());
+            }
+            let (output, is_error, _, _) = fake.session.call(spec, &input, cancel.clone());
+            results.push(ToolResult { call_id: c.id.clone(), output, is_error });
+        }
+        history.push(Item::Assistant(turn.raw.clone()));
+        history.push(Item::ToolResults(results));
+        if modified.is_some() {
+            break;
+        }
+    }
+    let input = modified.expect("the model changed the emails with gmail_modify");
+    println!("gmail_modify: {input}");
+    assert_eq!(input["ids"].as_array().map(Vec::len), Some(3), "all three in one call");
+    assert_eq!(fake.get("/_log")["modifies"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore]
+fn live_chatgpt_google_tools() {
+    let Some(t) = chatgpt() else { return println!("no ChatGPT sign-in saved; skipped") };
+    let model = std::env::var("LIVE_MODEL").unwrap_or_else(|_| super::default_model(Provider::ChatGpt).into());
+    println!("model {model}, token expires in {} s", t.expires_at as i64 - now());
+    google_conversation(Provider::ChatGpt, &model, || Auth::ChatGpt(chatgpt().unwrap()));
+}
+
+#[test]
+#[ignore]
+fn live_anthropic_google_tools() {
+    let Some(key) = creds::load(creds::ANTHROPIC_KEY) else { return println!("no Anthropic key saved; skipped") };
+    google_conversation(Provider::Anthropic, anthropic::DEFAULT_MODEL, || Auth::Key(key.clone()));
+}
+
+/// The connector against the user's real Google account, if they connected one: search, make a
+/// label, label two emails, undo, and delete the label through the API. Nothing leaves this
+/// computer except to Google, and only counts are printed.
+#[test]
+#[ignore]
+fn live_google() {
+    use serde_json::json;
+
+    use super::google::{self, Session};
+    let s = Session::google();
+    let Some(account) = s.account() else { return println!("no Google client set up; skipped") };
+    if account.tokens.is_none() {
+        return println!("Google isn't connected; skipped");
+    }
+    let api = s.api(None);
+    let run = |tool: &str, input: Value| google::run(&api, &s.state, tool, &input).unwrap_or_else(|e| panic!("{tool}: {e}"));
+    let found: Value = serde_json::from_str(&run("gmail_search", json!({ "query": "in:inbox", "max": 2 })).output).unwrap();
+    let ids: Vec<String> = found["emails"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
+    println!("found {} emails", ids.len());
+    if ids.len() < 2 {
+        return println!("fewer than two emails in the inbox; skipped the rest");
+    }
+    let name = format!("Agent test {}", super::oauth::random_token(4).replace(['-', '_'], "x"));
+    run("gmail_create_label", json!({ "name": name }));
+    let labels = |id: &str| -> Vec<String> {
+        let m = api.json("GET", &format!("{}/gmail/v1/users/me/messages/{id}?format=minimal", api.gmail), None, 20.0).unwrap();
+        m["labelIds"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect()
+    };
+    let before: Vec<Vec<String>> = ids.iter().map(|id| labels(id)).collect();
+    let done = run("gmail_modify", json!({ "ids": ids, "add": [name] }));
+    println!("modify: {}", done.summary);
+    let label_id = s.state.lock().unwrap().labels.as_ref().unwrap().iter().find(|l| l.name == name).unwrap().id.clone();
+    assert!(ids.iter().all(|id| labels(id).contains(&label_id)));
+    s.undo(done.undo.as_ref().unwrap()).unwrap();
+    let after: Vec<Vec<String>> = ids.iter().map(|id| labels(id)).collect();
+    let sorted = |v: &Vec<Vec<String>>| v.iter().map(|l| { let mut l = l.clone(); l.sort(); l }).collect::<Vec<_>>();
+    assert_eq!(sorted(&after), sorted(&before), "undo put the labels back");
+    api.json("DELETE", &format!("{}/gmail/v1/users/me/labels/{label_id}", api.gmail), None, 5.0).unwrap();
+    println!("label made, used, undone and deleted");
 }

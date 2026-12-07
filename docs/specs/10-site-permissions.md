@@ -1,6 +1,6 @@
 # 10. Site permissions
 
-Status: Proposed · Phase 2 · Size M · Depends on: none
+Status: Built · Phase 2 · Size M · Depends on: none
 
 ## Problem
 
@@ -106,28 +106,33 @@ pub struct Switches {
 }
 ```
 
-`Grants` becomes:
+`Grants` becomes (owned, as before: per-run state still lives in `AgentUi` until 08 moves it
+into `Task`, which can then hold the per-task fields):
 
 ```rust
-pub struct Grants<'a> {
-    pub rules: &'a [Rule],                    // saved, shared by all tasks
-    pub task_sites: &'a BTreeSet<String>,     // "Only this task" origins
-    pub switches: &'a Switches,
-    pub seen: &'a HashSet<String>,            // per task (08)
-    pub user_hosts: &'a HashSet<String>,      // per task (08)
+pub struct Grants {
+    pub rules: Vec<Rule>,                 // saved, sorted by site, one per site
+    pub task_sites: BTreeSet<String>,     // "Only this task" origins
+    pub switches: Switches,
+    pub seen: HashSet<String>,            // per conversation
+    pub user_hosts: HashSet<String>,      // per conversation
+    pub open_hosts: HashSet<String>,      // hosts of open tabs, refreshed before a navigate check
 }
 ```
 
-`fn level_for(origin: &str, g: &Grants) -> Option<Level>` picks the most specific matching
-rule: an exact origin beats a host; a longer host beats a shorter one
-(`mail.google.com` over `google.com`). A host rule matches the host and its subdomains
-(`host_matches`, already in `policy.rs`). No rule: `None` (ask).
+`fn level_for(origin: &str, rules: &[Rule]) -> Option<Level>` (also `Grants::level`) picks the
+most specific matching rule: an exact origin beats a host; a longer host beats a shorter one
+(`mail.google.com` over `google.com`); equally specific rules (only a hand-edited file can
+have them) give the strictest level, Blocked > Read > Act. A host rule matches the host and its
+subdomains (`host_matches`). An origin rule matches only that scheme, host and port (a default
+port is no port). No rule: `None` (ask). A rule always beats "Only this task".
 
 ### The checks
 
-- **New `check_read(origin, g) -> Decision`**, called by `begin_page` for `Act::Read`, `Find`,
-  `Screenshot` and `Wait { text }` before the script runs, and by `get_browser_state` when
-  listing tabs:
+- **New `check_read(origin, g) -> Decision`**, called for every page call (read, find,
+  screenshot, wait, scroll, and the touch calls) once the tab has loaded and right before the
+  first page script runs (`start_act`; earlier, in `begin_page`, the tab may still be on its way
+  to another URL), by `restore_archived`, and by `get_browser_state` when listing tabs:
   - `Blocked` → `Deny("Not allowed on {site} (No access).")`.
   - Otherwise `Run`.
   In `get_browser_state`, tabs on a blocked site are listed as `{ "id", "url": "{origin}",
@@ -139,26 +144,35 @@ rule: an exact origin beats a host; a longer host beats a shorter one
   - `Read` → `Deny("{site} is read only for the agent. Tell the user what to do there.")`;
   - `Act`, or the origin in `task_sites` → on to the sensitive check, then `Run`;
   - `None` → `Ask(Approval::Site)` as today.
+  Touch calls also run this check with an empty target before `locate`, so a read-only or
+  blocked page isn't even looked at.
 - **`check_navigate`** gains, after the scheme checks:
   - `Blocked` (for the target's origin) → `Deny`;
-  - a site the user didn't name, allow or have open (`bare`, `seen`, `allowed_site` all false)
-    with `!switches.navigate` → `Deny("The user turned off opening sites they didn't name.")`
-    instead of asking. With the switch on, unchanged.
+  - with `!switches.navigate`, only a site the user named, has a rule for, allowed for the task
+    or has open in a tab, or a link seen on a page, runs; anything else is
+    `Deny("The user turned off opening sites they didn't name.")` instead of asking. A plain
+    site address (`bare`) doesn't count here: a made-up `https://shop.com/` is exactly a site
+    the user didn't name. With the switch on, unchanged.
   - Read-only sites can be opened and read.
 - **History tools** (`search_history`, `search_archive`) with `!switches.history` → failed
-  with "The user turned off history search for the agent." Results from blocked sites are
-  dropped from every history, archive and bookmark search result.
+  with "The user turned off history search for the agent." (`check_history`). Results from
+  blocked sites are dropped from every history, archive and bookmark search result.
+- **The first message** names the tab the user asked from; on a blocked site it says only
+  "(The user is on tab N, on https://mybank.com, a site the agent has no access to.)".
 
 `approve()` (`src/browser/agent_run.rs`) handles the new answers:
 
 ```rust
-pub enum SiteAnswer { Once, Task, Always, Never }
+pub enum Answer { No, Once, Task, Always, Never }
 ```
 
-`Once` runs the call without saving; `Task` adds the origin to the task's `task_sites`;
-`Always` saves `Rule { site: origin, level: Act }`; `Never` saves `Blocked` and declines the
-call with "The user blocked the agent on {site}.". The panel sends `{"type":"approve","id",
-"answer":"once|task|always|never|no"}`; the old `yes` maps to `always`.
+`Once` runs the call without saving; `Task` adds the origin to `task_sites`, cleared when the
+task ends (`finish_run`) or a new chat starts; `Always` saves `Rule { site: origin, level: Act }`
+for exactly that origin; `Never` saves `Blocked` for the whole site (its host without `www.`,
+replacing an exact rule for that origin, the same as the tab menu does) and declines the call
+with "The user blocked the agent on {site}.". The panel sends `{"cmd":"approve","id",
+"answer":"once|task|always|never|no"}`; the old `yes: true` maps to `always`. Other questions
+treat once/task/always as yes.
 
 ### Storage and migration
 
@@ -172,17 +186,27 @@ call with "The user blocked the agent on {site}.". The panel sends `{"type":"app
 ```
 
 `Settings::from_json` accepts the old array form (`"sites": ["https://github.com"]`) and turns
-each entry into `act`; `to_json` always writes the object. Missing `switches` means all on
-(today's behaviour). Settings saving stays in `save_settings`.
+each entry into `act` for that exact origin (entries that aren't origins are dropped);
+`to_json` always writes the object. Keys are checked (`policy::stored_site`) and kept as the
+kind they are; two keys for one site keep the stricter level. Missing `switches` means all on
+(today's behaviour); only a real `false` turns one off. Settings saving stays in
+`save_settings`.
 
 ### UI
 
-- `ui/agent.js`: the approval card's buttons; a `sites` view (`state.sitesView`) reached from
-  the model menu; messages `"setSite" {site, level|null}`, `"setSwitch" {name, on}`.
-  Typed sites are normalised in Rust (`policy::normalize_site`: lowercase, strip scheme for
-  host rules unless a port or `http:` is given, strip path) and refused if they don't parse.
-- `ui/chrome.js`: the tab menu's **Agent on this site ▸** submenu sends
-  `"agentSite" {id, level}`; Rust resolves the tab's origin.
+- `ui/agent.js`: the approval card's buttons (`buttons`, `no`, `more` in the question); a
+  Site permissions view (`sitesView`, local to the page) reached from the model menu
+  ("Site permissions…"); messages `"setSite" {site, level|null}`, `"setSwitch" {name, on}`.
+  The state carries `sites: [{site, level}]`, `switches` and `siteError`.
+  Typed sites are normalised in Rust (`policy::normalize_site`: lowercase, international names
+  to punycode, strip `*.` and `www.`, strip scheme for host rules unless a port or `http:` is
+  given, drop the default port, strip path) and refused if they don't parse ("That isn't a site
+  address. Type one like example.com.", shown under the field, which keeps the text).
+- `ui/chrome.js`: the tab menu's **Agent on this site** item replaces the menu, in place, with
+  "Agent on {host}" and four choices (Ask first, Can act, Read only, No access), the current
+  one checked; it sends `"agentSite" {id, level|null}`. Each tab in the sidebar state carries
+  `agentSite` ("act", "read", "blocked", "ask", or null for pages that aren't web sites). Rust
+  resolves the tab's origin and sets the rule for its host, replacing an exact rule for it.
 - MCP servers and connectors (12, 13) aren't sites: each gets **Off / Ask / Allow** in 12's
   **Tools and connections** screen, checked by `policy::check_mcp`. The sites view links there.
   The global **act** switch also stops tool calls that 12 classes as writes.

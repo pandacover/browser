@@ -21,6 +21,25 @@
 // closeNotes | noteSave {name, text, seq} | noteOff {name, off} | noteDelete {name}.
 // While Settings' site notes are open, state.notes is {list:[{name, title, builtIn, copy,
 // learned, on, matches, text}], errors:[{file, error}], template, saved, failed, error}.
+// step, ask, tab, current, here, lastRun, dockText, history, draft, draftSeq, focus, keys,
+// sites:[{site, level}], switches:{history, navigate, act}, siteError,
+// mcp:{servers:[{id, name, kind:"remote"|"local"|"google", url|command, args, envNames, enabled, askEveryTime,
+// disabledTools, status:"idle"|"connecting"|"ready"|"signin"|"signingIn"|"failed"|"off", error,
+// toolCount, tools:[{name, title, on, readOnly, destructive}], skipped,
+// google?:{clientSet, connected, account, granted:["Gmail"|"Calendar"]}}], error, changed}}.
+// Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step", text, detail, state?, undo?, link?}.
+// A question: {id, title, body, buttons:[{answer, label}], no, more:{answer, label}|null, warn, url, tab}.
+//
+// We send: ready | send {text} | stop | approve {id, answer:"once"|"task"|"always"|"never"|"no"} |
+// undo {id} | setup {provider, key} | signIn | cancelSignIn | changeProvider | closeSetup |
+// useProvider {provider} | forget {provider} | chooseModel {model} | effort {effort} | newChat |
+// openChat {id} | close | open | showMe | openLink {url} | size {width, height} (dock) | focusPage |
+// setSite {site, level:"act"|"read"|"blocked"|null} | setSwitch {name, on} | mcpRefresh |
+// mcpAdd {kind:"remote", url, name, token} | mcpAdd {kind:"local", command, args, env, name} |
+// mcpSet {id, enabled} | mcpSet {id, askEveryTime} | mcpTool {id, tool, on} | mcpRemove {id} |
+// mcpSignIn {id} | mcpSignOut {id} | googleSetup {clientId, clientSecret}. Tokens, environment
+// values and the Google client secret go to the host once, which keeps them in the credential
+// store; they never come back.
 // Keys never come back from the host: setup only shows "…4f2a".
 
 const host = window.chrome.webview;
@@ -50,6 +69,8 @@ const I = {
   read: '<svg viewBox="0 0 16 16"><path d="M3.75 2.75h5.5l3 3v7.5h-8.5zM9.25 2.75v3h3M6 8.5h4M6 10.75h2.75"/></svg>',
   skip: '<svg viewBox="0 0 16 16"><path d="M4.5 8h7"/></svg>',
   pause: '<svg viewBox="0 0 16 16"><path d="M6 4v8M10 4v8"/></svg>',
+  plug: '<svg viewBox="0 0 16 16"><path d="M6 2.25v3M10 2.25v3M4.25 5.25h7.5v2.5a3.75 3.75 0 0 1-7.5 0zM8 11.5v2.25"/></svg>',
+  dots: '<svg viewBox="0 0 16 16"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.4"/></svg>',
 };
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -69,6 +90,15 @@ let openSites = new Set(); // site groups open in the memory view
 let noteEdit = null; // the site note being edited: {name ("" for a new one), text}
 let noteSeq = 0;
 let noteWaiting = 0; // the save the host hasn't answered yet
+let sitesView = false; // Site permissions is open
+let siteSent = false; // a typed site went to the host; its answer clears the field (or says why not)
+let toolsView = false; // Tools and connections is open
+let addKind = ""; // which add form is open: "remote" | "local" | ""
+let serverSent = false; // a new server went to the host; its answer closes the form (or says why not)
+let openServer = ""; // the server whose tools are listed
+let googleSetup = false; // Google's client setup is open
+let googleSent = false; // a Google client went to the host; its answer closes the setup (or says why not)
+let lastAsk = 0;
 
 // ------------------------------------------------------------------ helpers
 
@@ -142,12 +172,22 @@ function stepHtml(r) {
 function askHtml(a) {
   if (!a) return "";
   if (a.kind === "handoff") {
+    const done = (a.buttons && a.buttons[0]) || { answer: "once", label: "Done" };
     // The user does a step in the page: no "No", Stop ends the task (Esc too).
     return `<div class="ask handoff" data-ask="${a.id}">
     <div class="ask-head"><span class="ico">${I.hand}</span><div><h3>${esc(a.title)}</h3><p>${esc(a.body)}</p></div></div>
-    <div class="actions"><button class="btn-quiet solo" data-act="showMe">Show me</button><button class="btn-primary" data-approve="yes">${esc(a.yes)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button><button class="btn-quiet" data-act="stop">Stop<kbd>Esc</kbd></button></div>
+    <div class="actions"><button class="btn-quiet solo" data-act="showMe">Show me</button><button class="btn-primary" data-answer="${esc(done.answer)}">${esc(done.label)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button><button class="btn-quiet" data-act="stop">Stop<kbd>Esc</kbd></button></div>
   </div>`;
   }
+  // The first answer is Enter's; Esc is no. A site question also has "Never" under More.
+  const answers = (a.buttons || [])
+    .map((b, i) => (i === 0
+      ? `<button class="btn-primary" data-answer="${esc(b.answer)}">${esc(b.label)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button>`
+      : `<button class="btn-quiet" data-answer="${esc(b.answer)}">${esc(b.label)}</button>`))
+    .join("");
+  const more = a.more
+    ? `<details class="more"><summary>More</summary><button class="btn-quiet danger" data-answer="${esc(a.more.answer)}">${esc(a.more.label)}</button></details>`
+    : "";
   return `<div class="ask ${a.warn ? "warn" : ""}" data-ask="${a.id}">
     <div class="ask-head"><span class="ico">${a.warn ? I.warn : I.hand}</span><div><h3>${esc(a.title)}</h3><p>${esc(a.body)}</p></div></div>
     ${a.context ? `<p class="context">${esc(a.context)}</p>` : ""}
@@ -155,7 +195,8 @@ function askHtml(a) {
     ${a.items && a.items.length ? `<ul class="items">${a.items.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
     ${a.preview ? `<div class="preview">${esc(a.preview)}</div>` : ""}
     ${a.warning ? `<p class="warning">${I.warn}<span>${esc(a.warning)}</span></p>` : ""}
-    <div class="actions"><button class="btn-primary" data-approve="yes">${esc(a.yes)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button><button class="btn-quiet" data-approve="no">${esc(a.no)}<kbd>Esc</kbd></button></div>
+    <div class="actions">${answers}<button class="btn-quiet" data-answer="no">${esc(a.no)}<kbd>Esc</kbd></button></div>
+    ${more}
   </div>`;
 }
 
@@ -204,6 +245,9 @@ function renderTranscript() {
       const open = shown.has(r.id);
       blocks.push({ key, html: `<div class="flag-note"><div class="flag-head">${I.shield}<span class="flag-text">${esc(r.text)}</span><button class="link" data-show="${r.id}" aria-expanded="${open}">${open ? "Hide" : "Show"}</button></div><div class="flag-detail"${open ? "" : " hidden"}>${esc(r.detail)}</div></div>` });
     } else if (r.kind === "note") blocks.push({ key, html: `<div class="divider-note">${esc(r.text)}</div>` });
+    else if (r.kind === "notice" && r.link) {
+      blocks.push({ key, html: `<div class="notice offer">${I.plug}<span>${esc(r.text)} <button type="button" class="link" data-link="${esc(r.link.url)}">${esc(r.link.label)}</button></span></div>` });
+    }
     else if (r.kind === "notice") blocks.push({ key, html: `<div class="notice">${I.shield}<span>${esc(r.text)}</span></div>` });
     else if (r.kind === "resume") {
       const go = running ? "" : `<button class="btn-quiet solo" data-act="continue">Continue</button>`;
@@ -413,23 +457,262 @@ function noteClick(d) {
   render();
 }
 
+// ------------------------------------------------------------------ site permissions
+
+const LEVELS = [["act", "Can act"], ["read", "Read only"], ["blocked", "No access"]];
+const SWITCHES = [["history", "Search my history and archive"], ["navigate", "Open sites I didn't name"], ["act", "Click and type on pages"]];
+
+function levelSelect(value, attrs) {
+  return `<select ${attrs}>${LEVELS.map(([v, l]) => `<option value="${v}"${v === value ? " selected" : ""}>${l}</option>`).join("")}</select>`;
+}
+
+function renderSites() {
+  const s = state;
+  const box = $("#sites");
+  if (!box._built) {
+    box.innerHTML = `
+      <h4>Sites</h4>
+      <div id="site-list" class="site-list"></div>
+      <form id="site-form" class="site-add" autocomplete="off">
+        <input id="site-input" name="site" placeholder="example.com" spellcheck="false" aria-label="Add a site">
+        ${levelSelect("blocked", 'id="site-level" aria-label="Its level"')}
+        <button id="site-add" class="btn-quiet solo">Add</button>
+      </form>
+      <div id="site-error-box"></div>
+      <h4>The agent may</h4>
+      <div class="switches">${SWITCHES.map(([n, l]) => `<label class="switch"><input type="checkbox" name="${n}"><span>${l}</span></label>`).join("")}</div>
+      <p class="sites-note">Sites not listed: the agent asks before clicking or typing, and can read them.</p>
+      <div class="back-row"><button type="button" class="btn-quiet solo" data-act="closeSites">Back to the chat</button></div>`;
+    box._built = true;
+  }
+  const list = s.sites || [];
+  const rows = list.length
+    ? list.map((r) => `<div class="site-row" data-site="${esc(r.site)}"><span class="site-name">${esc(r.site)}</span>${levelSelect(r.level, `aria-label="Level for ${esc(r.site)}"`)}<button type="button" class="remove" data-remove="${esc(r.site)}" aria-label="Remove ${esc(r.site)}" title="Remove: ask again">${I.x}</button></div>`).join("")
+    : `<p class="sites-empty">No sites yet. The agent asks the first time it wants to click or type on one.</p>`;
+  const listBox = $("#site-list");
+  if (listBox._html !== rows) {
+    listBox.innerHTML = rows;
+    listBox._html = rows;
+  }
+  const err = s.siteError ? `<div class="setup-error site-error" role="alert">${esc(s.siteError)}</div>` : "";
+  const errBox = $("#site-error-box");
+  if (errBox._html !== err) {
+    errBox.innerHTML = err;
+    errBox._html = err;
+  }
+  if (siteSent && !s.siteError) $("#site-input").value = "";
+  siteSent = false;
+  for (const [n] of SWITCHES) box.querySelector(`input[name="${n}"]`).checked = !!(s.switches && s.switches[n]);
+}
+
+function closeSites() {
+  sitesView = false;
+  render();
+  $("#input")?.focus();
+}
+
+// ------------------------------------------------------------------ tools and connections
+
+const STATUS = {
+  idle: "Not connected yet",
+  connecting: "Connecting…",
+  signin: "Needs sign-in",
+  signingIn: "Signing in…",
+  off: "Off",
+};
+
+function serverStatus(v) {
+  if (v.kind === "google") {
+    const g = v.google || {};
+    if (!g.connected) return v.status === "signingIn" ? "Signing in…" : "Gmail and Calendar · Not connected";
+    if (v.status === "ready" || v.status === "off") {
+      const who = `Connected as ${g.account || "your account"} · ${(g.granted || []).join(", ")}`;
+      return v.status === "off" ? `${who} · Off` : who;
+    }
+  }
+  if (v.status === "ready") return `Connected · ${v.toolCount} ${v.toolCount === 1 ? "tool" : "tools"}`;
+  if (v.status === "failed") return `Failed: ${v.error}`;
+  return STATUS[v.status] || "";
+}
+
+function serverRow(v) {
+  const open = openServer === v.id;
+  const tools = open
+    ? `<div class="mcp-tools">${v.tools.map((t) => `<label class="switch"><input type="checkbox" data-mcp-tool="${esc(t.name)}"${t.on ? " checked" : ""}><span>${esc(t.title)}</span>${t.readOnly ? '<small>reads only</small>' : t.destructive ? '<small class="warn">can delete</small>' : ""}</label>`).join("") || '<p class="sites-empty">No tools listed yet.</p>'}
+        <label class="switch ask-every"><input type="checkbox" data-mcp-every${v.askEveryTime ? " checked" : ""}><span>Ask before every tool</span></label></div>`
+    : "";
+  const google = v.kind === "google" ? v.google || {} : null;
+  // Google: Connect until it's connected (or when its sign-in ended); its switch once it is.
+  const connect = google && (!google.connected || v.status === "signin") && v.status !== "signingIn";
+  const signIn = connect
+    ? `<button type="button" class="btn-quiet solo small" data-google-connect>Connect</button>`
+    : v.status === "signin" && !google ? `<button type="button" class="btn-quiet solo small" data-mcp-signin="${esc(v.id)}">Sign in</button>` : "";
+  const toggle = google && !google.connected ? "" : `<label class="mcp-on" title="${v.enabled ? "Turn off" : "Turn on"}"><input type="checkbox" data-mcp-on${v.enabled ? " checked" : ""} aria-label="Use ${esc(v.name)}"></label>`;
+  const dot = google && !google.connected ? "idle" : v.status;
+  return `<div class="mcp-server${google ? " google" : ""}" data-server="${esc(v.id)}">
+      <div class="site-row mcp-row"><span class="mcp-dot ${esc(dot)}"></span><span class="mcp-text"><span class="site-name">${esc(v.name)}</span><small class="mcp-status">${esc(serverStatus(v))}</small></span>${signIn}
+        ${toggle}
+        <button type="button" class="remove" data-mcp-more="${esc(v.id)}" aria-label="More for ${esc(v.name)}" title="More">${I.dots}</button></div>${tools}</div>`;
+}
+
+function renderTools() {
+  const s = state;
+  const m = s.mcp || { servers: [], error: "", changed: false };
+  const box = $("#tools");
+  if (!box._built) {
+    box.innerHTML = `
+      <h4>Servers</h4>
+      <div id="mcp-list" class="site-list"></div>
+      <div id="mcp-note-box"></div>
+      <form id="google-setup" class="mcp-form google-setup" autocomplete="off" hidden>
+        <p class="setup-intro">Gmail and Calendar connect through your own Google Cloud project, so your mail goes only between this computer and Google.</p>
+        <ol>
+          <li>In Google Cloud, make a project and turn on the <button type="button" class="link" data-link="https://console.cloud.google.com/apis/library/gmail.googleapis.com">Gmail API</button> and the <button type="button" class="link" data-link="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com">Google Calendar API</button>.</li>
+          <li>On <button type="button" class="link" data-link="https://console.cloud.google.com/auth/audience">Audience</button>, publish the app (In production). On <button type="button" class="link" data-link="https://console.cloud.google.com/auth/clients">Clients</button>, create a client of type Desktop app.</li>
+          <li>Copy its client ID and client secret here.</li>
+        </ol>
+        <input name="clientId" placeholder="Client ID (….apps.googleusercontent.com)" spellcheck="false" aria-label="Client ID">
+        <input name="clientSecret" type="password" placeholder="Client secret" aria-label="Client secret">
+        <p class="mcp-warn">Google will say the app isn't verified: it's your own app, so continue.</p>
+        <button class="btn-primary solo">Connect</button>
+      </form>
+      <h4>Add a server</h4>
+      <div class="mcp-kinds">
+        <button type="button" class="btn-quiet solo" data-add-kind="remote">Remote server</button>
+        <button type="button" class="btn-quiet solo" data-add-kind="local">Local command</button>
+      </div>
+      <form id="mcp-remote" class="mcp-form" autocomplete="off" hidden>
+        <input name="url" placeholder="https://example.com/mcp" spellcheck="false" aria-label="Server address">
+        <input name="name" placeholder="Name (optional)" spellcheck="false" aria-label="Name">
+        <input name="token" type="password" placeholder="Token (optional)" aria-label="Token">
+        <button class="btn-primary solo">Connect</button>
+      </form>
+      <form id="mcp-local" class="mcp-form" autocomplete="off" hidden>
+        <input name="command" placeholder="Command, like npx" spellcheck="false" aria-label="Command">
+        <input name="args" placeholder="Arguments" spellcheck="false" aria-label="Arguments">
+        <textarea name="env" rows="2" placeholder="Environment values, one NAME=value per line" spellcheck="false" aria-label="Environment values"></textarea>
+        <input name="name" placeholder="Name (optional)" spellcheck="false" aria-label="Name">
+        <p class="mcp-warn">This program runs on your computer with your permissions. Only add commands you trust.</p>
+        <button class="btn-primary solo">Add</button>
+      </form>
+      <div id="mcp-error-box"></div>
+      <p class="sites-note">Tools that only read run on their own. Anything else asks first, once per chat; tools a server says can delete ask every time.</p>
+      <div class="back-row"><button type="button" class="btn-quiet solo" data-act="closeTools">Back to the chat</button></div>`;
+    box._built = true;
+  }
+  const rows = m.servers.length ? m.servers.map(serverRow).join("") : '<p class="sites-empty">No servers yet. Add one to give the agent its tools.</p>';
+  const list = $("#mcp-list");
+  if (list._html !== rows) {
+    list.innerHTML = rows;
+    list._html = rows;
+  }
+  const note = m.changed ? `<div class="notice mcp-changed">New tools apply to your next chat. <button type="button" class="link" data-act="newChat">New chat</button></div>` : "";
+  if ($("#mcp-note-box")._html !== note) {
+    $("#mcp-note-box").innerHTML = note;
+    $("#mcp-note-box")._html = note;
+  }
+  const err = m.error ? `<div class="setup-error site-error" role="alert">${esc(m.error)}</div>` : "";
+  if ($("#mcp-error-box")._html !== err) {
+    $("#mcp-error-box").innerHTML = err;
+    $("#mcp-error-box")._html = err;
+  }
+  if (serverSent && !m.error) {
+    for (const f of ["#mcp-remote", "#mcp-local"]) $(f).reset();
+    addKind = "";
+  }
+  serverSent = false;
+  if (googleSent && !m.error) {
+    $("#google-setup").reset();
+    googleSetup = false;
+  }
+  googleSent = false;
+  $("#google-setup").hidden = !googleSetup;
+  $("#mcp-remote").hidden = addKind !== "remote";
+  $("#mcp-local").hidden = addKind !== "local";
+  box.querySelectorAll("[data-add-kind]").forEach((b) => b.classList.toggle("on", b.dataset.addKind === addKind));
+}
+
+function openTools() {
+  toolsView = true;
+  sitesView = false;
+  send("mcpRefresh");
+  render();
+}
+
+function closeTools() {
+  toolsView = false;
+  googleSetup = false;
+  render();
+  $("#input")?.focus();
+}
+
+function googleServer() {
+  return ((state.mcp && state.mcp.servers) || []).find((x) => x.kind === "google");
+}
+
+// Connect Google: its setup first if there's no client yet.
+function connectGoogle() {
+  const g = googleServer();
+  if (g && g.google && g.google.clientSet) send("mcpSignIn", { id: g.id });
+  else showGoogleSetup();
+}
+
+function showGoogleSetup() {
+  googleSetup = true;
+  render();
+  $('#google-setup input[name="clientId"]')?.focus();
+}
+
+function serverMenu(id, anchor) {
+  const v = ((state.mcp && state.mcp.servers) || []).find((x) => x.id === id);
+  if (!v) return;
+  const items = [];
+  if (v.kind !== "google" || (v.google && v.google.connected)) {
+    items.push({ label: openServer === id ? "Hide tools" : "Tools", run: () => {
+      openServer = openServer === id ? "" : id;
+      render();
+    } });
+  }
+  if (v.kind === "google") {
+    items.push({ label: v.google && v.google.clientSet ? "Change OAuth client…" : "Set up…", run: showGoogleSetup });
+    if (v.google && v.google.connected) items.push("-", { label: "Disconnect", run: () => send("mcpSignOut", { id }) });
+    openMenu(anchor, items);
+    return;
+  }
+  if (v.kind === "remote") {
+    items.push({ label: "Sign in", run: () => send("mcpSignIn", { id }) });
+    items.push({ label: "Sign out", run: () => send("mcpSignOut", { id }) });
+  }
+  items.push("-", { label: "Remove", run: () => send("mcpRemove", { id }) });
+  openMenu(anchor, items);
+}
+
 // ------------------------------------------------------------------ panel
 
 function renderPanel() {
   const s = state;
   const setup = !!s.setup;
-  // A question from a task in progress always shows, over the memory view and the notes.
-  const memory = !setup && !!s.memory && !s.ask;
-  const notes = !setup && !memory && !!s.notes && !s.ask;
+  // A new question needs the transcript: it shows over every other view.
+  if (s.ask && s.ask.id !== lastAsk) sitesView = toolsView = false;
+  lastAsk = s.ask ? s.ask.id : 0;
+  const sites = !setup && sitesView;
+  const tools = !setup && toolsView;
+  const memory = !setup && !sites && !tools && !!s.memory && !s.ask;
+  const notes = !setup && !sites && !tools && !memory && !!s.notes && !s.ask;
   if (!notes) noteEdit = null;
-  $("#title").textContent = setup ? "Agent" : memory ? "Memory" : s.chat.title || "Agent";
+  $("#title").textContent = setup ? "Agent" : sites ? "Site permissions" : tools ? "Tools and connections" : memory ? "Memory" : s.chat.title || "Agent";
   $("#new-chat").disabled = s.phase !== "idle" || !s.chat.rows.length;
   $("#setup").hidden = !setup;
+  $("#sites").hidden = !sites;
+  $("#tools").hidden = !tools;
   $("#memory").hidden = !memory;
   $("#notes").hidden = !notes;
-  $("#transcript").hidden = setup || memory || notes;
-  $("#composer").hidden = setup || memory || notes;
+  const view = setup || sites || tools || memory || notes;
+  $("#transcript").hidden = view;
+  $("#composer").hidden = view;
   if (setup) return renderSetup();
+  if (sites) return renderSites();
+  if (tools) return renderTools();
   if (memory) return renderMemory();
   if (notes) return renderNotes();
   renderTranscript();
@@ -610,7 +893,13 @@ function modelMenu() {
     items.push("-", { heading: "Effort" });
     for (const e of s.efforts) items.push({ label: e[0].toUpperCase() + e.slice(1), on: e === s.effort, run: () => send("effort", { effort: e }) });
   }
-  items.push("-", { label: "Site notes", icon: I.read, run: () => send("notes") });
+  items.push("-", { label: "Site permissions…", icon: I.shield, run: () => {
+    sitesView = true;
+    toolsView = false;
+    render();
+  } });
+  items.push({ label: "Tools and connections…", icon: I.plug, run: openTools });
+  items.push({ label: "Site notes", icon: I.read, run: () => send("notes") });
   items.push({ label: "Change what runs the agent", icon: I.swap, run: () => send("changeProvider") });
   openMenu($("#model"), items);
 }
@@ -694,7 +983,20 @@ document.addEventListener("click", (e) => {
   }
   if (!el.closest("#menu")) closeMenu();
   const d = el.dataset;
-  if (d.approve) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), yes: d.approve === "yes" });
+  if (d.answer) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), answer: d.answer });
+  else if (d.remove) send("setSite", { site: d.remove, level: null });
+  else if (d.act === "closeSites") closeSites();
+  else if (d.act === "closeTools") closeTools();
+  else if (d.addKind) {
+    addKind = addKind === d.addKind ? "" : d.addKind;
+    render();
+    if (addKind) $(`#mcp-${addKind} input`).focus();
+  } else if (d.mcpSignin) send("mcpSignIn", { id: d.mcpSignin });
+  else if ("googleConnect" in d) connectGoogle();
+  else if (d.mcpMore) {
+    e.stopPropagation();
+    serverMenu(d.mcpMore, el);
+  }
   else if (d.undo) send("undo", { id: Number(d.undo) });
   else if (d.memUndo) send("memoryUndo", { id: Number(d.memUndo) });
   else if (d.memDel) send("memoryDelete", { file: d.memDel, index: Number(d.index) });
@@ -716,7 +1018,11 @@ document.addEventListener("click", (e) => {
     render();
   } else if (d.link) {
     if (d.link === "#setup") send("changeProvider");
-    else send("openLink", { url: d.link });
+    else if (d.link === "#google") {
+      openTools();
+      const g = googleServer();
+      if (!(g && g.google && g.google.clientSet)) showGoogleSetup();
+    } else send("openLink", { url: d.link });
   } else if (d.choice) {
     setupChoice = setupChoice === d.choice ? "" : d.choice;
     render();
@@ -731,6 +1037,28 @@ document.addEventListener("submit", (e) => {
   e.preventDefault();
   const form = e.target;
   if (form.id === "composer") return submit();
+  if (form.id === "mcp-remote" || form.id === "mcp-local") {
+    const f = Object.fromEntries(new FormData(form));
+    const kind = form.id === "mcp-remote" ? "remote" : "local";
+    if (kind === "remote" ? !f.url.trim() : !f.command.trim()) return;
+    serverSent = true;
+    send("mcpAdd", { kind, ...f });
+    return;
+  }
+  if (form.id === "google-setup") {
+    const f = Object.fromEntries(new FormData(form));
+    if (!f.clientId.trim() || !f.clientSecret.trim()) return;
+    googleSent = true;
+    send("googleSetup", { clientId: f.clientId, clientSecret: f.clientSecret });
+    return;
+  }
+  if (form.id === "site-form") {
+    const site = $("#site-input").value.trim();
+    if (!site) return;
+    siteSent = true;
+    send("setSite", { site, level: $("#site-level").value });
+    return;
+  }
   if (form.dataset.key) {
     const input = form.querySelector('input[name="key"]');
     const key = input.value.trim();
@@ -756,6 +1084,17 @@ $("#memory").addEventListener("keydown", (e) => {
     el.value = el.defaultValue;
     el.blur();
   }
+});
+
+document.addEventListener("change", (e) => {
+  const el = e.target;
+  const row = el.closest(".site-row");
+  const server = el.closest(".mcp-server")?.dataset.server;
+  if (server && "mcpOn" in el.dataset) send("mcpSet", { id: server, enabled: el.checked });
+  else if (server && "mcpEvery" in el.dataset) send("mcpSet", { id: server, askEveryTime: el.checked });
+  else if (server && el.dataset.mcpTool) send("mcpTool", { id: server, tool: el.dataset.mcpTool, on: el.checked });
+  else if (row && el.tagName === "SELECT") send("setSite", { site: row.dataset.site, level: el.value });
+  else if (el.closest(".switches") && el.type === "checkbox") send("setSwitch", { name: el.name, on: el.checked });
 });
 
 $("#input").addEventListener("input", fit);
@@ -797,16 +1136,22 @@ document.addEventListener("keydown", (e) => {
   }
   const ask = state && state.ask;
   const typing = e.target.closest?.("textarea, input");
-  if (ask && e.key === "Enter" && !typing) {
+  if (ask && e.key === "Enter" && !typing && ask.buttons && ask.buttons.length) {
     e.preventDefault();
-    send("approve", { id: ask.id, yes: true });
+    send("approve", { id: ask.id, answer: ask.buttons[0].answer });
   } else if (e.key === "Escape" && ask && ask.kind === "handoff") {
     // A hand-off has no "No": Esc stops, as it does while the agent works.
     e.preventDefault();
     send("stop");
   } else if (e.key === "Escape" && ask) {
     e.preventDefault();
-    send("approve", { id: ask.id, yes: false });
+    send("approve", { id: ask.id, answer: "no" });
+  } else if (e.key === "Escape" && sitesView && mode === "panel") {
+    e.preventDefault();
+    closeSites();
+  } else if (e.key === "Escape" && toolsView && mode === "panel") {
+    e.preventDefault();
+    closeTools();
   } else if (e.key === "Escape" && state && state.phase !== "idle") {
     e.preventDefault();
     send("stop");

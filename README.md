@@ -45,10 +45,10 @@ cargo run
 |---|---|
 | `src/main.rs` | Picks the platform and starts it |
 | `src/browser.rs` | The browser itself, the same on both systems: tabs, spaces, pinning, archiving, split view, layout and the sidebar slide, UI messaging, tab sleeping, fullscreen. Everything native goes through `platform::Host` (the window, its panes, timers) and `platform::View` (one webview) |
-| `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop) |
+| `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop); `agent_run/connections.rs`: connected MCP servers in a chat and the Tools and connections view |
 | `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
 | `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
-| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), trimming long conversations (`trim.rs`), saved chats (`chats.rs`), memory (`memory.rs`) |
+| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT and other OAuth sign-ins (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), trimming long conversations (`trim.rs`), saved chats (`chats.rs`), memory (`memory.rs`), MCP servers (`mcp/`: protocol, stdio and HTTP transports, sign-in, the manager), Gmail and Calendar (`google/`: the built-in connector, its API calls, batches, quota and undo) |
 | `src/library.rs` | History, bookmarks and archived tabs, and the search over them (unit tested) |
 | `src/session.rs` | Profile folder; saving and restoring spaces, tabs, the split, sidebar and window placement; where the library is kept |
 | `src/theme.rs` | Light/dark palette shared with the CSS |
@@ -66,7 +66,7 @@ cargo run
 | `ui/tokens.css`, `ui/fonts/` | Shared colors, type and spacing for every UI page; Inter (OFL), bundled |
 | `ui/prototype/agent-native.html` | The design prototype the UI follows |
 | `ui/mac-host.js` | macOS: gives the UI pages the `chrome.webview` object they use on Windows, over wry's IPC |
-| `tests/` | `address.test.js` (unit), `ui.mjs` (sidebar, toolbar, command bar, new tab and agent pages, headless, fake host), `agent-page.mjs` (the page script against `tests/fixtures/agent/`, headless), `e2e.mjs` (drives the real browser, Windows) |
+| `tests/` | `address.test.js` (unit), `ui.mjs` (sidebar, toolbar, command bar, new tab and agent pages, headless, fake host), `agent-page.mjs` (the page script against `tests/fixtures/agent/`, headless), `e2e.mjs` (drives the real browser, Windows); `fixtures/mcp/server.mjs`, a fake MCP server, and `fixtures/google/server.mjs`, a fake Gmail, Calendar and Google sign-in, for `cargo test` |
 
 ### How it fits together
 
@@ -84,7 +84,7 @@ cargo run
   `pin, unpin, resetPin, setPinHere, clearToday, openArchive, toggleBookmark, splitWith {id}, separate, toggleSplit`,
   `switchSpace, newSpace, renameSpace, spaceColor, deleteSpace, moveToSpace {id, space}`,
   plus `openCommandBar, toggleSidebar, sidebarWidth, minimize, maximize, close, dragWindow` for the window,
-  and `search` (the search row) and `askAboutTab {id}` for the agent.
+  and `search` (the search row), `askAboutTab {id}` and `agentSite {id, level}` for the agent.
   Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark, toggleSplit, toggleAgent` (plus
   `ready, toggleSidebar, minimize, maximize, close, dragWindow, reloadUi`), and gets
   `{type: "state", tab, bookmarked, inactive, color, sidebarButton, windowButtons, sidebar, maximized, split, agent, running}`
@@ -169,8 +169,8 @@ cargo run
   **Continue with ChatGPT** (Sign in with ChatGPT opens a tab the agent can't see or touch, and
   uses your Plus or Pro plan). Keys and sign-in tokens go only into Windows Credential Manager or
   the macOS Keychain, never into the profile's files or a web page. The panel shows only the
-  last four characters. Settings (provider, model, effort, allowed sites) are in `agent.json` in
-  the profile. The model and effort are picked under the message box.
+  last four characters. Settings (provider, model, effort, site permissions, connected servers)
+  are in `agent.json` in the profile. The model and effort are picked under the message box.
 - **What it can do:** see your tabs and spaces; open, switch, close, pin, mute and move tabs;
   make, rename, recolor and delete spaces; split view; search history, bookmarks and the archive,
   and reopen archived tabs; go to addresses, back and forward; read a page (its text plus
@@ -205,7 +205,8 @@ cargo run
   the model reads them, and the panel says "Ignored text on example.com…" with **Show**. This
   lowers the odds of a page steering the agent; the rules below are what hold.
 - **When it asks first** (`src/agent/policy.rs`):
-  - clicking or typing on a site the first time (once per site; "Allow on example.com" is remembered);
+  - clicking or typing on a site with no level set: **Allow** (kept), **Only this task**, **Not
+    now**, or under More **Never on example.com**;
   - every time for targets the page script marks as buying, paying, sending, deleting,
     submitting or signing in;
   - before going to an address it made up itself, unless it's a plain site address, a link it
@@ -217,6 +218,26 @@ cargo run
   give the agent instructions earlier in the task.
   It never touches password fields, the ChatGPT sign-in tab, or the browser's own pages. Enter
   answers yes to a question, Esc no (Esc on "The agent needs you" stops it).
+- **Site permissions** (the model menu, or a tab's menu → Agent on this site): each site can be
+  **Can act**, **Read only** or **No access** (never read, opened or acted on; its tabs' titles
+  and paths aren't sent), or unset (ask). A site rule like `github.com` covers its subdomains;
+  `http://…` or a port makes it exact. Three switches turn off history search, opening sites
+  you didn't name, and clicking and typing anywhere.
+- **Tools and connections** (the model menu): MCP servers whose tools the agent can use next to
+  the browser's own. A remote server is a URL (2026-07-28 or 2025 Streamable HTTP), signed in to
+  in a sign-in tab (OAuth with PKCE) or with a pasted token; a local one is a command it starts
+  (stdio), with environment values. Tokens and values go to the credential store. Each server
+  and each tool has a switch. Tools a server marks read-only run on their own; others ask once
+  per chat (**Allow for this chat**, **Just this once**, **No**); ones it marks destructive ask
+  every time, and so does every tool of a server set to "Ask before every tool". A chat keeps
+  the tools it started with (at most 80). Results are fenced as untrusted data.
+- **Gmail and Calendar** (Tools and connections → Google → Connect): built in, through the
+  user's own Google Cloud OAuth client ("Desktop app"; the setup links to each step). The agent
+  then searches and reads mail, labels, archives or marks many emails in one call (each change
+  has an Undo), writes drafts, and reads and changes calendar events. Sending a draft and
+  changing events ask every time, naming who it reaches; deleting, trashing and marking spam
+  aren't offered. Disconnecting revokes the sign-in at Google. Without it, working in Gmail's
+  or Calendar's pages offers to connect.
 - **Chats:** the chat menu (the panel's title) starts a new chat, reopens an earlier one (20, then
   More…) or deletes them, and sets how long they're kept (30 days by default; 7 days, forever,
   or not at all). They're saved in `chats/` in the profile (screenshots as files beside them;
@@ -351,7 +372,8 @@ run keeps both builds (the binary with its `ui/` folder) as downloadable artifac
 
 ```powershell
 node tests/address.test.js
-cargo test
+cargo test                 # the MCP client's and Google connector's tests run fake servers with
+                           # Node (tests/fixtures/mcp and google, on 127.0.0.1); skipped without Node
 node tests/ui.mjs          # sidebar and command bar in a headless Chromium, with a fake host
 $env:BROWSER_ENGINE="webkit"; node tests/ui.mjs   # the same in WebKit, the macOS engine
                                                   # (npx playwright install webkit first)

@@ -328,6 +328,7 @@ pub fn chat_to_json(chat: &Chat, store_shot: &mut dyn FnMut(&str, &str) -> Strin
         "running": chat.running,
         "trimHere": chat.trim_here,
         "notesSent": chat.notes_sent.iter().collect::<Vec<_>>(),
+        "tools": chat.tools.as_ref().map(|t| t.iter().map(super::mcp::ToolSpec::to_json).collect::<Vec<_>>()),
         "history": history,
         "openCalls": chat.open_calls,
         "results": chat.results.iter().map(|r| result_to_json(r, store_shot)).collect::<Vec<_>>(),
@@ -344,6 +345,7 @@ pub fn chat_from_json(v: &Value, shot: impl Fn(&str) -> Option<String>) -> Optio
     chat.running = v["running"].as_bool().unwrap_or(false);
     chat.trim_here = v["trimHere"].as_bool().unwrap_or(false);
     chat.notes_sent = v["notesSent"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+    chat.tools = v["tools"].as_array().map(|t| t.iter().filter_map(super::mcp::ToolSpec::from_json).collect());
     for item in v["history"].as_array()? {
         chat.history.push(if let Some(t) = item["user"].as_str() {
             Item::User(t.into())
@@ -407,6 +409,19 @@ mod tests {
         ];
         c.running = true;
         c.notes_sent.insert("gmail".into());
+        c.tools = Some(vec![super::super::mcp::ToolSpec {
+            server: "files".into(),
+            server_name: "Files".into(),
+            tool: "read_file".into(),
+            title: "Read file".into(),
+            description: "Reads a file.".into(),
+            input_schema: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+            schema: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+            read_only: true,
+            destructive: false,
+            flat: "mcp_files__read_file".into(),
+            short: "read_file".into(),
+        }]);
         c
     }
 
@@ -417,6 +432,7 @@ mod tests {
         assert_eq!(a.results, b.results);
         assert_eq!(a.rows, b.rows);
         assert_eq!(a.notes_sent, b.notes_sent);
+        assert_eq!(a.tools, b.tools);
     }
 
     #[test]
@@ -555,7 +571,7 @@ mod tests {
         let key = "sk-ant-api03-SECRETSECRETSECRET";
         let mut c = sample(11);
         // Build the request as the browser would, with the key, then save the chat.
-        let body = anthropic::body(&c.model, "low", &system_prompt("Anthropic"), &[], &c.history).to_string();
+        let body = anthropic::body(&c.model, "low", &system_prompt("Anthropic", false, false), &[], &c.history).to_string();
         let headers = anthropic::headers(key, &c.model, &body);
         assert!(headers.iter().any(|(_, v)| v == key));
         c.history.push(Item::User("thanks".into()));

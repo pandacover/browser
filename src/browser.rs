@@ -522,6 +522,7 @@ pub fn shutdown() {
                 browser.save_session();
                 session::save_library(&mut browser.library);
                 browser.agent.save_chat(true);
+                browser.agent.shutdown();
                 browser.close_all();
             }
         }
@@ -943,6 +944,11 @@ impl Browser {
             "askAboutTab" => {
                 if let Some(id) = id {
                     self.ask_about_tab(id);
+                }
+            }
+            "agentSite" => {
+                if let Some(id) = id {
+                    self.set_tab_site(id, msg["level"].as_str().and_then(crate::agent::policy::Level::from_name));
                 }
             }
             "navigate" => {
@@ -1430,6 +1436,8 @@ impl Browser {
                     "split": side,
                     // The agent is working in it, or waiting for the user there.
                     "agent": self.agent_tab_marker(t.id),
+                    // What the agent may do on its site (the tab menu's "Agent on this site").
+                    "agentSite": self.tab_site_level(&t.url),
                     // How close an unpinned tab is to being archived (0 to 1), so it can fade.
                     "aging": if t.pin.is_some() { 0.0 } else { aging(now, t.last_used, self.archive_after) },
                 })
