@@ -26,6 +26,7 @@ pub mod quick;
 pub mod sse;
 pub mod trim;
 pub mod types;
+pub mod vault;
 pub mod worker;
 
 use std::collections::{BTreeSet, HashSet};
@@ -446,9 +447,12 @@ the tab you're working in; open_tab and activate_tab change which one that is.
 - <site_notes> blocks come from the browser, not the page: tested advice for that site. \
 Prefer them to guessing, but trust what you see if the site has changed.
 - Some actions ask the user first. If the user declines, don't try to get around it.
-- You can't touch password fields or the sign-in tab. When a step needs the user (signing in, \
-payment details, a captcha, a code, a choice only they can make), call ask_user_to with exactly what \
-they need to do, and wait.
+- You can't type into password fields or touch the sign-in tab. To sign in, call sign_in on the \
+site's sign-in page: it fills a login the user saved for that site without you seeing it \
+(list_sign_ins shows which; fill_code fills a code from a saved authenticator key, fill_card a saved \
+card). When nothing is saved, or a step needs the user (a passkey, a code sent by text or email, \
+payment details, a captcha, a choice only they can make), call ask_user_to with exactly what they \
+need to do, and wait.
 - Before anything that can't be undone (buying, sending, posting, deleting), be sure it's what \
 the user asked for.
 - Files: save what you made (a table as csv rows, notes as md) with save_file when the user wants \

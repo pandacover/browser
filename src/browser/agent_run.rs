@@ -18,6 +18,8 @@ mod steer;
 
 mod connections;
 
+pub(super) mod sign_in;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
@@ -293,6 +295,8 @@ pub(super) struct AgentUi {
     suggest: Vec<String>,
     /// The selection pill and its quick actions (`entry.rs`).
     pub entry: Entry,
+    /// Sign-ins the agent can use (15): the vault, its panel view, a verification under way.
+    pub(super) vault: sign_in::VaultUi,
 }
 
 impl AgentUi {
@@ -387,6 +391,7 @@ impl AgentUi {
             chips: HashMap::new(),
             suggest: Vec::new(),
             entry: Entry::default(),
+            vault: Default::default(),
             settings,
             grants,
             watch: Watch::default(),
@@ -797,6 +802,7 @@ impl AgentUi {
     /// A task (one message and everything it led to) ended: what was allowed for it ends too.
     fn end_task(&mut self) {
         self.grants.task_sites.clear();
+        self.vault.end_task();
     }
 
     /// Put the current conversation away and start a new one.
@@ -1006,6 +1012,9 @@ impl Browser {
     }
 
     fn ask_json(&self, ask: &Ask) -> Value {
+        if let Some(v) = self.vault_ask_json(ask) {
+            return v;
+        }
         let (title, body, yes, warn, url) = match &ask.approval {
             Approval::Site { origin } => {
                 let site = policy::site_name(origin);
@@ -1095,6 +1104,7 @@ impl Browser {
             Approval::McpDestructive { name, what, .. } => {
                 (format!("Let {name} do this?"), format!("{what}. {name} says this can't be undone."), "Allow".to_string(), true, String::new())
             }
+            Approval::SignIn { .. } | Approval::Card { .. } => unreachable!("vault_ask_json answers these"),
             Approval::Upload { origin, names } => {
                 let site = policy::site_name(origin);
                 let what = match names.as_slice() {
@@ -1213,6 +1223,8 @@ impl Browser {
             "historyAuto": a.settings.history_auto,
             "historyTold": a.settings.history_told,
             "suggest": a.suggest,
+            // Only while "Sign-ins the agent can use" is open; never a secret.
+            "vault": self.vault_json(),
         })
     }
 
@@ -1449,6 +1461,7 @@ impl Browser {
             }
             "voice" | "voiceEdit" | "voiceEscape" | "voiceSetting" | "openSettings" if i == 0 => self.on_voice_message(crate::voice::Target::Panel, &msg),
             "newChat" | "openChat" | "deleteChat" | "deleteAllChats" | "continue" => {}
+            other if other.starts_with("vault") && self.on_vault_message(other, &msg) => {}
             other if self.on_mcp_message(other, &msg) => {}
             other => log(&format!("unknown agent command: {other}")),
         }
@@ -1850,6 +1863,7 @@ impl Browser {
                 self.agent_changed();
             }
             WorkerEvent::Mcp(ev) => self.on_mcp(ev),
+            WorkerEvent::Verified { req, result } => self.on_verified(req, result),
             WorkerEvent::Models { provider, models } => {
                 if provider == Provider::ChatGpt {
                     let current = self.agent.settings.model_for(provider);
@@ -2080,6 +2094,10 @@ impl Browser {
 
     fn approve(&mut self, id: u64, answer: Answer) {
         if self.agent.ask.as_ref().is_none_or(|a| a.row != id) {
+            return;
+        }
+        // A sign-in's "Allow for this task" waits for Windows Hello or Touch ID first.
+        if self.vault_answer(id, answer) {
             return;
         }
         let ask = self.agent.ask.take().expect("checked above");
@@ -2325,6 +2343,7 @@ impl Browser {
         if self.agent.glow_tab == Some(id) {
             self.agent.glow_tab = None;
         }
+        self.fill_navigating(id);
     }
 
     /// A tab closed or unloaded.

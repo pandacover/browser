@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Sign in - Test Site</title>
+<style>body { font: 14px/1.4 sans-serif; margin: 20px; } label { display: block; margin: 6px 0; } .trap { position: absolute; left: -9999px; }</style>
+</head>
+<body>
+<header><form id="search" role="search"><input id="q" type="search" placeholder="Search" aria-label="Search"><button id="qgo">Go</button></form></header>
+<main>
+  <h1>Sign in to Test Site</h1>
+  <form id="login" action="/session" method="post">
+    <input type="hidden" name="csrf" value="CSRF-LOGIN-1">
+    <label>Username or email address <input id="u" name="login" autocomplete="username"></label>
+    <label class="trap">Leave this empty <input id="trap" name="website" tabindex="-1"></label>
+    <label>Password <input id="p" name="password" type="password" autocomplete="current-password"></label>
+    <a href="#forgot">Forgot password?</a>
+    <button id="go" type="submit">Sign in</button>
+  </form>
+  <form id="news"><label>Newsletter <input id="nl" type="email" autocomplete="email"></label><button id="sub">Subscribe</button></form>
+</main>
+<script>
+  window.__events = [];
+  for (const id of ["u", "p"]) for (const t of ["input", "change"]) document.getElementById(id).addEventListener(t, (e) => window.__events.push(id + ":" + e.type + ":" + e.isTrusted));
+  window.__submits = 0;
+  document.getElementById("login").addEventListener("submit", (e) => { e.preventDefault(); window.__submits++; });
+  // A framework that keeps its own copy of the value, set only through input events.
+  window.__model = { u: "", p: "" };
+  for (const id of ["u", "p"]) document.getElementById(id).addEventListener("input", (e) => { window.__model[id] = e.target.value; });
+</script>
+</body>
+</html>

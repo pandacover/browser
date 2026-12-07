@@ -51,7 +51,8 @@ expired session, waiting for a person.
    username, password, and optionally the authenticator setup key ("for 6-digit codes").
    **Import** takes the CSV that Edge and Chrome export (`name,url,username,password`).
 2. Each entry shows site, username, and **When the agent may use it**: *Ask every time*
-   (default), *Ask once per task*, *Always*, *Never*.
+   (default), *Ask once per task*, *Always*, *Never*. A card offers only *Ask every time* and
+   *Never*. *Always* goes back to *Ask every time* after 30 days unused (the entry says so).
 3. In a task:
 
    > Signing in to github.com
@@ -59,10 +60,14 @@ expired session, waiting for a person.
    > [Allow for this task] [Just this once] [No]
 
    Choosing an option that lasts beyond this once asks for Windows Hello / Touch ID first.
+   While it asks, the question's answers wait (No still works); if it says no, times out (2
+   minutes) or isn't set up, the question stays with why, and *Just this once* still works.
+   *Just this once* covers one sign-in (both pages of a two-step one) for 5 minutes. A code
+   for an account the agent signed in to in this task needs no second question.
 4. The step finishes: "Signed in to github.com as octo-me". If the site then asks for an SMS
    code: "github.com wants a code sent to your phone. **Take over**" (07).
-5. **Activity** under the same menu: time, site, sign-in, task, and Filled / Refused /
-   Declined, for 30 days.
+5. **Activity** in the same view: time, site, account, task, and Filled / Refused /
+   Declined (with why), for 30 days.
 
 ## Design
 
@@ -70,41 +75,56 @@ expired session, waiting for a person.
 
 - Index without secrets: `vault.json` in the profile (`session::user_data_dir()`), written with
   the same atomic writer as `agent.json`: `[{id, site, origins:[…], username, kind:"login"|"card",
-  policy:"ask"|"task"|"always"|"never", added, last_used}]`.
+  policy:"ask"|"task"|"always"|"never", added, last_used, always_since, lapsed, totp}]`. On
+  load each entry's origins are checked again (https, no userinfo), so an edited file can't
+  widen a match. (`src/agent/vault/`: the index, matching, decisions and log; `totp.rs`,
+  `csv.rs`, `verify.rs`.)
 - Secrets via `creds::save("vault:<id>", json)` → `{password, totp_secret}` or
-  `{number, expiry, cvc, name}`. Long values already split across entries on Windows
-  (`creds.rs`).
+  `{number, month, year, cvc, name}`. Long values already split across entries on Windows
+  (`creds.rs`). A card's number must pass the Luhn check; its label (`Visa ·· 4242`) stands in
+  for the username.
 - Log: `vault-log.json`, the last 30 days, no secrets.
 
 ### Tools the model sees
 
 | Tool | Parameters | Returns |
 |---|---|---|
-| `sign_in` | `tab_id` (optional), `username` (optional, to pick between several saved for the site), `submit` (default true) | `{ok, filled: ["username","password"], submitted, account: "octo-me"}` or a reason |
+| `sign_in` | `tab_id` (optional), `username` (optional, to pick between several saved for the site), `submit` (default true) | a sentence and `{ok, filled: ["username","password"], submitted, account: "octo-me"}`, or a reason (pointing at `ask_user_to` when nothing is saved) |
 | `fill_code` | `ref` (optional: the code field; otherwise the page's one-time-code field) | `{ok}` |
 | `fill_card` | `tab_id` (optional) | `{ok, card: "Visa ·· 4242"}` |
-| `list_sign_ins` | — | sites and usernames available (no secrets, no policy details) |
+| `list_sign_ins` | — | sites and usernames available (no secrets, no policy details; not *Never* entries, nor sites that are *No access* or *Read only*) |
 
 None returns a secret. `read_page` keeps hiding password values (`hidesValue` in the page
-script), and screenshots show the browser's own masking.
+script), and also hides every value filled from the vault and any `one-time-code` field;
+screenshots show the browser's own masking.
 
 ### Filling
 
-1. The browser, not the page, gives the tab's origin. The page script gets a new function
-   `loginForm()` that finds the username field, password field and submit button (by
-   `autocomplete` attributes first, then types and labels), in the top frame or a same-origin
-   frame only, and returns their refs. A form in a cross-origin frame is refused.
+1. The browser, not the page, gives the tab's origin. The page script gets new functions
+   `loginForm()`, `codeField({ref?})` and `cardForm()` that find the fields (username,
+   password and submit button; the one-time-code field; the card's fields in the form holding
+   its number) by `autocomplete` attributes first, then types and labels, in the top frame or a
+   same-origin frame only, and return their refs and the frame's origin, which must be the tab's.
+   Hidden and off-page fields (honeypots) are skipped. A page asking only for the username
+   (step one of two) gives no password; a sign-up or password change (`new-password`, or two
+   unmarked password fields in one form) is refused. A form in a cross-origin frame is refused
+   (a frame whose address or title says it's a sign-in or a payment form is reported as such).
 2. The saved entry must match the origin exactly by scheme and host (`https` only; a saved
-   `github.com` matches `github.com` and `www.github.com`, not `github.com.evil.io`). The
-   match is done in Rust with `policy::parse_url`, never by the model.
-3. Rust asks per the entry's policy (new `Approval::SignIn { origin, username }` and
-   `Approval::Card { origin, card }` in `policy.rs`).
-4. Values go straight from the credential store into the page: on Windows by focusing each field
-   and `Input.insertText` through `View::cdp` (real typing; pages can't tell it from the user's);
-   on macOS through a page-script function `fillSecret(ref, value)` that sets the value and fires
-   `input`/`change`. The value is never placed in a `ToolResult`, a `Row`, the log or any
-   webview other than the target tab. The Rust strings holding it are dropped right after
-   (`zeroize` crate).
+   `github.com` matches `github.com` and `www.github.com`, not `github.com.evil.io` nor
+   `gist.github.com`, which needs its own entry; a saved port matches only that port; an
+   address with a user name in it never matches). The match is done in Rust with
+   `policy::parse_url` (which also turns IDN hosts into punycode), never by the model.
+3. Rust asks per the entry's policy (new `Approval::SignIn { origin, username, id, code }`,
+   which also asks about codes, and `Approval::Card { origin, card, id }` in `policy.rs`).
+4. Values go straight from the credential store into the page: on Windows by `focusField(ref)`
+   (which empties the field) and `Input.insertText` through `View::cdp` (real typing; pages
+   can't tell it from the user's), checked with `fieldState(ref)` (its length only); when that
+   route fails or the page doesn't take it as typed, and on macOS, and for lists (a card's
+   expiry), through a page-script function `fillSecret({ref, value})` that sets the value and
+   fires `input`/`change`. Before each value goes in, the tab must still be on the entry's
+   origin; a navigation stops the fill. The value is never placed in a `ToolResult`, a `Row`,
+   the log or any webview other than the target tab. The Rust strings holding it are dropped
+   right after (`zeroize` crate).
 5. TOTP: RFC 6238 (SHA-1, 30 s, 6 digits) computed in Rust from the base32 secret.
 
 ### Rule changes in `policy.rs`
@@ -115,13 +135,18 @@ script), and screenshots show the browser's own masking.
   is unchanged: never touched.
 - Cards: `fill_card` asks every time, whatever the entry's policy. No "always" for cards.
 - An entry set to *Never* is invisible to `list_sign_ins`.
+- `check_sign_in` (10): a *No access* site never gets a login and a *Read only* one never has
+  one typed in, and the "Click and type on pages" switch applies. On a site that isn't listed,
+  the sign-in question stands in for 10's "may the agent act here" question. Only `https` pages.
 
 ### User verification
 
 Turning an entry to *Always*, or answering *Allow for this task*, requires Windows Hello
 (`Windows.Security.Credentials.UI.UserConsentVerifier`) or Touch ID
 (`LAContext evaluatePolicy`, via objc2). *Ask every time* answers need only the panel click.
-"This task" approvals end when the task finishes or after 2 hours.
+"This task" approvals end when the task finishes or after 2 hours. When neither is set up, the
+question says so and offers *Just this once* (the `CredUIPromptForWindowsCredentials` fallback
+isn't built; see Open questions).
 
 ### macOS
 

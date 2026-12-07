@@ -5,7 +5,9 @@
 //! - Clicking and typing on a site needs the user's go-ahead for that site, once. Targets the
 //!   page script labels as sensitive (submit, pay, buy, send, delete, post, sign in) ask every
 //!   time; that labelling is best effort, the per-site rule is the guarantee.
-//! - Password fields and the sign-in tab are never touched.
+//! - Password fields and the sign-in tab are never touched by clicking or typing. A password
+//!   is only ever filled by `sign_in` (15), with a login the user saved for that exact origin,
+//!   on a site where the agent may act (`check_sign_in`), after the entry's question.
 //! - A URL the agent puts together could carry the user's data out, so going somewhere runs
 //!   without asking only for links seen on pages the agent read, a plain site address, or sites
 //!   the user allowed or named. Anything else shows the full address first. A site address is
@@ -172,6 +174,12 @@ pub enum Approval {
     /// Put the user's files into a page: "Upload cv.pdf to jobs.example.com?" (once per chat
     /// per site).
     Upload { origin: String, names: Vec<String> },
+    /// Fill a saved login into the page (15): "Sign in to github.com as octo-me?". `code`: a
+    /// 6-digit code from its authenticator key.
+    /// `id`: the saved entry's.
+    SignIn { origin: String, username: String, id: String, code: bool },
+    /// Fill a saved card (15), asked every time: "Fill Visa ·· 4242 on shop.example?".
+    Card { origin: String, card: String, id: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -399,6 +407,23 @@ pub fn check_upload(origin: &str, names: &[String], g: &Grants, signin_tab: bool
         Decision::Run if g.uploads.contains(origin) => Decision::Run,
         Decision::Run => Decision::Ask(Approval::Upload { origin: origin.into(), names: names.to_vec() }),
         other => other,
+    }
+}
+
+/// Filling a saved sign-in or card on a page at `origin` (15): only where the agent may click
+/// and type (not Read only or No access, not with the switch off, never the sign-in tab), and
+/// only on https. Whether to ask is the entry's setting (`agent::vault`), not the site's: the
+/// sign-in's own question stands in for "Let the agent click and type here?".
+pub fn check_sign_in(origin: &str, g: &Grants, signin_tab: bool) -> Decision {
+    match check_page(origin, "Sign in on", &Target::default(), g, signin_tab) {
+        Decision::Deny(_) if g.level(origin) == Some(Level::Read) => {
+            Decision::Deny(format!("{} is read only for the agent, so it can't sign in there. Ask the user to sign in with ask_user_to.", site_name(origin)))
+        }
+        Decision::Deny(m) => Decision::Deny(m),
+        _ if parse_url(origin).is_none_or(|u| u.scheme != "https") => {
+            Decision::Deny(format!("Saved sign-ins are only filled on https pages, and {} isn't one. Ask the user to sign in with ask_user_to.", site_name(origin)))
+        }
+        _ => Decision::Run,
     }
 }
 
@@ -963,6 +988,28 @@ mod tests {
         let pw = Target { password: true, ..Default::default() };
         assert!(matches!(check_page("https://github.com", "Type into", &pw, &g, false), Decision::Deny(m) if m.contains("password")));
         assert!(matches!(check_page("https://github.com", "Click", &plain, &g, true), Decision::Deny(m) if m.contains("sign-in")));
+    }
+
+    #[test]
+    fn signing_in_needs_a_site_the_agent_may_act_on() {
+        let mut g = rules(&[("mybank.com", Level::Blocked), ("news.example", Level::Read), ("github.com", Level::Act)]);
+        // No access never gets a login; Read only never types one.
+        assert_eq!(check_sign_in("https://mybank.com", &g, false), Decision::Deny("Not allowed on mybank.com (No access).".into()));
+        assert_eq!(check_sign_in("https://www.mybank.com", &g, false), Decision::Deny("Not allowed on mybank.com (No access).".into()));
+        assert!(matches!(check_sign_in("https://news.example", &g, false), Decision::Deny(m) if m.contains("read only") && m.contains("ask_user_to")));
+        // Can act, and sites not listed (the sign-in's own question asks): run.
+        assert_eq!(check_sign_in("https://github.com", &g, false), Decision::Run);
+        assert_eq!(check_sign_in("https://unlisted.example", &g, false), Decision::Run);
+        // Never over http, never in the sign-in tab, never with clicking and typing off.
+        assert!(matches!(check_sign_in("http://unlisted.example", &g, false), Decision::Deny(m) if m.contains("https")));
+        assert!(matches!(check_sign_in("https://github.com", &g, true), Decision::Deny(m) if m.contains("sign-in tab")));
+        assert!(matches!(check_sign_in("", &g, false), Decision::Deny(_)));
+        g.switches.act = false;
+        assert_eq!(check_sign_in("https://github.com", &g, false), Decision::Deny("The user turned off clicking and typing for the agent.".into()));
+        // And typing into a password field is still refused outright.
+        g.switches.act = true;
+        let pw = Target { password: true, ..Default::default() };
+        assert!(matches!(check_page("https://github.com", "Type into", &pw, &g, false), Decision::Deny(m) if m.contains("password")));
     }
 
     #[test]

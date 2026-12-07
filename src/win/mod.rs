@@ -551,6 +551,11 @@ impl Host {
         let _ = unsafe { SetWindowTextW(self.hwnd, &HSTRING::from(title)) };
     }
 
+    /// The window, for a system dialog that belongs to it (Windows Hello, spec 15).
+    pub fn window_handle(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+
     pub fn is_minimized(&self) -> bool {
         unsafe { IsIconic(self.hwnd).as_bool() }
     }

@@ -933,6 +933,11 @@ impl Host {
         self.window.set_title(title);
     }
 
+    /// The window, for a system dialog that belongs to it. Touch ID's sheet needs none.
+    pub fn window_handle(&self) -> isize {
+        0
+    }
+
     pub fn is_minimized(&self) -> bool {
         self.window.is_minimized()
     }

@@ -7,7 +7,7 @@
 // here, lastRun, dockText, history, keepChats, keepChoices, draft, draftSeq, focus, keys, memory,
 // notes, sites, switches, siteError, mcp, files, folders, prompts:[{id, name, text}],
 // attached:[{id, kind, label}], chips:{rowId: [{kind, label}]}, historyAuto, historyTold,
-// suggest:[prompt text] (the page button's suggested prompts)}.
+// suggest:[prompt text] (the page button's suggested prompts), vault}.
 // history: saved chats, newest first; keepChoices: [{value, label}].
 // memory, only while the memory view is open: {enabled, about:[{index, text}],
 // sites:[{host, file, notes:[{index, text}]}]}.
@@ -19,10 +19,16 @@
 // toolCount, tools:[{name, title, on, readOnly, destructive}], skipped,
 // google?:{clientSet, connected, account, granted:["Gmail"|"Calendar"]}}], error, changed}.
 // files:[{id, name, path, kind:"output"|"download", open}], folders:[{name, path}].
+// vault, only while Sign-ins is open: {entries:[{id, site, username (a card's label), kind:"login"|"card",
+// policy:"ask"|"task"|"always"|"never", totp, lapsed, used}], activity:null|[{when, site, account, task,
+// what:"sign-in"|"code"|"card", outcome:"filled"|"refused"|"declined", why}], error, notice,
+// verifying: the entry waiting for Windows Hello or Touch ID|null, verifier: its name}.
 // Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step"|"resume"|"memory"|"file", text,
 // detail, state?, undo?, link?, memoryId?, undone?, file?}. A file row (a file the agent saved or
 // downloaded) is a chip with its steps.
-// A question: {id, title, body, buttons:[{answer, label}], no, more:{answer, label}|null, warn, url, tab}.
+// A question: {id, title, body, buttons:[{answer, label}], no, more:{answer, label}|null, warn, url, tab,
+// note?, verifying?}: a sign-in question's note (why Windows Hello didn't allow it) and, while
+// Windows Hello or Touch ID is asking, its name (the answers wait; No still works).
 // A long task's check-in is a question like any other ("Keep going" / "Stop here").
 // The composer's / and @ menus are ui/composer.js; it asks composerItems {kind, query, seq} and
 // gets {type:"composerItems", seq, kind, items}.
@@ -41,8 +47,11 @@
 // mcpSignIn {id} | mcpSignOut {id} | googleSetup {clientId, clientSecret} | openFile {id} |
 // showFile {id} | addFolder | removeFolder {path} | composerItems {kind, query, seq} |
 // promptUsed {id} | promptSave {name, text} | promptEdit {id, name, text} | promptDelete {id} |
-// promptImport {text} | historyAuto {on} | historyTold | detach {id}. Tokens, environment values and the Google
-// client secret go to the host once, which keeps them in the credential store; they never come back.
+// promptImport {text} | historyAuto {on} | historyTold | detach {id} | vaultOpen | vaultClose |
+// vaultActivity {on} | vaultAdd {site, username, password, totp} | vaultAddCard {number, expiry, cvc, name} |
+// vaultImport {text} | vaultRemove {id} | vaultPolicy {id, policy}. Tokens, environment values, the Google
+// client secret and saved sign-ins and cards go to the host once, which keeps them in the credential
+// store; they never come back.
 // Keys never come back from the host: setup only shows "…4f2a".
 //
 // Voice (ui/dictation.js): the host also sends {type:"dictation", ..., settings:{speak,
@@ -112,6 +121,7 @@ let lastAsk = 0;
 let foldersView = false; // Files the agent can use is open, over the chat
 let historyOn = null; // the Recent history chip for this message (null: the setting decides)
 let historyNote = false; // its one-line explanation is showing
+let vaultSent = ""; // the Sign-ins form whose values went to the host; its answer clears it (or says why not)
 let sheet = null; // {kind:"form", id?, focus} | {kind:"manage", paste}
 let voice = null; // the last dictation message
 
@@ -201,10 +211,12 @@ function askHtml(a) {
   </div>`;
   }
   // The first answer is Enter's; Esc is no. A site question also has "Never" under More.
+  // While Windows Hello or Touch ID asks (a sign-in for the task), the answers wait.
+  const wait = a.verifying ? " disabled" : "";
   const answers = (a.buttons || [])
     .map((b, i) => (i === 0
-      ? `<button class="btn-primary" data-answer="${esc(b.answer)}">${esc(b.label)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button>`
-      : `<button class="btn-quiet" data-answer="${esc(b.answer)}">${esc(b.label)}</button>`))
+      ? `<button class="btn-primary" data-answer="${esc(b.answer)}"${wait}>${esc(b.label)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button>`
+      : `<button class="btn-quiet" data-answer="${esc(b.answer)}"${wait}>${esc(b.label)}</button>`))
     .join("");
   const more = a.more
     ? `<details class="more"><summary>More</summary><button class="btn-quiet danger" data-answer="${esc(a.more.answer)}">${esc(a.more.label)}</button></details>`
@@ -216,6 +228,8 @@ function askHtml(a) {
     ${a.items && a.items.length ? `<ul class="items">${a.items.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
     ${a.preview ? `<div class="preview">${esc(a.preview)}</div>` : ""}
     ${a.warning ? `<p class="warning">${I.warn}<span>${esc(a.warning)}</span></p>` : ""}
+    ${a.note ? `<p class="ask-note" role="status">${esc(a.note)}</p>` : ""}
+    ${a.verifying ? `<p class="verifying"><span class="spin">${I.spinner}</span>Confirm it's you with ${esc(a.verifying)}…</p>` : ""}
     <div class="actions">${answers}<button class="btn-quiet" data-answer="no">${esc(a.no)}<kbd>Esc</kbd></button></div>
     ${more}
   </div>`;
@@ -661,6 +675,7 @@ function renderTools() {
 }
 
 function openTools() {
+  closeVault();
   toolsView = true;
   sitesView = false;
   send("mcpRefresh");
@@ -761,6 +776,114 @@ function fileMenu(anchor, id) {
   openMenu(anchor, items);
 }
 
+// ------------------------------------------------------------------ sign-ins the agent can use (15)
+
+const POLICIES = [["ask", "Ask every time"], ["task", "Ask once per task"], ["always", "Always"], ["never", "Never"]];
+const CARD_POLICIES = [["ask", "Ask every time"], ["never", "Never"]];
+
+function setHtml(el, html) {
+  if (el._html === html) return;
+  el.innerHTML = html;
+  el._html = html;
+}
+
+function vaultRowHtml(e, v) {
+  const card = e.kind === "card";
+  const name = card ? e.username : e.site;
+  const sub = (card ? ["Card", e.used] : [e.username, e.totp && "6-digit codes", e.used]).filter(Boolean).join(" · ");
+  const waiting = v.verifying === e.id;
+  const opts = (card ? CARD_POLICIES : POLICIES).map(([val, l]) => `<option value="${val}"${val === e.policy ? " selected" : ""}>${l}</option>`).join("");
+  return `<div class="vault-row" data-entry="${esc(e.id)}">
+    <div class="vault-who"><span class="site-name">${esc(name)}</span><small class="vault-sub">${esc(sub)}</small>${
+      e.lapsed ? `<small class="lapsed">Not used for 30 days, so it asks again.</small>` : ""}${
+      waiting ? `<small class="verifying">Confirm it's you with ${esc(v.verifier)}…</small>` : ""}</div>
+    <select aria-label="When the agent may use ${esc(name)}"${waiting ? " disabled" : ""}>${opts}</select>
+    <button type="button" class="remove" data-vault-remove="${esc(e.id)}" aria-label="Remove ${esc(name)}" title="Remove">${I.x}</button>
+  </div>`;
+}
+
+/** One line of the activity log. */
+function activityText(l) {
+  const as = l.account ? ` as ${l.account}` : "";
+  const card = l.account || "a card";
+  const lines = {
+    filled: { "sign-in": `Signed in to ${l.site}${as}`, code: `Filled a code on ${l.site}${as}`, card: `Filled ${card} on ${l.site}` },
+    refused: { "sign-in": `Didn't sign in to ${l.site}`, code: `Didn't fill a code on ${l.site}`, card: `Didn't fill a card on ${l.site}` },
+    declined: { "sign-in": `You said no to signing in to ${l.site}${as}`, code: `You said no to a code on ${l.site}${as}`, card: `You said no to filling ${card} on ${l.site}` },
+  };
+  const what = (lines[l.outcome] && lines[l.outcome][l.what]) || `${l.what} on ${l.site}: ${l.outcome}`;
+  return [l.when, what + (l.why ? `: ${l.why}` : ""), l.task].filter(Boolean).join(" · ");
+}
+
+function renderVault() {
+  const v = state.vault;
+  const box = $("#vault");
+  if (!box._built) {
+    box.innerHTML = `
+      <p class="sites-note vault-intro">The agent can sign in with these without seeing them; each use follows its setting, and a card asks every time. They're kept in this computer's credential store.</p>
+      <h4>Saved</h4>
+      <div id="vault-list" class="site-list"></div>
+      <div id="vault-msg"></div>
+      <h4>Add a sign-in</h4>
+      <form id="vault-add" class="vault-form" autocomplete="off">
+        <input name="site" placeholder="github.com" spellcheck="false" aria-label="Site">
+        <input name="username" placeholder="Username or email" spellcheck="false" aria-label="Username">
+        <input name="password" type="password" placeholder="Password" aria-label="Password" autocomplete="new-password">
+        <input name="totp" placeholder="Authenticator setup key (optional)" spellcheck="false" aria-label="Authenticator setup key, for 6-digit codes" title="The key a site shows when you set up an authenticator app. The agent can then fill its 6-digit codes.">
+        <button type="submit" class="btn-quiet solo">Save</button>
+      </form>
+      <h4>Add a card</h4>
+      <form id="vault-card" class="vault-form" autocomplete="off">
+        <input name="number" inputmode="numeric" placeholder="Card number" aria-label="Card number">
+        <div class="vault-pair"><input name="expiry" placeholder="MM/YY" aria-label="Expiry"><input name="cvc" type="password" inputmode="numeric" placeholder="Security code" aria-label="Security code" autocomplete="off"></div>
+        <input name="name" placeholder="Name on card" aria-label="Name on card">
+        <button type="submit" class="btn-quiet solo">Save card</button>
+      </form>
+      <div class="vault-tools">
+        <label class="btn-quiet solo vault-import">Import passwords file…<input id="vault-import" type="file" accept=".csv,text/csv" hidden></label>
+        <button type="button" class="btn-quiet solo" data-act="vaultActivity">Activity</button>
+      </div>
+      <div id="vault-log-box"></div>
+      <div class="back-row"><button type="button" class="btn-quiet solo" data-act="vaultClose">Back to the chat</button></div>`;
+    box._built = true;
+  }
+  const list = v.entries || [];
+  setHtml($("#vault-list"), list.length
+    ? list.map((e) => vaultRowHtml(e, v)).join("")
+    : `<p class="sites-empty vault-empty">Nothing saved yet. Add a sign-in, or import the passwords file Edge or Chrome exports.</p>`);
+  // Each list shows what's saved: a change waiting for Windows Hello (or refused) isn't, yet.
+  box.querySelectorAll(".vault-row").forEach((row) => {
+    const e = list.find((x) => x.id === row.dataset.entry);
+    if (e) row.querySelector("select").value = e.policy;
+  });
+  setHtml($("#vault-msg"), v.error
+    ? `<div class="setup-error" role="alert">${esc(v.error)}</div>`
+    : v.notice ? `<div class="notice vault-notice" role="status">${esc(v.notice)}</div>` : "");
+  // What was typed goes once; the form clears when the host saved it.
+  if (vaultSent && !v.error) $(`#${vaultSent}`).reset();
+  vaultSent = "";
+  box.querySelector('[data-act="vaultActivity"]').textContent = v.activity ? "Hide activity" : "Activity";
+  setHtml($("#vault-log-box"), !v.activity ? ""
+    : v.activity.length ? `<ul class="vault-log">${v.activity.map((l) => `<li>${esc(activityText(l))}</li>`).join("")}</ul>`
+    : `<p class="vault-log empty">Nothing yet. Every fill, refusal and no is kept for 30 days.</p>`);
+}
+
+function openVault() {
+  sitesView = toolsView = foldersView = false;
+  send("vaultOpen");
+}
+
+/** Another view opens over Sign-ins: the host stops sending it. */
+function closeVault() {
+  if (state && state.vault) send("vaultClose");
+}
+
+function importPasswords(input) {
+  const file = input.files && input.files[0];
+  input.value = "";
+  if (file) file.text().then((text) => send("vaultImport", { text }));
+}
+
 // ------------------------------------------------------------------ panel
 
 function renderPanel() {
@@ -775,18 +898,20 @@ function renderPanel() {
   const sites = !setup && sitesView;
   const tools = !setup && toolsView;
   const folders = !setup && !sites && !tools && foldersView;
-  const memory = !setup && !sites && !tools && !folders && !!s.memory && !s.ask;
-  const notes = !setup && !sites && !tools && !folders && !memory && !!s.notes && !s.ask;
+  const vault = !setup && !sites && !tools && !folders && !!s.vault && !s.ask;
+  const memory = !setup && !sites && !tools && !folders && !vault && !!s.memory && !s.ask;
+  const notes = !setup && !sites && !tools && !folders && !vault && !memory && !!s.notes && !s.ask;
   if (!notes) noteEdit = null;
-  $("#title").textContent = setup ? "Agent" : sites ? "Site permissions" : tools ? "Tools and connections" : memory ? "Memory" : s.chat.title || "Agent";
+  $("#title").textContent = setup ? "Agent" : sites ? "Site permissions" : tools ? "Tools and connections" : vault ? "Sign-ins" : memory ? "Memory" : s.chat.title || "Agent";
   $("#new-chat").disabled = s.phase !== "idle" || !s.chat.rows.length;
   $("#setup").hidden = !setup;
   $("#sites").hidden = !sites;
   $("#tools").hidden = !tools;
   $("#folders").hidden = !folders;
+  $("#vault").hidden = !vault;
   $("#memory").hidden = !memory;
   $("#notes").hidden = !notes;
-  const view = setup || sites || tools || folders || memory || notes;
+  const view = setup || sites || tools || folders || vault || memory || notes;
   $("#transcript").hidden = view;
   $("#composer").hidden = view;
   if (view) $("#outputs").hidden = true;
@@ -794,6 +919,7 @@ function renderPanel() {
   if (sites) return renderSites();
   if (tools) return renderTools();
   if (folders) return renderFolders();
+  if (vault) return renderVault();
   if (memory) return renderMemory();
   if (notes) return renderNotes();
   renderTranscript();
@@ -1186,12 +1312,17 @@ function modelMenu() {
   }
   items.push("-", { label: "Use recent history automatically", on: !!s.historyAuto, icon: I.history, run: () => send("historyAuto", { on: !s.historyAuto }) });
   items.push("-", { label: "Site permissions…", icon: I.shield, run: () => {
+    closeVault();
     sitesView = true;
     toolsView = false;
     render();
   } });
+  items.push({ label: "Sign-ins the agent can use…", icon: I.key, run: openVault });
   items.push({ label: "Tools and connections…", icon: I.plug, run: openTools });
-  items.push({ label: "Site notes", icon: I.read, run: () => send("notes") });
+  items.push({ label: "Site notes", icon: I.read, run: () => {
+    closeVault();
+    send("notes");
+  } });
   const vs = voice?.settings;
   if (vs) {
     items.push("-", { heading: "Voice" });
@@ -1223,7 +1354,10 @@ function chatsMenu() {
       } });
     }
   }
-  items.push("-", { label: "Memory", icon: I.note, run: () => send("memoryOpen") });
+  items.push("-", { label: "Memory", icon: I.note, run: () => {
+    closeVault();
+    send("memoryOpen");
+  } });
   items.push({ label: "Files the agent can use", icon: I.folder, run: () => showFolders(true) });
   if (s.keepChoices && s.keepChoices.length) {
     items.push("-", { heading: "Keep chats" });
@@ -1301,6 +1435,8 @@ document.addEventListener("click", (e) => {
   } else if (d.settings) send("openSettings", { page: d.settings });
   else if (d.answer) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), answer: d.answer });
   else if (d.remove) send("setSite", { site: d.remove, level: null });
+  else if (d.vaultRemove) send("vaultRemove", { id: d.vaultRemove });
+  else if (d.act === "vaultActivity") send("vaultActivity", { on: !(state.vault && state.vault.activity) });
   else if (d.act === "closeSites") closeSites();
   else if (d.act === "closeTools") closeTools();
   else if (d.addKind) {
@@ -1390,6 +1526,20 @@ document.addEventListener("submit", (e) => {
     send("googleSetup", { clientId: f.clientId, clientSecret: f.clientSecret });
     return;
   }
+  if (form.id === "vault-add") {
+    const f = Object.fromEntries(new FormData(form));
+    if (!f.site.trim() || !f.password) return;
+    vaultSent = form.id;
+    send("vaultAdd", { site: f.site, username: f.username, password: f.password, totp: f.totp });
+    return;
+  }
+  if (form.id === "vault-card") {
+    const f = Object.fromEntries(new FormData(form));
+    if (!f.number.trim() || !f.expiry.trim()) return;
+    vaultSent = form.id;
+    send("vaultAddCard", { number: f.number, expiry: f.expiry, cvc: f.cvc, name: f.name });
+    return;
+  }
   if (form.id === "site-form") {
     const site = $("#site-input").value.trim();
     if (!site) return;
@@ -1437,7 +1587,10 @@ document.addEventListener("change", (e) => {
   const el = e.target;
   const row = el.closest(".site-row");
   const server = el.closest(".mcp-server")?.dataset.server;
-  if (server && "mcpOn" in el.dataset) send("mcpSet", { id: server, enabled: el.checked });
+  const saved = el.closest(".vault-row");
+  if (saved && el.tagName === "SELECT") send("vaultPolicy", { id: saved.dataset.entry, policy: el.value });
+  else if (el.id === "vault-import") importPasswords(el);
+  else if (server && "mcpOn" in el.dataset) send("mcpSet", { id: server, enabled: el.checked });
   else if (server && "mcpEvery" in el.dataset) send("mcpSet", { id: server, askEveryTime: el.checked });
   else if (server && el.dataset.mcpTool) send("mcpTool", { id: server, tool: el.dataset.mcpTool, on: el.checked });
   else if (row && el.tagName === "SELECT") send("setSite", { site: row.dataset.site, level: el.value });
@@ -1522,7 +1675,7 @@ document.addEventListener("keydown", (e) => {
   if (sheet && e.target.closest?.("#sheet")) return;
   const ask = state && state.ask;
   const typing = e.target.closest?.("textarea, input");
-  if (ask && e.key === "Enter" && !typing && ask.buttons && ask.buttons.length) {
+  if (ask && e.key === "Enter" && !typing && ask.buttons && ask.buttons.length && !ask.verifying) {
     e.preventDefault();
     send("approve", { id: ask.id, answer: ask.buttons[0].answer });
   } else if (e.key === "Escape" && ask && ask.kind === "handoff") {
@@ -1538,6 +1691,9 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "Escape" && toolsView && mode === "panel") {
     e.preventDefault();
     closeTools();
+  } else if (e.key === "Escape" && state && state.vault && !sitesView && !foldersView && mode === "panel") {
+    e.preventDefault();
+    send("vaultClose");
   } else if (e.key === "Escape" && state && state.phase !== "idle") {
     e.preventDefault();
     send("stop");

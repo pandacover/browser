@@ -2003,6 +2003,189 @@ await check("02 with files: elements after the page's last text (a final input) 
 });
 
 await U.page.context().close();
+// ================================================================== signing in (15)
+// Rust finds the form (loginForm, codeField, cardForm), then fills each field from the
+// credential store: focusField and real typing on Windows (insertText here), checked with
+// fieldState, or fillSecret. No call ever returns a value.
+const PW = "S3cret-LOGIN-pw!";
+const CARD = "4242424242424242";
+const CODE = "287082";
+/** What Rust does on Windows: focus, real typing, then the length check. */
+const typeLikeRust = async (P, ref, value) => {
+  await okCall(P, "focusField", { ref });
+  await P.page.keyboard.insertText(value);
+  return okCall(P, "fieldState", { ref });
+};
+const sweep = (P, secrets) => {
+  const all = results.get(P).join("\n");
+  for (const s of secrets) ok(!all.includes(s), `${s} leaked into a result`);
+};
+
+await check("sign-in: loginForm finds the username, password and submit by autocomplete, not the search box or a hidden trap", async () => {
+  const P = await open("login.html");
+  const f = await okCall(P, "loginForm");
+  const s = await okCall(P, "snapshot");
+  eq([f.username.ref, f.password.ref, f.submit.ref], [byName(s, "Username or email address").ref, byName(s, "Password").ref, byName(s, "Sign in").ref]);
+  eq([f.origin, f.username.select, f.password.select, f.submit.name], [ORIGIN, false, false, "Sign in"]);
+  // Without autocomplete the field before the password is the username, but never the off-page
+  // trap between them (a honeypot for bots).
+  await js(P, () => document.getElementById("u").removeAttribute("autocomplete"));
+  eq((await okCall(P, "loginForm")).username.ref, f.username.ref);
+  await P.page.context().close();
+});
+
+await check("sign-in: without autocomplete, the field before the password and a Log in button; a sign-up's new password is never used", async () => {
+  const P = await open("login-plain.html");
+  const f = await okCall(P, "loginForm");
+  const s = await okCall(P, "snapshot");
+  eq([f.username.ref, f.password.ref, f.submit.ref], [byName(s, "Email").ref, byName(s, "Password").ref, byName(s, "Log in").ref]);
+  const S = await open("signup.html");
+  const r = await call(S, "loginForm");
+  eq([r.ok, /new password/.test(r.error), r.crossOrigin], [false, true, undefined]);
+  const N = await open("news.html");
+  eq(await call(N, "loginForm"), { ok: false, error: "There's no sign-in form on this page." });
+  for (const p of [P, S, N]) await p.page.context().close();
+});
+
+await check("sign-in: two steps: the username and Next first, then the password and Sign in; hidden fields are skipped", async () => {
+  const P = await open("login-two-step.html");
+  let f = await okCall(P, "loginForm");
+  let s = await okCall(P, "snapshot");
+  eq([f.username.ref, f.password, f.submit.ref], [byName(s, "Email or phone").ref, null, byName(s, "Next").ref]);
+  eq(await typeLikeRust(P, f.username.ref, "octo@example.com"), { ok: true, length: 16 });
+  await okCall(P, "click", { ref: f.submit.ref });
+  f = await okCall(P, "loginForm");
+  s = await okCall(P, "snapshot");
+  eq([f.username, f.password.ref, f.submit.ref], [null, byName(s, "Enter your password").ref, byName(s, "Sign in").ref]);
+  await P.page.context().close();
+});
+
+await check("sign-in: a newsletter box alone isn't a sign-in form", async () => {
+  const P = await open("login.html");
+  await js(P, () => document.getElementById("login").remove());
+  eq(await call(P, "loginForm"), { ok: false, error: "There's no sign-in form on this page." });
+  await P.page.context().close();
+});
+
+await check("sign-in: a form in a cross-origin frame is refused; one in a same-origin frame is found and filled", async () => {
+  const P = await open("login-frame.html");
+  const r = await call(P, "loginForm");
+  eq([r.ok, r.crossOrigin, /another site/.test(r.error)], [false, true, true]);
+  // A frame says what it is only by its address and title: a sign-in frame isn't a card form,
+  // a payment provider's is; an advert is neither.
+  eq(await call(P, "cardForm"), { ok: false, error: "There's no card form on this page." });
+  await js(P, () => { const f = document.getElementById("cross"); f.title = "Secure payment input frame"; f.src = f.src.replace("login.html", "card.html"); });
+  await P.page.waitForTimeout(300);
+  const c = await call(P, "cardForm");
+  eq([c.ok, c.crossOrigin, /another site/.test(c.error)], [false, true, true]);
+  eq((await call(P, "loginForm")).error, "There's no sign-in form on this page.");
+  const S = await open("login-frame-same.html");
+  const f = await okCall(S, "loginForm");
+  eq(f.origin, ORIGIN);
+  ok(f.username && f.password && f.submit, "all three, inside the frame");
+  eq(await typeLikeRust(S, f.password.ref, PW), { ok: true, length: PW.length });
+  eq(await js(S, () => document.getElementById("same").contentDocument.getElementById("p").value), PW);
+  sweep(S, [PW]);
+  for (const p of [P, S]) await p.page.context().close();
+});
+
+await check("sign-in: focus then typing replaces what was there, as the user's input; fieldState says only the length", async () => {
+  const P = await open("login.html");
+  const f = await okCall(P, "loginForm");
+  await js(P, () => { document.getElementById("u").value = "stale-text"; });
+  eq(await typeLikeRust(P, f.username.ref, "octo-me"), { ok: true, length: 7 });
+  eq(await typeLikeRust(P, f.password.ref, PW), { ok: true, length: PW.length });
+  eq(await js(P, () => [document.getElementById("u").value, document.getElementById("p").value, window.__model.u, window.__model.p]), ["octo-me", PW, "octo-me", PW]);
+  ok((await js(P, () => window.__events)).some((e) => e.startsWith("p:input:")), "the page saw input");
+  sweep(P, [PW]);
+  await P.page.context().close();
+});
+
+await check("sign-in: fillSecret sets a field so the page's own copy updates too, and never returns the value", async () => {
+  const P = await open("login.html");
+  const f = await okCall(P, "loginForm");
+  eq(await okCall(P, "fillSecret", { ref: f.password.ref, value: PW }), { ok: true });
+  eq(await js(P, () => [document.getElementById("p").value, window.__model.p]), [PW, PW]);
+  ok((await js(P, () => window.__events)).includes("p:change:false"), "change fired");
+  const tricky = 'q"u\\o<t>e</script>é';
+  await okCall(P, "fillSecret", { ref: f.username.ref, value: tricky });
+  eq(await js(P, () => document.getElementById("u").value), tricky);
+  // Only into fields that take text; errors never carry the value.
+  const bad = await call(P, "fillSecret", { ref: f.submit.ref, value: PW });
+  eq([bad.ok, bad.error], [false, "That isn't a field a saved value can go in."]);
+  await js(P, () => { document.getElementById("u").disabled = true; });
+  eq(await call(P, "fillSecret", { ref: f.username.ref, value: "x" }), { ok: false, error: "That element is disabled." });
+  eq(await call(P, "focusField", { ref: f.username.ref }), { ok: false, error: "That element is disabled." });
+  sweep(P, [PW]);
+  await P.page.context().close();
+});
+
+await check("sign-in: a form that changed after loginForm: the old ref fails, a new call finds the new field", async () => {
+  const P = await open("login.html");
+  const f = await okCall(P, "loginForm");
+  await js(P, () => { const old = document.getElementById("p"); const n = old.cloneNode(); n.id = "p2"; old.replaceWith(n); });
+  eq((await call(P, "focusField", { ref: f.password.ref })).ok, false);
+  eq((await call(P, "fillSecret", { ref: f.password.ref, value: PW })).ok, false);
+  const g = await okCall(P, "loginForm");
+  ok(g.password.ref !== f.password.ref, "a new ref");
+  await okCall(P, "fillSecret", { ref: g.password.ref, value: PW });
+  eq(await js(P, () => document.getElementById("p2").value), PW);
+  sweep(P, [PW]);
+  await P.page.context().close();
+});
+
+await check("sign-in: after filling, read_page, find and type never show a filled value; the agent still can't type a password", async () => {
+  const P = await open("login.html");
+  const f = await okCall(P, "loginForm");
+  await okCall(P, "fillSecret", { ref: f.password.ref, value: PW });
+  await okCall(P, "fillSecret", { ref: f.username.ref, value: "octo-me" });
+  const s = await okCall(P, "snapshot");
+  eq([byName(s, "Password").value, byName(s, "Username or email address").value], ["[hidden]", "[hidden]"]);
+  eq(await call(P, "type", { ref: f.password.ref, text: "x" }), { ok: false, error: ERR_PASSWORD });
+  await okCall(P, "find", { query: "password" });
+  sweep(P, [PW]);
+  await P.page.context().close();
+});
+
+await check("codes: codeField finds the one-time-code field or takes a ref; its value is never read back", async () => {
+  const P = await open("otp.html");
+  const c = await okCall(P, "codeField");
+  const s = await okCall(P, "snapshot");
+  eq([c.code.ref, c.origin], [byName(s, "Authentication code").ref, ORIGIN]);
+  eq((await okCall(P, "codeField", { ref: byName(s, "Recovery code").ref })).code.ref, byName(s, "Recovery code").ref);
+  eq(await call(P, "codeField", { ref: byName(s, "Verify").ref }), { ok: false, error: "That isn't a field a code can go in." });
+  eq(await typeLikeRust(P, c.code.ref, CODE), { ok: true, length: 6 });
+  const after = await okCall(P, "snapshot");
+  eq([byName(after, "Authentication code").value, byName(after, "Remember this device for").value], ["[hidden]", "30"]);
+  const L = await open("login.html");
+  eq(await call(L, "codeField"), { ok: false, error: "There's no one-time code field on this page. Give its ref." });
+  sweep(P, [CODE]);
+  for (const p of [P, L]) await p.page.context().close();
+});
+
+await check("cards: cardForm names each field of the card's form; fillSecret picks the expiry options", async () => {
+  const P = await open("card.html");
+  const f = await okCall(P, "cardForm");
+  eq(f.fields.map((x) => [x.field, x.select]), [["name", false], ["number", false], ["exp-month", true], ["exp-year", true], ["csc", false]]);
+  eq(f.origin, ORIGIN);
+  const by = Object.fromEntries(f.fields.map((x) => [x.field, x.ref]));
+  // Rust focuses each field first, a list too (then sets it with fillSecret: lists aren't typed into).
+  await okCall(P, "focusField", { ref: by["exp-month"] });
+  eq(await js(P, () => document.activeElement.id), "ccm");
+  await okCall(P, "fillSecret", { ref: by["exp-month"], value: "07" });
+  await okCall(P, "fillSecret", { ref: by["exp-year"], value: "2029" });
+  eq(await typeLikeRust(P, by.number, CARD), { ok: true, length: 16 });
+  await okCall(P, "fillSecret", { ref: by.csc, value: "987" });
+  eq(await js(P, () => ["ccm", "ccy", "ccnum", "cvc"].map((id) => document.getElementById(id).value)), ["7", "29", CARD, "987"]);
+  eq(await call(P, "fillSecret", { ref: by["exp-year"], value: "2031" }), { ok: false, error: "No option in that list matches the saved card." });
+  const s = await okCall(P, "snapshot");
+  eq([byName(s, "Card number").value, byName(s, "Security code").value], ["[hidden]", "[hidden]"]);
+  const L = await open("login.html");
+  eq(await call(L, "cardForm"), { ok: false, error: "There's no card form on this page." });
+  sweep(P, [CARD, "987"]);
+  for (const p of [P, L]) await p.page.context().close();
+});
+
 // ================================================================== ways in from a page (spec 22)
 // ui/page-entry.js, injected like Rust does (__ENTRY__ replaced, the file evaluated, then a
 // call). A fake host collects what it posts; a hook on attachShadow (set before the script runs,

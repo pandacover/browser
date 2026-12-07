@@ -45,7 +45,7 @@ cargo run
 |---|---|
 | `src/main.rs` | Picks the platform and starts it |
 | `src/browser.rs` | The browser itself, the same on both systems: tabs, spaces, pinning, archiving, split view, layout and the sidebar slide, UI messaging, tab sleeping, fullscreen. Everything native goes through `platform::Host` (the window, its panes, timers) and `platform::View` (one webview) |
-| `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop); `agent_run/connections.rs`: connected MCP servers in a chat and the Tools and connections view |
+| `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop); `agent_run/connections.rs`: connected MCP servers in a chat and the Tools and connections view; `agent_run/sign_in.rs`: filling saved sign-ins, codes and cards, their questions and the Sign-ins view |
 | `src/browser/entry.rs` | Ways into the agent from a page: the selection pill and its quick actions (through `ui/page-entry.js`), Ctrl+Shift+J, the page's context menu (Windows) and the toolbar's page button |
 | `src/browser/page_kind.rs` | What the page button knows about a page (Gmail threads for now; site skills plug in here) |
 | `src/browser/context.rs` | What a message points at besides its words (`@` mentions of tabs, spaces and bookmarks; a selection, link, image or item from a page) and the blocks the model gets for them, and the recent-history block |
@@ -53,7 +53,7 @@ cargo run
 | `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
 | `src/browser/files.rs` | The agent's files in the browser: saving, listing and reading files, uploading into a page's file input, the downloads it causes, the panel's outputs and shared folders |
 | `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
-| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), quick actions on selected text (`quick.rs`), Sign in with ChatGPT and other OAuth sign-ins (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), trimming long conversations (`trim.rs`), saved chats (`chats.rs`), memory (`memory.rs`), MCP servers (`mcp/`: protocol, stdio and HTTP transports, sign-in, the manager), Gmail and Calendar (`google/`: the built-in connector, its API calls, batches, quota and undo), the places it may keep and read files and the checks on paths (`files.rs`, unit tested) |
+| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), quick actions on selected text (`quick.rs`), Sign in with ChatGPT and other OAuth sign-ins (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), trimming long conversations (`trim.rs`), saved chats (`chats.rs`), memory (`memory.rs`), MCP servers (`mcp/`: protocol, stdio and HTTP transports, sign-in, the manager), Gmail and Calendar (`google/`: the built-in connector, its API calls, batches, quota and undo), the places it may keep and read files and the checks on paths (`files.rs`, unit tested), saved sign-ins and cards (`vault/`: exact-origin matching, when each may be used, the activity log, 6-digit codes, CSV import, Windows Hello and Touch ID; unit tested) |
 | `src/library.rs` | History, bookmarks and archived tabs, and the search over them (unit tested) |
 | `src/prompts.rs` | Saved prompts (`prompts.json`): saving, renaming, most recently used first, sharing as text |
 | `src/session.rs` | Profile folder; saving and restoring spaces, tabs, the split, sidebar and window placement; where the library is kept |
@@ -228,8 +228,17 @@ cargo run
   - before uploading a file to a site, once per site in each chat ("Upload cv.pdf to jobs.example.com?").
   Questions about sending or buying show what you asked for, and a warning if a page tried to
   give the agent instructions earlier in the task.
-  It never touches password fields, the ChatGPT sign-in tab, or the browser's own pages. Enter
-  answers yes to a question, Esc no (Esc on "The agent needs you" stops it).
+  It never types into password fields itself, and never touches the ChatGPT sign-in tab or the
+  browser's own pages. Enter answers yes to a question, Esc no (Esc on "The agent needs you"
+  stops it).
+- **Sign-ins the agent can use** (the model menu): logins you save for the agent (or import
+  from the passwords file Edge or Chrome exports), with an optional authenticator setup key for
+  6-digit codes, and cards. The agent fills them on that exact https site (`www.` too, not other
+  subdomains or look-alikes) without ever seeing them; they stay in the system's credential
+  store. Each asks every time unless you choose *Ask once per task* or *Always* (which need
+  Windows Hello or Touch ID, and *Always* lapses after 30 days unused); a card asks every time.
+  Read only and No access sites never get one. **Activity** lists every fill, refusal and no
+  for 30 days.
 - **Site permissions** (the model menu, or a tab's menu → Agent on this site): each site can be
   **Can act**, **Read only** or **No access** (never read, opened or acted on; its tabs' titles
   and paths aren't sent), or unset (ask). A site rule like `github.com` covers its subdomains;

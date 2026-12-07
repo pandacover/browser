@@ -31,6 +31,8 @@ pub enum WorkerEvent {
     Memory { run: u64, result: Result<Turn, ProviderError> },
     /// A connected server listed its tools, answered a call, or needs or finished a sign-in.
     Mcp(super::mcp::manager::Event),
+    /// Windows Hello or Touch ID answered (15), for that request's number.
+    Verified { req: u64, result: super::vault::verify::Verified },
 }
 
 pub type Post = fn(WorkerEvent);

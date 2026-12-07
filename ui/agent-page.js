@@ -79,7 +79,7 @@
   var MAX_REFS = 5000;
   // prints: what each ref was (role, name, its row's text), to find it again once its node is
   // replaced (01). watch: the one action being watched (01).
-  var state = { seq: 0, byEl: new WeakMap(), byRef: new Map(), passwords: new WeakSet(), prints: new Map(), watch: null, watchSeq: 0,
+  var state = { seq: 0, byEl: new WeakMap(), byRef: new Map(), passwords: new WeakSet(), filled: new WeakSet(), prints: new Map(), watch: null, watchSeq: 0,
     snap: null, snapSeq: 0, returned: new WeakSet(), listWatch: null };
   var overlayUi = null; // the highlight's overlay, once drawn
   var lastScroll = -1e9; // when the page (or a box in it) last scrolled, for `moving`
@@ -433,6 +433,8 @@
   }
 
   function hidesValue(s) { return s === "password" || s === "payment"; }
+  // Also a value filled from saved sign-ins or cards (15), and a one-time code.
+  function masks(el, s) { return hidesValue(s) || state.filled.has(el) || isCodeField(el); }
 
   // ------------------------------------------------------------------ refs
   function refFor(el) {
@@ -506,7 +508,7 @@
     var d = { ref: refFor(el), role: role, name: name, tag: t };
     if (t === "input" || t === "button") d.type = String(el.type).toLowerCase();
     var v = valueOf(el);
-    if (v !== undefined) d.value = hidesValue(sens) ? (v ? "[hidden]" : "") : cut(v, 300);
+    if (v !== undefined) d.value = masks(el, sens) ? (v ? "[hidden]" : "") : cut(v, 300);
     var ph = attr(el, "placeholder");
     if (ph) d.placeholder = cut(ph, 80);
     if (t === "a" || t === "area") {
@@ -526,7 +528,7 @@
     if (t === "select") {
       d.options = Array.prototype.slice.call(el.options, 0, 30).map(function (o) {
         var opt = { value: cut(o.value, 80), label: cut(collapse(o.label), 80) };
-        if (!hidesValue(sens)) opt.selected = o.selected;
+        if (!masks(el, sens)) opt.selected = o.selected;
         return opt;
       });
       if (el.options.length > 30) d.optionCount = el.options.length;
@@ -1921,7 +1923,7 @@
       if (info.handled) res.handled = true;
     }
     var role = roleOf(el), sens = sensitivity(el, role, accName(el)), v = valueOf(el);
-    res.value = hidesValue(sens) ? (v ? "[hidden]" : "") : cut(v == null ? "" : v, 300);
+    res.value = masks(el, sens) ? (v ? "[hidden]" : "") : cut(v == null ? "" : v, 300);
     if (sens) res.sensitive = sens;
     return res;
   }
@@ -1986,7 +1988,7 @@
     fire(el, "input", "Event", { bubbles: true, composed: true });
     fire(el, "change", "Event", { bubbles: true });
     var sens = sensitivity(el, roleOf(el), accName(el));
-    var res = { ok: true, value: hidesValue(sens) ? "[hidden]" : cut(opt.value, 80), label: hidesValue(sens) ? "[hidden]" : cut(collapse(opt.label), 80) };
+    var res = { ok: true, value: masks(el, sens) ? "[hidden]" : cut(opt.value, 80), label: masks(el, sens) ? "[hidden]" : cut(collapse(opt.label), 80) };
     if (sens) res.sensitive = sens;
     return res;
   }
@@ -2940,6 +2942,247 @@
     return { ok: true };
   }
 
+  // ------------------------------------------------------------------ saved sign-ins (15)
+  // Rust finds the form here, then fills each field from the credential store: focusField and
+  // real typing (checked with fieldState's length), or fillSecret. Values only ever come in;
+  // no call returns one, and fields filled this way read back as "[hidden]".
+  var SECRET_ERR = {
+    noLogin: "There's no sign-in form on this page.",
+    newPassword: "This page asks for a new password (signing up or changing it), so no saved sign-in is filled here. Ask the user with ask_user_to.",
+    crossLogin: "The sign-in form is in a frame from another site, so a saved sign-in can't be filled there. Ask the user to sign in with ask_user_to.",
+    noCode: "There's no one-time code field on this page. Give its ref.",
+    notCode: "That isn't a field a code can go in.",
+    noCard: "There's no card form on this page.",
+    crossCard: "The card form is in a frame from another site (often the payment provider's), so a saved card can't be filled there. Ask the user with ask_user_to.",
+    notField: "That isn't a field a saved value can go in.",
+    noOption: "No option in that list matches the saved card.",
+    tooLong: "The saved value is longer than that field allows.",
+    refused: "The page didn't take the saved value.",
+    failed: "The field couldn't be filled.",
+  };
+  var LOGIN_TYPES = { "": 1, text: 1, email: 1, tel: 1 };
+  var NEXT_RE = /^(log\s*in|log\s*on|sign\s*in|sign\s*on|next|continue|submit|verify|go|enter|ok)\b/i;
+  var USER_RE = /\b(user\s*(name|id)?|login|log\s*in|identifier|account|sign\s*in)\b/i;
+  var CODE_RE = /\b(otp|one\s*time|totp|2fa|mfa|two\s*factor|two\s*step|verification\s*code|auth(entication|enticator)?\s*code|passcode)\b/i;
+  var LOGIN_FRAME_RE = /log\s*-?\s*[io]n|sign\s*-?\s*[io]n|auth|account|sso|identity|password/i;
+  var CARD_FRAME_RE = /pay|card|checkout|billing|stripe|braintree|adyen|cvc|cvv/i;
+  function foreign(s, re) { return s.crossFrames.some(function (h) { return re.test(h); }); }
+  var CC_FIELDS = { "cc-name": "name", "cc-number": "number", "cc-exp": "exp", "cc-exp-month": "exp-month", "cc-exp-year": "exp-year", "cc-csc": "csc" };
+
+  function fieldWords(el) {
+    return [attr(el, "name"), el.id, attr(el, "placeholder"), attr(el, "aria-label"), accName(el)].join(" ").replace(/[_\-.]+/g, " ");
+  }
+  function inputType(el) { return String(el.type || "").toLowerCase(); }
+  function autocompleteOf(el) { return attr(el, "autocomplete").toLowerCase().split(/\s+/); }
+  function hasToken(el, token) { return autocompleteOf(el).indexOf(token) >= 0; }
+  // On the page for the user to see: not hidden, not moved off the page (honeypots), not tiny.
+  function onPage(el) {
+    if (!shown(el)) return false;
+    var r = el.getBoundingClientRect(), win = winOf(el);
+    return r.right + win.scrollX > 0 && r.bottom + win.scrollY > 0 && r.width >= 4 && r.height >= 4;
+  }
+  function fillable(el) { return onPage(el) && !isDisabled(el) && !el.readOnly; }
+  function inSearch(el) { return !!(el.closest && el.closest("[role=search]")) || inputType(el) === "search"; }
+  function before(a, b) { return !!(a.compareDocumentPosition(b) & 4); }
+  function originOf(el) { return winOf(el).location.origin; }
+
+  // Every usable field and button, and what frames from other sites say they are.
+  function survey() {
+    var out = { inputs: [], buttons: [], crossFrames: [] };
+    eachEl(D.documentElement, function (el) {
+      var t = tagOf(el);
+      if ((t === "iframe" || t === "frame") && !frameDoc(el) && shown(el)) {
+        var r = el.getBoundingClientRect();
+        if (r.width >= 100 && r.height >= 40) out.crossFrames.push([attr(el, "src"), attr(el, "title"), attr(el, "name"), attr(el, "aria-label"), el.id].join(" "));
+      }
+      if ((t === "input" || t === "select" || t === "textarea") && inputType(el) !== "hidden" && fillable(el)) out.inputs.push(el);
+      else if ((t === "button" || roleAttr(el) === "button" || (t === "input" && BUTTON_TYPES[inputType(el)])) && onPage(el) && !isDisabled(el)) out.buttons.push(el);
+    });
+    return out;
+  }
+  function scopeOf(el) { return formOf(el) || el.ownerDocument; }
+  function inScope(scope, el) { return scope.nodeType === 9 ? el.ownerDocument === scope : contains(scope, el); }
+
+  // The button that sends what was filled: the form's submit button, or the first sign-in-like
+  // button after the last field.
+  function submitFor(s, last) {
+    var scope = scopeOf(last), named = null;
+    for (var i = 0; i < s.buttons.length; i++) {
+      var b = s.buttons[i];
+      if (!inScope(scope, b) || !before(last, b)) continue;
+      if (formOf(last) && isSubmitter(b) && formOf(b) === formOf(last)) return b;
+      if (!named && NEXT_RE.test(accName(b))) named = b;
+    }
+    return named;
+  }
+  function slot(el) { return el ? { ref: refFor(el), select: tagOf(el) === "select" } : null; }
+  function submitSlot(b) { return b ? { ref: refFor(b), name: accName(b) } : null; }
+
+  function isPasswordInput(el) { return tagOf(el) === "input" && (inputType(el) === "password" || isPasswordField(el)); }
+
+  // loginForm(): {ok, origin, username: {ref}|null, password: {ref}|null, submit: {ref, name}|null}.
+  // A page asking only for the username (the first of two steps) gives no password.
+  function loginForm() {
+    var s = survey(), pws = [], fresh = 0;
+    s.inputs.forEach(function (el) {
+      if (!isPasswordInput(el)) return;
+      if (hasToken(el, "new-password")) fresh++;
+      else pws.push(el);
+    });
+    // Two password fields in one form with neither marked current: a sign-up with "repeat it".
+    pws = pws.filter(function (p) {
+      if (hasToken(p, "current-password")) return true;
+      return !pws.some(function (q) { return q !== p && scopeOf(q) === scopeOf(p) && !hasToken(q, "current-password"); });
+    });
+    var pw = null;
+    for (var i = 0; i < pws.length && !pw; i++) if (hasToken(pws[i], "current-password")) pw = pws[i];
+    if (!pw) pw = pws[0] || null;
+    var user = null;
+    if (pw) {
+      var scope = scopeOf(pw), cands = s.inputs.filter(function (el) {
+        return tagOf(el) === "input" && LOGIN_TYPES[inputType(el)] && !isPasswordInput(el) && inScope(scope, el) && before(el, pw) && !inSearch(el);
+      });
+      for (i = 0; i < cands.length && !user; i++) if (hasToken(cands[i], "username")) user = cands[i];
+      if (!user) user = cands[cands.length - 1] || null;
+    } else {
+      for (i = 0; i < s.inputs.length && !user; i++) {
+        var el = s.inputs[i];
+        if (tagOf(el) !== "input" || !LOGIN_TYPES[inputType(el)] || inSearch(el)) continue;
+        if (hasToken(el, "username") || (!hasToken(el, "email") && USER_RE.test(fieldWords(el)))) user = el;
+      }
+      if (!user) {
+        if (fresh) fail(SECRET_ERR.newPassword);
+        if (foreign(s, LOGIN_FRAME_RE)) fail(SECRET_ERR.crossLogin, { crossOrigin: true });
+        fail(SECRET_ERR.noLogin);
+      }
+    }
+    var sub = submitFor(s, pw || user);
+    return { ok: true, origin: originOf(pw || user), username: slot(user), password: slot(pw), submit: submitSlot(sub) };
+  }
+
+  function isCodeField(el) {
+    return tagOf(el) === "input" && hasToken(el, "one-time-code");
+  }
+
+  // codeField({ref?}): {ok, origin, code: {ref}}: the one-time code field, or the one given.
+  function codeField(a) {
+    var el = null;
+    if (a.ref != null && a.ref !== "") {
+      el = target(a);
+      if (tagOf(el) !== "input" || !TEXT_TYPES[inputType(el)] || isPaymentField(el, accName(el))) fail(SECRET_ERR.notCode);
+      if (isDisabled(el)) fail(ERR.disabled);
+    } else {
+      var s = survey(), i;
+      for (i = 0; i < s.inputs.length && !el; i++) if (isCodeField(s.inputs[i])) el = s.inputs[i];
+      for (i = 0; i < s.inputs.length && !el; i++) {
+        var c = s.inputs[i];
+        if (tagOf(c) === "input" && TEXT_TYPES[inputType(c)] && !isPasswordInput(c) && CODE_RE.test(fieldWords(c)) && !isPaymentField(c, accName(c))) el = c;
+      }
+      if (!el) fail(SECRET_ERR.noCode);
+    }
+    return { ok: true, origin: originOf(el), code: slot(el) };
+  }
+
+  function cardFieldOf(el) {
+    var ac = autocompleteOf(el);
+    for (var i = ac.length - 1; i >= 0; i--) if (CC_FIELDS[ac[i]]) return CC_FIELDS[ac[i]];
+    var h = fieldWords(el).toLowerCase();
+    if (/\b(card\s*(number|no)|cc\s*num|cardnumber)\b/.test(h)) return "number";
+    if (/\b(cvc|cvv|csc|cvn|security\s*code)\b/.test(h)) return "csc";
+    if (/\b(name\s*on\s*card|card\s*holder|cardholder|cc\s*name)\b/.test(h)) return "name";
+    if (/\bexp/.test(h)) return /month|\bmm\b/.test(h) && !/yy/.test(h) ? "exp-month" : /year|\byy(yy)?\b/.test(h) && !/mm/.test(h) ? "exp-year" : "exp";
+    return "";
+  }
+
+  // cardForm(): {ok, origin, fields: [{ref, field, select}]}: the card's fields in the form that
+  // holds its number, in page order, one of each.
+  function cardForm() {
+    var s = survey(), found = s.inputs.map(function (el) { return [el, cardFieldOf(el)]; }).filter(function (p) { return p[1]; });
+    var number = null;
+    for (var i = 0; i < found.length && !number; i++) if (found[i][1] === "number") number = found[i][0];
+    if (!number && foreign(s, CARD_FRAME_RE)) fail(SECRET_ERR.crossCard, { crossOrigin: true });
+    if (!number) fail(SECRET_ERR.noCard);
+    var scope = scopeOf(number), seen = {}, fields = [];
+    found.forEach(function (p) {
+      if (seen[p[1]] || !inScope(scope, p[0])) return;
+      seen[p[1]] = 1;
+      fields.push({ ref: refFor(p[0]), field: p[1], select: tagOf(p[0]) === "select" });
+    });
+    return { ok: true, origin: originOf(number), fields: fields };
+  }
+
+  // A field a saved value may go in: a text field (a password one too) or a list.
+  function secretTarget(a, lists) {
+    var el = target(a), t = tagOf(el);
+    if (!((t === "input" && TEXT_TYPES[inputType(el)]) || t === "textarea" || (lists && t === "select"))) fail(SECRET_ERR.notField);
+    if (isDisabled(el)) fail(ERR.disabled);
+    if (el.readOnly) fail(ERR.readOnly);
+    return el;
+  }
+
+  // focusField({ref}): focuses the field, emptied, for Rust to type into as the user would. A list
+  // is only focused: fillSecret picks its option.
+  function focusField(a) {
+    var el = secretTarget(a, true);
+    if (!shown(el)) fail(ERR.notVisible);
+    var frames = [];
+    for (var fe = frameOf(winOf(el)); fe; fe = frameOf(winOf(fe))) frames.unshift(fe);
+    frames.forEach(function (f) { try { f.focus(); } catch (e) {} });
+    el.focus();
+    state.filled.add(el);
+    if (tagOf(el) !== "select" && el.value !== "" && !setFieldValue(el, "", "deleteContentBackward", null)) fail(SECRET_ERR.refused);
+    return { ok: true };
+  }
+
+  // fieldState({ref}): {ok, length}: how much the field holds, never what.
+  function fieldState(a) {
+    var el = secretTarget(a, true);
+    return { ok: true, length: String(el.value).length };
+  }
+
+  // The option for a saved month or year: by value or label, as numbers, or a year's last two digits.
+  function optionFor(el, want) {
+    var w = collapse(want).toLowerCase(), n = /^\d+$/.test(w) ? Number(w) : NaN, opts = el.options, i;
+    var choices = [];
+    for (i = 0; i < opts.length; i++) if (!opts[i].disabled && opts[i].value !== "") choices.push(opts[i]);
+    var keys = function (o) { return [o.value.trim().toLowerCase(), collapse(o.label).toLowerCase()]; };
+    for (i = 0; i < choices.length; i++) if (keys(choices[i]).indexOf(w) >= 0) return choices[i];
+    if (isNaN(n)) return null;
+    for (i = 0; i < choices.length; i++) {
+      var k = keys(choices[i]);
+      for (var j = 0; j < 2; j++) {
+        if (!/^\d+$/.test(k[j])) continue;
+        var m = Number(k[j]);
+        if (m === n || (n >= 2000 && k[j].length === 2 && m === n % 100)) return choices[i];
+      }
+    }
+    return null;
+  }
+
+  // fillSecret({ref, value}): sets the field as typing or picking would. Errors never carry the value.
+  function fillSecret(a) {
+    var el = secretTarget(a, true), value = a.value == null ? "" : String(a.value);
+    try {
+      if (tagOf(el) === "select") {
+        var opt = optionFor(el, value);
+        if (!opt) fail(SECRET_ERR.noOption);
+        nativeSetter(el, "value").call(el, opt.value);
+        fire(el, "input", "Event", { bubbles: true, composed: true });
+      } else {
+        if (el.maxLength > 0 && value.length > el.maxLength) fail(SECRET_ERR.tooLong);
+        if (!setFieldValue(el, value, "insertReplacementText", null)) fail(SECRET_ERR.refused);
+      }
+      fire(el, "change", "Event", { bubbles: true });
+    } catch (e) {
+      if (e instanceof Fail) throw e;
+      fail(SECRET_ERR.failed);
+    } finally {
+      value = "";
+    }
+    state.filled.add(el);
+    return { ok: true };
+  }
+
   // ------------------------------------------------------------------ install
   function entry(fn) {
     return function (a) {
@@ -2990,6 +3233,12 @@
     fileState: entry(fileState),
     setFiles: entry(setFiles),
     pickerCheck: entry(pickerCheck),
+    loginForm: entry(loginForm),
+    codeField: entry(codeField),
+    cardForm: entry(cardForm),
+    focusField: entry(focusField),
+    fieldState: entry(fieldState),
+    fillSecret: entry(fillSecret),
   };
   Object.freeze(api);
   try {

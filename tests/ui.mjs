@@ -1348,6 +1348,166 @@ await check("agent: Esc leaves Site permissions; setup takes over from it", asyn
   await page.close();
 });
 
+// ------------------------------------------------------------------ sign-ins the agent can use (15)
+const vaultEntries = [
+  { id: "a1", site: "github.com", username: "octo-me", kind: "login", policy: "task", totp: true, lapsed: false, used: "Used today" },
+  { id: "a2", site: "mybank.com", username: "me@example.com", kind: "login", policy: "ask", totp: false, lapsed: true, used: "Used 41 days ago" },
+  { id: "c1", site: "", username: "Visa ·· 4242", kind: "card", policy: "ask", totp: false, lapsed: false, used: "Not used yet" },
+];
+const vaultState = (vault = {}, over = {}) => agentState({
+  vault: { entries: vaultEntries, activity: null, error: "", notice: "", verifying: null, verifier: "Windows Hello", ...vault }, ...over,
+});
+
+await check("agent: Sign-ins opens from the menu and lists saved sign-ins and cards, never a password", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  await page.click("#model");
+  await page.click("#menu button:has-text('Sign-ins the agent can use')");
+  eq((await sent(page)).pop(), { cmd: "vaultOpen" });
+  await deliver(page, vaultState());
+  const view = () => page.evaluate(() => ["#vault", "#transcript", "#composer"].map((s) => document.querySelector(s).hidden));
+  eq(await view(), [false, true, true]);
+  eq(await page.evaluate(() => document.querySelector("#title").textContent), "Sign-ins");
+  const rows = () => page.evaluate(() => [...document.querySelectorAll(".vault-row")].map((r) => [r.querySelector(".site-name").textContent, r.querySelector(".vault-sub").textContent, r.querySelector("select").value]));
+  eq(await rows(), [
+    ["github.com", "octo-me · 6-digit codes · Used today", "task"],
+    ["mybank.com", "me@example.com · Used 41 days ago", "ask"],
+    ["Visa ·· 4242", "Card · Not used yet", "ask"],
+  ]);
+  const opts = (i) => page.evaluate((i) => [...document.querySelectorAll(".vault-row select")[i].options].map((o) => [o.value, o.textContent]), i);
+  eq(await opts(0), [["ask", "Ask every time"], ["task", "Ask once per task"], ["always", "Always"], ["never", "Never"]]);
+  eq(await opts(2), [["ask", "Ask every time"], ["never", "Never"]]);
+  eq(await page.evaluate(() => document.querySelector('.vault-row[data-entry="a2"] .lapsed').textContent), "Not used for 30 days, so it asks again.");
+  // Nothing in the panel holds a secret: there's no password field outside the add form.
+  eq(await page.evaluate(() => [...document.querySelectorAll('#vault input[type="password"]')].map((i) => i.closest("form").id)), ["vault-add", "vault-card"]);
+  await page.selectOption('.vault-row[data-entry="a2"] select', "never");
+  eq((await sent(page)).pop(), { cmd: "vaultPolicy", id: "a2", policy: "never" });
+  await page.click('.vault-row[data-entry="c1"] .remove');
+  eq((await sent(page)).pop(), { cmd: "vaultRemove", id: "c1" });
+  await deliver(page, vaultState({ entries: [] }));
+  eq(await page.evaluate(() => document.querySelector(".vault-empty").textContent), "Nothing saved yet. Add a sign-in, or import the passwords file Edge or Chrome exports.");
+  await page.click('#vault [data-act="vaultClose"]');
+  eq((await sent(page)).pop(), { cmd: "vaultClose" });
+  await deliver(page, agentState());
+  eq(await view(), [true, false, false]);
+  await page.close();
+});
+
+await check("agent: Always asks for Windows Hello first: the row waits, then shows why it didn't change", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, vaultState());
+  await page.selectOption('.vault-row[data-entry="a1"] select', "always");
+  eq((await sent(page)).pop(), { cmd: "vaultPolicy", id: "a1", policy: "always" });
+  await deliver(page, vaultState({ verifying: "a1" }));
+  eq(await page.evaluate(() => { const r = document.querySelector('.vault-row[data-entry="a1"]'); return [r.querySelector("select").disabled, r.querySelector(".verifying").textContent]; }),
+    [true, "Confirm it's you with Windows Hello…"]);
+  await deliver(page, vaultState({ error: "Windows Hello didn't confirm it. It still asks first." }));
+  eq(await page.evaluate(() => [document.querySelector('.vault-row[data-entry="a1"] select').value, document.querySelector("#vault .setup-error").textContent, document.querySelectorAll("#vault .verifying").length]),
+    ["task", "Windows Hello didn't confirm it. It still asks first.", 0]);
+  await page.close();
+});
+
+await check("agent: adding a sign-in or a card sends it once; the form clears when it's saved and stays when it isn't", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, vaultState());
+  await page.fill("#vault-add [name=site]", "github.com");
+  await page.fill("#vault-add [name=username]", "octo-work");
+  await page.fill("#vault-add [name=password]", "pa55-word");
+  await page.fill("#vault-add [name=totp]", "JBSW Y3DP EHPK 3PXP");
+  await page.click("#vault-add button[type=submit]");
+  eq((await sent(page)).pop(), { cmd: "vaultAdd", site: "github.com", username: "octo-work", password: "pa55-word", totp: "JBSW Y3DP EHPK 3PXP" });
+  await deliver(page, vaultState({ error: "Saved sign-ins are only used on https sites." }));
+  eq(await page.evaluate(() => [document.querySelector("#vault-add [name=site]").value, document.querySelector("#vault .setup-error").getAttribute("role")]), ["github.com", "alert"]);
+  await page.press("#vault-add [name=password]", "Enter");
+  eq((await sent(page)).filter((m) => m.cmd === "vaultAdd").length, 2);
+  await deliver(page, vaultState({ notice: "Saved." }));
+  eq(await page.evaluate(() => [...document.querySelectorAll("#vault-add input")].map((i) => i.value)), ["", "", "", ""]);
+  eq(await page.evaluate(() => document.querySelector("#vault .vault-notice").textContent), "Saved.");
+  // Nothing typed: nothing sent.
+  const before = (await sent(page)).length;
+  await page.click("#vault-add button[type=submit]");
+  eq((await sent(page)).length, before);
+  await page.fill("#vault-card [name=number]", "4242 4242 4242 4242");
+  await page.fill("#vault-card [name=expiry]", "07/29");
+  await page.fill("#vault-card [name=cvc]", "123");
+  await page.fill("#vault-card [name=name]", "A Person");
+  await page.click("#vault-card button[type=submit]");
+  eq((await sent(page)).pop(), { cmd: "vaultAddCard", number: "4242 4242 4242 4242", expiry: "07/29", cvc: "123", name: "A Person" });
+  await deliver(page, vaultState({ notice: "Saved." }));
+  eq(await page.evaluate(() => [...document.querySelectorAll("#vault-card input")].map((i) => i.value)), ["", "", "", ""]);
+  await page.close();
+});
+
+await check("agent: importing a passwords file sends its text; the activity log lists fills, refusals and no's", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, vaultState());
+  await page.setInputFiles("#vault-import", { name: "passwords.csv", mimeType: "text/csv", buffer: Buffer.from("name,url,username,password\nx,https://a.example,me,pw\n") });
+  await page.waitForFunction(() => window.__sent.some((m) => m.cmd === "vaultImport"));
+  eq((await sent(page)).pop(), { cmd: "vaultImport", text: "name,url,username,password\nx,https://a.example,me,pw\n" });
+  eq(await page.evaluate(() => document.querySelector("#vault-import").value), "");
+  await page.click('#vault [data-act="vaultActivity"]');
+  eq((await sent(page)).pop(), { cmd: "vaultActivity", on: true });
+  await deliver(page, vaultState({ activity: [
+    { when: "2 min ago", site: "github.com", account: "octo-me", task: "Star the repo", what: "sign-in", outcome: "filled", why: "" },
+    { when: "Yesterday", site: "evil.example", account: "", task: "Read my mail", what: "sign-in", outcome: "refused", why: "No sign-in is saved for evil.example." },
+    { when: "3 days ago", site: "shop.example", account: "Visa ·· 4242", task: "Buy socks", what: "card", outcome: "declined", why: "" },
+  ] }));
+  eq(await page.evaluate(() => [...document.querySelectorAll(".vault-log li")].map((l) => l.textContent)), [
+    "2 min ago · Signed in to github.com as octo-me · Star the repo",
+    "Yesterday · Didn't sign in to evil.example: No sign-in is saved for evil.example. · Read my mail",
+    "3 days ago · You said no to filling Visa ·· 4242 on shop.example · Buy socks",
+  ]);
+  eq(await page.evaluate(() => document.querySelector('#vault [data-act="vaultActivity"]').textContent), "Hide activity");
+  await page.click('#vault [data-act="vaultActivity"]');
+  eq((await sent(page)).pop(), { cmd: "vaultActivity", on: false });
+  await deliver(page, vaultState({ activity: [] }));
+  eq(await page.evaluate(() => document.querySelector(".vault-log").textContent), "Nothing yet. Every fill, refusal and no is kept for 30 days.");
+  await page.close();
+});
+
+await check("agent: a sign-in question offers this task or once; while Windows Hello asks it waits; a no from it shows why", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const ask = { kind: "ask", id: 21, title: "Sign in to github.com as octo-me?", body: "The agent fills the saved password; it can't see it.", buttons: [{ answer: "task", label: "Allow for this task" }, { answer: "once", label: "Just this once" }], no: "No", more: null, warn: false, url: "", items: [], preview: "", context: "", warning: "", tab: null, note: "", verifying: null };
+  await deliver(page, vaultState({}, { phase: "asking", ask, chat: { id: 1, title: "", rows: steps } }));
+  // A question shows over the list.
+  eq(await page.evaluate(() => [document.querySelector("#vault").hidden, document.querySelector("#transcript").hidden]), [true, false]);
+  eq(await page.evaluate(() => [...document.querySelectorAll(".ask .actions button")].map((b) => b.textContent.replace(/(Enter|Esc)$/, ""))), ["Allow for this task", "Just this once", "No"]);
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 21, answer: "task" });
+  await deliver(page, vaultState({}, { phase: "asking", ask: { ...ask, verifying: "Windows Hello" }, chat: { id: 1, title: "", rows: steps } }));
+  eq(await page.evaluate(() => [document.querySelector(".ask .verifying").textContent, ...[...document.querySelectorAll(".ask .actions button")].map((b) => b.disabled)]),
+    ["Confirm it's you with Windows Hello…", true, true, false]);
+  const n = (await sent(page)).length;
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).length, n, "Enter waits for Windows Hello");
+  await page.keyboard.press("Escape");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 21, answer: "no" });
+  const note = "Windows Hello didn't confirm it. Try again, or allow it just this once.";
+  await deliver(page, vaultState({}, { phase: "asking", ask: { ...ask, note }, chat: { id: 1, title: "", rows: steps } }));
+  eq(await page.evaluate(() => [document.querySelector(".ask .ask-note").textContent, document.querySelectorAll(".ask .verifying").length, document.querySelector(".ask .actions button").disabled]), [note, 0, false]);
+  await page.close();
+});
+
+await check("agent: Esc leaves Sign-ins; Memory and Site permissions close it first", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, vaultState());
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press("Escape");
+  eq((await sent(page)).pop(), { cmd: "vaultClose" });
+  await page.click("#chats");
+  await page.click("#menu button:has-text('Memory')");
+  eq((await sent(page)).slice(-2), [{ cmd: "vaultClose" }, { cmd: "memoryOpen" }]);
+  // Still open behind a question: Site permissions closes it too.
+  const ask = { kind: "ask", id: 5, title: "Click Buy?", body: "", buttons: [{ answer: "once", label: "Allow" }], no: "No", more: null, warn: false, url: "", items: [], preview: "", context: "", warning: "", tab: null };
+  await deliver(page, vaultState({}, { phase: "asking", ask, chat: { id: 1, title: "", rows: steps } }));
+  await page.click("#model");
+  await page.click("#menu button:has-text('Site permissions')");
+  eq((await sent(page)).pop(), { cmd: "vaultClose" });
+  eq(await page.evaluate(() => [document.querySelector("#sites").hidden, document.querySelector("#vault").hidden]), [false, true]);
+  await page.close();
+});
+
 const linearTools = [
   { name: "search_issues", title: "Searching issues", on: true, readOnly: true, destructive: false },
   { name: "create_issue", title: "Creating an issue", on: true, readOnly: false, destructive: false },

@@ -325,6 +325,33 @@ pub const ACTIONS: &[Action] = &[
         &[opt("ms", Int, "How long to wait at most, in milliseconds (default 30000).")],
         Read,
     ),
+    // Signing in (15): values go from the credential store into the page; the model never sees them.
+    action(
+        "sign_in",
+        "Sign in",
+        "Sign in on the tab's sign-in page with a login the user saved for this exact site (list_sign_ins shows which). The browser fills the username and password itself and submits; you never see the password, and the user is asked first unless they chose otherwise. A page with only a username field gets the username: call sign_in again on the password page. If nothing is saved for the site, use ask_user_to.",
+        &[
+            opt("username", Str, "Which saved account, when several are saved for the site."),
+            opt("submit", Bool, "Press the sign-in button after filling (default true)."),
+            TAB,
+        ],
+        Page,
+    ),
+    action(
+        "fill_code",
+        "Fill a sign-in code",
+        "Fill a 6-digit sign-in code made from the authenticator key saved with the login, into the page's one-time-code field (or the field you give). You never see the code. Codes sent by text or email: use ask_user_to.",
+        &[opt("ref", Str, "The code field's ref, if the page has more than one."), TAB],
+        Page,
+    ),
+    action(
+        "fill_card",
+        "Fill a card",
+        "Fill the user's saved payment card into the page's card form (number, expiry, security code, name). The user is asked every time; you never see the details. Placing the order is a separate click, which asks too.",
+        &[TAB],
+        Page,
+    ),
+    action("list_sign_ins", "Saved sign-ins", "The sites and usernames the user saved for you to sign in with, and their saved cards. Never a password.", &[], Read),
 ];
 
 pub fn find(name: &str) -> Option<&'static Action> {
@@ -640,6 +667,26 @@ mod tests {
         let a = anthropic_tools().into_iter().find(|t| t["name"] == "upload_file").unwrap();
         assert_eq!(a["input_schema"]["properties"]["paths"]["items"], json!({ "type": "string" }));
         assert_eq!(a["input_schema"]["required"], json!(["ref", "paths"]));
+    }
+
+    #[test]
+    fn sign_in_tools_take_no_secrets() {
+        for name in ["sign_in", "fill_code", "fill_card", "list_sign_ins"] {
+            let a = find(name).unwrap();
+            assert!(a.tool && !a.palette, "{name}");
+            // Nothing the model sends can carry a password, a code or a card number.
+            for p in a.params {
+                assert!(!["password", "code", "number", "cvc", "value", "text"].contains(&p.name), "{name}.{}", p.name);
+            }
+        }
+        assert_eq!(find("sign_in").unwrap().risk, Risk::Page);
+        assert_eq!(find("list_sign_ins").unwrap().risk, Risk::Read);
+        let sign_in = find("sign_in").unwrap();
+        assert!(validate(sign_in, &json!({})).is_ok());
+        assert!(validate(sign_in, &json!({ "username": "octo-me", "submit": false, "tab_id": 3 })).is_ok());
+        assert!(validate(sign_in, &json!({ "password": "x" })).unwrap_err().contains("Unknown"));
+        assert!(validate(find("fill_code").unwrap(), &json!({ "ref": "e4" })).is_ok());
+        assert!(validate(find("fill_card").unwrap(), &json!({ "number": "4242" })).is_err());
     }
 
     #[test]
