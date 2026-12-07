@@ -22,6 +22,7 @@ mod steer;
 mod connections;
 
 mod tasks;
+pub(super) mod sign_in;
 
 pub(super) use tasks::{AGENT_TAB_LINGER, MAX_AGENT_TABS, Start, TOO_MANY_TABS, Task, TaskId, screen_refusal};
 use tasks::{End, MAX_RUNNING_TASKS, Told, WAITING_NOTE};
@@ -270,6 +271,8 @@ pub(super) struct AgentUi {
     suggest: Vec<String>,
     /// The selection pill and its quick actions (`entry.rs`).
     pub entry: Entry,
+    /// Sign-ins the agent can use (15): the vault, its panel view, a verification under way.
+    pub(super) vault: sign_in::VaultUi,
 }
 
 impl AgentUi {
@@ -341,6 +344,7 @@ impl AgentUi {
             next_attached: 0,
             suggest: Vec::new(),
             entry: Entry::default(),
+            vault: Default::default(),
             settings,
             grants,
         };
@@ -811,6 +815,7 @@ impl AgentUi {
     /// A task (one message and everything it led to) ended: what was allowed for it ends too.
     fn end_task(&mut self) {
         self.grants.task_sites.clear();
+        self.vault.end_task();
     }
 
     /// A new conversation in the current task. The old one, if it has anything in it, stays in
@@ -1021,6 +1026,9 @@ impl Browser {
     }
 
     fn ask_json(&self, ask: &Ask) -> Value {
+        if let Some(v) = self.vault_ask_json(ask) {
+            return v;
+        }
         let (title, body, yes, warn, url) = match &ask.approval {
             Approval::Site { origin } => {
                 let site = policy::site_name(origin);
@@ -1110,6 +1118,7 @@ impl Browser {
             Approval::McpDestructive { name, what, .. } => {
                 (format!("Let {name} do this?"), format!("{what}. {name} says this can't be undone."), "Allow".to_string(), true, String::new())
             }
+            Approval::SignIn { .. } | Approval::Card { .. } => unreachable!("vault_ask_json answers these"),
             Approval::Upload { origin, names } => {
                 let site = policy::site_name(origin);
                 let what = match names.as_slice() {
@@ -1233,6 +1242,8 @@ impl Browser {
         state["task"] = json!({ "id": a.t.id, "background": a.t.background, "startedBg": a.t.just_started_bg(Instant::now()) });
         state["tasks"] = self.tasks_json();
         state["tasksSeq"] = json!(a.tasks_seq);
+        // Only while "Sign-ins the agent can use" is open; never a secret.
+        state["vault"] = self.vault_json();
         state
     }
 
@@ -1507,6 +1518,7 @@ impl Browser {
             }
             "voice" | "voiceEdit" | "voiceEscape" | "voiceSetting" | "openSettings" if i == 0 => self.on_voice_message(crate::voice::Target::Panel, &msg),
             "continue" | "panelFocus" => {}
+            other if other.starts_with("vault") && self.on_vault_message(other, &msg) => {}
             other if self.on_mcp_message(other, &msg) => {}
             other => log(&format!("unknown agent command: {other}")),
         }
@@ -1955,6 +1967,7 @@ impl Browser {
             }
             WorkerEvent::Mcp(ev) => self.on_mcp(ev),
             WorkerEvent::NotificationClicked(task) => self.on_notification_click(task),
+            WorkerEvent::Verified { req, result } => self.on_verified(req, result),
             WorkerEvent::Models { provider, models } => {
                 if provider == Provider::ChatGpt {
                     let current = self.agent.settings.model_for(provider);
@@ -2202,6 +2215,10 @@ impl Browser {
 
     fn approve(&mut self, id: u64, answer: Answer) {
         if self.agent.t.ask.as_ref().is_none_or(|a| a.row != id) {
+            return;
+        }
+        // A sign-in's "Allow for this task" waits for Windows Hello or Touch ID first.
+        if self.vault_answer(id, answer) {
             return;
         }
         let ask = self.agent.t.ask.take().expect("checked above");
@@ -2492,6 +2509,11 @@ impl Browser {
             if t.glow_tab == Some(id) {
                 t.glow_tab = None;
             }
+        }
+        // A fill under way there stops, in whichever task is filling.
+        let filling: Vec<TaskId> = self.agent.tasks_iter().filter(|t| t.op.as_ref().is_some_and(|o| o.tab == id)).map(|t| t.id).collect();
+        for task in filling {
+            self.with_task(task, |b| b.fill_navigating(id));
         }
     }
 

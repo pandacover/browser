@@ -387,6 +387,31 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .switch { display: flex; align-items: center; gap: 10px; padding: 6px 2px; color: var(--text); cursor: pointer; }
 .switch input { width: 16px; height: 16px; margin: 0; accent-color: var(--ink); }
 .sites-note { margin: 14px 0 0; color: var(--muted); font-size: var(--t-s); line-height: 1.5; }
+/* Sign-ins the agent can use (15) */
+.vault-intro { margin: 0 0 18px; }
+.vault-row { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 12px; }
+.vault-row + .vault-row { border-top: 1px solid var(--line); }
+.vault-who { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.vault-who .site-name { flex: none; }
+.vault-who small { color: var(--muted); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
+.vault-who .lapsed, .vault-who .verifying { color: var(--text-soft); }
+.vault-row .remove { width: 28px; height: 28px; flex: none; display: grid; place-items: center; border-radius: var(--r); color: var(--muted); }
+.vault-row .remove:hover { background: var(--field); color: var(--text); }
+.vault-row .remove svg { width: 14px; height: 14px; }
+.vault-row select { flex: none; max-width: 46%; }
+.vault-form { display: flex; flex-direction: column; gap: 6px; }
+.vault-form input { min-width: 0; height: 34px; padding: 0 10px; border-radius: var(--r); border: none; background: var(--field); color: var(--text); font: inherit; }
+.vault-pair { display: flex; gap: 6px; }
+.vault-pair input { flex: 1; }
+.vault-form button { align-self: flex-start; }
+.vault-tools { display: flex; gap: 8px; margin-top: 24px; }
+.vault-import { display: inline-flex; align-items: center; cursor: pointer; }
+#vault-msg .setup-error, #vault-msg .notice { margin-top: 10px; }
+.vault-log { margin: 10px 0 0; padding: 8px 12px 8px 28px; border-radius: var(--r-l); background: var(--raised); box-shadow: 0 0 0 1px var(--line); color: var(--text); font-size: var(--t-s); line-height: 1.5; overflow-wrap: anywhere; }
+.vault-log.empty { padding: 12px; color: var(--muted); }
+.ask .ask-note { margin: 0; padding: 8px 10px; border-radius: var(--r-l); background: var(--warn-tint); color: var(--text); font-size: var(--t-s); line-height: 1.45; }
+.ask .verifying { display: flex; gap: 8px; align-items: center; margin: 0; color: var(--text-soft); font-size: var(--t-s); }
+.ask .verifying .spin svg { width: 14px; height: 14px; animation: spin .9s linear infinite; }
 .mcp-server + .mcp-server { border-top: 1px solid var(--line); }
 .mcp-row { min-height: 48px; }
 .mcp-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }

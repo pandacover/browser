@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Two-factor authentication</title><style>body { font: 14px/1.4 sans-serif; margin: 20px; } label { display: block; margin: 6px 0; }</style></head>
+<body>
+  <form id="twofa">
+    <h1>Two-factor authentication</h1>
+    <label>Authentication code <input id="otp" name="app_otp" autocomplete="one-time-code" inputmode="numeric" maxlength="6"></label>
+    <label>Remember this device for <input id="days" value="30"></label>
+    <button id="verify" type="submit">Verify</button>
+  </form>
+  <form id="other">
+    <label>Recovery code <input id="recovery" name="recovery_code"></label>
+  </form>
+</body>
+</html>

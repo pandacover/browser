@@ -33,6 +33,8 @@ pub enum WorkerEvent {
     Mcp(super::mcp::manager::Event),
     /// The user clicked a task's system notification (spec 08), from the platform's thread.
     NotificationClicked(u64),
+    /// Windows Hello or Touch ID answered (15), for that request's number.
+    Verified { req: u64, result: super::vault::verify::Verified },
 }
 
 pub type Post = fn(WorkerEvent);

@@ -106,6 +106,8 @@ pub(in crate::browser) struct TaskGrants {
     user_hosts: HashSet<String>,
     mcp_chat: BTreeSet<String>,
     uploads: HashSet<String>,
+    /// Sign-ins allowed for this task, and its sign-in question's state (15).
+    vault: super::sign_in::TaskVault,
 }
 
 impl TaskGrants {
@@ -362,8 +364,10 @@ impl AgentUi {
         }
         let Some(i) = self.tasks.iter().position(|t| t.id == id) else { return false };
         self.t.grants.swap(&mut self.grants);
+        self.vault.swap_task(&mut self.t.grants.vault, id);
         std::mem::swap(&mut self.t, &mut self.tasks[i]);
         self.t.grants.swap(&mut self.grants);
+        self.vault.swap_task(&mut self.t.grants.vault, id);
         true
     }
 
@@ -893,6 +897,29 @@ mod tests {
         assert!(a.switch(two));
         assert_eq!(a.grants.seen.iter().collect::<Vec<_>>(), vec!["https://b.example/y"]);
         assert!(!a.switch(999), "no such task");
+    }
+
+    #[test]
+    fn a_sign_in_allowed_for_one_task_is_not_allowed_for_another() {
+        use crate::agent::vault::{Need, Scope, What};
+        let mut a = agent();
+        let one = a.t.id;
+        let now = 1_000;
+        let id = a.vault.vault().add_login("https://mail.example", "me", "pw", "", now).unwrap();
+        a.vault.vault().grant(&id, Scope::Task, now);
+        a.vault.vault().filled(&id, What::SignIn, true, now);
+        let two = a.add_task(chat("Two"));
+        assert!(a.switch(two));
+        assert_eq!(a.vault.vault().decide(&id, What::SignIn, now + 1), Need::Ask, "\"Allow for this task\" is that task's");
+        assert_eq!(a.vault.vault().decide(&id, What::Code, now + 1), Need::Ask, "nor does its code follow without asking");
+        assert!(a.switch(one));
+        assert_eq!(a.vault.vault().decide(&id, What::SignIn, now + 1), Need::Run);
+        assert_eq!(a.vault.vault().decide(&id, What::Code, now + 1), Need::Run);
+        // The vault opened after a task got grants elsewhere: switching still works.
+        assert!(a.switch(two));
+        a.vault.vault().end_task();
+        assert!(a.switch(one));
+        assert_eq!(a.vault.vault().decide(&id, What::SignIn, now + 1), Need::Run, "another task ending leaves this one's");
     }
 
     #[test]

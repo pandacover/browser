@@ -138,7 +138,9 @@ dependencies = [
  "webview2-com",
  "windows",
  "windows-core",
+ "windows-future",
  "wry",
+ "zeroize",
 ]
 
 [[package]]

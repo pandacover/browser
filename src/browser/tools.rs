@@ -130,6 +130,8 @@ pub(super) enum Act {
     Upload { input: Value, files: Vec<PathBuf>, approved: Option<Approval> },
     /// wait_for_download.
     Download,
+    /// sign_in, fill_code or fill_card (15): values from the credential store, never the model.
+    Fill { what: agent::vault::What, approved: Option<Approval> },
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +160,8 @@ pub(super) enum Stage {
     Upload(UploadStep, Value),
     /// wait_for_download: until a download in the tab ends, or the deadline.
     Download,
+    /// Filling a saved sign-in or card, field by field (`agent_run::sign_in`).
+    Fill(Box<super::agent_run::sign_in::Fill>),
 }
 
 /// An upload's steps. Windows: the input's node through the DevTools protocol, then
@@ -286,6 +290,14 @@ pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String
             pair(format!("Attaching {what}"), format!("Attached {what}"))
         }
         "wait_for_download" => pair("Waiting for the download".into(), "Downloaded".into()),
+        "sign_in" => {
+            let url = input["tab_id"].as_u64().map(|v| v as TabId).or(b.agent.t.tab).or(b.active).and_then(|t| b.tab(t)).map(|t| t.url.clone()).unwrap_or_default();
+            let site = policy::site_name(&policy::origin_of(&url));
+            if site.is_empty() { pair("Signing in".into(), "Signed in".into()) } else { pair(format!("Signing in to {site}"), format!("Signed in to {site}")) }
+        }
+        "fill_code" => pair("Filling the sign-in code".into(), "Filled the sign-in code".into()),
+        "fill_card" => pair("Filling the card".into(), "Filled the card".into()),
+        "list_sign_ins" => pair("Looking at saved sign-ins".into(), "Looked at saved sign-ins".into()),
         other => {
             // A connected server's tool: "Linear · Creating issue".
             if let Some(t) = agent::mcp::find(b.agent.chat_tools(), other) {
@@ -355,6 +367,9 @@ impl Browser {
         }
         if action.name == "ask_user_to" {
             return self.hand_off(call, row, &input);
+        }
+        if super::agent_run::sign_in::vault_tool(action.name) {
+            return self.begin_vault_call(call, row, &input, None);
         }
         if matches!(action.name, "search_history" | "search_archive") {
             if let Decision::Deny(m) = policy::check_history(&self.agent.grants) {
@@ -439,6 +454,9 @@ impl Browser {
         }
         if call.name == "upload_file" {
             return self.begin_upload(call, row, &input, Some(approval));
+        }
+        if super::agent_run::sign_in::vault_tool(&call.name) {
+            return self.begin_vault_call(call, row, &input, Some(approval));
         }
         if actions::find(&call.name).is_none() {
             return self.run_mcp_call(call, row);
@@ -1002,13 +1020,13 @@ impl Browser {
                 }
                 self.start_act()
             }
-            Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) | Stage::Upload(..) if now >= deadline => {
+            Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) | Stage::Upload(..) | Stage::Fill(_) if now >= deadline => {
                 match self.agent.t.op.as_ref().map(|o| o.act.clone()) {
                     Some(Act::Batch(b)) if !b.targets.is_empty() => self.batch_timeout(*b),
                     _ => self.op_fail("The page didn't respond in time."),
                 }
             }
-            Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) | Stage::Upload(..) => true,
+            Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) | Stage::Upload(..) | Stage::Fill(_) => true,
             // The action itself happened: without an answer, say what's known.
             Stage::Changes { summary, url, detail } => now < deadline || {
                 let text = self.changes_text(tab_id, &summary, &url, &Value::Null);
@@ -1126,6 +1144,7 @@ impl Browser {
             Act::Batch(b) => self.batch_go(*b),
             Act::Upload { input, .. } => self.op_script("fileTarget", json!({ "ref": input["ref"] }), Stage::Locate),
             Act::Download => self.download_tick(),
+            Act::Fill { what, .. } => self.fill_start(what),
             Act::Touch { name, input, .. } => {
                 self.expect_agent_input(tab_id);
                 if name == "press_key" {
@@ -1140,6 +1159,11 @@ impl Browser {
     /// The script for one agent-page call. Its result comes back as one JSON string (see
     /// `page_value`): WebKit can't hand back values JSON has no form for, like NaN.
     pub(super) fn page_call(&self, f: &str, args: &Value) -> String {
+        self.page_call_raw(f, &args.to_string())
+    }
+
+    /// `page_call` with its arguments already as JSON text.
+    pub(super) fn page_call_raw(&self, f: &str, args: &str) -> String {
         let id = &self.agent.script_id;
         format!("{}\n;JSON.stringify(window.{id}.{f}({args}) ?? null)", PAGE_SCRIPT.replace("__AGENT__", id))
     }
@@ -1176,6 +1200,9 @@ impl Browser {
         }
         if let Stage::Upload(step, target) = &stage {
             return self.upload_result(*step, target.clone(), result);
+        }
+        if let Stage::Fill(fill) = &stage {
+            return self.fill_result((**fill).clone(), result);
         }
         if let Stage::Picker { summary, row, token } = stage {
             return self.picker_result(summary, row, token, result);
@@ -1214,6 +1241,7 @@ impl Browser {
                     None => self.op_fail("The screenshot failed."),
                 }
             }
+            (Stage::Locate, Act::Fill { what, approved }) => self.fill_located(what, approved, value),
             (Stage::Run, _) | (Stage::Locate, _) if value["ok"] != true => self.op_fail(&script_error()),
             (Stage::Run, Act::Read) => {
                 let text = self.format_snapshot(tab, &value);
@@ -1465,7 +1493,7 @@ impl Browser {
     }
 
     /// After a click, Enter or a submit: a navigation may start; wait for it to finish.
-    fn settle(&mut self, summary: String, row: Option<String>, token: String) -> bool {
+    pub(super) fn settle(&mut self, summary: String, row: Option<String>, token: String) -> bool {
         let url = self.agent.t.op.as_ref().and_then(|op| self.tab(op.tab)).map(|t| t.url.clone()).unwrap_or_default();
         if let Some(op) = self.agent.t.op.as_mut() {
             op.stage = Stage::Settle { since: Instant::now(), summary, url, token };
@@ -2088,7 +2116,7 @@ fn blocked_tab(id: TabId, url: &str, pinned: bool) -> Value {
     json!({ "tab_id": id, "url": policy::origin_of(url), "title": "(blocked site)", "pinned": pinned })
 }
 
-fn page_value(raw: &str) -> Value {
+pub(super) fn page_value(raw: &str) -> Value {
     match serde_json::from_str(raw).unwrap_or(Value::Null) {
         Value::String(inner) => serde_json::from_str(&inner).unwrap_or(Value::Null),
         v => v,

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Payment</title><style>body { font: 14px/1.4 sans-serif; margin: 20px; } label { display: block; margin: 6px 0; }</style></head>
+<body>
+  <form id="pay">
+    <h1>Payment</h1>
+    <label>Name on card <input id="ccname" autocomplete="cc-name"></label>
+    <label>Card number <input id="ccnum" autocomplete="cc-number" inputmode="numeric"></label>
+    <label>Month <select id="ccm" autocomplete="cc-exp-month"><option value="">MM</option><option value="1">01</option><option value="2">02</option><option value="7">07</option><option value="12">12</option></select></label>
+    <label>Year <select id="ccy" autocomplete="cc-exp-year"><option value="">YY</option><option value="29">29</option><option value="30">30</option></select></label>
+    <label>Security code <input id="cvc" autocomplete="cc-csc" maxlength="4"></label>
+    <button id="place" type="submit">Place order</button>
+  </form>
+  <form id="pay2">
+    <label>Expiry (MM/YY) <input id="exp2" autocomplete="cc-exp"></label>
+  </form>
+</body>
+</html>
