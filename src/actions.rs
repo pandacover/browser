@@ -121,8 +121,23 @@ pub const ACTIONS: &[Action] = &[
         "open_tab",
         "Open a tab",
         "Open a URL in a new tab. It becomes the tab you're working in. Set background to keep the user's current tab on screen.",
-        &[req("url", Str, "The full URL."), opt("background", Bool, "Open it without showing it.")],
+        &[
+            req("url", Str, "The full URL."),
+            opt("background", Bool, "Open it without showing it."),
+            opt(
+                "profile",
+                Str,
+                "Which profile (its own sign-ins) to open it in: a profile's name from list_profiles, \"main\", or \"new temporary\" for a fresh signed-out one that's gone when its tabs close. Leave out for the usual one.",
+            ),
+        ],
         Navigate,
+    ),
+    action(
+        "list_profiles",
+        "Profiles",
+        "The profiles tabs can be in: main, the user's saved ones (each signed in to its own accounts) and temporary ones, with how many tabs each has.",
+        &[],
+        Read,
     ),
     action("close_tab", "Close tab", "Close a tab (a pinned tab goes back to its own page). It can be reopened.", &[TAB], Undoable)
         .keys("Ctrl+W")
@@ -687,6 +702,27 @@ mod tests {
         assert!(validate(sign_in, &json!({ "password": "x" })).unwrap_err().contains("Unknown"));
         assert!(validate(find("fill_code").unwrap(), &json!({ "ref": "e4" })).is_ok());
         assert!(validate(find("fill_card").unwrap(), &json!({ "number": "4242" })).is_err());
+    }
+
+    #[test]
+    fn open_tab_takes_a_profile_and_list_profiles_only_reads() {
+        let open = find("open_tab").unwrap();
+        assert!(validate(open, &json!({ "url": "https://a.com", "profile": "Work" })).is_ok());
+        assert!(validate(open, &json!({ "url": "https://a.com", "profile": "new temporary", "background": true })).is_ok());
+        assert!(validate(open, &json!({ "url": "https://a.com", "profile": null })).is_ok());
+        assert!(validate(open, &json!({ "url": "https://a.com", "profile": 2 })).unwrap_err().contains("wrong type"));
+        let doc = open.params.iter().find(|p| p.name == "profile").unwrap().doc;
+        assert!(doc.contains("main") && doc.contains("new temporary"), "{doc}");
+        let list = find("list_profiles").unwrap();
+        assert!(list.tool && !list.palette);
+        assert_eq!(list.risk, Risk::Read);
+        assert!(validate(list, &json!({})).is_ok());
+        // No tool makes, renames or deletes a profile: the user does that.
+        for missing in ["new_profile", "delete_profile", "rename_profile", "clear_profile"] {
+            assert!(find(missing).is_none(), "{missing}");
+        }
+        let t = openai_tools().into_iter().find(|t| t["name"] == "open_tab").unwrap();
+        assert_eq!(t["parameters"]["properties"]["profile"]["type"], json!(["string", "null"]));
     }
 
     #[test]

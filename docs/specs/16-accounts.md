@@ -1,6 +1,6 @@
 # 16. Several accounts on one site
 
-Status: Proposed · Phase 3 · Size L · Depends on: 08
+Status: Built (see "As built" at the end) · Phase 3 · Size L · Depends on: 08
 
 ## Problem
 
@@ -57,7 +57,7 @@ they are using.
   New tabs in that space open in it; tabs moved into the space keep theirs.
 - **Agent.** Steps say which profile: "Opening instagram.com (Japan account)". A temporary one:
   "Opening shop.example.com in a temporary profile (signed out)".
-- **Managing.** Panel menu or settings → **Profiles**: rename, recolour, **Sign out of
+- **Managing.** The space selector → **Profiles…**: rename, recolour, **Sign out of
   everything** (clears its data), **Delete** (closes its tabs after a question).
 
 ## Design
@@ -99,7 +99,8 @@ the menu entry is hidden.
 ### Tools the model sees
 
 - `open_tab` gains `profile` (string, optional): a saved profile's name, `"main"`, or `"new
-  temporary"`. A new temporary profile belongs to the current task and is closed with it.
+  temporary"`. A new temporary profile belongs to the current task; it ends when its last tab
+  closes (see "As built").
 - `list_profiles` → `[{name, color, temporary, tabs: n}]` (Read).
 - `get_browser_state` includes each tab's profile.
 - No tool creates saved profiles or deletes anything; the user does that.
@@ -132,6 +133,65 @@ sign-in for this task" in the task's options), so it never changes the user's se
 - Windows: profile isolation can only be shown in real webviews; add an `e2e.mjs` check (run by
   the user): set a cookie in a tab in profile A, confirm a tab in profile B doesn't see it, and
   that a temporary profile's cookie is gone after its tab closes.
+
+## As built
+
+- **Where it is.** `src/browser/profiles.rs` holds the decisions as pure functions (names and
+  colours, which profile a new tab gets, the agent's `profile` argument, step text, the vault
+  hook) with unit tests; `profiles_run.rs` connects them to tabs, the sidebar, the command bar
+  and the agent. `session.rs` saves `profiles`, `nextProfile`, each tab's and space's
+  `profile`. Profile ids are never reused, so a deleted profile's folder name isn't either.
+- **Platforms, exactly.**
+  - Windows: on when the WebView2 runtime has `ICoreWebView2Environment10` (controller
+    options); otherwise the menus are hidden and every tab is in main. Saved profile =
+    `ProfileName "p-<id>"`; temporary = `"t-<id>"` with InPrivate on, shared by all its tabs.
+    Sign out of everything = `ICoreWebView2Profile2::ClearBrowsingDataAll` (open tabs reload
+    when it's done); Delete = clear, then `ICoreWebView2Profile8::Delete` once its tabs are
+    closed. The profile object comes from a hidden, unparented controller made for the call.
+  - macOS 14+: saved profile = `with_data_store_identifier(store)` (a random 16-byte id kept in
+    the session); temporary = `with_incognito(true)`, so **a temporary profile holds one tab**:
+    "Open in profile" skips temporary profiles that already have a tab, the agent's
+    `profile: "Temporary 1"` is refused when it has one ("use new temporary"), a popup from a
+    temporary tab gets a new temporary profile, and a separate-sign-in task gets a new one
+    per tab. Clear = `removeDataOfTypes` over all types; Delete = clear, then
+    `WebView::remove_data_store` (WebKit may log that the store is still in use while its
+    last webview is going away; the data is cleared either way).
+  - macOS 13 and older: profiles are off (menus hidden, tabs in main). wry's
+    `with_data_store_identifier` silently uses the default store there, so the browser
+    checks the OS version itself.
+- **A temporary profile ends when its last tab closes**, not when its task ends. That's when
+  WebView2 drops an InPrivate profile anyway. A background task's agent tabs close 15 minutes
+  after it ends (08's linger), taking the profile with them; a foreground task's tabs are the
+  user's after it ends, and stay signed in until closed. Temporary tabs aren't saved, so
+  after a restart they're gone.
+- **Separate sign-in** is offered for background tasks only (Send menu → "Run with a separate
+  sign-in", when profiles are on): its tabs open in its own temporary profile unless the model
+  names one with `profile`.
+- **New tabs.** A popup or `window.open` opens in its opener's profile; tabs the user opens
+  use the space's default; sign-in tabs always use main. Tabs moved to another space keep
+  their profile.
+- **Moving a tab** to another profile makes a new webview for the same URL (history starts
+  over). It's refused while a task holds the tab and for sign-in tabs. The command bar's
+  entries are "Open in profile: Work" and the like, for the active tab.
+- **Managing** is in the space selector → **Profiles…** (rename, colour, Sign out of
+  everything, Delete, each with a question where the spec asks). Names are unique (any
+  case), at most 40 characters, and can't be "main", "new temporary" or "Temporary N"
+  (those are temporary profiles' names). Temporary profiles are grey and can't be renamed.
+- **The agent.** `open_tab {profile}` accepts a saved profile's name (any case), `"main"`,
+  `"new temporary"` or the task's own temporary profile ("Temporary 2"); another task's
+  temporary profile is refused. Errors list the profiles. `get_browser_state` names a tab's
+  profile only when it isn't main. `restore_archived` uses the space's default.
+- **Sign-ins (15)** were built in parallel; at the merge, `sign_in` should order entries with
+  `profiles::prefer_profile(entries, tab_profile, |e| e.profile)` and `delete_profile` should
+  untie entries tied to the deleted profile. Nothing calls `prefer_profile` yet.
+- **Not built:** Ctrl+Shift+T reopens a closed tab in the space's default profile, not the one
+  it had. Nothing copies cookies into a temporary profile (open question).
+- **Tested:** `cargo test profiles` and the session and browser tests (round trip, temporary
+  tabs not saved, deleting a profile), `actions` (the parameter), and the sidebar, toolbar,
+  agent panel and command bar in `tests/ui.mjs` (Chromium and WebKit). Isolation in real
+  webviews is the `e2e.mjs` check "profiles keep cookies apart…", run by the user. macOS is
+  compiled (`cargo check --target aarch64-apple-darwin`), never run; password autosave per
+  profile hasn't been checked in a running browser.
 
 ## Open questions
 

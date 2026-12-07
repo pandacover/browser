@@ -217,6 +217,23 @@ await check("typing filters the actions and offers asking the agent (ask / runAc
   await deliver(bar, { type: "closed" });
 });
 
+await check("Open in profile… (16): the host's profile actions show for “open in profile” and run by name", async () => {
+  const profileActions = [
+    { name: "profile:main", label: "Open in profile: Main", detail: "this page with your usual sign-ins", keys: [] },
+    { name: "profile:3", label: "Open in profile: Client A", detail: "this page with that profile's sign-ins", keys: [] },
+    { name: "profile:temporary", label: "Open in profile: Temporary", detail: "signed out; forgotten when closed", keys: [] },
+  ];
+  await deliver(bar, { type: "open", mode: "current", text: "", active: 1, tabs, actions: [...actions, ...profileActions], suggestions: [] });
+  await type("open in profile");
+  const names = await bar.evaluate(() => items.filter((i) => i.kind === "action").map((i) => i.name));
+  eq(names, ["profile:main", "profile:3", "profile:temporary"]);
+  await type("open in profile client");
+  eq(await bar.evaluate(() => items.filter((i) => i.kind === "action").map((i) => i.name)), ["profile:3"]);
+  await bar.evaluate(() => { selected = items.findIndex((i) => i.name === "profile:3"); document.querySelector("#form").requestSubmit(); });
+  eq(await lastSent(bar, "runAction"), { cmd: "runAction", name: "profile:3" });
+  await deliver(bar, { type: "closed" });
+});
+
 await check("asking the agent has a second action, Run in the background (button or Alt+Enter)", async () => {
   await deliver(bar, { type: "open", mode: "current", text: "", active: 1, tabs, actions, suggestions: [] });
   await type("label my emails");
@@ -744,6 +761,211 @@ await check("an agent tab's menu: Keep this tab, Stop task, Close (and clicking 
   await deliver(ui, baseState);
 });
 
+// ------------------------------------------------------------------ sidebar: profiles (spec 16)
+const WORK = { id: 2, initial: "W", color: "#e5484d", name: "Work", temporary: false };
+const CLIENT = { id: 3, initial: "C", color: "#30a46c", name: "Client A", temporary: false };
+const TEMP = { id: 9, initial: "T", color: "#71717a", name: "Temporary 1", temporary: true };
+const profileState = (over = {}) => ({
+  ...baseState,
+  tabs: [tab(1, { pinned: true, unloaded: true }), tab(2, { pinned: true, awayFromPin: true }), tab(3, { split: "left", profile: WORK }),
+    tab(4, { split: "right" }), tab(5, { profile: TEMP })],
+  spaces: [{ id: 1, name: "Home", color: "#5b6cf0", profile: 2 }, { id: 2, name: "Work", color: "#e5484d", profile: null }],
+  profiles: [{ ...WORK, tabs: 1 }, { ...CLIENT, tabs: 0 }, { ...TEMP, tabs: 1 }],
+  profileSupport: { on: true, sharedTemporary: true },
+  ...over,
+});
+const badge = (id) => ui.evaluate((id) => {
+  const b = document.querySelector(`.tab[data-id="${id}"] .tab-profile`);
+  return b && __shown(b) ? { text: b.textContent, color: getComputedStyle(b).backgroundColor } : null;
+}, id);
+const menuHeadings = () => ui.evaluate(() => [...document.querySelectorAll("#menu .menu-heading")].map((h) => h.textContent));
+const checkedItems = () => ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item[aria-checked='true'] .menu-label")].map((l) => l.textContent));
+
+await check("profiles: a tab in another profile shows its coloured initial and the name in its tooltip; main tabs show none", async () => {
+  await addShown(ui);
+  await deliver(ui, profileState());
+  await settled(ui);
+  eq(await badge(3), { text: "W", color: "rgb(229, 72, 77)" });
+  eq(await badge(5), { text: "T", color: "rgb(113, 113, 122)" });
+  eq(await badge(4), null, "main: no badge");
+  eq(await ui.evaluate(() => document.querySelector('.tab[data-id="3"]').title), "Work · Tab 3");
+  eq(await ui.evaluate(() => document.querySelector('.tab[data-id="4"]').title), "Tab 4");
+  // The badge sits on the favicon, not over the title.
+  const fav = await rect(ui, '.tab[data-id="3"] .favicon'), b = await rect(ui, '.tab[data-id="3"] .tab-profile'), title = await rect(ui, '.tab[data-id="3"] .tab-title');
+  if (!(b.left < fav.right && b.right > fav.left && b.right <= title.left + 1)) throw new Error(JSON.stringify({ fav, b, title }));
+  // Moved back to main: the badge goes.
+  await deliver(ui, profileState({ tabs: [tab(3, { split: "left" }), tab(4), tab(5)] }));
+  eq(await badge(3), null);
+  eq(await ui.evaluate(() => document.querySelector('.tab[data-id="3"]').title), "Tab 3");
+});
+
+await check("profiles: the tab menu's Open in profile lists Main, the saved and temporary ones, New profile… and Temporary", async () => {
+  await deliver(ui, profileState());
+  await ui.click('.tab[data-id="4"]', { button: "right" });
+  const labels = await menuLabels();
+  eq(labels.includes("Open in profile"), true, JSON.stringify(labels));
+  eq(labels.indexOf("Open in profile") > labels.indexOf("Ask the agent"), true, "after Ask the agent");
+  await clickMenu("Open in profile");
+  eq(await menuHeadings(), ["Open in profile"]);
+  eq(await menuLabels(), ["Main", "Work", "Client A", "Temporary 1", "New profile…", "Temporary"]);
+  eq(await checkedItems(), ["Main"], "where it is now");
+  await clickMenu("Work");
+  eq(await lastSent(ui, "openInProfile"), { cmd: "openInProfile", id: 4, profile: 2 });
+  // From Work back to main; into a fresh temporary one.
+  await ui.click('.tab[data-id="3"]', { button: "right" });
+  await clickMenu("Open in profile");
+  eq(await checkedItems(), ["Work"]);
+  await clickMenu("Main");
+  eq(await lastSent(ui, "openInProfile"), { cmd: "openInProfile", id: 3, profile: "main" });
+  await ui.click('.tab[data-id="3"]', { button: "right" });
+  await clickMenu("Open in profile");
+  await clickMenu("Temporary");
+  eq(await lastSent(ui, "openInProfile"), { cmd: "openInProfile", id: 3, profile: "temporary" });
+  // Clicking where it already is does nothing.
+  const before = (await sent(ui)).length;
+  await ui.click('.tab[data-id="3"]', { button: "right" });
+  await clickMenu("Open in profile");
+  await clickMenu("Work");
+  eq((await sent(ui)).length, before, "nothing sent");
+});
+
+await check("profiles: on a Mac a temporary profile that has a tab isn't offered for another", async () => {
+  await deliver(ui, profileState({ profileSupport: { on: true, sharedTemporary: false } }));
+  await ui.click('.tab[data-id="4"]', { button: "right" });
+  await clickMenu("Open in profile");
+  eq(await menuLabels(), ["Main", "Work", "Client A", "New profile…", "Temporary"]);
+  await ui.keyboard.press("Escape");
+});
+
+await check("profiles: New profile… asks for a name in the menu, checks it, and opens the tab there", async () => {
+  await deliver(ui, profileState());
+  await ui.click('.tab[data-id="4"]', { button: "right" });
+  await clickMenu("Open in profile");
+  await clickMenu("New profile…");
+  eq(await ui.evaluate(() => document.activeElement?.classList.contains("menu-input") && document.activeElement.placeholder), "Profile name");
+  const before = (await sent(ui)).length;
+  // Taken (case aside), or a word the agent uses: said in the menu, nothing sent.
+  for (const name of ["work", "Main", "Temporary 2", "   "]) {
+    await ui.evaluate(() => { const i = document.querySelector("#menu .menu-input"); i.value = ""; });
+    await ui.keyboard.type(name);
+    await ui.keyboard.press("Enter");
+    eq((await sent(ui)).length, before, `refused ${name}`);
+  }
+  eq(await ui.evaluate(() => document.querySelector("#menu .menu-error").textContent.length > 0), true, "says why");
+  await ui.evaluate(() => { document.querySelector("#menu .menu-input").value = ""; });
+  await ui.keyboard.type("Client B");
+  await ui.keyboard.press("Enter");
+  eq(await lastSent(ui, "newProfile"), { cmd: "newProfile", name: "Client B", id: 4 });
+  eq(await ui.evaluate(() => document.querySelector("#menu").hidden), true);
+  // Esc leaves it be.
+  await ui.click('.tab[data-id="4"]', { button: "right" });
+  await clickMenu("Open in profile");
+  await clickMenu("New profile…");
+  await ui.keyboard.type("Nope");
+  await ui.keyboard.press("Escape");
+  eq(await ui.evaluate(() => document.querySelector("#menu").hidden), true);
+  eq((await sent(ui)).filter((m) => m.cmd === "newProfile").length, 1);
+});
+
+await check("profiles: not offered for a tab a task works in, nor where profiles don't work", async () => {
+  await deliver(ui, profileState({ tabs: [tab(4, { agent: { state: "run", step: "reading" } })] }));
+  await ui.click('.tab[data-id="4"]', { button: "right" });
+  eq(await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].find((b) => b.textContent.includes("Open in profile"))?.disabled), true);
+  await ui.keyboard.press("Escape");
+  await deliver(ui, profileState({ profileSupport: { on: false, sharedTemporary: false } }));
+  await ui.click('.tab[data-id="4"]', { button: "right" });
+  eq((await menuLabels()).includes("Open in profile"), false);
+  await ui.keyboard.press("Escape");
+  await ui.click("#space-selector");
+  eq((await menuLabels()).some((l) => /profile/i.test(l)), false, "no profile items in the space menu either");
+  await ui.keyboard.press("Escape");
+  // An older host (no profiles at all).
+  await deliver(ui, baseState);
+  await ui.click('.tab[data-id="4"]', { button: "right" });
+  eq((await menuLabels()).includes("Open in profile"), false);
+  await ui.keyboard.press("Escape");
+});
+
+await check("profiles: a space's Profile for new tabs (saved profiles only), from its menu and the selector", async () => {
+  await deliver(ui, profileState());
+  await ui.click("#space-selector");
+  const item = await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].map((b) => b.innerText.replace(/\s+/g, " ").trim()).find((t) => t.startsWith("Profile for new tabs")));
+  eq(item, "Profile for new tabs Work", "says the current one");
+  await clickMenu("Profile for new tabs");
+  eq(await menuHeadings(), ["Profile for new tabs in Home"]);
+  eq(await menuLabels(), ["Main", "Work", "Client A"], "not temporary ones");
+  eq(await checkedItems(), ["Work"]);
+  await clickMenu("Main");
+  eq(await lastSent(ui, "spaceProfile"), { cmd: "spaceProfile", space: 1, profile: null });
+  // Another space's own menu (right click on its button).
+  await ui.click(".space-button:nth-child(2)", { button: "right" });
+  await clickMenu("Profile for new tabs");
+  eq(await checkedItems(), ["Main"]);
+  await clickMenu("Client A");
+  eq(await lastSent(ui, "spaceProfile"), { cmd: "spaceProfile", space: 2, profile: 3 });
+});
+
+await check("profiles: Profiles… manages them: rename, colour, Sign out of everything, Delete (after asking)", async () => {
+  await deliver(ui, profileState());
+  await ui.click("#space-selector");
+  await clickMenu("Profiles…");
+  eq(await menuHeadings(), ["Profiles"]);
+  eq(await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].map((b) => b.innerText.replace(/\s+/g, " ").trim())),
+    ["Work 1 tab", "Client A 0 tabs", "New profile…"], "saved ones, with their tab counts");
+  await clickMenu("Work");
+  eq(await menuHeadings(), ["Work", "Colour"]);
+  eq(await menuLabels(), ["Rename profile", "Sign out of everything", "Delete profile"]);
+  await ui.evaluate(() => document.querySelectorAll("#menu .swatch")[4].click());
+  eq(await lastSent(ui, "profileColor"), { cmd: "profileColor", profile: 2, color: "#8e4ec6" });
+  // Rename, in the menu.
+  await ui.click("#space-selector");
+  await clickMenu("Profiles…");
+  await clickMenu("Work");
+  await clickMenu("Rename profile");
+  eq(await ui.evaluate(() => document.activeElement?.value), "Work");
+  await ui.keyboard.press("Control+A");
+  await ui.keyboard.type("Client A");
+  await ui.keyboard.press("Enter");
+  eq(await lastSent(ui, "renameProfile"), undefined, "another profile's name");
+  await ui.evaluate(() => { document.querySelector("#menu .menu-input").value = ""; });
+  await ui.keyboard.type("Office");
+  await ui.keyboard.press("Enter");
+  eq(await lastSent(ui, "renameProfile"), { cmd: "renameProfile", profile: 2, name: "Office" });
+  // Sign out and Delete ask first; No sends nothing.
+  const dialogs = [];
+  let answer = false;
+  const onDialog = (d) => { dialogs.push(d.message()); answer ? d.accept() : d.dismiss(); };
+  ui.on("dialog", onDialog);
+  for (const [label, cmd] of [["Sign out of everything", "clearProfile"], ["Delete profile", "deleteProfile"]]) {
+    for (const yes of [false, true]) {
+      answer = yes;
+      await ui.click("#space-selector");
+      await clickMenu("Profiles…");
+      await clickMenu("Work");
+      await clickMenu(label);
+      eq(await lastSent(ui, cmd), yes ? { cmd, profile: 2 } : undefined, `${label} ${yes}`);
+    }
+  }
+  ui.off("dialog", onDialog);
+  eq(dialogs.length, 4);
+  if (!dialogs[0].includes("Work") || !/signed out/i.test(dialogs[0])) throw new Error(dialogs[0]);
+  if (!dialogs[2].includes("Work") || !dialogs[2].includes("1 tab")) throw new Error(dialogs[2]);
+  // New profile… from here makes one without moving a tab.
+  await ui.click("#space-selector");
+  await clickMenu("Profiles…");
+  await clickMenu("New profile…");
+  await ui.keyboard.type("Japan");
+  await ui.keyboard.press("Enter");
+  eq(await lastSent(ui, "newProfile"), { cmd: "newProfile", name: "Japan" });
+});
+
+await check("profiles: the host's refusal shows for a few seconds", async () => {
+  await deliver(ui, profileState());
+  await deliver(ui, { type: "profileError", text: "There's already a profile named “Work”." });
+  eq(await ui.evaluate(() => { const n = document.querySelector("#notice"); return __shown(n) ? [n.textContent, n.getAttribute("role")] : null; }), ["There's already a profile named “Work”.", "alert"]);
+  await deliver(ui, baseState);
+});
+
 await check("Archive button: its count, and Archived for a moment after auto-archiving", async () => {
   await deliver(ui, baseState);
   const label = () => ui.evaluate(() => document.querySelector("#archive").innerText.replace(/\s+/g, " ").trim());
@@ -788,6 +1010,25 @@ await check("toolbar shows its tab: site and muted path, history buttons, bookma
   await deliver(bar1, { ...toolbarState, tab: { ...toolbarState.tab, url: "https://example.org/" } });
   eq(await bar1.evaluate(() => [document.querySelector("#address-host").textContent, document.querySelector("#address-path").textContent]), ["example.org", ""]);
   await deliver(bar1, toolbarState);
+});
+
+await check("toolbar: a tab in another profile reads “Work · example.com” in the profile's colour", async () => {
+  const profile = { id: 2, initial: "W", color: "#e5484d", name: "Work", temporary: false };
+  await deliver(bar1, { ...toolbarState, tab: { ...toolbarState.tab, profile } });
+  const shown = () => bar1.evaluate(() => { const p = document.querySelector("#address-profile"); return getComputedStyle(p).display === "none" ? null : p.textContent; });
+  eq(await shown(), "Work · ");
+  eq(await bar1.evaluate(() => getComputedStyle(document.querySelector("#address-profile")).color), "rgb(229, 72, 77)");
+  eq(await bar1.evaluate(() => document.querySelector("#address-text").innerText), "Work · example.com/path?q=1");
+  eq(await bar1.evaluate(() => document.querySelector("#address").title), "Work · https://www.example.com/path?q=1 (Ctrl+L)");
+  // The profile comes before the site, which stays where the eye expects it.
+  const p = await rect(bar1, "#address-profile"), host = await rect(bar1, "#address-host");
+  if (!(p.right <= host.left + 1)) throw new Error(JSON.stringify([p, host]));
+  // A temporary one says so too; main says nothing.
+  await deliver(bar1, { ...toolbarState, tab: { ...toolbarState.tab, profile: { ...profile, name: "Temporary 1", color: "#71717a", temporary: true } } });
+  eq(await shown(), "Temporary 1 · ");
+  await deliver(bar1, toolbarState);
+  eq(await shown(), null);
+  eq(await bar1.evaluate(() => document.querySelector("#address").title), "https://www.example.com/path?q=1 (Ctrl+L)");
 });
 
 await check("toolbar layout: sidebar button, nav buttons, omnibox with copy link inside, star, Split, Agent, window buttons", async () => {
@@ -2513,6 +2754,28 @@ await check("agent: Run in background from the Send menu or Alt+Enter; the panel
   // Focus: the host sends Esc to the task the panel shows only while the panel has focus.
   await page.evaluate(() => { window.__focus.length = 0; window.dispatchEvent(new Event("focus")); window.dispatchEvent(new Event("blur")); });
   eq(await page.evaluate(() => window.__focus), [{ cmd: "panelFocus", on: true }, { cmd: "panelFocus", on: false }]);
+  await page.close();
+});
+
+await check("agent: Run with a separate sign-in (16) starts a background task in a temporary profile; only where profiles work", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ separateSignIn: true }));
+  await page.click("#input");
+  await page.keyboard.type("check the order signed out");
+  await page.click("#send-more");
+  eq(await texts(page, "#menu .mi"), ["Send\nEnter", "Run in background\nAlt+Enter", "Run with a separate sign-in"]);
+  await page.click("#menu .mi:has-text('separate sign-in')");
+  eq((await sent(page)).pop(), { cmd: "send", text: "check the order signed out", background: true, separate: true });
+  // Alt+Enter is still the plain background run.
+  await page.click("#input");
+  await page.keyboard.type("compare laptops");
+  await page.keyboard.press("Alt+Enter");
+  eq((await sent(page)).pop(), { cmd: "send", text: "compare laptops", background: true });
+  await deliver(page, agentState({ separateSignIn: false }));
+  await page.click("#input");
+  await page.keyboard.type("x");
+  await page.click("#send-more");
+  eq(await texts(page, "#menu .mi"), ["Send\nEnter", "Run in background\nAlt+Enter"]);
   await page.close();
 });
 

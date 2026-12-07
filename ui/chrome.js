@@ -54,6 +54,8 @@ const ICONS = {
   rename: '<svg viewBox="0 0 16 16"><path d="M9.75 3.75l2.5 2.5M3 13l.6-2.9 7.4-7.4a1.4 1.4 0 0 1 2 0l.3.3a1.4 1.4 0 0 1 0 2l-7.4 7.4z"/></svg>',
   plus: '<svg viewBox="0 0 16 16"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>',
   trash: '<svg viewBox="0 0 16 16"><path d="M2.75 4.5h10.5M6.25 4.5V3.25h3.5V4.5M4.25 4.5l.6 8.25a1 1 0 0 0 1 .9h4.3a1 1 0 0 0 1-.9l.6-8.25"/></svg>',
+  profile: '<svg viewBox="0 0 16 16"><circle cx="8" cy="5.75" r="2.75"/><path d="M3 13.25a5 5 0 0 1 10 0"/></svg>',
+  signOut: '<svg viewBox="0 0 16 16"><path d="M6.5 13.25H4a1.25 1.25 0 0 1-1.25-1.25V4A1.25 1.25 0 0 1 4 2.75h2.5M10.5 11l3-3-3-3M13.25 8H6.25"/></svg>',
 };
 
 let state = { active: null, tabs: [], agent: { tabs: [], working: 0 }, space: null, spaces: [], sidebar: "docked", maximized: false, commandBar: false };
@@ -70,6 +72,7 @@ let flashTimer = 0;
 
 host.addEventListener("message", (event) => {
   const msg = event.data;
+  if (msg.type === "profileError") showNotice(msg.text);
   if (msg.type === "state") {
     const previousSpace = state.space;
     state = msg;
@@ -272,7 +275,14 @@ function updateTab(el, tab, isNew) {
   el.classList.toggle("agent-tab", !!tab.task);
   const title = tabTitle(tab);
   setText(el.querySelector(".tab-title"), title);
-  setTitle(el, tab.suspended ? `${title}\n(Asleep to save memory)` : title);
+  // Its profile (16): the initial on the favicon, the name in the tooltip.
+  const profile = tab.profile || null;
+  const badge = el.querySelector(".tab-profile");
+  badge.hidden = !profile;
+  setText(badge, profile ? profile.initial : "");
+  if (badge.style.getPropertyValue("--profile") !== (profile?.color || "")) badge.style.setProperty("--profile", profile?.color || "");
+  const named = profile ? `${profile.name} · ${title}` : title;
+  setTitle(el, tab.suspended ? `${named}\n(Asleep to save memory)` : named);
   const active = tab.id === state.active;
   el.classList.toggle("active", active);
   el.classList.toggle("split-partner", !active && shownPair.includes(tab.id));
@@ -428,7 +438,9 @@ function endDrag() {
 
 /**
  * Show a menu. Items: {label, run, icon?, hint?, disabled?, danger?, color?, checked?}, "-" for
- * a line, {heading} for a small label, or {swatches: [colors], selected, pick(color)}.
+ * a line, {heading} for a small label, {swatches: [colors], selected, pick(color)}, or
+ * {field: {value, placeholder, submit(text) -> error or ""}} for a name typed in place (Enter
+ * submits; an error keeps the menu open and says why).
  * `at`: {x, y} (a right click), or {below: element} to sit under it across the sidebar.
  * `owner` is the button that opened it, if any (marked expanded while it's open; clicking it
  * again closes the menu).
@@ -446,6 +458,28 @@ function openMenu(at, items, owner = null) {
         heading.className = "menu-heading";
         heading.textContent = item.heading;
         return heading;
+      }
+      if (item.field) {
+        const wrap = document.createElement("div");
+        wrap.className = "menu-field";
+        const input = document.createElement("input");
+        input.className = "menu-input";
+        input.value = item.field.value || "";
+        input.placeholder = item.field.placeholder || "";
+        input.maxLength = 40;
+        input.spellcheck = false;
+        const error = document.createElement("div");
+        error.className = "menu-error";
+        input.addEventListener("keydown", (e) => {
+          if (e.key !== "Enter") return;
+          e.preventDefault();
+          const problem = item.field.submit(input.value);
+          if (problem) error.textContent = problem;
+          else closeMenu();
+        });
+        input.addEventListener("input", () => (error.textContent = ""));
+        wrap.append(input, error);
+        return wrap;
       }
       if (item.swatches) {
         const row = document.createElement("div");
@@ -516,6 +550,11 @@ function openMenu(at, items, owner = null) {
   const r = menu.getBoundingClientRect();
   menu.style.left = `${Math.max(6, Math.min(x, innerWidth - r.width - 6))}px`;
   menu.style.top = `${Math.max(6, Math.min(y, innerHeight - r.height - 6))}px`;
+  const field = menu.querySelector(".menu-input");
+  if (field) {
+    field.focus();
+    field.select();
+  }
 }
 
 let menuOwner = null;
@@ -561,6 +600,8 @@ function openTabMenu(tab, x, y, owner = null) {
   items.push({ label: "Ask the agent", icon: ICONS.agent, hint: shortcut("Ctrl+J"), run: () => send("askAboutTab", { id: tab.id }) });
   // A web page's site: what the agent may do there (the host says which level applies now).
   if (tab.agentSite != null) items.push({ label: "Agent on this site", icon: ICONS.shield, run: () => openSiteMenu(tab, x, y, owner) });
+  // Profiles (16): not while a task works in it (its page would load again under it).
+  if (profilesOn()) items.push({ label: "Open in profile", icon: ICONS.profile, disabled: !!tab.agent, run: () => openTabProfileMenu(tab, x, y, owner) });
   const others = state.spaces.map((s, i) => [s, i]).filter(([s]) => s.id !== state.space);
   if (others.length) {
     items.push("-", { heading: "Move to space" });
@@ -605,6 +646,101 @@ function openSiteMenu(tab, x, y, owner) {
   openMenu(owner ? { below: owner.closest(".tab") } : { x, y }, items, owner);
 }
 
+// ------------------------------------------------------------------ profiles (spec 16)
+
+/** Profiles work here (macOS 14+, a WebView2 runtime with profiles) and the host has them. */
+const profilesOn = () => !!state.profileSupport?.on;
+const savedProfiles = () => (state.profiles || []).filter((p) => !p.temporary);
+const tabCount = (n) => `${n} ${n === 1 ? "tab" : "tabs"}`;
+
+/** Why `name` can't name a profile ("" if it can): empty, a word the agent uses itself
+ *  ("main", "new temporary", "Temporary 2"), or another profile's name (case aside). */
+function profileNameProblem(name, except = null) {
+  const n = name.trim();
+  if (!n) return "Give the profile a name.";
+  if (/^(main|new temporary|temporary( \d+)?)$/i.test(n)) return `“${n}” is kept for the agent; pick another name.`;
+  if ((state.profiles || []).some((p) => p.id !== except && p.name.trim().toLowerCase() === n.toLowerCase())) return `There's already a profile named “${n}”.`;
+  return "";
+}
+
+/** A menu that asks for a profile's name; `done(name)` once it's a good one. */
+function openNameMenu(at, owner, heading, value, except, done) {
+  openMenu(at, [{ heading }, { field: { value, placeholder: "Profile name", submit: (text) => {
+    const problem = profileNameProblem(text, except);
+    if (!problem) done(text.trim());
+    return problem;
+  } } }], owner);
+}
+
+/** The tab menu's "Open in profile": Main, every profile it can go to, New profile…, Temporary.
+ *  The page loads again there, with that profile's sign-ins. */
+function openTabProfileMenu(tab, x, y, owner) {
+  const at = owner ? { below: owner.closest(".tab") } : { x, y };
+  const here = tab.profile?.id ?? null;
+  const move = (profile) => send("openInProfile", { id: tab.id, profile });
+  const items = [{ heading: "Open in profile" }, { label: "Main", icon: ICONS.profile, checked: here === null, run: () => here !== null && move("main") }];
+  for (const p of state.profiles || []) {
+    // On a Mac a temporary profile holds one tab.
+    if (p.temporary && p.id !== here && !state.profileSupport?.sharedTemporary && p.tabs > 0) continue;
+    items.push({ label: p.name, color: p.color, checked: p.id === here, run: () => p.id !== here && move(p.id) });
+  }
+  items.push("-",
+    { label: "New profile…", icon: ICONS.plus, run: () => openNameMenu(at, owner, "New profile", "", null, (name) => send("newProfile", { name, id: tab.id })) },
+    { label: "Temporary", icon: ICONS.moon, hint: "signed out", run: () => move("temporary") });
+  openMenu(at, items, owner);
+}
+
+/** "Profile for new tabs" in a space's menus: Main or a saved profile. */
+function spaceProfileItem(space, at, owner = null) {
+  const current = savedProfiles().find((p) => p.id === space.profile);
+  return { label: "Profile for new tabs", icon: ICONS.profile, hint: current ? current.name : "Main", run: () => openSpaceProfileMenu(space, at, owner) };
+}
+
+function openSpaceProfileMenu(space, at, owner) {
+  const pick = (profile) => send("spaceProfile", { space: space.id, profile });
+  const current = space.profile ?? null;
+  const items = [{ heading: `Profile for new tabs in ${space.name}` }, { label: "Main", icon: ICONS.profile, checked: current === null, run: () => pick(null) }];
+  for (const p of savedProfiles()) items.push({ label: p.name, color: p.color, checked: p.id === current, run: () => pick(p.id) });
+  openMenu(at, items, owner);
+}
+
+/** Profiles…: the saved ones (each opens its own menu) and New profile…. */
+function openProfilesMenu(at, owner) {
+  const items = [{ heading: "Profiles" }];
+  for (const p of savedProfiles()) items.push({ label: p.name, color: p.color, hint: tabCount(p.tabs || 0), run: () => openProfileMenu(p, at, owner) });
+  items.push("-", { label: "New profile…", icon: ICONS.plus, run: () => openNameMenu(at, owner, "New profile", "", null, (name) => send("newProfile", { name })) });
+  openMenu(at, items, owner);
+}
+
+/** One profile: rename, colour, Sign out of everything, Delete (both ask first). */
+function openProfileMenu(p, at, owner) {
+  const n = p.tabs || 0;
+  openMenu(at, [
+    { heading: p.name },
+    { label: "Rename profile", icon: ICONS.rename, run: () => openNameMenu(at, owner, "Rename profile", p.name, p.id, (name) => name !== p.name && send("renameProfile", { profile: p.id, name })) },
+    { heading: "Colour" },
+    { swatches: SPACE_COLORS, selected: p.color, pick: (color) => send("profileColor", { profile: p.id, color }) },
+    "-",
+    { label: "Sign out of everything", icon: ICONS.signOut, run: () => {
+      if (confirm(`Sign out of everything in the profile “${p.name}”? Its sites forget its cookies and saved data, so it's signed out everywhere.`)) send("clearProfile", { profile: p.id });
+    } },
+    { label: "Delete profile", icon: ICONS.trash, danger: true, run: () => {
+      const tabs = n ? ` Its ${tabCount(n)} ${n === 1 ? "closes" : "close"} and` : "";
+      if (confirm(`Delete the profile “${p.name}”?${tabs} its sign-ins and site data are removed.`)) send("deleteProfile", { profile: p.id });
+    } },
+  ], owner);
+}
+
+let noticeTimer = 0;
+/** Something the host refused, for a few seconds. */
+function showNotice(text) {
+  const el = $("#notice");
+  el.textContent = text || "";
+  el.hidden = !text;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => (el.hidden = true), 4000);
+}
+
 function renameSpace(space) {
   if (space.id !== state.space) send("switchSpace", { space: space.id });
   renameNewSpace = space.id !== state.space;
@@ -623,6 +759,7 @@ function openSpaceMenu(space, x, y) {
     { heading: "Colour" },
     { swatches: SPACE_COLORS, selected: space.color, pick: (color) => send("spaceColor", { space: space.id, color }) },
     "-",
+    ...(profilesOn() ? [spaceProfileItem(space, { x, y }), "-"] : []),
     { label: "New space", icon: ICONS.plus, run: newSpace },
     { label: "Delete space", icon: ICONS.trash, danger: true, disabled: state.spaces.length < 2, run: () => deleteSpace(space) },
   ]);
@@ -646,7 +783,10 @@ function openSpaceSelector() {
   }
   items.push("-", { label: "Rename space", icon: ICONS.rename, run: startRename }, { label: "New space", icon: ICONS.plus, run: newSpace });
   if (space) items.push({ label: "Delete space", icon: ICONS.trash, danger: true, disabled: state.spaces.length < 2, run: () => deleteSpace(space) });
-  openMenu({ x: r.left, y: r.bottom + 4 }, items, spaceSelector);
+  // Profiles (16): this space's default, and managing them.
+  const at = { x: r.left, y: r.bottom + 4 };
+  if (space && profilesOn()) items.push("-", spaceProfileItem(space, at, spaceSelector), { label: "Profiles…", icon: ICONS.profile, run: () => openProfilesMenu(at, spaceSelector) });
+  openMenu(at, items, spaceSelector);
   // Centred under the selector (openMenu keeps it inside the sidebar).
   const width = menu.getBoundingClientRect().width;
   menu.style.left = `${Math.max(6, Math.min(r.left + r.width / 2 - width / 2, innerWidth - width - 6))}px`;

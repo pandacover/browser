@@ -50,7 +50,7 @@ Contracts several specs rely on. Change one here and in every spec that names it
 - **Tool names:** `read_page {from, within}` and `read_list` (02), `act` (03),
   `ask_user_to` (07), `run_in_parallel` and `finish` (09), `mcp_<server>__<tool>` or an
   `mcp_<server>` namespace (12), `gmail_*` / `calendar_*` (13), `save_file`, `upload_file`,
-  `wait_for_download` (14), `sign_in`, `fill_code`, `fill_card` (15). The ChatGPT namespace
+  `wait_for_download` (14), `sign_in`, `fill_code`, `fill_card` (15), `list_profiles` and `open_tab {profile}` (16). The ChatGPT namespace
   for browser tools is `web_browser`; `browser` is reserved there.
 - **Tasks (08):** per-run state lives in `Task { id, chat, run, … , parent, origin,
   unattended }` (`agent_run/tasks.rs`). `AgentUi.t` is the current task; code for another one
@@ -60,6 +60,13 @@ Contracts several specs rely on. Change one here and in every spec that names it
   tasks with an origin (`Origin`, only `User` so far). Agent tabs belong to one task, live in
   an "Agent" group per space, and are parked off-screen but visible so they keep rendering.
   A background task acts only in tabs it holds; no task acts in a tab another busy task holds.
+  A background task started with a separate sign-in (`Start.separate`, 16) has `Task.separate`
+  and opens its tabs in its own temporary profile (`Task.own_profile`).
+- **Profiles (16):** a tab's `profile: Option<ProfileId>` (None = main); saved ones are
+  WebView2 profiles `p-<id>` / macOS data stores keyed by a random 16-byte id, temporary ones
+  `t-<id>` (InPrivate; macOS: one non-persistent store per tab). Sign-in tabs (ChatGPT, MCP,
+  Google) always open in main. `profiles::prefer_profile` orders a tab's profile's entries
+  first, for the vault (15).
 - **Approvals** extend `policy::Approval`: `SensitiveMany` (03), `CheckIn` (06), `Handoff`
   (07), `Fanout` (09), `CrossSite` (11), `McpServer` / `McpDestructive` (12), `SignIn` /
   `Card` (15). Site levels Act / Read / Blocked and the global switches (10) are checked first.

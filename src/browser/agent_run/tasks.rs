@@ -198,6 +198,11 @@ pub(in crate::browser) struct Task {
     pub fanouts: HashMap<u64, Value>,
     /// Why the target of its question on screen is sensitive ("purchase"…), for a worker's batch.
     pub sensitive: Option<String>,
+    /// Runs with a separate sign-in (16): its tabs open in a temporary profile of its own, so it
+    /// never changes the user's sessions.
+    pub separate: bool,
+    /// That temporary profile, once its first tab opens.
+    pub own_profile: Option<crate::browser::ProfileId>,
 }
 
 impl Task {
@@ -248,6 +253,8 @@ impl Task {
             fanout: None,
             fanouts: HashMap::new(),
             sensitive: None,
+            separate: false,
+            own_profile: None,
         }
     }
 
@@ -588,11 +595,24 @@ pub(in crate::browser) struct Start {
     pub origin: Origin,
     pub parent: Option<TaskId>,
     pub unattended: bool,
+    /// A separate sign-in (16): a background task's tabs open in a temporary profile of its own.
+    pub separate: bool,
 }
 
 impl Start {
     pub fn new(text: &str, tab: Option<TabId>, context: Vec<Context>, background: bool) -> Start {
-        Start { text: text.to_string(), sent: None, tab, context, history: false, background, origin: Origin::User, parent: None, unattended: false }
+        Start {
+            text: text.to_string(),
+            sent: None,
+            tab,
+            context,
+            history: false,
+            background,
+            origin: Origin::User,
+            parent: None,
+            unattended: false,
+            separate: false,
+        }
     }
 }
 
@@ -638,6 +658,8 @@ impl Browser {
             t.parent = s.parent;
             t.unattended = s.unattended;
             t.space = space;
+            // Only a background task: a foreground one works in the user's tab, in their profile.
+            t.separate = s.separate && s.background;
         }
         self.with_task(id, |b| b.agent_start_as(text, s.sent.as_deref(), s.tab, s.context, s.history));
         if self.agent.task(id).is_none_or(Task::is_empty) {

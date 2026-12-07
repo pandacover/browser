@@ -468,6 +468,63 @@ await check("dragging a tab with the mouse reorders it", async () => {
   await waitFor("moved to the top", async () => (await state()).tabs[0].id === moved);
 });
 
+// Profiles (16): only real webviews can show cookies stay apart, so this is checked here.
+await check("profiles keep cookies apart, and a temporary profile's are gone with its tabs", async () => {
+  const s0 = await state();
+  if (!s0.profileSupport?.on) throw new Error("this WebView2 runtime has no profiles");
+  // A page in the main tab opens one (a main-profile popup), which then moves profile.
+  const opener = (await targets()).find((t) => t.url === s0.tabs[0].url);
+  const openFrom = async (target, url) => {
+    const before = (await state()).tabs.map((t) => t.id);
+    const cdp = await Cdp.connect(target.webSocketDebuggerUrl);
+    await cdp.eval(`window.open('${url}'); true`, true);
+    cdp.close();
+    return waitFor(`tab for ${url}`, async () => (await state()).tabs.find((t) => !before.includes(t.id)));
+  };
+  const page = async (url) => {
+    const t = await waitFor(`page ${url}`, async () => (await targets()).find((t) => t.url === url));
+    const cdp = await Cdp.connect(t.webSocketDebuggerUrl);
+    await waitFor(`${url} loaded`, () => cdp.eval("document.readyState === 'complete'"));
+    return cdp;
+  };
+  await ui.eval("send('newProfile', {name: 'E2E A'}); true");
+  const a = await waitFor("profile made", async () => (await state()).profiles.find((p) => p.name === "E2E A"));
+  const inA = await openFrom(opener, "https://example.org/?profileA");
+  await ui.eval(`send('openInProfile', {id: ${inA.id}, profile: ${a.id}}); true`);
+  await waitFor("badge", async () => (await state()).tabs.find((t) => t.id === inA.id)?.profile?.name === "E2E A");
+  const pageA = await page("https://example.org/?profileA");
+  await pageA.eval("document.cookie = 'who=A; max-age=600'; true");
+  const inMain = await openFrom(opener, "https://example.org/?main");
+  const pageMain = await page("https://example.org/?main");
+  if ((await pageMain.eval("document.cookie")).includes("who=A")) throw new Error("main sees profile A's cookie");
+  await pageMain.eval("document.cookie = 'who=main; max-age=600'; true");
+  await pageA.eval("location.reload(); true");
+  await sleep(1500);
+  const pageA2 = await page("https://example.org/?profileA");
+  if (!(await pageA2.eval("document.cookie")).includes("who=A") || (await pageA2.eval("document.cookie")).includes("who=main")) throw new Error("profile A's cookies mixed");
+  // A popup from profile A's page stays in profile A.
+  const pop = await openFrom(await waitFor("A target", async () => (await targets()).find((t) => t.url === "https://example.org/?profileA")), "https://example.org/?fromA");
+  if (pop.profile?.name !== "E2E A") throw new Error("popup left its profile");
+  // Temporary: its tabs share it; closing the last one drops it and its cookies.
+  const temp = await openFrom(opener, "https://example.org/?temp");
+  await ui.eval(`send('openInProfile', {id: ${temp.id}, profile: 'temporary'}); true`);
+  const tp = await waitFor("temporary badge", async () => (await state()).tabs.find((t) => t.id === temp.id)?.profile);
+  const pageT = await page("https://example.org/?temp");
+  if ((await pageT.eval("document.cookie")).includes("who=")) throw new Error("a temporary profile starts signed out");
+  await pageT.eval("document.cookie = 'who=T; max-age=600'; true");
+  for (const c of [pageA, pageA2, pageMain, pageT]) c.close();
+  for (const t of [temp, pop, inA, inMain]) await ui.eval(`send('closeTab', {id: ${t.id}}); true`);
+  await waitFor("temporary profile gone", async () => !(await state()).profiles.some((p) => p.id === tp.id));
+  const again = await openFrom(opener, "https://example.org/?temp2");
+  await ui.eval(`send('openInProfile', {id: ${again.id}, profile: 'temporary'}); true`);
+  await waitFor("new temporary badge", async () => (await state()).tabs.find((t) => t.id === again.id)?.profile);
+  const pageT2 = await page("https://example.org/?temp2");
+  if ((await pageT2.eval("document.cookie")).includes("who=T")) throw new Error("the closed temporary profile's cookie survived");
+  pageT2.close();
+  await ui.eval(`send('closeTab', {id: ${again.id}}); send('deleteProfile', {profile: ${a.id}}); true`);
+  await waitFor("profile deleted", async () => !(await state()).profiles.some((p) => p.id === a.id));
+});
+
 await check("closed webviews are gone from the process (targets)", async () => {
   const s = await state();
   const pages = (await targets()).filter((t) => !UI_PAGES.some((p) => t.url.startsWith(p)));

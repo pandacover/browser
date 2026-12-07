@@ -114,6 +114,9 @@ body.sidebar-button #toggle-sidebar { display: grid; }
   mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
 }
 #address-host { color: var(--text); }
+/* The tab's profile (16), in its colour: "Work · mail.google.com". */
+#address-profile { color: var(--profile); font-weight: 600; }
+#address-profile:empty { display: none; }
 #address-path { color: var(--muted); }
 #address-text.empty::before { content: "Search or enter address"; color: var(--muted); }
 /* The other card in split view: its address is quieter. */

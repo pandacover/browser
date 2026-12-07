@@ -1262,6 +1262,8 @@ impl Browser {
         state["tasksSeq"] = json!(a.tasks_seq);
         // Only while "Sign-ins the agent can use" is open; never a secret.
         state["vault"] = self.vault_json();
+        // The Send menu's "Run with a separate sign-in" (16): only where profiles work.
+        state["separateSignIn"] = json!(self.profile_support().profiles);
         state
     }
 
@@ -1313,8 +1315,10 @@ impl Browser {
                 let history = msg["history"].as_bool().unwrap_or(false);
                 self.agent.suggest.clear();
                 if msg["background"] == true {
-                    // Run in background: a task of its own; the panel stays where it is.
-                    self.start_task(Start { history, ..Start::new(&text("text"), tab, context, true) });
+                    // Run in background: a task of its own; the panel stays where it is. With a
+                    // separate sign-in (16), its tabs open in a temporary profile of its own.
+                    let separate = msg["separate"] == true;
+                    self.start_task(Start { history, separate, ..Start::new(&text("text"), tab, context, true) });
                 } else {
                     self.agent_start(&text("text"), tab, context, history);
                 }
@@ -1670,7 +1674,9 @@ impl Browser {
         let client = self.agent.settings.chatgpt_client_id.clone();
         match worker::sign_in(client.as_deref(), &self.agent.settings.host_id, cancel.clone(), post_from_worker) {
             Ok(url) => {
-                let tab = self.open_tab(url, true, self.active);
+                // Sign-in tabs are always in the main profile (16).
+                let profile = self.profile_for(super::profiles::Opened::SignIn, None);
+                let tab = self.open_tab_in(url, true, self.active, profile);
                 self.agent.signin = Some(SignIn { tab: Some(tab), cancel, purpose: SignInFor::ChatGpt });
                 self.agent.setup_error.clear();
             }
