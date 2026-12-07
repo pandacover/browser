@@ -21,6 +21,7 @@ pub mod openai;
 pub mod policy;
 pub mod skills;
 pub mod reads;
+pub mod routines;
 pub mod screen;
 pub mod quick;
 pub mod sse;
@@ -250,6 +251,11 @@ pub enum RowKind {
     /// A file the agent saved or downloaded (`Chat::files` by id); text is its name, detail
     /// where it is.
     File { file: u64 },
+    /// A routine the agent proposed (19): text is its name, detail the routine as JSON. The
+    /// user's Create makes it (`routine`, its id); Cancel puts it away.
+    Proposal { routine: Option<String>, cancelled: bool },
+    /// A routine's run that found nothing new, folded into one line (19); detail is its answer.
+    Quiet,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -284,6 +290,12 @@ impl Row {
                 v["kind"] = json!("file");
                 v["file"] = json!(file);
             }
+            RowKind::Proposal { routine, cancelled } => {
+                v["kind"] = json!("proposal");
+                v["routine"] = json!(routine);
+                v["state"] = json!(if routine.is_some() { "created" } else if *cancelled { "cancelled" } else { "open" });
+            }
+            RowKind::Quiet => v["kind"] = json!("quiet"),
             RowKind::Step { state, undo } => {
                 v["kind"] = json!("step");
                 v["state"] = json!(match state {
@@ -314,6 +326,8 @@ impl Row {
             "note" => RowKind::Note,
             "notice" => RowKind::Notice,
             "resume" => RowKind::Resume,
+            "proposal" => RowKind::Proposal { routine: v["routine"].as_str().map(str::to_string), cancelled: v["state"] == "cancelled" },
+            "quiet" => RowKind::Quiet,
             "memory" => RowKind::Memory { batch: v["memoryId"].as_u64()?, undone: v["undone"].as_bool().unwrap_or(false) },
             "step" => RowKind::Step {
                 state: match v["state"].as_str() {

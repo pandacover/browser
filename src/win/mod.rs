@@ -11,7 +11,10 @@
 
 mod files;
 mod frame;
+mod login;
 mod notify;
+
+pub use login::set_start_at_login;
 
 pub use files::downloads_dir;
 
@@ -157,12 +160,18 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         );
         apply_to_window(hwnd, &palette);
 
-        let urls: Vec<String> = std::env::args().skip(1).collect();
+        let mut urls: Vec<String> = std::env::args().skip(1).collect();
+        // Started at login so routines can run: no window until the user opens it (19).
+        let hidden = crate::agent::routines::take_background(&mut urls);
         let host = Host::new(hwnd, &palette)?;
         // Puts the window back where it was last time (if the session is restored).
         let maximized = browser::start(host, urls, palette)?;
 
-        let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWDEFAULT });
+        if hidden {
+            login::add_icon(hwnd);
+        } else {
+            let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWDEFAULT });
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -183,6 +192,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_APP_ANIMATE => {
                 browser::with_browser(|b| b.animate());
+                LRESULT(0)
+            }
+            login::WM_APP_TRAY => {
+                login::on_message(hwnd, wparam, lparam);
                 LRESULT(0)
             }
             WM_NCCALCSIZE => frame::on_nccalcsize(hwnd, wparam, lparam),
@@ -243,6 +256,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                login::remove_icon(hwnd);
                 browser::shutdown();
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -579,6 +593,10 @@ impl Host {
     /// Bring the window forward (a notification was clicked).
     pub fn bring_to_front(&self) {
         unsafe {
+            // Started hidden at login (19): the window shows now.
+            if !IsWindowVisible(self.hwnd).as_bool() {
+                login::open(self.hwnd);
+            }
             if IsIconic(self.hwnd).as_bool() {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
             }

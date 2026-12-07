@@ -33,6 +33,7 @@
     <div id="sites" class="sites" hidden></div>
     <div id="tools" class="sites tools" hidden></div>
     <div id="folders" class="setup folders" hidden></div>
+    <div id="routines" class="setup routines" hidden></div>
     <div id="transcript" class="transcript" role="log" aria-live="polite" hidden></div>
     <div id="outputs" class="outputs" aria-label="Files from this chat" hidden></div>
     <form id="composer" class="composer" autocomplete="off" hidden>
@@ -54,6 +55,41 @@
       </div>
     </form>
     <div id="sheet" class="sheet" hidden></div>
+    <!-- A routine (19): New routine, Edit, Repeat… on a sent message, Change on a proposal. -->
+    <div id="rsheet" class="sheet" hidden>
+      <form id="rform" class="pform rform" autocomplete="off">
+        <h3 id="rform-title">New routine</h3>
+        <label>Name<input name="name" maxlength="60" spellcheck="false" placeholder="Named after what it does"></label>
+        <label>What to do<span class="rprompt"><textarea name="prompt" rows="4" placeholder="Type / for a saved prompt"></textarea></span></label>
+        <label>When<select name="kind">
+          <option value="once">Once</option>
+          <option value="every">Every few minutes</option>
+          <option value="daily">Daily</option>
+          <option value="weekdays">Weekdays</option>
+          <option value="weekly">Weekly</option>
+          <option value="trigger">When a page changes</option>
+        </select></label>
+        <div class="rfields">
+          <label data-k="date">Date<input type="date" name="date"></label>
+          <label data-k="at">At<input type="time" name="at" value="09:00"></label>
+          <label data-k="minutes">Every<span class="runit"><input type="number" name="minutes" min="15" step="5" value="60">minutes</span></label>
+          <fieldset data-k="days" class="rdays"><legend>On</legend>
+            <label><input type="checkbox" name="day" value="1">Mon</label><label><input type="checkbox" name="day" value="2">Tue</label><label><input type="checkbox" name="day" value="3">Wed</label><label><input type="checkbox" name="day" value="4">Thu</label><label><input type="checkbox" name="day" value="5">Fri</label><label><input type="checkbox" name="day" value="6">Sat</label><label><input type="checkbox" name="day" value="7">Sun</label>
+          </fieldset>
+          <label data-k="url">Page<input type="url" name="url" placeholder="https://…" spellcheck="false"></label>
+          <label data-k="watch">Words to watch, if only part of the page matters<input name="watch" maxlength="200" placeholder="Price" spellcheck="false"></label>
+          <label data-k="check">Check every<span class="runit"><input type="number" name="check" min="15" step="5" value="30">minutes</span></label>
+        </div>
+        <fieldset class="rreport"><legend>Report</legend>
+          <label class="radio"><input type="radio" name="report" value="changes" checked>Only when something's new</label>
+          <label class="radio"><input type="radio" name="report" value="every">Every run</label>
+        </fieldset>
+        <label>Model<select name="model"></select></label>
+        <p class="fine">It runs only while this browser is open, with the sites you've allowed. Anything new waits for you.</p>
+        <div class="perr" role="alert"></div>
+        <div class="actions"><button type="button" class="btn-quiet solo" data-ract="cancelForm">Cancel</button><button type="submit" class="btn-primary solo">Save</button></div>
+      </form>
+    </div>
     <div id="menu" class="menu" role="menu" hidden></div>
   </section>
 

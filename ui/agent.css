@@ -458,3 +458,47 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
   .dock .ask { padding: 10px; }
   .dock .btn-primary, .dock .btn-quiet { white-space: normal; height: auto; min-height: 34px; padding: 6px 12px; text-align: left; }
 }
+/* ------------------------------------------------------------------ routines (19) */
+.msg-acts { display: flex; gap: 2px; }
+.proposal { display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: var(--r-xl); background: var(--raised); box-shadow: 0 0 0 1px var(--line), var(--shadow-sm); }
+.proposal .context { margin: 0; padding: 8px 10px; border-radius: var(--r); background: var(--field); color: var(--text-soft); font-size: var(--t-s); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.proposal .pstate { margin: 0; color: var(--muted); font-size: var(--t-s); }
+.proposal .pstate .link { color: var(--text); font-size: inherit; text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 2px; }
+.proposal.cancelled { opacity: .7; box-shadow: inset 0 0 0 1px var(--line-soft); }
+.quiet { display: flex; flex-direction: column; gap: 4px; }
+.quiet-row { align-self: flex-start; height: 24px; display: inline-flex; align-items: center; gap: 6px; padding: 0 8px 0 4px; border-radius: var(--r-s); color: var(--muted); font-size: var(--t-xs); transition: background-color 120ms, color 120ms; }
+.quiet-row:hover { background: var(--hover); color: var(--text-soft); }
+.quiet-row svg { width: 13px; height: 13px; flex: none; }
+.quiet-detail { padding-left: 23px; color: var(--faint); font-size: var(--t-xs); }
+.routines .rtop { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.rlist { display: flex; flex-direction: column; }
+.rrow { display: flex; flex-direction: column; gap: 3px; padding: 12px 0; border-bottom: 1px solid var(--line-soft); font-size: var(--t-s); line-height: 1.45; }
+.rrow .rname { align-self: flex-start; max-width: 100%; display: inline-flex; align-items: center; gap: 7px; padding: 2px 4px 2px 0; border-radius: var(--r-s); color: var(--text); font-size: var(--t); font-weight: 500; text-align: left; overflow-wrap: anywhere; }
+.rrow .rname:hover span { text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 2px; }
+.rrow .rname svg { width: 14px; height: 14px; flex: none; color: var(--muted); }
+.rrow .rwhen { color: var(--text-soft); }
+.rrow .rlast, .rrow .rnext { color: var(--muted); font-size: var(--t-xs); overflow-wrap: anywhere; }
+.rrow .rnext:empty { display: none; }
+.rrow.attn .rlast { color: var(--warn); }
+.rrow.attn .rname svg { color: var(--warn); }
+.rrow.paused .rname, .rrow.paused .rwhen { color: var(--muted); }
+.rrow .pacts { margin-top: 6px; }
+.pacts button:disabled { color: var(--faint); }
+.rempty { color: var(--muted); font-size: var(--t-s); line-height: 1.5; }
+.routines .rlogin { margin-top: 14px; font-size: var(--t-s); }
+.rerr { margin-top: 10px; color: var(--danger); font-size: var(--t-xs); }
+.rerr:empty { display: none; }
+.rform select { width: 100%; height: 34px; padding: 0 8px; border: 0; border-radius: var(--r); background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); color: var(--text); font-size: var(--t); }
+.rform .rprompt { display: block; }
+.rform .rfields { display: flex; flex-wrap: wrap; gap: 12px; }
+.rform .rfields > label { flex: 1 1 140px; }
+.rform .rfields [hidden] { display: none; }
+.rform .runit { display: flex; align-items: center; gap: 8px; color: var(--muted); font-weight: 400; }
+.rform .runit input { width: 90px; }
+.rform fieldset { margin: 0; padding: 0; border: 0; display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.rform legend { width: 100%; margin-bottom: 6px; padding: 0; color: var(--muted); font-size: var(--t-s); font-weight: 500; }
+.rform .rdays { flex: 1 1 100%; }
+.rform .rdays label, .rform .radio { flex-direction: row; align-items: center; gap: 6px; color: var(--text); font-weight: 400; }
+.rform .rdays input, .rform .radio input { width: auto; margin: 0; box-shadow: none; accent-color: var(--ink); }
+.rform .rreport { flex-direction: column; }
+.mi.from-routine .tick svg { color: var(--muted); }

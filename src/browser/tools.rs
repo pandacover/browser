@@ -217,6 +217,7 @@ pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String
     let pair = |a: String, b: String| (a, b);
     match name {
         "get_browser_state" => pair("Looking at your tabs".into(), "Looked at your tabs".into()),
+        "propose_routine" => pair(format!("Proposing “{}”", s("name")), format!("Proposed “{}”", s("name"))),
         "open_tab" => pair(format!("Opening {}", site("url")), format!("Opened {}", site("url"))),
         "close_tab" => pair(format!("Closing {}", tab()), format!("Closed {}", tab())),
         "activate_tab" => pair(format!("Switching to {}", tab()), format!("Switched to {}", tab())),
@@ -757,6 +758,7 @@ impl Browser {
                 ok_undo(if self.fullscreen { "Full screen." } else { "Left full screen." }, Undo::Fullscreen)
             }
             "save_file" | "list_files" | "read_file" => self.file_tool(name, input),
+            "propose_routine" => self.propose_routine(input),
             other => Outcome::Failed(format!("{other} can't be run here.")),
         }
     }

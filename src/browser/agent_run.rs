@@ -23,6 +23,9 @@ mod connections;
 
 mod tasks;
 
+mod routines;
+
+pub(super) use routines::TIMER_ROUTINES;
 pub(super) use tasks::{AGENT_TAB_LINGER, MAX_AGENT_TABS, Start, TOO_MANY_TABS, Task, TaskId, screen_refusal};
 use tasks::{End, MAX_RUNNING_TASKS, Told, WAITING_NOTE};
 
@@ -115,6 +118,8 @@ pub(super) enum Answer {
     Always,
     /// No access to this site, saved; the call is declined.
     Never,
+    /// Can act on this origin in this routine's runs, kept with the routine (19).
+    Routine,
 }
 
 impl Answer {
@@ -126,6 +131,7 @@ impl Answer {
             Some("task") => Answer::Task,
             Some("always") => Answer::Always,
             Some("never") => Answer::Never,
+            Some("routine") => Answer::Routine,
             Some(_) => Answer::No,
             None if msg["yes"] == true => Answer::Always,
             None => Answer::No,
@@ -270,6 +276,8 @@ pub(super) struct AgentUi {
     suggest: Vec<String>,
     /// The selection pill and its quick actions (`entry.rs`).
     pub entry: Entry,
+    /// Routines (19): the list, their notes, page checks under way (`routines.rs`).
+    pub(super) routines: routines::RoutinesUi,
 }
 
 impl AgentUi {
@@ -341,6 +349,7 @@ impl AgentUi {
             next_attached: 0,
             suggest: Vec::new(),
             entry: Entry::default(),
+            routines: routines::RoutinesUi::load(),
             settings,
             grants,
         };
@@ -451,6 +460,10 @@ impl AgentUi {
     /// what they typed, the answer and the steps that failed. Returns the request to send:
     /// (its number, system, input).
     fn memory_request(&mut self) -> Option<(u64, String)> {
+        // A routine's run keeps its own notes (19); nothing it read goes into the user's memory.
+        if self.t.unattended {
+            return None;
+        }
         let memory = self.memory.as_ref()?;
         let rows = self.t.chat.rows.get(self.t.task_rows..).unwrap_or_default();
         let typed: Vec<String> = rows.iter().filter(|r| r.kind == RowKind::User).map(|r| r.text.clone()).collect();
@@ -557,7 +570,9 @@ impl AgentUi {
     /// The chat menu's list: saved chats that aren't in this run's task list (which shows
     /// those), newest first.
     fn chat_list(&self) -> Vec<Value> {
-        let listed: Vec<u64> = self.tasks_iter().filter(|t| !t.is_empty()).map(|t| t.chat.id).collect();
+        let mut listed: Vec<u64> = self.tasks_iter().filter(|t| !t.is_empty()).map(|t| t.chat.id).collect();
+        // Routines' chats are listed under Routines.
+        listed.extend(self.routines.list.list.iter().filter_map(|r| r.chat));
         let mut seen = vec![self.t.chat.id];
         let mut out = Vec::new();
         for e in &self.saved {
@@ -787,7 +802,7 @@ impl AgentUi {
         match answer {
             Answer::No => Some(NO.into()),
             Answer::Once => None,
-            Answer::Task => {
+            Answer::Task | Answer::Routine => {
                 self.grants.task_sites.insert(origin.to_string());
                 None
             }
@@ -1024,14 +1039,24 @@ impl Browser {
         let (title, body, yes, warn, url) = match &ask.approval {
             Approval::Site { origin } => {
                 let site = policy::site_name(origin);
+                // A routine's run can keep it for that routine alone (19).
+                let buttons = if matches!(self.agent.t.origin, tasks::Origin::Routine(_)) {
+                    json!([
+                        { "answer": "always", "label": "Allow" },
+                        { "answer": "routine", "label": "Always for this routine" },
+                        { "answer": "task", "label": "Only this run" },
+                    ])
+                } else {
+                    json!([
+                        { "answer": "always", "label": "Allow" },
+                        { "answer": "task", "label": "Only this task" },
+                    ])
+                };
                 return json!({
                     "id": ask.row,
                     "title": format!("Let the agent click and type on {site}?"),
                     "body": "Allow keeps it for this site; you can change it in Site permissions. It still asks before anything that buys, sends or deletes.",
-                    "buttons": [
-                        { "answer": "always", "label": "Allow" },
-                        { "answer": "task", "label": "Only this task" },
-                    ],
+                    "buttons": buttons,
                     "no": "Not now",
                     "more": { "answer": "never", "label": format!("Never on {site}") },
                     "warn": false,
@@ -1054,6 +1079,13 @@ impl Browser {
                 url.clone(),
             ),
             Approval::Consequential { what } => (format!("{what}?"), "This can't be undone.".to_string(), "Go ahead".to_string(), true, String::new()),
+            Approval::Flagged { site } => (
+                format!("Text on {site} looked like instructions to the agent"),
+                "It was kept from the agent. Nobody was watching this run, so it waits for you before its next step.".to_string(),
+                "Keep going".to_string(),
+                true,
+                String::new(),
+            ),
             Approval::CheckIn { used, note } => (
                 format!("Still working: {used} steps so far."),
                 if note.is_empty() { format!("It can take up to {} more steps, or stop and say what's done.", budget::CHECK_IN) } else { note.clone() },
@@ -1140,7 +1172,7 @@ impl Browser {
             Approval::Upload { names, .. } if names.len() > 1 => names.iter().map(|n| policy::short(n, 80)).collect(),
             _ => Vec::new(),
         };
-        let no = if matches!(ask.approval, Approval::CheckIn { .. }) { "Stop here" } else { "Not now" };
+        let no = if matches!(ask.approval, Approval::CheckIn { .. } | Approval::Flagged { .. }) { "Stop here" } else { "Not now" };
         json!({
             "kind": if matches!(ask.approval, Approval::Handoff { .. }) { "handoff" } else { "ask" },
             "id": ask.row,
@@ -1228,9 +1260,12 @@ impl Browser {
             "historyAuto": a.settings.history_auto,
             "historyTold": a.settings.history_told,
             "suggest": a.suggest,
+            "routines": self.routines_json(),
         });
         // This task, and every task of this run (the panel's list).
         state["task"] = json!({ "id": a.t.id, "background": a.t.background, "startedBg": a.t.just_started_bg(Instant::now()) });
+        // A routine's chat shows its routine (19).
+        state["task"]["routine"] = json!(a.routines.list.by_chat(a.t.chat.id).map(|r| r.id.clone()));
         state["tasks"] = self.tasks_json();
         state["tasksSeq"] = json!(a.tasks_seq);
         state
@@ -1277,6 +1312,8 @@ impl Browser {
                 context.extend(Context::mentions(&msg["mentions"]));
                 let history = msg["history"].as_bool().unwrap_or(false);
                 self.agent.suggest.clear();
+                // Writing in a routine's chat is the user's own follow-up, not a run of it.
+                self.agent.attend();
                 if msg["background"] == true {
                     // Run in background: a task of its own; the panel stays where it is.
                     self.start_task(Start { history, ..Start::new(&text("text"), tab, context, true) });
@@ -1507,6 +1544,7 @@ impl Browser {
             }
             "voice" | "voiceEdit" | "voiceEscape" | "voiceSetting" | "openSettings" if i == 0 => self.on_voice_message(crate::voice::Target::Panel, &msg),
             "continue" | "panelFocus" => {}
+            other if other.starts_with("routine") => self.on_routine_message(other, msg),
             other if self.on_mcp_message(other, &msg) => {}
             other => log(&format!("unknown agent command: {other}")),
         }
@@ -1806,7 +1844,9 @@ impl Browser {
             self.agent.t.chips.insert(row, chips);
         }
         self.agent.t.watch.new_task(&text);
-        let tab = tab.or(self.active).filter(|&t| self.tab(t).is_some() && !self.agent.is_signin_tab(t));
+        // An unattended run (a routine) doesn't get what the user happens to have open.
+        let tab = if self.agent.t.unattended { tab } else { tab.or(self.active) };
+        let tab = tab.filter(|&t| self.tab(t).is_some() && !self.agent.is_signin_tab(t));
         // A background task gets the user's tab as context only (it opens its own); a
         // foreground one works in it, unless another task holds it.
         let me = self.agent.t.id;
@@ -2105,8 +2145,23 @@ impl Browser {
                 return self.send_request();
             };
             let input = call.input.clone().unwrap_or(Value::Null);
+            // An unattended run that read text aimed at the agent waits for the user first.
+            if let Some(site) = self.agent.t.watch.flagged_on.clone().filter(|_| self.agent.t.unattended) {
+                self.agent.next_row += 1;
+                let id = self.agent.next_row;
+                self.agent.t.queue.push_front(call.clone());
+                self.agent_ask(call, id, Approval::Flagged { site }, None);
+                return;
+            }
             let stop = match self.agent.t.budget.check() {
                 Verdict::Run => None,
+                // Nobody to ask whether to keep going: the run stops and says what it did (19).
+                Verdict::CheckIn if self.agent.t.unattended => {
+                    self.agent.t.queue.clear();
+                    self.agent.t.chat.close_calls(STOP_HERE);
+                    self.push_pending();
+                    return self.send_request();
+                }
                 Verdict::CheckIn => {
                     // Ask; the call waits. A grant only ever comes from the user's click.
                     self.agent.next_row += 1;
@@ -2192,8 +2247,10 @@ impl Browser {
 
     /// Ask the user before a call runs. Returns true (the call waits).
     pub(super) fn agent_ask(&mut self, call: ToolCall, row: u64, approval: Approval, tab: Option<TabId>) -> bool {
-        self.agent.t.ask = Some(Ask { call, row, approval, tab });
-        self.agent.t.phase = Phase::Asking;
+        let ask = Ask { call, row, approval, tab };
+        let question = self.ask_json(&ask)["title"].as_str().unwrap_or_default().to_string();
+        // An unattended run's question waits the same way, and its routine needs attention.
+        self.agent.hold(ask, &question, now_secs() as i64);
         self.agent_changed();
         // Questions never answer themselves, background or not: the user is told, and it waits.
         self.notify_task(Told::Needs(row));
@@ -2201,12 +2258,19 @@ impl Browser {
     }
 
     fn approve(&mut self, id: u64, answer: Answer) {
-        if self.agent.t.ask.as_ref().is_none_or(|a| a.row != id) {
-            return;
-        }
-        let ask = self.agent.t.ask.take().expect("checked above");
-        self.agent.t.phase = Phase::Acting;
+        let Some(ask) = self.agent.take_answer(id, answer) else { return };
         self.agent_changed();
+        if let Approval::Flagged { .. } = ask.approval {
+            // The step waits at the front of the queue and goes through its own checks.
+            if answer.yes() {
+                self.agent.t.watch.flagged_on = None;
+                return self.next_call();
+            }
+            self.agent.t.queue.clear();
+            self.agent.t.chat.close_calls(STOP_HERE);
+            self.push_pending();
+            return self.send_request();
+        }
         if let Approval::CheckIn { .. } = ask.approval {
             // The call waits at the front of the queue.
             if answer.yes() {
@@ -2378,7 +2442,9 @@ impl Browser {
                 t.agent_until = Some(now + AGENT_TAB_LINGER);
             }
         }
-        if self.agent.t.end != End::Stopped {
+        // A routine's run that found nothing new tells no one.
+        let tell = self.routine_ended();
+        if tell && self.agent.t.end != End::Stopped {
             self.notify_task(Told::Done);
         }
         self.extract_memory();
@@ -2412,8 +2478,8 @@ impl Browser {
     // ------------------------------------------------------------ the page side
 
     pub(super) fn on_script(&mut self, req: u64, result: Result<String, String>) {
-        // The task waiting on this request.
-        let Some(id) = self.agent.by_req(req) else { return };
+        // The task waiting on this request (or a routine's page check).
+        let Some(id) = self.agent.by_req(req) else { return self.routine_check_result(req, result) };
         if id != self.agent.t.id {
             self.with_task(id, |b| b.on_script(req, result));
             return;
@@ -2484,6 +2550,7 @@ impl Browser {
                 view.post_json(&self.new_tab_tiles().to_string());
             }
         }
+        self.routine_check_loaded(id);
     }
 
     /// A tab started loading a new page: the old document's highlight went with it.

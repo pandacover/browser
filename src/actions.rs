@@ -325,7 +325,27 @@ pub const ACTIONS: &[Action] = &[
         &[opt("ms", Int, "How long to wait at most, in milliseconds (default 30000).")],
         Read,
     ),
+    action(
+        "propose_routine",
+        "Propose a routine",
+        "Offer the user a routine: a task you run again on a schedule, or when a page changes, in the background while the browser is open. Use it when they want something done regularly or later (\"every morning…\", \"tell me when this price drops below 300\"). It only shows them a card; nothing is set up until they click Create, so don't say it's done.",
+        &[
+            req("name", Str, "A short name, like \"Replies needed\"."),
+            req("prompt", Str, "What to do on each run, written as the user's request; it runs with nobody watching."),
+            req("when", Enum(ROUTINE_WHEN), "once, every (N minutes), daily, weekdays (Monday to Friday), weekly, or page_changes."),
+            opt("at", Str, "The local time, \"09:00\", for daily, weekdays and weekly; a local date and time, \"2026-12-08T09:00\", for once."),
+            opt("minutes", Int, "For every: how often (15 or more). For page_changes: how often to check (default 30)."),
+            opt("days", List(&Int), "For weekly: the days, 1 = Monday … 7 = Sunday."),
+            opt("url", Str, "For page_changes: the page's address."),
+            opt("watch", Str, "For page_changes: words on the page to watch, like a price's label. Leave out to watch the whole page."),
+            opt("report", Enum(&["changes", "every"]), "changes (the default): report only when something's new. every: report every run."),
+        ],
+        Read,
+    ),
 ];
+
+/// When a proposed routine runs (`propose_routine`, see `agent::routines::Draft::from_tool`).
+const ROUTINE_WHEN: &[&str] = &["once", "every", "daily", "weekdays", "weekly", "page_changes"];
 
 pub fn find(name: &str) -> Option<&'static Action> {
     ACTIONS.iter().find(|a| a.name == name)

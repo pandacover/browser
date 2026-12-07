@@ -172,6 +172,10 @@ pub enum Approval {
     /// Put the user's files into a page: "Upload cv.pdf to jobs.example.com?" (once per chat
     /// per site).
     Upload { origin: String, names: Vec<String> },
+    /// An unattended run (19) read text on `site` that looked like instructions to the agent:
+    /// it waits for the user before its next step. Yes only lets that step go through its own
+    /// checks.
+    Flagged { site: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]

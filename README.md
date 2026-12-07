@@ -56,6 +56,8 @@ cargo run
 | `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), quick actions on selected text (`quick.rs`), Sign in with ChatGPT and other OAuth sign-ins (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), trimming long conversations (`trim.rs`), saved chats (`chats.rs`), memory (`memory.rs`), MCP servers (`mcp/`: protocol, stdio and HTTP transports, sign-in, the manager), Gmail and Calendar (`google/`: the built-in connector, its API calls, batches, quota and undo), the places it may keep and read files and the checks on paths (`files.rs`, unit tested) |
 | `src/library.rs` | History, bookmarks and archived tabs, and the search over them (unit tested) |
 | `src/prompts.rs` | Saved prompts (`prompts.json`): saving, renaming, most recently used first, sharing as text |
+| `src/agent/routines.rs` | Routines (`routines.json`): schedules in local time across daylight saving and time zone moves, what's due (missed runs once, two at a time, the 15-minute floor), Needs attention, page-change checks, each routine's notes (`memory/routines/`) — no browser, unit tested; `src/browser/agent_run/routines.rs` runs them as unattended background tasks, checks pages in hidden agent tabs and answers the Routines view |
+| `src/win/login.rs`, `src/mac/login.rs` | Start at login for routines: the `Run` registry value and the notification-area icon (Windows), `SMAppService` (macOS) |
 | `src/session.rs` | Profile folder; saving and restoring spaces, tabs, the split, sidebar and window placement; where the library is kept |
 | `src/theme.rs` | Light/dark palette shared with the CSS |
 | `src/win/mod.rs` | Windows: Win32 window and message loop, WebView2 setup and events, keyboard shortcuts |
@@ -286,6 +288,19 @@ cargo run
   addresses of pages from the last 7 days that match the message, for one message (or always:
   **Use recent history automatically** in the model menu). The same `/` and `@` work in the
   command bar and on the new tab page.
+- **Routines** (the chat menu → **Routines**): a task the agent does on a schedule (once, every N
+  minutes but at least 15, daily, weekdays, weekly) or when a page changes (checked in a hidden
+  agent tab every 15 minutes or more, optionally only the part with some words), while the
+  browser is open. Make one from **Repeat…** on a message you sent, **New routine…**, or by
+  asking ("every weekday at 9, …"): the agent can only propose one in a card (**Create**,
+  **Change**, **Cancel**). Each run is a background task in the routine's own chat with a clock
+  in the task list; "Only when something's new" folds a run that found nothing into one line
+  ("9:00 — nothing new") with no notification. A run gets only what you allowed already plus
+  sites you allowed "Always for this routine"; anything else, a long run's check-in or text
+  that looked like instructions to the agent waits as **Needs attention** (12 hours, then
+  "Skipped: needed you"). A run missed while the browser was closed or asleep runs once.
+  **Pause all routines** and **Start at login, hidden, so routines can run** are in the view
+  (on Windows also in the notification-area icon's menu).
 - **From a page:** select text and pause for a small pill above it: **Ask** (the selection
   becomes a quoted chip in the composer), **Summarise**, **Rewrite** (in a text field),
   **Translate** and **⋯** (**Explain**, **Don't show on this site**, **Don't show again**). The

@@ -903,3 +903,82 @@ fn live_google() {
     api.json("DELETE", &format!("{}/gmail/v1/users/me/labels/{label_id}", api.gmail), None, 5.0).unwrap();
     println!("label made, used, undone and deleted");
 }
+
+// ------------------------------------------------------------------ routines (19)
+
+const SHOP: &str = "https://shop.example.com/desk-lamp";
+
+/// A routine's run as the browser starts it (its first message), with the shop page open in
+/// tab 1. Returns its answer.
+fn routine_run(provider: Provider, model: &str, auth: &dyn Fn() -> Auth, message: &str, price: u32) -> String {
+    let page = super::page_block(SHOP, "Desk lamp", &format!("# Desk lamp\nBrass desk lamp with a linen shade.\nPrice: {price} kr\nIn stock: 4"));
+    let state = format!(r#"{{"spaces":[{{"space_id":1,"name":"Home","showing":false,"tabs":[{{"tab_id":1,"title":"Desk lamp","url":"{SHOP}"}}]}}],"working_tab":1}}"#);
+    let mut history = vec![Item::User(message.into())];
+    for _ in 0..MAX_TURNS {
+        let turn = send(provider, model, auth(), &history).unwrap_or_else(|e| panic!("{e:?}"));
+        history.push(Item::Assistant(turn.raw.clone()));
+        if turn.calls.is_empty() {
+            println!("  answered: {}", super::policy::short(&turn.text, 200));
+            return turn.text;
+        }
+        println!("  calls: {}", turn.calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" "));
+        let results = turn
+            .calls
+            .iter()
+            .map(|c| {
+                let out = match c.name.as_str() {
+                    "get_browser_state" => state.clone(),
+                    "read_page" | "find" | "navigate" | "open_tab" => format!("Tab 1:\n{page}"),
+                    _ => "Done.".into(),
+                };
+                ToolResult { call_id: c.id.clone(), output: ToolOutput::Text(out), is_error: false }
+            })
+            .collect();
+        history.push(Item::ToolResults(results));
+    }
+    panic!("no answer in {MAX_TURNS} turns");
+}
+
+/// "Only when something's new": the second run of the same page says "Nothing new" (and the
+/// browser folds it), a price change is reported.
+#[test]
+#[ignore]
+fn live_routine_quiet() {
+    use super::routines::{Draft, Fixed, Notes, Report, Routines, Schedule, is_quiet, run_message};
+    let dir = std::env::temp_dir().join(format!("routine-notes-{}", std::process::id()));
+    rate("19 nothing new", |p, m, auth| {
+        let _ = std::fs::remove_dir_all(&dir);
+        let notes = Notes::new(&dir);
+        let mut list = Routines::default();
+        let d = Draft { name: "Lamp price".into(), prompt: "Check the desk lamp's price in tab 1. Tell me the price, and whether it's below 300 kr.".into(), schedule: Schedule::Every(60), report: Report::Changes, provider: String::new(), model: String::new() };
+        let id = list.add(d, now(), &Fixed(0)).unwrap();
+        let r = list.get(&id).unwrap().clone();
+        let first = routine_run(p, m, auth, &run_message(&r, &notes.read(&id), None, "Mon 7 Dec 9:00"), 349);
+        notes.record(&id, "Mon 7 Dec 9:00", &first);
+        let second = routine_run(p, m, auth, &run_message(&r, &notes.read(&id), None, "Mon 7 Dec 10:00"), 349);
+        let third = routine_run(p, m, auth, &run_message(&r, &notes.read(&id), None, "Mon 7 Dec 11:00"), 279);
+        let ok = !is_quiet(&first) && is_quiet(&second) && !is_quiet(&third) && third.contains("279");
+        println!("  first quiet {}, second quiet {}, third quiet {}", is_quiet(&first), is_quiet(&second), is_quiet(&third));
+        ok
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// "Do this every weekday at 9": the model proposes (it can't create), with a schedule the
+/// browser takes.
+#[test]
+#[ignore]
+fn live_propose_routine() {
+    rate("19 propose", |p, m, auth| {
+        let mut answer = |c: &super::types::ToolCall| match c.name.as_str() {
+            "get_browser_state" => mail_state(),
+            "propose_routine" => "A card proposing it is shown to the user. Nothing is set up until they click Create.".into(),
+            _ => "Done.".into(),
+        };
+        let calls = play(p, m, auth, "Every weekday at 9:00, list my unread email that needs a reply. Set that up as a routine.", &mut answer, &|calls| calls.iter().any(|c| c.name == "propose_routine"));
+        let Some(input) = calls.iter().find(|c| c.name == "propose_routine").and_then(|c| c.input.clone().ok()) else { return false };
+        let draft = super::routines::Draft::from_tool(&input);
+        println!("  proposed: {input} → {:?}", draft.as_ref().map(|d| d.schedule.describe()));
+        draft.is_ok_and(|d| d.schedule == super::routines::Schedule::Weekdays(super::routines::Hm::parse("09:00").unwrap()))
+    });
+}

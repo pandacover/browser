@@ -186,6 +186,15 @@ pub fn save_prompts(prompts: &Prompts) {
     write_atomic(&user_data_dir().join("prompts.json"), &prompts.to_json());
 }
 
+/// Routines (`routines.json`, see `agent::routines`).
+pub fn load_routines() -> Option<String> {
+    std::fs::read_to_string(user_data_dir().join("routines.json")).ok()
+}
+
+pub fn save_routines(json: &str) {
+    write_atomic(&user_data_dir().join("routines.json"), json);
+}
+
 pub fn load_library() -> Library {
     std::fs::read_to_string(library_path()).map(|t| Library::from_json(&t)).unwrap_or_default()
 }

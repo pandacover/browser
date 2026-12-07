@@ -56,22 +56,25 @@ Contracts several specs rely on. Change one here and in every spec that names it
   unattended }` (`agent_run/tasks.rs`). `AgentUi.t` is the current task; code for another one
   runs in `Browser::with_task(id, …)`, and a new one starts with `Browser::start_task(Start
   { .. })`. Sub-agents (09) are tasks with a parent; routines (19) and outside agents (21) are
-  tasks with an origin (`Origin`, only `User` so far). Agent tabs belong to one task, live in
+  tasks with an origin (`Origin::User`, `Origin::Routine(id)`; 21 adds its own). An
+  `unattended` task (19) never gets a yes it didn't have: every question waits for the user. Agent tabs belong to one task, live in
   an "Agent" group per space, and are parked off-screen but visible so they keep rendering.
   A background task acts only in tabs it holds; no task acts in a tab another busy task holds.
 - **Approvals** extend `policy::Approval`: `SensitiveMany` (03), `CheckIn` (06), `Handoff`
   (07), `Fanout` (09), `CrossSite` (11), `McpServer` / `McpDestructive` (12), `SignIn` /
-  `Card` (15). Site levels Act / Read / Blocked and the global switches (10) are checked first.
+  `Card` (15), `Flagged` (19: an unattended run read text aimed at the agent). Site levels Act / Read / Blocked and the global switches (10) are checked first.
 - **On-page feedback** is drawn by the page script's overlay: the highlight, sweep and edge
   glow (04), the paused look (07). The browser window draws nothing over pages.
 - **Site know-how vs memory:** how a site works lives in site notes (05, learned ones too);
   what's true of this user on a site lives in memory (17). Both are keyed by host.
 - **One context type** reaches `agent_start`: `Context { Tab, Selection, Link, Image, Item,
   Space, Bookmark }` (22, used by 18).
-- **Profile files:** `chats/` (06), `skills/` (05), `memory/` (17), `prompts.json` (18),
-  `routines.json` (19), `clients.json` (21), `vault.json` (15, secrets in the credential
+- **Profile files:** `chats/` (06), `skills/` (05), `memory/` (17; `memory/routines/` holds
+  routines' notes, 19), `prompts.json` (18), `routines.json` (19), `clients.json` (21), `vault.json` (15, secrets in the credential
   store), and the outputs folder `<Downloads>/Agent/` (14). Keys and tokens never go in any
   of them.
+- **Timers:** `TimerId`s are fixed numbers in `browser.rs` (1–7) and beside the feature that
+  owns one (`TIMER_ROUTINES` = 19).
 - **Notifications:** `host.notify(title, body, task) -> bool` (08), used by 19 and 21; true when
   a click comes back as `WorkerEvent::NotificationClicked(task)`. `Browser::notify_task(Told)`
   decides whether the user needs telling.
