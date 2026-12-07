@@ -52,10 +52,13 @@ Contracts several specs rely on. Change one here and in every spec that names it
   `mcp_<server>` namespace (12), `gmail_*` / `calendar_*` (13), `save_file`, `upload_file`,
   `wait_for_download` (14), `sign_in`, `fill_code`, `fill_card` (15). The ChatGPT namespace
   for browser tools is `web_browser`; `browser` is reserved there.
-- **Tasks (08):** per-run state moves from `AgentUi` into `Task { id, chat, run, … , parent,
-  origin, unattended }`. Sub-agents (09) are tasks with a parent; routines (19) and outside
-  agents (21) are tasks with an origin. Agent tabs belong to one task, live in an "Agent"
-  group per space, and are parked off-screen but visible so they keep rendering.
+- **Tasks (08):** per-run state lives in `Task { id, chat, run, … , parent, origin,
+  unattended }` (`agent_run/tasks.rs`). `AgentUi.t` is the current task; code for another one
+  runs in `Browser::with_task(id, …)`, and a new one starts with `Browser::start_task(Start
+  { .. })`. Sub-agents (09) are tasks with a parent; routines (19) and outside agents (21) are
+  tasks with an origin (`Origin`, only `User` so far). Agent tabs belong to one task, live in
+  an "Agent" group per space, and are parked off-screen but visible so they keep rendering.
+  A background task acts only in tabs it holds; no task acts in a tab another busy task holds.
 - **Approvals** extend `policy::Approval`: `SensitiveMany` (03), `CheckIn` (06), `Handoff`
   (07), `Fanout` (09), `CrossSite` (11), `McpServer` / `McpDestructive` (12), `SignIn` /
   `Card` (15). Site levels Act / Read / Blocked and the global switches (10) are checked first.
@@ -69,7 +72,9 @@ Contracts several specs rely on. Change one here and in every spec that names it
   `routines.json` (19), `clients.json` (21), `vault.json` (15, secrets in the credential
   store), and the outputs folder `<Downloads>/Agent/` (14). Keys and tokens never go in any
   of them.
-- **Notifications:** `host.notify(title, body, task)` (08), used by 19 and 21.
+- **Notifications:** `host.notify(title, body, task) -> bool` (08), used by 19 and 21; true when
+  a click comes back as `WorkerEvent::NotificationClicked(task)`. `Browser::notify_task(Told)`
+  decides whether the user needs telling.
 
 ## Not planned
 

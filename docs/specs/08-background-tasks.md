@@ -1,6 +1,6 @@
 # 08. Background tasks
 
-Status: Proposed · Phase 2 · Size L · Depends on: 06, 07
+Status: Built (see "As built" at the end) · Phase 2 · Size L · Depends on: 06, 07
 
 ## Problem
 
@@ -300,6 +300,148 @@ while the same question waits.
 The same task model. Differences: agent tabs can't be muted (WebKit gives no mute; say so in
 the group's tooltip); parking off-screen should keep WKWebView rendering inside a visible
 window, to be confirmed on a Mac; notifications as above.
+
+## As built
+
+**The task type** (`src/browser/agent_run/tasks.rs`). Every function that touches a run doesn't
+take a `TaskId` (the design above). Instead, `AgentUi.t` is the *current* task, and
+`AgentUi.tasks` holds the others. Between events the current task is the focused one, the task
+the panel shows. Anything for another task runs inside `Browser::with_task(id, |b| …)`, which
+swaps that task in, runs, and swaps it back. So the existing loop (`send_request`, `next_call`,
+`start_call`, `finish_call`, `agent_ask`, `finish_run`, `stop_agent`, …) is unchanged and
+reads `self.agent.t`. This is the API 09, 16, 19 and 21 build on:
+
+- `Task { id, chat, run, cancel, phase, background, origin: Origin, parent: Option<TaskId>,
+  unattended, space, tab, tabs, queue, op, ask, budget, … , grants: TaskGrants, told }`.
+  `Origin::User` is the only origin so far; 19 and 21 add theirs. `parent` (09) and
+  `unattended` (19, 21) are carried and listed, but nothing sets them yet.
+- `Browser::start_task(Start { text, tab, context, history, background, origin, parent,
+  unattended, .. }) -> Option<TaskId>` starts a task of its own. The task waits ("Waiting to
+  start") when `MAX_RUNNING_TASKS` already act. `stop_task(id, note)`, `stop_all()`,
+  `new_task()`, `with_task(id, f)`, `tasks_json()`, `notify_task(Told)`.
+- `AgentUi`: `add_task`, `switch(id)` (makes a task current, swapping its grants in),
+  `focus(id)` / `focus_task(id)`, `new_run()` (run numbers unique across tasks),
+  `cancel_run()`, `by_run`, `by_req`, `by_chat`, `holder(tab)`, `working_in(tab)`,
+  `held_tabs()`, `tab_for_call(asked, own, active)`, `escape_target(panel_focused, active)`,
+  `dock_primary(active, now, linger)`, `forget_tab(tab)`, `prune_tasks()`.
+- **Grants.** `TaskGrants { task_sites, seen, user_hosts, mcp_chat, uploads }` belong to the
+  task. Site rules and switches stay shared. They're swapped in with the task (`switch`), so the
+  current task's grants sit in `AgentUi.grants` where `policy` reads them. `policy` doesn't
+  change. This differs from the design above, which builds a borrowed `Grants` per call.
+- **Routing.** Worker `Live` and `Turn` route by run, memory extraction by chat, script and
+  DevTools results by `op.req`, MCP `Called` by run, and downloads by the chat that owns the file
+  or the task working in that tab. Tab events go to every task. `kick` is a `BTreeSet<TaskId>`
+  drained in `flush_agent`, which also starts waiting tasks and parks agent tabs. The one
+  `TIMER_AGENT` ticks every busy task.
+- **Chats are tasks.** `past` is gone: this run's conversations are tasks (up to 20 finished
+  ones kept besides running ones, `prune_tasks`), and `history` lists saved chats that aren't
+  among them. New chat / New task leaves a running task in the list. Opening a saved chat makes
+  it a task. A running task's chat can't be deleted, nor can all chats while any task runs. At
+  start, the latest chat opens in the panel, and every other chat the browser closed on comes
+  back as a stopped task with Continue (`restore_chats`).
+
+**Background rules** (`tools.rs`):
+
+- A background task is refused, besides the actions in the design: `new_space`,
+  `delete_space`, `reopen_closed_tab` and `clear_today` (`screen_refusal`), since they change
+  what's on screen or the user's tabs.
+- It acts only in tabs it holds: its `tab`, or the agent tabs it opened (`tab_for_call`). With
+  no tab yet: "Open a tab with open_tab first." Any other tab: "That's the user's tab; open your
+  own with open_tab."
+- A foreground task may use the user's tabs, but never a tab another busy task holds: "Tab N
+  is in use by another task. Open your own tab with open_tab."
+- A task started from the panel, a page or the new tab page works in that tab when no other
+  task holds it.
+- `open_tab` and `restore_archived` in a background task open an agent tab in the task's space,
+  muted and never on screen, up to `MAX_AGENT_TABS` across tasks. Tabs a foreground task opens
+  are the user's today tabs; the task holds them while it runs.
+- `get_browser_state` lists agent tabs (`agent_tab`) and tabs another task is using
+  (`in_use_by_another_task`).
+
+**Agent tabs** (`src/browser.rs`):
+
+- `Tab` gains `owner`, `agent_until` and `parked`. The decisions are pure functions over the tab
+  list, tested without a window: `idle_tabs` (archive), `suspendable`, `expired_agent_tabs`,
+  `park_changes`, `saved_tabs`.
+- Agent tabs are left out of `space_order`. So closing a tab never jumps to one, Ctrl+Tab and
+  Ctrl+1–9 skip them, and Clear doesn't archive them.
+- Dragging an agent tab into the user's list, or **Keep this tab**, makes it the user's tab.
+- The sidebar state carries `agent: { tabs, working, canMute }`, with each agent tab's `task`
+  for the menu's **Stop task**.
+- A tab is parked whenever a busy task holds it and it's off screen, the user's tabs included:
+  left shown, just right of its card, at least 1280×800 DIP, memory target normal. `retire`
+  moves a held tab there instead of hiding it.
+- Nothing is parked while the window is minimized. The "Tasks may slow down while the window is
+  minimized" warning isn't built.
+- Only compiled and unit-tested, not watched on a screen, since no browser windows were opened
+  here:
+  - whether a parked page keeps rendering
+  - whether WKWebView keeps rendering off its card
+  - focus stealing by parked pages
+  - The manual checks under Testing are still to do.
+
+**Esc** goes to the task the panel shows only while the panel has keyboard focus. The panel
+reports that (`panelFocus {on}`), since the host's Esc accelerator also fires there. Otherwise
+Esc goes to the task working in the active tab. `AGENT_BUSY` (whether the host takes Esc at
+all) is "there's such a task".
+
+**Notifications.**
+
+- `host.notify(title, body, task) -> bool`. It returns true when a click on the notification
+  will come back, as `WorkerEvent::NotificationClicked(task)`.
+- **Windows:** a WinRT toast under the AppUserModelID `Browser.Agent`, registered in
+  HKCU\Software\Classes\AppUserModelId with the display name "Browser" (no icon yet).
+  - The id is *not* set on the process: `SetCurrentProcessExplicitAppUserModelID` would change
+    how the taskbar groups and pins the window.
+  - Clicks arrive through the toast's `Activated` event while the browser runs.
+  - If a toast can't be shown, the taskbar button flashes (`FlashWindowEx`).
+- **macOS:** User Notifications in a bundled app, with a delegate that shows banners in front
+  too and reports clicks. A bare build bounces the Dock icon instead.
+- Without a click to come back (a flash or a bounce), focusing the window shows that task.
+- They fire when the window isn't the foreground window, or when the task's tab isn't on screen
+  and the panel isn't showing the task. Each event notifies once per task; a new question
+  notifies again.
+- Titles: "*Task* is done" / "*Task* stopped" / "*Task* needs you", with the outcome or the
+  question as the body.
+
+**Limits as built:**
+
+- `MAX_RUNNING_TASKS = 4`, `MAX_AGENT_TABS = 12`, `AGENT_TAB_LINGER = 15 min`.
+- A plan usage limit (`UsageLimit`) *ends* every busy task on that provider with the same error
+  row; it doesn't pause them. Continue or a new message restarts one once the limit resets.
+  There's no paused-for-limit state to resume from.
+
+**UI:**
+
+- **Panel.** The title is the task switcher. Its menu has:
+  - New task, which works while a task runs
+  - the tasks, each with its state line and Stop when running
+  - Stop all when two or more run
+  - Earlier chats
+  The switcher gets a dot when another task needs the user. Send's menu has **Run in
+  background** (Alt+Enter, ⌥↵ on a Mac).
+- **Dock.** It shows the most urgent task. A "+N running" pill opens the panel on the task list
+  (`openTasks`), and "Started in the background · Show" shows for 4 seconds after a background
+  start.
+- **Command bar.** The "Ask the agent: …" row has a **Run in the background** button, and
+  Alt+Enter does the same.
+- **Sidebar.** The group header reads "Agent · N working". Folding is remembered per space in
+  `localStorage`.
+
+**Tests:**
+
+- Rust unit tests:
+  - `agent_run/tasks.rs`: routing, holding, the background rules and `tab_for_call`, the fifth
+    task waiting, Esc, grants and budget per task, the dock's choice, a closed tab, take over in
+    one task, a question in one task while another runs, when to notify, pruning
+  - `browser.rs`: archive, suspend, expiry, parking, session
+  - `agent_run.rs`: every interrupted task comes back with Continue
+  - `win/notify.rs`: toast text is escaped
+- Headless `tests/ui.mjs` (Chromium and WebKit): the task list, Stop, Stop all and New task, Run
+  in background, the dock pill and "Started in the background", the Agent group (count,
+  folding per space, menu, Keep), the command bar's second action.
+- No live test was added: requests to providers didn't change. Each task's request is built and
+  sent exactly as before, on its own worker thread.
 
 ## Safety
 

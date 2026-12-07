@@ -420,10 +420,10 @@ fn expired_agent_tabs(tabs: &[Tab], now: Instant, keep: &[TabId]) -> Vec<TabId> 
         .collect()
 }
 
-/// Which tabs to park (held by a task, off screen, with a webview) and which to let go of
-/// (parked, but no longer held or now on screen).
-fn park_changes(tabs: &[Tab], held: &[TabId], shown: &[TabId]) -> (Vec<TabId>, Vec<TabId>) {
-    let park = |t: &Tab| held.contains(&t.id) && !shown.contains(&t.id) && t.view.is_some();
+/// Which tabs to park (held by a task, off screen, with a webview: `has_view`) and which to let
+/// go of (parked, but no longer held or now on screen).
+fn park_changes(tabs: &[Tab], held: &[TabId], shown: &[TabId], has_view: impl Fn(&Tab) -> bool) -> (Vec<TabId>, Vec<TabId>) {
+    let park = |t: &Tab| held.contains(&t.id) && !shown.contains(&t.id) && has_view(t);
     let on = tabs.iter().filter(|t| park(t)).map(|t| t.id).collect();
     let off = tabs.iter().filter(|t| t.parked && !park(t)).map(|t| t.id).collect();
     (on, off)
@@ -3043,7 +3043,7 @@ impl Browser {
         let held = self.agent.held_tabs();
         let mut shown = self.visible_tabs();
         shown.extend(self.retiring.iter().map(|r| r.id));
-        let (park, unpark) = park_changes(&self.tabs, &held, &shown);
+        let (park, unpark) = park_changes(&self.tabs, &held, &shown, |t| t.view.is_some());
         for id in park {
             let b = self.park_bounds(id);
             let Some(tab) = self.tab_mut(id) else { continue };
@@ -3193,7 +3193,82 @@ fn fatal(msg: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rect, parse_rgb, rounded_corners};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        Rect, Tab, TabId, agent_run::AGENT_TAB_LINGER, expired_agent_tabs, idle_tabs, park_changes, parse_rgb, rounded_corners, saved_tabs,
+        suspendable,
+    };
+
+    /// Tabs 1..=n in space 1, last used and active `idle` ago.
+    fn tabs(n: TabId, idle: Duration) -> Vec<Tab> {
+        let then = Instant::now() - idle;
+        (1..=n)
+            .map(|id| {
+                let mut t = Tab::new(id, format!("https://example.com/{id}"), String::new(), String::new(), false, 1);
+                t.last_active = then;
+                t.last_used = super::now_secs() - idle.as_secs();
+                t
+            })
+            .collect()
+    }
+
+    #[test]
+    fn agent_tabs_skip_the_archive_and_freezing_while_their_task_works() {
+        let hour = Duration::from_secs(3600);
+        let mut all = tabs(4, 13 * hour);
+        // 3 is an agent tab; 2 is a tab a task works in (a foreground task, the user's tab).
+        all[2].owner = Some(7);
+        let held = [2, 3];
+        let now = super::now_secs();
+        assert_eq!(idle_tabs(&all, now, 12 * 3600, &held), vec![1, 4], "agent tabs close on their own, never to the archive");
+        assert_eq!(suspendable(&all, Instant::now(), Duration::from_secs(300), &held), vec![1, 4]);
+        // Once the task is done, the user's tab is like any other; the agent tab still isn't archived.
+        assert_eq!(idle_tabs(&all, now, 12 * 3600, &[]), vec![1, 2, 4]);
+        assert_eq!(suspendable(&all, Instant::now(), Duration::from_secs(300), &[]), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn agent_tabs_close_a_while_after_their_task_ends() {
+        let mut all = tabs(3, Duration::ZERO);
+        let now = Instant::now();
+        all[0].owner = Some(1);
+        all[1].owner = Some(1);
+        assert!(expired_agent_tabs(&all, now, &[]).is_empty(), "not while the task runs (no time set)");
+        all[0].agent_until = Some(now + AGENT_TAB_LINGER);
+        all[1].agent_until = Some(now - Duration::from_secs(1));
+        assert_eq!(expired_agent_tabs(&all, now, &[]), vec![2]);
+        assert!(expired_agent_tabs(&all, now, &[2]).is_empty(), "not while it's on screen, or a task works in it again");
+        assert_eq!(expired_agent_tabs(&all, now + AGENT_TAB_LINGER, &[]), vec![1, 2]);
+        // Kept: the user's now.
+        all[1].owner = None;
+        assert!(expired_agent_tabs(&all, now, &[]).is_empty());
+    }
+
+    #[test]
+    fn agent_tabs_arent_saved_with_the_session() {
+        let mut all = tabs(4, Duration::ZERO);
+        all[1].owner = Some(3);
+        let ids: Vec<TabId> = saved_tabs(&all).iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 3, 4], "indices in session.json count only these");
+        all[1].owner = None;
+        assert_eq!(saved_tabs(&all).len(), 4, "a kept tab is saved");
+    }
+
+    #[test]
+    fn held_tabs_off_screen_are_parked_and_let_go_after() {
+        let mut all = tabs(5, Duration::ZERO);
+        // Tab 5's webview is still starting: nothing to park yet.
+        let has_view = |t: &Tab| t.id != 5;
+        // 1 is on screen; 2, 3 and 5 are held by tasks.
+        assert_eq!(park_changes(&all, &[1, 2, 3, 5], &[1], has_view), (vec![2, 3], vec![]));
+        all[1].parked = true;
+        all[2].parked = true;
+        // 2's task let go of it: hidden again. 3 still parked.
+        assert_eq!(park_changes(&all, &[3], &[1], has_view), (vec![3], vec![2]));
+        // The user looked at 3: shown normally, not parked.
+        assert_eq!(park_changes(&all, &[3], &[3], has_view), (vec![], vec![2, 3]));
+    }
 
     #[test]
     fn reads_page_background_colors() {

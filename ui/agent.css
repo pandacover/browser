@@ -273,6 +273,21 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .mi-row:hover .mi-del, .mi-del:focus-visible { opacity: 1; }
 .mi-del:hover:not(:disabled) { background: var(--field); color: var(--text); }
 .mi-del:disabled { display: none; }
+/* The task list (spec 08): a title and a line under it, the state's icon, Stop on running ones. */
+.mi.two { height: auto; min-height: 44px; padding-top: 6px; padding-bottom: 6px; }
+.mi.two .l { display: flex; flex-direction: column; gap: 1px; }
+.mi.two .l .t, .mi.two .l small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mi.two .l small { color: var(--muted); font-size: var(--t-xs); }
+.mi.two.on { background: var(--field); }
+.mi.task.run .tick svg { animation: spin .9s linear infinite; color: var(--text); }
+.mi.task.needs .tick svg, .mi.task.failed .tick svg { color: var(--warn); }
+.mi-stop { flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--r-s); color: var(--muted); }
+.mi-stop .sq { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
+.mi-stop:hover { background: var(--field); color: var(--text); }
+.chat-title.attn { position: relative; }
+.chat-title.attn::after { content: ""; position: absolute; top: 6px; right: 2px; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
+.dock-pill { height: 26px; flex: none; padding: 0 10px; border-radius: 13px; background: var(--field); color: var(--text); font-size: var(--t-xs); font-weight: 500; white-space: nowrap; }
+.dock-pill:hover { box-shadow: inset 0 0 0 1px var(--line); }
 .ms { height: 1px; margin: 6px 4px; background: var(--line); }
 .mlabel { padding: 6px 10px 4px; color: var(--muted); font-size: var(--t-xs); font-weight: 500; }
 

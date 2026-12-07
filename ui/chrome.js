@@ -21,6 +21,9 @@ const archiveBtn = $("#archive");
 const archiveLabel = $("#archive-label");
 const archiveCount = $("#archive-count");
 const clearTodayLabel = $("#clear-today-label");
+const agentGroup = $("#agent-group");
+const agentTabsEl = $("#agent-tabs");
+const agentToggle = $("#agent-toggle");
 const menu = $("#menu");
 
 // Must match SPACE_COLORS in src/browser.rs.
@@ -46,13 +49,16 @@ const ICONS = {
   sound: '<svg viewBox="0 0 16 16"><path d="M2.75 6.25v3.5h2.5L8.5 12.5v-9L5.25 6.25zM10.75 5.75a3.2 3.2 0 0 1 0 4.5"/></svg>',
   moon: '<svg viewBox="0 0 16 16"><path d="M12.75 9.6A5 5 0 0 1 6.4 3.25a5 5 0 1 0 6.35 6.35z"/></svg>',
   x: '<svg viewBox="0 0 16 16"><path d="M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5"/></svg>',
+  stop: '<svg viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1.5"/></svg>',
   shield: '<svg viewBox="0 0 16 16"><path d="M8 2l5 2v3.75c0 3-2.1 5.15-5 6.25-2.9-1.1-5-3.25-5-6.25V4z"/></svg>',
   rename: '<svg viewBox="0 0 16 16"><path d="M9.75 3.75l2.5 2.5M3 13l.6-2.9 7.4-7.4a1.4 1.4 0 0 1 2 0l.3.3a1.4 1.4 0 0 1 0 2l-7.4 7.4z"/></svg>',
   plus: '<svg viewBox="0 0 16 16"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>',
   trash: '<svg viewBox="0 0 16 16"><path d="M2.75 4.5h10.5M6.25 4.5V3.25h3.5V4.5M4.25 4.5l.6 8.25a1 1 0 0 0 1 .9h4.3a1 1 0 0 0 1-.9l.6-8.25"/></svg>',
 };
 
-let state = { active: null, tabs: [], space: null, spaces: [], sidebar: "docked", maximized: false, commandBar: false };
+let state = { active: null, tabs: [], agent: { tabs: [], working: 0 }, space: null, spaces: [], sidebar: "docked", maximized: false, commandBar: false };
+/** A tab in the space's list or its Agent group. */
+const findTab = (id) => state.tabs.find((t) => t.id === id) || (state.agent?.tabs || []).find((t) => t.id === id);
 const tabEls = new Map(); // tab id -> element
 let drag = null;
 // Tabs that appear after the first render animate in, but not when the list is replaced by
@@ -109,6 +115,7 @@ function render() {
   renderArchive();
   renderSpaces();
   renderTabs();
+  renderAgentGroup();
 }
 
 function renderArchive() {
@@ -174,57 +181,31 @@ function buildSpaceButtons() {
   );
 }
 
+/** The row for a tab, made if it's new (sliding in when the space was already on show). */
+function tabRow(tab, animate) {
+  let el = tabEls.get(tab.id);
+  const isNew = !el;
+  if (!el) {
+    el = createTabElement(tab.id);
+    tabEls.set(tab.id, el);
+    if (animate) {
+      el.classList.add("entering");
+      el.addEventListener("animationend", () => el.classList.remove("entering"), { once: true });
+    }
+  }
+  updateTab(el, tab, isNew);
+  return el;
+}
+
 function renderTabs() {
   const seen = new Set();
-  const shownPair = state.splitShown ? state.tabs.filter((t) => t.split).map((t) => t.id) : [];
   const ordered = [];
   const animate = renderedSpace !== null && renderedSpace === state.space;
   for (const tab of state.tabs) {
     seen.add(tab.id);
-    let el = tabEls.get(tab.id);
-    const isNew = !el;
-    if (!el) {
-      el = createTabElement(tab.id);
-      tabEls.set(tab.id, el);
-      if (animate) {
-        el.classList.add("entering");
-        el.addEventListener("animationend", () => el.classList.remove("entering"), { once: true });
-      }
-    }
-    const title = tabTitle(tab);
-    setText(el.querySelector(".tab-title"), title);
-    setTitle(el, tab.suspended ? `${title}\n(Asleep to save memory)` : title);
-    const active = tab.id === state.active;
-    el.classList.toggle("active", active);
-    el.classList.toggle("split-partner", !active && shownPair.includes(tab.id));
-    el.classList.toggle("in-split", !!tab.split);
-    el.classList.toggle("loading", !!tab.loading && !tab.newTab);
-    el.classList.toggle("suspended", !!tab.suspended);
-    el.classList.toggle("aging", !!tab.aging);
-    el.classList.toggle("pinned", !!tab.pinned);
-    el.classList.toggle("unloaded", !!tab.unloaded);
-    el.classList.toggle("away", !!tab.awayFromPin && !tab.unloaded);
-    el.classList.toggle("audible", !!tab.audible);
-    el.classList.toggle("muted", !!tab.muted);
-    el.classList.toggle("blank", !!tab.newTab);
-    renderAgent(el, tab.agent, !isNew);
-    setTitle(el.querySelector(".tab-audio"), tab.muted ? "Unmute tab" : "Mute tab");
-    const pin = el.querySelector(".tab-pin");
-    setTitle(pin, tab.pinned ? "Unpin tab" : "Pin tab");
-    pin.setAttribute("aria-label", pin.title);
-    setTitle(el.querySelector(".tab-close"), keys(tab.pinned ? "Unload tab (Ctrl+W)" : "Close tab (Ctrl+W)"));
-    el.setAttribute("aria-selected", active);
-
-    const img = el.querySelector(".favicon");
-    const favicon = tab.favicon || "";
-    if (img.dataset.src !== favicon) {
-      img.dataset.src = favicon;
-      img.classList.toggle("missing", !favicon);
-      if (favicon) img.src = favicon;
-      else img.removeAttribute("src");
-    }
-    ordered.push(el);
+    ordered.push(tabRow(tab, animate));
   }
+  for (const tab of state.agent?.tabs || []) seen.add(tab.id);
   // Pinned tabs above the today line, the rest below it.
   const pinnedCount = state.tabs.filter((t) => t.pinned).length;
   ordered.splice(pinnedCount, 0, todayEl);
@@ -243,6 +224,84 @@ function renderTabs() {
   }
   tabEls.get(state.active)?.scrollIntoView({ block: "nearest" });
   renderedSpace = state.space;
+}
+
+/** Whether the Agent group of a space is folded (remembered in this browser only). */
+const AGENT_FOLD = "agentGroupFolded:";
+function agentFolded(space) {
+  try {
+    return localStorage.getItem(AGENT_FOLD + space) === "1";
+  } catch {
+    return false;
+  }
+}
+function setAgentFolded(space, on) {
+  try {
+    if (on) localStorage.setItem(AGENT_FOLD + space, "1");
+    else localStorage.removeItem(AGENT_FOLD + space);
+  } catch {}
+}
+
+/** Tabs background tasks opened in this space, under "Agent · N working" (spec 08). They're
+ *  muted, and close a while after their task ends unless the user keeps one. */
+function renderAgentGroup() {
+  const group = state.agent || { tabs: [], working: 0 };
+  agentGroup.hidden = !group.tabs.length;
+  const folded = agentFolded(state.space);
+  agentGroup.classList.toggle("folded", folded);
+  agentToggle.setAttribute("aria-expanded", String(!folded));
+  setText($("#agent-label"), group.working ? `Agent · ${group.working} working` : "Agent");
+  const mute = group.canMute === false ? " This computer can't mute them." : " They start muted.";
+  setTitle(agentToggle, `Tabs the agent opened for tasks running in the background.${mute} They close 15 minutes after their task ends; Keep this tab moves one to Today.`);
+  const animate = renderedSpace !== null;
+  group.tabs.forEach((tab, index) => {
+    const el = tabRow(tab, animate);
+    el.classList.add("agent-tab");
+    if (agentTabsEl.children[index] !== el) agentTabsEl.insertBefore(el, agentTabsEl.children[index] || null);
+  });
+}
+
+agentToggle.addEventListener("click", () => {
+  setAgentFolded(state.space, !agentFolded(state.space));
+  renderAgentGroup();
+});
+
+/** Bring a tab's row up to date with the host's state. */
+function updateTab(el, tab, isNew) {
+  const shownPair = state.splitShown ? state.tabs.filter((t) => t.split).map((t) => t.id) : [];
+  el.classList.toggle("agent-tab", !!tab.task);
+  const title = tabTitle(tab);
+  setText(el.querySelector(".tab-title"), title);
+  setTitle(el, tab.suspended ? `${title}\n(Asleep to save memory)` : title);
+  const active = tab.id === state.active;
+  el.classList.toggle("active", active);
+  el.classList.toggle("split-partner", !active && shownPair.includes(tab.id));
+  el.classList.toggle("in-split", !!tab.split);
+  el.classList.toggle("loading", !!tab.loading && !tab.newTab);
+  el.classList.toggle("suspended", !!tab.suspended);
+  el.classList.toggle("aging", !!tab.aging);
+  el.classList.toggle("pinned", !!tab.pinned);
+  el.classList.toggle("unloaded", !!tab.unloaded);
+  el.classList.toggle("away", !!tab.awayFromPin && !tab.unloaded);
+  el.classList.toggle("audible", !!tab.audible);
+  el.classList.toggle("muted", !!tab.muted);
+  el.classList.toggle("blank", !!tab.newTab);
+  renderAgent(el, tab.agent, !isNew);
+  setTitle(el.querySelector(".tab-audio"), tab.muted ? "Unmute tab" : "Mute tab");
+  const pin = el.querySelector(".tab-pin");
+  setTitle(pin, tab.pinned ? "Unpin tab" : "Pin tab");
+  pin.setAttribute("aria-label", pin.title);
+  setTitle(el.querySelector(".tab-close"), keys(tab.pinned ? "Unload tab (Ctrl+W)" : "Close tab (Ctrl+W)"));
+  el.setAttribute("aria-selected", active);
+
+  const img = el.querySelector(".favicon");
+  const favicon = tab.favicon || "";
+  if (img.dataset.src !== favicon) {
+    img.dataset.src = favicon;
+    img.classList.toggle("missing", !favicon);
+    if (favicon) img.src = favicon;
+    else img.removeAttribute("src");
+  }
 }
 
 /** agent: null or {state: "run" | "needs", step}. `existing`: the row was already on screen. */
@@ -288,7 +347,7 @@ function createTabElement(id) {
       closedByOwner = null;
       return;
     }
-    const tab = state.tabs.find((t) => t.id === id);
+    const tab = findTab(id);
     if (tab) openTabMenu(tab, null, null, more);
   });
   el.addEventListener("auxclick", (e) => {
@@ -297,11 +356,12 @@ function createTabElement(id) {
   el.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 || e.target.closest(".tab-close, .tab-audio, .tab-home, .tab-pin, .tab-unsplit, .tab-more")) return;
     send("activate", { id });
-    startDrag(e, el, id);
+    // Agent tabs aren't dragged into place: Keep this tab moves one to Today.
+    if (!el.classList.contains("agent-tab")) startDrag(e, el, id);
   });
   el.addEventListener("contextmenu", (e) => {
     e.preventDefault();
-    const tab = state.tabs.find((t) => t.id === id);
+    const tab = findTab(id);
     if (tab) openTabMenu(tab, e.clientX, e.clientY);
   });
   return el;
@@ -484,6 +544,7 @@ function copyLink(url) {
 
 /** The tab's menu, from its ⋯ (`owner`, the menu sits under the row) or a right click at (x, y). */
 function openTabMenu(tab, x, y, owner = null) {
+  if (tab.task) return openAgentTabMenu(tab, x, y, owner);
   const items = [];
   if (tab.split) items.push({ label: "Separate split view", icon: ICONS.unsplit, hint: shortcut("Ctrl+\\"), run: () => send("separate") });
   else if (tab.id !== state.active) items.push({ label: "Split view", icon: ICONS.split, run: () => send("splitWith", { id: tab.id }) });
@@ -517,6 +578,15 @@ function openTabMenu(tab, x, y, owner = null) {
   } else {
     items.push({ label: "Close tab", icon: ICONS.x, danger: true, hint: shortcut("Ctrl+W"), run: () => send("closeTab", { id: tab.id }) });
   }
+  openMenu(owner ? { below: owner.closest(".tab") } : { x, y }, items, owner);
+}
+
+/** An agent tab's menu: keep it among today's tabs, stop its task, or close it. */
+function openAgentTabMenu(tab, x, y, owner) {
+  const items = [{ label: "Keep this tab", icon: ICONS.here, run: () => send("keepTab", { id: tab.id }) }];
+  if (tab.agent) items.push({ label: "Stop task", icon: ICONS.stop, run: () => send("stopTask", { task: tab.task }) });
+  if (tab.url && !tab.newTab) items.push({ label: "Copy link", icon: ICONS.copy, hint: shortcut("Ctrl+Shift+C"), run: () => copyLink(tab.url) });
+  items.push("-", { label: "Close tab", icon: ICONS.x, danger: true, hint: shortcut("Ctrl+W"), run: () => send("closeTab", { id: tab.id }) });
   openMenu(owner ? { below: owner.closest(".tab") } : { x, y }, items, owner);
 }
 

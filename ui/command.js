@@ -6,7 +6,7 @@
 // While you type we ask it for matching bookmarks and history ({cmd:"query", text, seq}) and it
 // answers {type:"suggestions", seq, items}.
 // We answer "present" once the opened state is on screen (the host reveals the window then),
-// and submit {url, newTab} | switchTab {id} | restore {url} | ask {text, mentions?} |
+// and submit {url, newTab} | switchTab {id} | restore {url} | ask {text, mentions?, background?} |
 // runAction {name} | close. "height" keeps the window fitted to us.
 // The composer's menus (ui/composer.js): "/" at the start runs a saved prompt and "@" mentions
 // a tab, space or bookmark, shown in place of the results. "@" only opens a menu at the start,
@@ -319,6 +319,22 @@ function render() {
       hint.textContent = item.hint;
       li.append(hint);
     }
+    // Asking the agent has a second action: a task of its own that never changes what's on
+    // screen (also Alt+Enter).
+    if (item.kind === "ask") {
+      const bg = document.createElement("button");
+      bg.type = "button";
+      bg.className = "alt-action";
+      bg.tabIndex = -1;
+      bg.textContent = "Run in the background";
+      bg.title = MAC ? "⌥↵" : "Alt+Enter";
+      bg.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        choose(item, true);
+      });
+      li.append(bg);
+    }
     const enter = document.createElement("span");
     enter.className = "enter-hint";
     enter.textContent = item.verb;
@@ -363,14 +379,17 @@ function reportHeight() {
 
 // ------------------------------------------------------------------ actions
 
-function choose(item) {
+function choose(item, background = false) {
   if (!item || !open) return;
   open = false;
   if (item.kind === "tab") send("switchTab", { id: item.id });
   else if (item.kind === "archived") send("restore", { url: item.url });
   else if (item.kind === "ask") {
     const { mentions } = composer.value();
-    send("ask", mentions.length ? { text: item.text, mentions } : { text: item.text });
+    const msg = { text: item.text };
+    if (mentions.length) msg.mentions = mentions;
+    if (background) msg.background = true;
+    send("ask", msg);
   }
   else if (item.kind === "action") send("runAction", { name: item.name });
   else send("submit", { url: item.url, newTab: mode === "newTab" });
@@ -474,6 +493,14 @@ $("#form").addEventListener("submit", (e) => {
   e.preventDefault();
   choose(items[selected]);
 });
+// Alt+Enter on the agent's rows: run it in the background.
+query.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.altKey && items[selected]?.kind === "ask" && !dictation.counting) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    choose(items[selected], true);
+  }
+}, true);
 document.addEventListener("contextmenu", (e) => {
   if (e.target !== query) e.preventDefault();
 });

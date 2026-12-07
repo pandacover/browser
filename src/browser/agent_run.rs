@@ -66,6 +66,8 @@ use crate::{
 const NO: &str = "The user said no. Don't try another way around it; ask them what they'd like instead.";
 /// How often a running chat is saved, at most.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
+/// How many of the latest chats to look through at start for tasks the browser closed on.
+const RESTORE_SCAN: usize = 8;
 /// What the model is told when the user continues a task the browser closed on.
 const CONTINUE_TEXT: &str = "Continue the task. The browser was restarted: tab ids and element refs from before are gone; check the tabs first.";
 /// The first time memory is used.
@@ -353,22 +355,38 @@ impl AgentUi {
         let Some(store) = &self.store else { return };
         store.purge(self.settings.keep_chats, chats::now());
         self.saved = store.index();
-        if let Some(chat) = self.saved.first().and_then(|e| store.load(e.id)) {
-            self.t.chat = self.adopt(chat);
+        // The latest chat opens in the panel; other tasks the browser closed on come back in
+        // the task list, stopped, each offering Continue.
+        let recent: Vec<u64> = self.saved.iter().take(RESTORE_SCAN).map(|e| e.id).collect();
+        for (i, id) in recent.into_iter().enumerate() {
+            let Some(chat) = self.store.as_ref().and_then(|s| s.load(id)) else { continue };
+            if i > 0 && !chat.running {
+                continue;
+            }
+            let (chat, settled) = self.adopt(chat);
+            let task = if i == 0 {
+                self.t.chat = chat;
+                &mut self.t
+            } else {
+                let id = self.add_task(chat);
+                self.tasks.last_mut().filter(|t| t.id == id).expect("just added")
+            };
+            task.chat_dirty |= settled;
+            if settled {
+                task.end = End::Stopped;
+            }
         }
     }
 
     /// A chat read from disk: its rows get fresh ids (row ids are per run), and a task the
-    /// browser closed on is settled.
-    fn adopt(&mut self, mut chat: Chat) -> Chat {
+    /// browser closed on is settled (true: write it again).
+    fn adopt(&mut self, mut chat: Chat) -> (Chat, bool) {
         for r in &mut chat.rows {
             self.next_row += 1;
             r.id = self.next_row;
         }
-        if chats::settle(&mut chat, &mut self.next_row) {
-            self.t.chat_dirty = true;
-        }
-        chat
+        let settled = chats::settle(&mut chat, &mut self.next_row);
+        (chat, settled)
     }
 
     /// Write the current task's chat if it changed: at most every `SAVE_EVERY` while it runs,
@@ -558,11 +576,12 @@ impl AgentUi {
             return self.focus_task(task);
         }
         let Some(chat) = self.store.as_ref().and_then(|s| s.load(id)) else { return false };
-        let chat = self.adopt(chat);
+        let (chat, settled) = self.adopt(chat);
         let task = self.add_task(chat);
         // Settled on reading (a task the browser closed on): saved again.
-        if let Some(t) = self.task_mut(task) {
+        if let Some(t) = self.task_mut(task).filter(|_| settled) {
             t.chat_dirty = true;
+            t.end = End::Stopped;
         }
         self.focus_task(task)
     }
@@ -2056,6 +2075,7 @@ impl Browser {
                     b.agent.add_row(RowKind::Error { link: link.clone() }, e.message(), "");
                     b.agent.t.end = End::Failed;
                     b.stop_quietly();
+                    b.finish_run();
                 });
             }
         }
@@ -2765,6 +2785,37 @@ mod tests {
         c.rows.push(Row { id: 1, kind: RowKind::User, text: title.into(), detail: String::new() });
         a.next_row = a.next_row.max(1);
         c
+    }
+
+    #[test]
+    fn every_task_the_browser_closed_on_comes_back_with_continue() {
+        let store = temp_store("restore-tasks");
+        let mut a = AgentUi::load();
+        let mut done = chat_with(&mut a, "Compare laptops");
+        done.rows.push(Row { id: 2, kind: RowKind::Text, text: "Done.".into(), detail: String::new() });
+        store.save(&done, chats::now() - 120);
+        let mut first = chat_with(&mut a, "Label my emails");
+        first.running = true;
+        store.save(&first, chats::now() - 60);
+        let mut second = chat_with(&mut a, "Book a table");
+        second.running = true;
+        store.save(&second, chats::now());
+
+        let mut b = AgentUi::load();
+        b.store = Some(store);
+        b.restore_chats();
+        // The latest opens in the panel; the other running one is a task in the list.
+        assert_eq!(b.t.chat.id, second.id);
+        let other = b.tasks.iter().find(|t| t.chat.id == first.id).expect("the other one is a task again");
+        for t in [&b.t, other] {
+            assert_eq!(t.chat.rows.last().map(|r| &r.kind), Some(&RowKind::Resume), "{} offers Continue", t.chat.title);
+            assert_eq!(t.state(), "stopped");
+            assert!(t.chat_dirty, "settled, so saved again");
+        }
+        assert!(!b.any_busy(), "nothing restarts by itself");
+        // The finished one stays in the history.
+        assert_eq!(b.chat_list(), vec![json!({ "id": done.id, "title": "Compare laptops" })]);
+        b.store.as_ref().unwrap().delete_all();
     }
 
     #[test]

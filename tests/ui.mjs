@@ -52,11 +52,17 @@ const eq = (a, b, what = "") => {
   if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${what} expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`);
 };
 
+// The panel reports when it gains or loses keyboard focus (panelFocus, for Esc) whenever the
+// test clicks or presses keys; those go to __focus, so __sent holds what the user asked for.
 const fakeHost = () => {
   window.__sent = [];
+  window.__focus = [];
   const listeners = [];
   window.chrome = { webview: {
-    postMessage: (m) => window.__sent.push(JSON.parse(m)),
+    postMessage: (m) => {
+      const msg = JSON.parse(m);
+      (msg.cmd === "panelFocus" ? window.__focus : window.__sent).push(msg);
+    },
     addEventListener: (_, fn) => listeners.push(fn),
   } };
   window.__deliver = (data) => listeners.forEach((fn) => fn({ data }));
@@ -211,6 +217,32 @@ await check("typing filters the actions and offers asking the agent (ask / runAc
   await deliver(bar, { type: "closed" });
 });
 
+await check("asking the agent has a second action, Run in the background (button or Alt+Enter)", async () => {
+  await deliver(bar, { type: "open", mode: "current", text: "", active: 1, tabs, actions, suggestions: [] });
+  await type("label my emails");
+  const rows = () => bar.evaluate(() => [...document.querySelectorAll(".result")].map((r) => !!r.querySelector(".alt-action")));
+  eq((await rows()).filter(Boolean).length, 1, "only the ask row has it");
+  eq(await bar.evaluate(() => document.querySelector(".alt-action").textContent), "Run in the background");
+  await bar.dispatchEvent(".alt-action", "mousedown");
+  eq(await lastSent(bar, "ask"), { cmd: "ask", text: "label my emails", background: true });
+  await deliver(bar, { type: "closed" });
+  // Alt+Enter on the ask row does the same; plain Enter asks in the foreground.
+  await deliver(bar, { type: "open", mode: "current", text: "", active: 1, tabs, actions, suggestions: [] });
+  await type("compare laptops");
+  await bar.evaluate(() => { while (items[selected].kind !== "ask") query.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" })); });
+  await bar.focus("#query");
+  await bar.keyboard.press("Alt+Enter");
+  eq(await lastSent(bar, "ask"), { cmd: "ask", text: "compare laptops", background: true });
+  await deliver(bar, { type: "closed" });
+  await deliver(bar, { type: "open", mode: "current", text: "", active: 1, tabs, actions, suggestions: [] });
+  await type("book a table");
+  await bar.evaluate(() => { while (items[selected].kind !== "ask") query.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" })); });
+  await bar.focus("#query");
+  await bar.keyboard.press("Enter");
+  eq(await lastSent(bar, "ask"), { cmd: "ask", text: "book a table" });
+  await deliver(bar, { type: "closed" });
+});
+
 await check("archive mode lists archived tabs, filters, and restores", async () => {
   const now = Date.now() / 1000;
   await deliver(bar, { type: "open", mode: "archive", text: "", active: 1, tabs, suggestions: [
@@ -343,7 +375,8 @@ await check("tab classes: unloaded, away from pin, split partner, active", async
 
 await check("sections: Pinned, Today with Archive N (only with today tabs), New tab", async () => {
   await addShown(ui);
-  eq(await ui.evaluate(() => [...document.querySelectorAll(".section-label")].map((e) => e.textContent)), ["Pinned", "Today"]);
+  // (The Agent group's header shows only with agent tabs.)
+  eq(await ui.evaluate(() => [...document.querySelectorAll(".section-label")].filter((e) => __shown(e)).map((e) => e.textContent)), ["Pinned", "Today"]);
   eq(await ui.evaluate(() => [__shown(document.querySelector("#clear-today")), document.querySelector("#clear-today").innerText.trim()]), [true, "Archive 3"]);
   eq(await ui.evaluate(() => document.querySelector("#new-tab").innerText.replace(/\s+/g, " ").trim()), "New tab Ctrl T");
   await deliver(ui, { ...baseState, active: 1, tabs: [tab(1, { pinned: true })] });
@@ -647,6 +680,68 @@ await check("a space button's right-click menu: colours and delete (with confirm
   await ui.click(".space-button:nth-child(1)", { button: "right" });
   await clickMenu("Delete space");
   eq((await lastSent(ui, "deleteSpace")).space, 1);
+});
+
+await check("the Agent group: tabs background tasks opened, below today's, with its count, folding per space", async () => {
+  const agentTabs = [tab(41, { task: 7, muted: true, agent: { state: "run", step: "Opening mail.google.com" } }), tab(42, { task: 7, muted: true })];
+  const withAgent = (over = {}) => ({ ...baseState, agent: { tabs: agentTabs, working: 1, canMute: true }, ...over });
+  await deliver(ui, baseState);
+  eq(await ui.evaluate(() => document.querySelector("#agent-group").hidden), true, "no group without agent tabs");
+  await deliver(ui, withAgent());
+  eq(await ui.evaluate(() => document.querySelector("#agent-group").hidden), false);
+  eq(await order(), ["1", "2", "today", "3", "4", "5"], "today's list is unchanged");
+  eq(await ui.evaluate(() => [...document.querySelectorAll("#agent-tabs .tab")].map((e) => e.dataset.id)), ["41", "42"]);
+  eq(await ui.evaluate(() => document.querySelector("#agent-label").textContent), "Agent · 1 working");
+  eq(await ui.evaluate(() => document.querySelector('.tab[data-id="41"] .tab-sub-text').textContent), "Agent · Opening mail.google.com");
+  eq(await ui.evaluate(() => document.querySelector('.tab[data-id="41"]').classList.contains("muted")), true);
+  // The group sits below today's tabs.
+  const last = await rect(ui, '.tab[data-id="5"]'), group = await rect(ui, "#agent-group");
+  if (!(group.top >= last.bottom)) throw new Error(JSON.stringify([last, group]));
+  // The header says what these tabs are; a Mac can't mute them, and says so.
+  if (!(await ui.evaluate(() => document.querySelector("#agent-toggle").title)).includes("start muted")) throw new Error("tooltip");
+  await deliver(ui, withAgent({ agent: { tabs: agentTabs, working: 0, canMute: false } }));
+  eq(await ui.evaluate(() => document.querySelector("#agent-label").textContent), "Agent", "no count once nothing works there");
+  if (!(await ui.evaluate(() => document.querySelector("#agent-toggle").title)).includes("can't mute")) throw new Error("mac tooltip");
+  // Folding: remembered for this space only.
+  await ui.click("#agent-toggle");
+  eq(await ui.evaluate(() => [document.querySelector("#agent-group").classList.contains("folded"), getComputedStyle(document.querySelector("#agent-tabs")).display, document.querySelector("#agent-toggle").getAttribute("aria-expanded")]), [true, "none", "false"]);
+  await deliver(ui, { ...baseState, space: 2, agent: { tabs: [tab(51, { task: 8, agent: { state: "run", step: "Reading" } })], working: 1 } });
+  eq(await ui.evaluate(() => document.querySelector("#agent-group").classList.contains("folded")), false, "the other space's group is open");
+  eq(await ui.evaluate(() => document.querySelectorAll('.tab[data-id="41"]').length), 0, "another space's agent tabs aren't shown");
+  await deliver(ui, withAgent());
+  eq(await ui.evaluate(() => document.querySelector("#agent-group").classList.contains("folded")), true, "still folded here");
+  await ui.click("#agent-toggle");
+  eq(await ui.evaluate(() => document.querySelector("#agent-group").classList.contains("folded")), false);
+  // Kept: the tab moves to today's tabs (the host sends it there, without a task).
+  await deliver(ui, { ...withAgent(), tabs: [...baseState.tabs, tab(42)], agent: { tabs: [agentTabs[0]], working: 1 } });
+  eq(await order(), ["1", "2", "today", "3", "4", "5", "42"]);
+  eq(await ui.evaluate(() => document.querySelector('.tab[data-id="42"]').classList.contains("agent-tab")), false);
+  await deliver(ui, baseState);
+  eq(await ui.evaluate(() => [document.querySelector("#agent-group").hidden, document.querySelectorAll(".tab[data-id='41']").length]), [true, 0], "the group goes when empty");
+});
+
+await check("an agent tab's menu: Keep this tab, Stop task, Close (and clicking one only shows it)", async () => {
+  const agentTabs = [tab(41, { task: 7, agent: { state: "run", step: "Opening mail.google.com" } }), tab(42, { task: 7 })];
+  await deliver(ui, { ...baseState, agent: { tabs: agentTabs, working: 1, canMute: true } });
+  await ui.click('.tab[data-id="41"]', { button: "right" });
+  eq(await menuLabels(), ["Keep this tab", "Stop task", "Copy link", "Close tab"]);
+  await clickMenu("Keep this tab");
+  eq(await lastSent(ui, "keepTab"), { cmd: "keepTab", id: 41 });
+  await ui.click('.tab[data-id="41"]', { button: "right" });
+  await clickMenu("Stop task");
+  eq(await lastSent(ui, "stopTask"), { cmd: "stopTask", task: 7 });
+  await ui.click('.tab[data-id="41"]', { button: "right" });
+  await clickMenu("Close tab");
+  eq(await lastSent(ui, "closeTab"), { cmd: "closeTab", id: 41 });
+  // A tab whose task isn't working in it now: no Stop task.
+  await ui.click('.tab[data-id="42"]', { button: "right" });
+  eq(await menuLabels(), ["Keep this tab", "Copy link", "Close tab"]);
+  await ui.keyboard.press("Escape");
+  // A click shows it like any tab; it isn't dragged into the user's list.
+  await ui.evaluate(() => (window.__sent.length = 0));
+  await ui.click('.tab[data-id="42"] .tab-title');
+  eq(await sent(ui), [{ cmd: "activate", id: 42 }]);
+  await deliver(ui, baseState);
 });
 
 await check("Archive button: its count, and Archived for a moment after auto-archiving", async () => {
@@ -1785,6 +1880,27 @@ await check("agent dock: the busy bar stops, the done bar opens the chat, and it
   await page.close();
 });
 
+await check("agent dock: +N running opens the task list; a task just started in the background says so, with Show", async () => {
+  const page = await newPage("agent.html", 640, 240);
+  const tab = { id: 2, title: "Example Org", url: "https://example.org/", favicon: "" };
+  await deliver(page, agentState({ mode: "dock", phase: "acting", step: "reading Example Org", tab, others: 2 }));
+  eq(await page.evaluate(() => document.querySelector(".dock-pill").textContent), "+2 running");
+  await page.click(".dock-pill");
+  eq((await sent(page)).pop(), { cmd: "openTasks" });
+  await deliver(page, agentState({ mode: "dock", phase: "acting", step: "reading Example Org", tab, others: 0 }));
+  eq(await page.evaluate(() => document.querySelectorAll(".dock-pill").length), 0, "no pill when nothing else runs");
+  await deliver(page, agentState({ mode: "dock", phase: "thinking", task: { id: 4, background: true, startedBg: true }, others: 1 }));
+  eq(await page.evaluate(() => document.querySelector(".dock-what").textContent), "Started in the background");
+  eq(await page.evaluate(() => [...document.querySelectorAll(".dock button")].map((b) => b.textContent)), ["+1 running", "Show"]);
+  await page.click('.dock [data-act="open"]');
+  eq((await sent(page)).pop(), { cmd: "open" });
+  // A question from any task comes first, with the pill.
+  const ask = { id: 9, title: "Click “Reserve”?", body: "", buttons: [{ answer: "once", label: "Allow" }], no: "Not now", more: null, warn: true, url: "", tab };
+  await deliver(page, agentState({ mode: "dock", phase: "asking", ask, tab, others: 1 }));
+  eq(await page.evaluate(() => document.querySelector(".dock-pill").textContent), "+1 running");
+  await page.close();
+});
+
 // The host opens the dock at 380×52, then sizes it to what the page reports (at most 720
 // wide, and never wider than the card allows: `place_dock`). Play that out.
 const fitDock = async (page, maxWidth = 720) => {
@@ -1820,6 +1936,15 @@ await check("agent dock: at the size it asks for, every button is on screen (bus
   await deliver(page, agentState({ mode: "dock", phase: "asking", ask: { ...siteAsk, tab }, tab }));
   await fitDock(page);
   eq((await allInside(page, ".dock button")).every(Boolean), true, "the site question's three answers");
+  await page.close();
+});
+
+await check("agent dock: with the +N running pill every button still fits", async () => {
+  const page = await newPage("agent.html", 380, 52);
+  const tab = { id: 2, title: "A page with a rather long title about weekend trips", url: "https://example.org/", favicon: "" };
+  await deliver(page, agentState({ mode: "dock", phase: "acting", step: "reading the page with the long title and more", tab, others: 3 }));
+  await fitDock(page);
+  eq((await allInside(page, ".dock button")).every(Boolean), true);
   await page.close();
 });
 
@@ -1886,7 +2011,7 @@ await check("agent: the chat menu lists saved chats (20, then More…), deletes 
   eq(l.filter((x) => x.startsWith("Chat ")).length, 20);
   eq(l.includes("More…"), true);
   eq(l.slice(-8), ["More…", "Memory", "Files the agent can use", "7 days", "30 days", "Forever", "Don't keep", "Delete all chats…"]);
-  eq(l.slice(0, 2), ["New chat", "Delete this chat"]);
+  eq(l.slice(0, 2), ["New task", "Delete this chat"]);
   const ticked = await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].filter((b) => b.querySelector(".tick svg") && /days|Forever|keep/.test(b.textContent)).map((b) => b.textContent));
   eq(ticked, ["30 days"]);
   await page.click("#menu .mi:has-text('More…')");
@@ -1914,10 +2039,12 @@ await check("agent: the chat menu lists saved chats (20, then More…), deletes 
   await page.click("#menu .mi:has-text('Delete all chats…')");
   await page.click("#menu .mi:has-text('Delete all chats')");
   eq((await sent(page)).pop(), { cmd: "deleteAllChats" });
-  // While it works, nothing in the list can be deleted or opened.
+  // While it works, a saved chat still opens (as a task of its own, spec 08) or goes; this one
+  // can't be deleted, nor can all of them.
   await deliver(page, agentState({ phase: "acting", chat: { id: 1, title: "Now", rows: steps }, history, keepChats: 30, keepChoices }));
   await page.click("#chats");
-  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi-del")].every((b) => b.disabled)), true);
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi-del")].some((b) => b.disabled)), false);
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].filter((b) => b.disabled).map((b) => b.textContent)), ["Delete this chat", "Delete all chats…"]);
   await page.keyboard.press("Escape");
   await page.close();
 });
@@ -2046,7 +2173,7 @@ await check("agent: while it works, Send has a menu with Send now, and Ctrl+Ente
   await page.keyboard.type("no, the Work label");
   eq(await shown(page, "#send-more"), true, "the menu next to Send:");
   await page.click("#send-more");
-  eq(await texts(page, "#menu .mi"), ["Send\nEnter", "Send now\nCtrl+Enter"], "its items:");
+  eq(await texts(page, "#menu .mi"), ["Send\nEnter", "Send now\nCtrl+Enter", "Run in background\nAlt+Enter"], "its items:");
   await page.click("#menu .mi:nth-of-type(2)");
   eq((await sent(page)).pop(), { cmd: "sendNow", text: "no, the Work label" });
   eq(await page.evaluate(() => document.querySelector("#input").value), "");
@@ -2067,6 +2194,90 @@ await check("agent: while it works, Send has a menu with Send now, and Ctrl+Ente
   await deliver(page, agentState({ phase: "thinking", chat: { id: 1, title: "", rows } }));
   eq(await page.evaluate(() => document.querySelectorAll(".step.skipped").length), 1);
   eq(await page.evaluate(() => document.querySelector(".divider-note").textContent), "Changing course…");
+  await page.close();
+});
+
+const taskList = [
+  { id: 3, title: "Label recent emails", state: "run", step: "labelling 12 emails", tab: { title: "Inbox", favicon: "", host: "mail.google.com" }, ended: null, background: true, focused: false },
+  { id: 2, title: "Book a table for Friday", state: "needs", step: "", tab: null, ended: null, background: false, focused: false },
+  { id: 1, title: "Compare these three laptops", state: "done", step: "", tab: null, ended: 120, background: false, focused: true },
+];
+
+await check("agent: the task list shows each task's state, switches, stops one or all; New task works while one runs", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ chat: { id: 1, title: "Compare these three laptops", rows: steps }, tasks: taskList, tasksSeq: 0 }));
+  // Another task needs the user: the switcher says so.
+  eq(await page.evaluate(() => document.querySelector("#chats").classList.contains("attn")), true);
+  await page.click("#chats");
+  const rows = () => page.evaluate(() => [...document.querySelectorAll("#menu .mi.task")].map((b) => [b.querySelector(".t").textContent, b.querySelector("small").textContent]));
+  eq(await rows(), [
+    ["Label recent emails", "Working · Labelling 12 emails · mail.google.com"],
+    ["Book a table for Friday", "Needs your OK"],
+    ["Compare these three laptops", "Done · 2 min ago"],
+  ]);
+  eq(await page.evaluate(() => document.querySelector("#menu .mi.task[aria-current]").querySelector(".t").textContent), "Compare these three laptops");
+  eq(await page.evaluate(() => document.querySelector("#menu .mlabel").textContent), "Tasks");
+  // Each running one has Stop; Stop leaves the list open.
+  eq(await page.evaluate(() => document.querySelectorAll("#menu .mi-stop").length), 2);
+  await page.click("#menu .mi-stop >> nth=0");
+  eq((await sent(page)).pop(), { cmd: "stopTask", id: 3 });
+  eq(await page.evaluate(() => document.querySelector("#menu").hidden), false);
+  await page.click("#menu .mi:has-text('Stop all')");
+  eq((await sent(page)).pop(), { cmd: "stopAll" });
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text('Book a table for Friday')");
+  eq((await sent(page)).pop(), { cmd: "focusTask", id: 2 });
+  // One running: no Stop all.
+  await deliver(page, agentState({ chat: { id: 1, title: "Compare these three laptops", rows: steps }, tasks: [taskList[0], taskList[2]], tasksSeq: 0 }));
+  eq(await page.evaluate(() => document.querySelector("#chats").classList.contains("attn")), false);
+  await page.click("#chats");
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].some((b) => b.textContent.includes("Stop all"))), false);
+  await page.keyboard.press("Escape");
+  // While this task works, New task is still there (it carries on in the list).
+  await deliver(page, agentState({ phase: "acting", chat: { id: 1, title: "Now", rows: steps }, tasks: taskList, tasksSeq: 0 }));
+  eq(await page.evaluate(() => [document.querySelector("#new-chat").disabled, document.querySelector("#new-chat").title]), [false, "New task"]);
+  await page.click("#new-chat");
+  eq((await sent(page)).pop(), { cmd: "newTask" });
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text('New task')");
+  eq((await sent(page)).pop(), { cmd: "newTask" });
+  // Every state reads in words.
+  const all = ["run", "needs", "paused", "waiting", "done", "stopped", "failed"].map((state, i) => ({ id: 10 + i, title: `T${i}`, state, step: "", tab: null, ended: null, focused: false }));
+  await deliver(page, agentState({ chat: { id: 1, title: "Now", rows: steps }, tasks: all, tasksSeq: 0 }));
+  await page.click("#chats");
+  eq((await rows()).map((r) => r[1]), ["Working", "Needs your OK", "Paused", "Waiting to start", "Done", "Stopped", "Didn't finish"]);
+  await page.keyboard.press("Escape");
+  // The dock's +N running opens the panel on the list (the host bumps tasksSeq).
+  await deliver(page, agentState({ chat: { id: 1, title: "Now", rows: steps }, tasks: taskList, tasksSeq: 1 }));
+  eq(await page.evaluate(() => [document.querySelector("#menu").hidden, document.querySelector("#menu .mlabel")?.textContent]), [false, "Tasks"]);
+  await page.keyboard.press("Escape");
+  await deliver(page, agentState({ chat: { id: 1, title: "Now", rows: steps }, tasks: taskList, tasksSeq: 1 }));
+  eq(await page.evaluate(() => document.querySelector("#menu").hidden), true, "only once");
+  await page.close();
+});
+
+await check("agent: Run in background from the Send menu or Alt+Enter; the panel reports its focus for Esc", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  await page.click("#input");
+  await page.keyboard.type("label my emails");
+  eq(await shown(page, "#send-more"), true, "idle, with text: the menu is there for Run in background");
+  await page.click("#send-more");
+  eq(await texts(page, "#menu .mi"), ["Send\nEnter", "Run in background\nAlt+Enter"], "idle: no Send now");
+  await page.click("#menu .mi:has-text('Run in background')");
+  eq((await sent(page)).pop(), { cmd: "send", text: "label my emails", background: true });
+  await page.click("#input");
+  await page.keyboard.type("compare laptops");
+  await page.keyboard.press("Alt+Enter");
+  eq((await sent(page)).pop(), { cmd: "send", text: "compare laptops", background: true });
+  // While a task works, Alt+Enter still starts another, never Send now.
+  await deliver(page, agentState({ phase: "acting", chat: { id: 1, title: "", rows: steps } }));
+  await page.keyboard.type("book a table");
+  await page.keyboard.press("Alt+Enter");
+  eq((await sent(page)).pop(), { cmd: "send", text: "book a table", background: true });
+  // Focus: the host sends Esc to the task the panel shows only while the panel has focus.
+  await page.evaluate(() => { window.__focus.length = 0; window.dispatchEvent(new Event("focus")); window.dispatchEvent(new Event("blur")); });
+  eq(await page.evaluate(() => window.__focus), [{ cmd: "panelFocus", on: true }, { cmd: "panelFocus", on: false }]);
   await page.close();
 });
 

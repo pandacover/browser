@@ -790,6 +790,48 @@ mod tests {
     }
 
     #[test]
+    fn a_background_task_works_only_in_its_own_tabs() {
+        let mut a = agent();
+        a.t.background = true;
+        a.t.phase = Phase::Thinking;
+        // No tab of its own yet: it opens one, never falls back to the user's.
+        assert_eq!(a.tab_for_call(None, None, Some(1)), Err(NO_TAB_YET.into()));
+        assert_eq!(a.tab_for_call(Some(1), None, Some(1)), Err(USERS_TAB.into()), "the active tab is the user's");
+        a.t.tabs.insert(20);
+        a.t.tab = Some(20);
+        assert_eq!(a.tab_for_call(None, Some(20), Some(1)), Ok(20));
+        a.t.tabs.insert(21);
+        assert_eq!(a.tab_for_call(Some(21), Some(20), Some(1)), Ok(21), "any tab it opened");
+        // A foreground task falls back to the active tab, but not to one another task holds.
+        a.t.background = false;
+        a.t.tab = None;
+        a.t.tabs.clear();
+        assert_eq!(a.tab_for_call(None, None, Some(1)), Ok(1));
+        running(&mut a, "Other", Some(1));
+        let refused = a.tab_for_call(None, None, Some(1)).unwrap_err();
+        assert!(refused.contains("in use by another task"), "{refused}");
+        assert_eq!(a.tab_for_call(None, None, None), Err("There's no tab to work in. Open one with open_tab.".into()));
+    }
+
+    #[test]
+    fn a_question_in_one_task_doesnt_hold_up_another() {
+        let mut a = agent();
+        let asking = running(&mut a, "Book a table", Some(3));
+        let working = running(&mut a, "Label emails", Some(4));
+        a.task_mut(asking).unwrap().phase = Phase::Asking;
+        let run = a.task(working).unwrap().run;
+        // The other's model turns still find it; its tab is still its own.
+        assert_eq!(a.by_run(run), Some(working));
+        assert_eq!(a.holder(4), Some(working));
+        assert_eq!(a.running(), 2, "a task waiting on the user keeps its slot");
+        // The dock and the toolbar show the question first; Esc on the other's tab is for that one.
+        assert_eq!(a.dock_primary(Some(4), Instant::now(), Duration::from_secs(5)), (Some(asking), 1));
+        assert_eq!(a.escape_target(false, Some(4)), Some(working));
+        assert_eq!(a.escape_target(false, Some(3)), Some(asking), "Esc answers \"Not now\" in its tab");
+        assert_eq!(a.task(asking).unwrap().state(), "needs");
+    }
+
+    #[test]
     fn a_fifth_task_waits_for_a_slot() {
         let mut a = agent();
         let ids: Vec<TaskId> = (0..MAX_RUNNING_TASKS).map(|i| running(&mut a, &format!("T{i}"), None)).collect();
