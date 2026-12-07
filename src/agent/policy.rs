@@ -180,6 +180,8 @@ pub enum Approval {
     SignIn { origin: String, username: String, id: String, code: bool },
     /// Fill a saved card (15), asked every time: "Fill Visa ·· 4242 on shop.example?".
     Card { origin: String, card: String, id: String },
+    /// Run more than a few workers at once (spec 09): "Run 20 workers on greenhouse.io?"
+    Fanout { count: usize, sites: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq)]

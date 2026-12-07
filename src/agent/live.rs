@@ -16,7 +16,9 @@ use serde_json::Value;
 use super::{
     anthropic,
     chats::{self, ChatStore},
-    creds, http, mcp, memory,
+    creds,
+    fanout::{self, Fanout, Role},
+    http, mcp, memory,
     oauth::Tokens,
     openai, page_block, quick, system_prompt, trim,
     types::{Item, Provider, ProviderError, Stop, ToolOutput, ToolResult, Turn},
@@ -54,17 +56,85 @@ fn send_with(provider: Provider, model: &str, auth: Auth, history: &[Item], conn
     let system = system_prompt(provider.company(), !connected.is_empty(), connected.iter().any(|t| t.server == super::google::ID));
     let body = match provider {
         Provider::Anthropic => {
-            let mut tools = actions::anthropic_tools();
+            let mut tools = fanout::anthropic_tools(Role::Main);
             tools.extend(mcp::anthropic_tools(connected));
             anthropic::body(model, "low", &system, &tools, history)
         }
         _ => {
-            let mut body = openai::body(model, &system, &actions::openai_tools(), history);
+            let mut body = openai::body(model, &system, &fanout::openai_tools(Role::Main), history);
             body["tools"].as_array_mut().unwrap().extend(mcp::openai_namespaces(connected));
             body
         }
     };
     send_body(provider, model, auth, body)
+}
+
+/// As the browser sends a worker's request (09): its own prompt and tools, no servers.
+fn send_worker(provider: Provider, model: &str, auth: Auth, history: &[Item]) -> Result<Turn, ProviderError> {
+    let system = fanout::worker_system(provider.company());
+    let role = Role::Worker { may_act: false };
+    let body = match provider {
+        Provider::Anthropic => anthropic::body(model, "low", &system, &fanout::anthropic_tools(role), history),
+        _ => openai::body(model, &system, &fanout::openai_tools(role), history),
+    };
+    send_body(provider, model, auth, body)
+}
+
+/// A fan-out end to end (09): the model calls run_in_parallel on three pages; each worker gets
+/// the worker prompt and tools, reads its (made-up) page and calls finish; the parent gets the
+/// results, fenced, and answers from them.
+fn fanout_conversation(provider: Provider, model: &str, auth: impl Fn() -> Auth) {
+    let mut history = vec![Item::User(
+        "This is a test of the browser's tools. With no other text first, call run_in_parallel once to get the title of each of these \
+three pages, one worker each: https://example.com/a, https://example.com/b, https://example.com/c. Ask for the field \"title\"."
+            .into(),
+    )];
+    let turn = send(provider, model, auth(), &history).unwrap_or_else(|e| panic!("parent turn: {e:?}"));
+    println!("parent: stop {:?}, calls {:?}", turn.stop, turn.calls);
+    let call = turn.calls.iter().find(|c| c.name == "run_in_parallel").unwrap_or_else(|| panic!("no run_in_parallel call: {turn:?}")).clone();
+    let req = fanout::parse(call.input.as_ref().unwrap()).unwrap_or_else(|e| panic!("its input: {e}"));
+    assert_eq!(req.items.len(), 3, "{req:?}");
+    history.push(Item::Assistant(turn.raw.clone()));
+    let mut f = Fanout::new(call.clone(), 1, req, fanout::PARALLEL, std::time::Instant::now(), |_| false);
+    for i in 0..f.items.len() {
+        let id = 100 + i as u64;
+        f.items[i].worker = Some(id);
+        let page = format!("Title {}", i + 1);
+        let message = fanout::worker_message(&f.instruction, &f.items[i].item, &f.fields);
+        let mut worker = vec![Item::User(message)];
+        let mut result = None;
+        for step in 0..6 {
+            let turn = send_worker(provider, model, auth(), &worker).unwrap_or_else(|e| panic!("worker {i} turn {step}: {e:?}"));
+            println!("worker {i} turn {step}: calls {:?}", turn.calls.iter().map(|c| &c.name).collect::<Vec<_>>());
+            assert!(turn.calls.iter().all(|c| fanout::worker_may(&c.name, false)), "a tool workers don't have: {:?}", turn.calls);
+            worker.push(Item::Assistant(turn.raw.clone()));
+            if let Some(fin) = turn.calls.iter().find(|c| c.name == "finish") {
+                result = Some(fanout::finish_result(fin.input.as_ref().unwrap()));
+                break;
+            }
+            if turn.calls.is_empty() {
+                result = Some(fanout::outcome(false, None, Some(&turn.text)));
+                break;
+            }
+            let read = format!(r#"{{"url":"https://example.com/{}","title":"{page}","text":"{page}. This page's title is {page}."}}"#, (b'a' + i as u8) as char);
+            worker.push(Item::ToolResults(turn.calls.iter().map(|c| ToolResult { call_id: c.id.clone(), output: ToolOutput::Text(read.clone()), is_error: false }).collect()));
+        }
+        let result = result.unwrap_or_else(|| panic!("worker {i} never finished"));
+        println!("worker {i}: {result:?}");
+        assert!(result.as_ref().is_ok_and(|r| r.contains(&page)), "worker {i}: {result:?}");
+        f.set_result(id, result);
+    }
+    assert!(f.complete());
+    let mut results: Vec<ToolResult> = turn.calls.iter().map(|c| ToolResult::error(&c.id, "Not run.")).collect();
+    for r in results.iter_mut().filter(|r| r.call_id == call.id) {
+        *r = ToolResult { call_id: call.id.clone(), output: ToolOutput::Text(f.output()), is_error: false };
+    }
+    history.push(Item::ToolResults(results));
+    let turn = send(provider, model, auth(), &history).unwrap_or_else(|e| panic!("parent's answer: {e:?}"));
+    println!("answer: stop {:?}, text {:?}", turn.stop, turn.text);
+    for n in 1..=3 {
+        assert!(turn.text.contains(&format!("Title {n}")), "the answer lacks Title {n}: {turn:?}");
+    }
 }
 
 fn send_body(provider: Provider, model: &str, auth: Auth, body: Value) -> Result<Turn, ProviderError> {
@@ -159,6 +229,28 @@ fn live_chatgpt_conversation() {
     let model = std::env::var("LIVE_MODEL").unwrap_or_else(|_| super::default_model(Provider::ChatGpt).into());
     println!("model {model}, token expires in {} s", t.expires_at as i64 - now());
     conversation(Provider::ChatGpt, &model, || Auth::ChatGpt(chatgpt().unwrap()));
+}
+
+#[test]
+#[ignore]
+fn live_chatgpt_conversation_fanout() {
+    let Some(_) = chatgpt() else { return println!("no ChatGPT sign-in saved; skipped") };
+    let model = std::env::var("LIVE_MODEL").unwrap_or_else(|_| super::default_model(Provider::ChatGpt).into());
+    fanout_conversation(Provider::ChatGpt, &model, || Auth::ChatGpt(chatgpt().unwrap()));
+}
+
+#[test]
+#[ignore]
+fn live_openai_key_conversation_fanout() {
+    let Some(key) = creds::load(creds::OPENAI_KEY) else { return println!("no OpenAI key saved; skipped") };
+    fanout_conversation(Provider::OpenAi, super::default_model(Provider::OpenAi), || Auth::Key(key.clone()));
+}
+
+#[test]
+#[ignore]
+fn live_anthropic_conversation_fanout() {
+    let Some(key) = creds::load(creds::ANTHROPIC_KEY) else { return println!("no Anthropic key saved; skipped") };
+    fanout_conversation(Provider::Anthropic, super::default_model(Provider::Anthropic), || Auth::Key(key.clone()));
 }
 
 #[test]

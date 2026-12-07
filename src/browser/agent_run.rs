@@ -24,6 +24,8 @@ mod connections;
 mod tasks;
 pub(super) mod sign_in;
 
+mod fanout;
+
 pub(super) use tasks::{AGENT_TAB_LINGER, MAX_AGENT_TABS, Start, TOO_MANY_TABS, Task, TaskId, screen_refusal};
 use tasks::{End, MAX_RUNNING_TASKS, Told, WAITING_NOTE};
 
@@ -48,7 +50,9 @@ use crate::{
         self, Chat, EFFORTS, Row, RowKind, Settings, StepState, anthropic,
         budget::{self, Budget, Verdict},
         chats::{self, ChatStore, Keep},
-        creds, mcp,
+        creds,
+        fanout::Role,
+        mcp,
         memory::{self, Memory},
         oauth::{self, Tokens},
         openai,
@@ -116,6 +120,8 @@ pub(super) enum Answer {
     Always,
     /// No access to this site, saved; the call is declined.
     Never,
+    /// A worker's sensitive target: allowed for every worker of its batch (09).
+    Batch,
 }
 
 impl Answer {
@@ -127,6 +133,7 @@ impl Answer {
             Some("task") => Answer::Task,
             Some("always") => Answer::Always,
             Some("never") => Answer::Never,
+            Some("batch") => Answer::Batch,
             Some(_) => Answer::No,
             None if msg["yes"] == true => Answer::Always,
             None => Answer::No,
@@ -396,7 +403,8 @@ impl AgentUi {
     /// Write the current task's chat if it changed: at most every `SAVE_EVERY` while it runs,
     /// at once otherwise (or when `now`). Nothing is written when chats aren't kept.
     pub fn save_chat(&mut self, now: bool) {
-        if !self.t.chat_dirty || self.settings.keep_chats == Keep::Never || self.t.chat.rows.is_empty() {
+        // A worker's chat is part of its parent's run, never a chat of its own (09).
+        if !self.t.chat_dirty || self.settings.keep_chats == Keep::Never || self.t.chat.rows.is_empty() || self.t.parent.is_some() {
             return;
         }
         if !now && self.busy() && self.t.saved_at.elapsed() < SAVE_EVERY {
@@ -790,7 +798,7 @@ impl AgentUi {
     fn answer_site(&mut self, origin: &str, answer: Answer) -> Option<String> {
         match answer {
             Answer::No => Some(NO.into()),
-            Answer::Once => None,
+            Answer::Once | Answer::Batch => None,
             Answer::Task => {
                 self.grants.task_sites.insert(origin.to_string());
                 None
@@ -833,6 +841,7 @@ impl AgentUi {
                 t.outcome = std::mem::take(&mut self.t.outcome);
                 t.chips = std::mem::take(&mut self.t.chips);
                 t.undo = std::mem::take(&mut self.t.undo);
+                t.fanouts = std::mem::take(&mut self.t.fanouts);
                 t.space = self.t.space;
             }
         }
@@ -1133,6 +1142,13 @@ impl Browser {
                     String::new(),
                 )
             }
+            Approval::Fanout { count, sites } => (
+                agent::fanout::ask_title(*count, sites),
+                format!("Each opens a background tab and works on one item, {} at a time.", agent::fanout::PARALLEL),
+                "Run them".to_string(),
+                false,
+                String::new(),
+            ),
         };
         // Questions about sending something show what the user asked for, and a warning if a
         // page tried to give the agent instructions earlier in the task.
@@ -1184,7 +1200,8 @@ impl Browser {
                 },
             })
         });
-        let rows: Vec<Value> = a.t.chat.rows.iter().map(Row::to_json).collect();
+        let mut rows: Vec<Value> = a.t.chat.rows.iter().map(Row::to_json).collect();
+        self.add_fanout_rows(&mut rows);
         let (files, folders) = self.files_json();
         let mut state = json!({
             "type": "state",
@@ -1205,7 +1222,8 @@ impl Browser {
             "phase": match a.t.phase { Phase::Idle => "idle", Phase::Thinking => "thinking", Phase::Acting => "acting", Phase::Asking => "asking", Phase::Waiting => "waiting" },
             "step": a.t.current_step(),
             "paused": self.pause_json(),
-            "ask": a.t.ask.as_ref().map(|k| self.ask_json(k)),
+            "ask": self.shown_ask_json(),
+            "worker": self.worker_json(),
             "tab": a.t.tab.map(|t| self.tab_json(t)),
             "current": self.active.map(|t| self.tab_json(t)),
             "here": a.t.tab.is_some() && a.t.tab == self.active,
@@ -1271,6 +1289,12 @@ impl Browser {
     /// A message from the panel (`i` 0) or the dock (1), for the current task.
     fn agent_message(&mut self, i: usize, msg: &Value) {
         let text = |k: &str| msg[k].as_str().unwrap_or_default().to_string();
+        // A worker is read-only: what's typed while one shows goes to its parent (09).
+        if let (Some("send" | "sendNow"), Some(parent)) = (msg["cmd"].as_str(), self.agent.t.parent) {
+            if self.agent.focus_task(parent) {
+                return self.agent_message(i, msg);
+            }
+        }
         match msg["cmd"].as_str().unwrap_or_default() {
             "ready" => {
                 self.agent.ready[i] = true;
@@ -1470,7 +1494,7 @@ impl Browser {
             }
             "toggle" => self.toggle_agent(),
             "showMe" => {
-                if let Some(tab) = self.agent.t.ask.as_ref().and_then(|a| a.tab).or(self.agent.t.tab).filter(|&t| self.tab(t).is_some()) {
+                if let Some(tab) = self.agent.shown_ask().and_then(|a| a.tab).or(self.agent.t.tab).filter(|&t| self.tab(t).is_some()) {
                     self.activate(tab);
                     self.focus_content();
                 }
@@ -1754,9 +1778,13 @@ impl Browser {
             self.set_agent_open(true);
             return;
         }
-        self.agent.grants.user_hosts.extend(policy::hosts_in(&text));
-        // What the user wrote is theirs to type anywhere.
-        self.agent.t.watch.reads.record_user(&text);
+        // A worker's text came from the model, not the user (09).
+        let worker = self.agent.t.parent.is_some();
+        if !worker {
+            self.agent.grants.user_hosts.extend(policy::hosts_in(&text));
+            // What the user wrote is theirs to type anywhere.
+            self.agent.t.watch.reads.record_user(&text);
+        }
         // What the message points at, and recent history: blocks after its text.
         let chips: Vec<Value> = context.iter().map(|c| c.chip(self)).collect();
         let mut extra = context::build(None, &context, self);
@@ -1818,7 +1846,8 @@ impl Browser {
             self.agent.t.chips.insert(row, chips);
         }
         self.agent.t.watch.new_task(&text);
-        let tab = tab.or(self.active).filter(|&t| self.tab(t).is_some() && !self.agent.is_signin_tab(t));
+        // A worker opens its own tab and is told nothing about the user's.
+        let tab = if worker { None } else { tab.or(self.active).filter(|&t| self.tab(t).is_some() && !self.agent.is_signin_tab(t)) };
         // A background task gets the user's tab as context only (it opens its own); a
         // foreground one works in it, unless another task holds it.
         let me = self.agent.t.id;
@@ -1834,7 +1863,8 @@ impl Browser {
         let mut hosts: Vec<String> = tab.and_then(|t| self.tab(t)).and_then(|t| policy::parse_url(&t.url).map(|u| u.host.to_string())).into_iter().collect();
         hosts.extend(policy::hosts_in(&text));
         hosts.extend(extra.hosts);
-        let message = self.agent.compose(sent.unwrap_or(&text), &here, &hosts);
+        // A worker's message is its item: no memory (09).
+        let message = if worker { sent.unwrap_or(&text).to_string() } else { self.agent.compose(sent.unwrap_or(&text), &here, &hosts) };
         self.agent.t.checkpoint = self.agent.t.chat.history.len();
         self.agent.t.chat.history.push(Item::User(message));
         self.agent.t.chat.running = true;
@@ -1856,7 +1886,7 @@ impl Browser {
                 tab.agent_until = None;
             }
         }
-        if self.agent.running() >= MAX_RUNNING_TASKS {
+        if !worker && self.agent.running() >= MAX_RUNNING_TASKS {
             // A slot frees when another task ends (`flush_agent`).
             self.agent.t.phase = Phase::Waiting;
             self.agent.add_row(RowKind::Notice, WAITING_NOTE, "");
@@ -1872,16 +1902,21 @@ impl Browser {
             a.add_row(RowKind::Error { link: Some(("Set up".into(), "#setup".into())) }, "The agent isn't set up.", "");
             return self.finish_run();
         };
-        if !self.mcp_tools_ready() {
+        // A worker (09) has its own prompt and tools, and no connected servers.
+        let role = self.agent.role();
+        if role == Role::Main && !self.mcp_tools_ready() {
             return;
         }
         let a = &mut self.agent;
         let model = a.t.chat.model.clone();
-        let connected = a.t.chat.mcp_tools();
-        let system = agent::system_prompt(provider.company(), !connected.is_empty(), connected.iter().any(|t| t.server == agent::google::ID));
+        let connected = if role == Role::Main { a.t.chat.mcp_tools() } else { &[] };
+        let system = match role {
+            Role::Main => agent::system_prompt(provider.company(), !connected.is_empty(), connected.iter().any(|t| t.server == agent::google::ID)),
+            Role::Worker { .. } => agent::fanout::worker_system(provider.company()),
+        };
         let body = match provider {
             Provider::Anthropic => {
-                let mut tools = actions::anthropic_tools();
+                let mut tools = agent::fanout::anthropic_tools(role);
                 tools.extend(mcp::anthropic_tools(connected));
                 if a.t.chat.trim_here {
                     anthropic::body_trimmed_here(&model, &a.settings.effort, &system, &tools, &a.t.chat.history)
@@ -1890,7 +1925,7 @@ impl Browser {
                 }
             }
             _ => {
-                let mut body = openai::body(&model, &system, &actions::openai_tools(), &a.t.chat.history);
+                let mut body = openai::body(&model, &system, &agent::fanout::openai_tools(role), &a.t.chat.history);
                 if let Some(list) = body["tools"].as_array_mut() {
                     list.extend(mcp::openai_namespaces(connected));
                 }
@@ -1938,7 +1973,9 @@ impl Browser {
                     Live::Note(n) => self.agent.t.live_note = n,
                     Live::Tool(name) => {
                         let connected = mcp::find(self.agent.t.chat.mcp_tools(), &name).map(|t| format!("{} · {}", t.server_name, t.title));
-                        let label = connected.unwrap_or_else(|| actions::find(&name).map_or(name.as_str(), |a| a.label).to_string());
+                        let label = connected.unwrap_or_else(|| {
+                            agent::fanout::label(&name).or(actions::find(&name).map(|a| a.label)).unwrap_or(name.as_str()).to_string()
+                        });
                         self.agent.t.live_tool = label;
                         self.ui_dirty = true;
                     }
@@ -2105,7 +2142,13 @@ impl Browser {
     /// Run the next tool call of the turn, or send the results back once all are in.
     pub(super) fn next_call(&mut self) {
         loop {
-            if self.agent.t.phase == Phase::Idle || self.agent.t.op.is_some() || self.agent.t.ask.is_some() || self.agent.holds_calls() || self.agent.t.mcp_call.is_some() {
+            if self.agent.t.phase == Phase::Idle
+                || self.agent.t.op.is_some()
+                || self.agent.t.ask.is_some()
+                || self.agent.holds_calls()
+                || self.agent.t.mcp_call.is_some()
+                || self.agent.t.fanout.is_some()
+            {
                 return;
             }
             if self.agent.t.steer.now {
@@ -2118,6 +2161,13 @@ impl Browser {
                 return self.send_request();
             };
             let input = call.input.clone().unwrap_or(Value::Null);
+            if self.agent.t.parent.is_some() && self.agent.t.budget.used >= agent::fanout::WORKER_STEPS {
+                // A worker's item is one failed result, not a question (09).
+                self.agent.t.queue.clear();
+                self.agent.t.chat.close_calls("Not run: the step limit for this item was reached.");
+                self.agent.add_row(RowKind::Error { link: None }, agent::fanout::STEP_LIMIT, "");
+                return self.finish_run();
+            }
             let stop = match self.agent.t.budget.check() {
                 Verdict::Run => None,
                 Verdict::CheckIn => {
@@ -2157,7 +2207,7 @@ impl Browser {
         let site = self.agent.t.tab.and_then(|t| self.tab(t)).and_then(|t| policy::parse_url(&t.url).and_then(|u| memory::valid_host(&u.host)));
         let a = &mut self.agent;
         let mut outcome = outcome;
-        if let (Outcome::Ok(d), Some(host), Some(m), true) = (&mut outcome, site, &a.memory, a.settings.memory) {
+        if let (Outcome::Ok(d), Some(host), Some(m), true) = (&mut outcome, site, &a.memory, a.settings.memory && a.t.parent.is_none()) {
             if let ToolOutput::Text(t) = &mut d.output {
                 if !a.t.memory_hosts.contains(&host) {
                     if let Some(notes) = m.site_context(&host) {
@@ -2215,13 +2265,29 @@ impl Browser {
 
     fn approve(&mut self, id: u64, answer: Answer) {
         if self.agent.t.ask.as_ref().is_none_or(|a| a.row != id) {
+            // A worker's question, shown in its parent's conversation (09).
+            if let Some(w) = self.agent.child_asking(id) {
+                self.with_task(w, |b| b.approve(id, answer));
+            }
             return;
         }
         // A sign-in's "Allow for this task" waits for Windows Hello or Touch ID first.
         if self.vault_answer(id, answer) {
             return;
         }
-        let ask = self.agent.t.ask.take().expect("checked above");
+        // A worker's answer may settle the same question for the rest of its batch.
+        let release = self.agent.fan_answer(answer).map(|(key, ans)| (self.agent.siblings_asking(&key), ans));
+        self.answer_ask(answer);
+        if let Some((siblings, ans)) = release {
+            for (w, row) in siblings {
+                self.with_task(w, |b| b.approve(row, ans));
+            }
+        }
+    }
+
+    /// The current task's question was answered.
+    fn answer_ask(&mut self, answer: Answer) {
+        let ask = self.agent.t.ask.take().expect("checked by approve");
         self.agent.t.phase = Phase::Acting;
         self.agent_changed();
         if let Approval::CheckIn { .. } = ask.approval {
@@ -2300,7 +2366,7 @@ impl Browser {
     /// panel's when the panel has focus, else the one working in the active tab), never another.
     pub(super) fn agent_escape(&mut self) {
         let Some(id) = self.agent.escape_target(self.agent.open && self.agent.panel_focus, self.active) else { return };
-        self.with_task(id, |b| match b.agent.t.ask.as_ref().filter(|a| !matches!(a.approval, Approval::Handoff { .. })).map(|a| a.row) {
+        self.with_task(id, |b| match b.agent.shown_ask().filter(|a| !matches!(a.approval, Approval::Handoff { .. })).map(|a| a.row) {
             Some(row) => b.approve(row, Answer::No),
             // A hand-off has no "Not now": Esc stops.
             None => b.stop_agent("Stopped."),
@@ -2332,6 +2398,8 @@ impl Browser {
 
     /// End the current task's calls (each gets its result); `finish_run` comes after.
     fn stop_quietly(&mut self) {
+        // Its workers stop, and the fan-out's call gets what's in (09).
+        self.stop_fanout();
         if let Some(op) = self.agent.t.op.take() {
             let msg = tools::stopped_text(op.act);
             self.finish_call(&op.call.id, op.row, Outcome::Failed(msg));
@@ -2350,6 +2418,9 @@ impl Browser {
     }
 
     fn finish_run(&mut self) {
+        if self.agent.t.parent.is_none() {
+            self.stop_fanout();
+        }
         let tab = self.agent.t.tab;
         let a = &mut self.agent;
         a.end_task();
@@ -2386,6 +2457,11 @@ impl Browser {
         let glow = self.agent.t.glow_tab.filter(|&g| Some(g) != tab);
         for t in [tab, glow].into_iter().flatten() {
             self.hide_highlight(t);
+        }
+        if self.agent.t.parent.is_some() {
+            // A worker: its result goes to its parent, its tabs close; nothing else (09).
+            self.worker_ended();
+            return self.agent_changed();
         }
         // Its own tabs stay a while, then close quietly (`close_finished_agent_tabs`).
         let mine: Vec<TabId> = self.agent.t.tabs.iter().copied().collect();
@@ -2443,6 +2519,12 @@ impl Browser {
 
     /// Carry on after something that happened outside a call's own events.
     fn agent_continue(&mut self) {
+        if self.agent.t.fanout.is_some() {
+            if !self.pump_fanout() {
+                self.next_call();
+            }
+            return;
+        }
         if self.agent.t.op.is_some() {
             if !self.advance() {
                 self.next_call();
@@ -2479,7 +2561,7 @@ impl Browser {
         if self.agent.pause_tick(Instant::now()) {
             self.agent_changed();
         }
-        if self.agent.t.op.is_some() {
+        if self.agent.t.op.is_some() || self.agent.t.fanout.is_some() {
             self.agent_continue();
         }
         // A chat's first request gave up waiting for a server's listing.

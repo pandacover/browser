@@ -29,6 +29,7 @@ use crate::{
         Chat, RowKind, StepState,
         budget::Budget,
         chats,
+        fanout::Fanout,
         policy::{self, Grants},
         screen::Watch,
         types::ToolCall,
@@ -191,6 +192,12 @@ pub(in crate::browser) struct Task {
     /// Its own grants while it isn't current (see `TaskGrants`).
     pub grants: TaskGrants,
     pub told: Option<Told>,
+    /// Its `run_in_parallel` call under way (09): it's the parent of the workers it started.
+    pub fanout: Option<Box<Fanout>>,
+    /// Fan-outs that ended, as their step rows list them, by row.
+    pub fanouts: HashMap<u64, Value>,
+    /// Why the target of its question on screen is sensitive ("purchase"…), for a worker's batch.
+    pub sensitive: Option<String>,
 }
 
 impl Task {
@@ -238,6 +245,9 @@ impl Task {
             watch: Watch::default(),
             grants: TaskGrants::default(),
             told: None,
+            fanout: None,
+            fanouts: HashMap::new(),
+            sensitive: None,
         }
     }
 
@@ -458,9 +468,10 @@ impl AgentUi {
         self.tasks_iter().any(Task::busy)
     }
 
-    /// Tasks acting now (not waiting for a slot).
+    /// Tasks acting now (not waiting for a slot). A fan-out's workers (09) take no slot of their
+    /// own: their parent's is the fan-out's one.
     pub(in crate::browser) fn running(&self) -> usize {
-        self.tasks_iter().filter(|t| t.acting()).count()
+        self.tasks_iter().filter(|t| t.acting() && t.parent.is_none()).count()
     }
 
     /// The task to start next, if a slot is free: the one waiting longest.
@@ -484,16 +495,18 @@ impl AgentUi {
     /// one working in the tab on screen, else the latest running one, else the one that ended
     /// last (within `linger`). And how many others are running.
     pub(in crate::browser) fn dock_primary(&self, active: Option<TabId>, now: Instant, linger: Duration) -> (Option<TaskId>, usize) {
-        let needs = self.tasks_iter().filter(|t| t.needs_user()).map(|t| t.id).min();
-        let here = active.and_then(|tab| self.working_in(tab)).map(|t| t.id);
-        let latest = self.tasks_iter().filter(|t| t.busy()).map(|t| t.id).max();
+        // A worker (09) shows as its parent: its question is the parent's.
+        let shown = |t: &Task| t.parent.unwrap_or(t.id);
+        let needs = self.tasks_iter().filter(|t| t.needs_user()).map(shown).min();
+        let here = active.and_then(|tab| self.working_in(tab)).map(shown);
+        let latest = self.tasks_iter().filter(|t| t.busy() && t.parent.is_none()).map(|t| t.id).max();
         let ended = self
             .tasks_iter()
-            .filter(|t| !t.busy() && t.ended.is_some_and(|e| now.duration_since(e) < linger))
+            .filter(|t| !t.busy() && t.parent.is_none() && t.ended.is_some_and(|e| now.duration_since(e) < linger))
             .max_by_key(|t| t.ended)
             .map(|t| t.id);
         let primary = needs.or(here).or(latest).or(ended);
-        let others = self.tasks_iter().filter(|t| t.busy() && Some(t.id) != primary).count();
+        let others = self.tasks_iter().filter(|t| t.busy() && t.parent.is_none() && Some(t.id) != primary).count();
         (primary, others)
     }
 
@@ -516,17 +529,46 @@ impl AgentUi {
         ops
     }
 
+    /// A new worker reads with what the current task (its parent) has seen and been allowed: the
+    /// links it read, the hosts the user named, "Only this task" sites (09).
+    pub(in crate::browser) fn inherit_grants(&mut self, child: TaskId) {
+        let g = &self.grants;
+        let (seen, hosts, sites) = (g.seen.clone(), g.user_hosts.clone(), g.task_sites.clone());
+        if child == self.t.id {
+            return;
+        }
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == child) {
+            t.grants.seen.extend(seen);
+            t.grants.user_hosts.extend(hosts);
+            t.grants.task_sites.extend(sites);
+        }
+    }
+
+    /// "Only this task" for `origin`, given on one worker's question: for each of `tasks`.
+    pub(in crate::browser) fn share_task_site(&mut self, tasks: &[TaskId], origin: &str) {
+        for &id in tasks {
+            if id == self.t.id {
+                self.grants.task_sites.insert(origin.to_string());
+            } else if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                t.grants.task_sites.insert(origin.to_string());
+            }
+        }
+    }
+
     /// Keep this run's list short: empty tasks that aren't focused go, and finished ones beyond
-    /// `MAX_DONE_TASKS` (oldest first; their chats are saved).
+    /// `MAX_DONE_TASKS` (oldest first; their chats are saved). A fan-out's workers (09) stay
+    /// while their parent does, go with it, and don't count.
     pub(in crate::browser) fn prune_tasks(&mut self) {
         let focused = self.focused;
         self.tasks.retain(|t| t.id == focused || t.busy() || !t.chat.rows.is_empty());
-        let mut done: Vec<TaskId> = self.tasks.iter().filter(|t| !t.busy() && t.id != focused).map(|t| t.id).collect();
+        let mut done: Vec<TaskId> = self.tasks.iter().filter(|t| !t.busy() && t.id != focused && t.parent.is_none()).map(|t| t.id).collect();
         if done.len() > MAX_DONE_TASKS {
             done.sort_unstable();
             let drop: Vec<TaskId> = done[..done.len() - MAX_DONE_TASKS].to_vec();
             self.tasks.retain(|t| !drop.contains(&t.id));
         }
+        let listed: Vec<TaskId> = self.tasks_iter().map(|t| t.id).collect();
+        self.tasks.retain(|t| t.busy() || t.id == focused || t.parent.is_none_or(|p| listed.contains(&p)));
     }
 }
 
@@ -639,7 +681,8 @@ impl Browser {
     /// The panel's task list: every task of this run with something in it, newest first.
     pub(in crate::browser) fn tasks_json(&self) -> Value {
         let now = Instant::now();
-        let mut list: Vec<&Task> = self.agent.tasks_iter().filter(|t| !t.is_empty()).collect();
+        // Workers show in their parent's step row, not here (09).
+        let mut list: Vec<&Task> = self.agent.tasks_iter().filter(|t| !t.is_empty() && t.parent.is_none()).collect();
         list.sort_by_key(|t| std::cmp::Reverse(t.id));
         let rows: Vec<Value> = list
             .into_iter()
@@ -651,7 +694,7 @@ impl Browser {
                 json!({
                     "id": t.id,
                     "title": if t.chat.title.is_empty() { "New task" } else { t.chat.title.as_str() },
-                    "state": t.state(),
+                    "state": self.agent.list_state(t),
                     "step": t.current_step(),
                     "tab": tab,
                     "ended": t.ended.map(|e| now.duration_since(e).as_secs()),
@@ -673,12 +716,18 @@ impl Browser {
         if t.told == Some(told) {
             return;
         }
+        // A worker never says it's done (its parent does); its question is its parent's (09).
+        let parent = t.parent.and_then(|p| self.agent.task(p));
+        if parent.is_some() && told == Told::Done {
+            return;
+        }
         let on_screen = t.tab.is_some_and(|tab| self.visible_tabs().contains(&tab));
-        let shows = self.agent.open && self.agent.focused == t.id;
+        let shows = self.agent.open && (self.agent.focused == t.id || parent.is_some_and(|p| self.agent.focused == p.id));
         if !should_notify(self.host.window_active(), on_screen, shows) {
             return;
         }
-        let name = if t.chat.title.is_empty() { "A task".to_string() } else { policy::short(&t.chat.title, 60) };
+        let title = parent.map_or(&t.chat.title, |p| &p.chat.title);
+        let name = if title.is_empty() { "A task".to_string() } else { policy::short(title, 60) };
         let (title, body) = match told {
             Told::Done if t.end == End::Failed => (format!("{name} stopped"), t.outcome.clone()),
             Told::Done => (format!("{name} is done"), t.outcome.clone()),
@@ -687,7 +736,7 @@ impl Browser {
                 (format!("{name} needs you"), what)
             }
         };
-        let id = t.id;
+        let id = parent.map_or(t.id, |p| p.id);
         self.agent.t.told = Some(told);
         // Without a click to come back (the taskbar flashed, the Dock icon bounced), coming back
         // to the window opens this task instead (`on_window_focus`).
@@ -704,7 +753,7 @@ impl Browser {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         agent::{
@@ -1008,6 +1057,110 @@ mod tests {
         assert!(a.task(ids[0]).is_none() && a.task(ids[1]).is_none());
         assert!(a.task(ids[2]).is_some() && a.task(busy).is_some());
         assert!(a.task(a.focused).is_some());
+    }
+
+    /// A running worker of `parent` (09).
+    pub(in crate::browser) fn running_task(a: &mut AgentUi, title: &str) -> TaskId {
+        running(a, title, None)
+    }
+
+    pub(in crate::browser) fn worker(a: &mut AgentUi, parent: TaskId, title: &str, tab: Option<TabId>) -> TaskId {
+        let id = running(a, title, tab);
+        let t = a.task_mut(id).unwrap();
+        t.parent = Some(parent);
+        t.background = true;
+        id
+    }
+
+    #[test]
+    fn a_fan_out_takes_one_running_slot_however_many_workers_it_has() {
+        let mut a = agent();
+        let parent = running(&mut a, "Check 20 postings", Some(1));
+        for i in 0..6 {
+            worker(&mut a, parent, &format!("Posting {i}"), Some(20 + i));
+        }
+        assert_eq!(a.running(), 1, "the workers don't count");
+        for i in 0..MAX_RUNNING_TASKS - 2 {
+            running(&mut a, &format!("T{i}"), None);
+        }
+        let waiting = running(&mut a, "Waits?", None);
+        a.task_mut(waiting).unwrap().phase = Phase::Waiting;
+        assert_eq!(a.next_waiting(), Some(waiting), "a slot is still free for the user's own task");
+        a.task_mut(waiting).unwrap().phase = Phase::Thinking;
+        assert_eq!(a.running(), MAX_RUNNING_TASKS);
+        // Their tabs are held (kept awake, parked) like any task's.
+        assert!(a.held_tabs().contains(&20) && a.held_tabs().contains(&25));
+    }
+
+    #[test]
+    fn the_dock_shows_a_workers_question_as_its_parents() {
+        let mut a = agent();
+        let other = running(&mut a, "Book a table", Some(2));
+        let parent = running(&mut a, "Check postings", Some(1));
+        let w1 = worker(&mut a, parent, "Posting 1", Some(20));
+        worker(&mut a, parent, "Posting 2", Some(21));
+        let now = Instant::now();
+        let linger = Duration::from_secs(8);
+        assert_eq!(a.dock_primary(None, now, linger), (Some(parent), 1), "the latest user task; workers aren't counted as others");
+        a.task_mut(w1).unwrap().phase = Phase::Asking;
+        assert_eq!(a.dock_primary(Some(2), now, linger), (Some(parent), 1), "a worker's question is its parent's");
+        // The user looking at a worker's tab: the dock is about its parent.
+        a.task_mut(w1).unwrap().phase = Phase::Acting;
+        assert_eq!(a.dock_primary(Some(20), now, linger).0, Some(parent));
+        assert_eq!(a.dock_primary(Some(2), now, linger).0, Some(other));
+        // A worker that ended isn't the dock's "done" either.
+        for t in a.tasks_iter_mut() {
+            t.phase = Phase::Idle;
+            t.ended = Some(now);
+        }
+        assert_ne!(a.dock_primary(None, now, linger).0, Some(w1));
+    }
+
+    #[test]
+    fn workers_dont_crowd_out_finished_tasks_and_go_with_their_parent() {
+        let mut a = agent();
+        let parent = a.add_task(chat("Check postings"));
+        let workers: Vec<TaskId> = (0..MAX_DONE_TASKS + 5).map(|i| {
+            let w = a.add_task(chat(&format!("Posting {i}")));
+            a.task_mut(w).unwrap().parent = Some(parent);
+            w
+        }).collect();
+        let older: Vec<TaskId> = (0..3).map(|i| a.add_task(chat(&format!("Older {i}")))).collect();
+        a.prune_tasks();
+        assert!(a.task(parent).is_some() && older.iter().all(|&o| a.task(o).is_some()), "finished tasks aren't pushed out by workers");
+        assert!(workers.iter().all(|&w| a.task(w).is_some()), "kept while their parent is listed");
+        a.remove_task(parent);
+        a.prune_tasks();
+        assert!(workers.iter().all(|&w| a.task(w).is_none()), "they go with it");
+        // A busy worker stays whatever happens.
+        let busy = running(&mut a, "Busy worker", None);
+        a.task_mut(busy).unwrap().parent = Some(999);
+        a.prune_tasks();
+        assert!(a.task(busy).is_some());
+    }
+
+    #[test]
+    fn a_worker_starts_with_its_parents_reading_and_a_task_grant_reaches_them_all() {
+        let mut a = agent();
+        let parent = a.t.id;
+        a.grants.seen.insert("https://jobs.example/1".into());
+        a.grants.user_hosts.insert("jobs.example".into());
+        a.grants.task_sites.insert("https://apply.example".into());
+        let w1 = a.add_task(chat("Posting 1"));
+        let w2 = a.add_task(chat("Posting 2"));
+        a.inherit_grants(w1);
+        a.inherit_grants(w2);
+        assert!(a.switch(w1));
+        assert!(a.grants.seen.contains("https://jobs.example/1") && a.grants.user_hosts.contains("jobs.example"));
+        assert!(a.grants.task_sites.contains("https://apply.example"));
+        // "Only this task" on one worker's question: the parent and every worker have it.
+        a.share_task_site(&[parent, w1, w2], "https://greenhouse.example");
+        assert!(a.grants.task_sites.contains("https://greenhouse.example"), "the current one");
+        assert!(a.switch(w2));
+        assert!(a.grants.task_sites.contains("https://greenhouse.example"));
+        assert!(a.switch(parent));
+        assert!(a.grants.task_sites.contains("https://greenhouse.example"));
+        assert!(!a.grants.seen.is_empty(), "the parent keeps its own");
     }
 
     #[test]
