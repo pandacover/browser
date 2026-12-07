@@ -6,9 +6,16 @@
 //! back as `WorkerEvent::Turn`; its tool calls run one at a time (`tools.rs`), some waiting on
 //! the page or on the user; once every call has its result the conversation goes out again.
 //! Each request has a run number, so anything from a run that was stopped is ignored.
+//!
+//! A message gets a budget of steps (`agent::budget`): every 100 the user is asked whether to
+//! keep going. Chats are saved in the profile (`agent::chats`) as they change, and the last one
+//! comes back after a restart; a task the browser closed on offers Continue.
+//!
+//! Memory (`agent::memory`): a chat's first message carries what's remembered about the user,
+//! and after a task a small request picks up anything new, shown as "Remembered: …" with Undo.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,20 +32,34 @@ use super::{
 use crate::{
     actions,
     agent::{
-        self, Chat, EFFORTS, Row, RowKind, Settings, StepState, anthropic, creds,
+        self, Chat, EFFORTS, Row, RowKind, Settings, StepState, anthropic,
+        budget::{self, Budget, Verdict},
+        chats::{self, ChatStore, Keep},
+        creds,
+        memory::{self, Memory},
         oauth::{self, Tokens},
         openai,
         policy::{self, Approval, Grants},
-        types::{Item, Live, Provider, ProviderError, Stop, ToolCall, ToolResult, Turn},
+        types::{Item, Live, Provider, ProviderError, Stop, ToolCall, ToolOutput, ToolResult, Turn},
         worker::{self, Auth, Job, WorkerEvent},
     },
     platform::{NEW_TAB_URL, View},
     session,
 };
 
-/// Tool calls per message before the agent stops and checks in.
-const MAX_STEPS: u32 = 60;
 const MAX_PAST_CHATS: usize = 20;
+/// How often a running chat is saved, at most.
+const SAVE_EVERY: Duration = Duration::from_secs(2);
+/// What the model is told when the user continues a task the browser closed on.
+const CONTINUE_TEXT: &str = "Continue the task. The browser was restarted: tab ids and element refs from before are gone; check the tabs first.";
+/// The first time memory is used.
+const MEMORY_NOTICE: &str = "The agent keeps short notes about your preferences and how sites work for you. You can see and change them under Memory.";
+/// The user's own "remember that …" changed nothing (the request failed, or found nothing).
+const MEMORY_UNCHANGED: &str = "Memory didn't change. You can change it yourself under Memory.";
+/// Memory requests are numbered apart from the conversation's runs.
+const MEMORY_RUNS: u64 = 1 << 62;
+/// The results of calls not run because the user chose "Stop here" at a check-in.
+const STOP_HERE: &str = "Not run: the user stopped here. Tell them what's done so far.";
 /// How long the dock stays up with the outcome once a task ends (panel closed).
 const DOCK_LINGER: Duration = Duration::from_secs(8);
 /// The dock's size (CSS pixels) until its page says how big it is.
@@ -71,6 +92,17 @@ pub(super) struct Ask {
     pub tab: Option<TabId>,
 }
 
+/// A memory request after a task.
+struct Extract {
+    chat: u64,
+    /// "user" when the user asked in so many words, "auto" otherwise.
+    by: &'static str,
+    /// The pages the task read, and what the user typed: a line may not copy the one unless
+    /// it's in the other.
+    page: String,
+    user: String,
+}
+
 pub(super) struct AgentUi {
     pub open: bool,
     /// The panel ([0]) and the dock ([1]) have loaded.
@@ -84,8 +116,15 @@ pub(super) struct AgentUi {
     settings: Settings,
     pub grants: Grants,
     chat: Chat,
+    /// Chats from this run, newest first (the saved ones are also in `saved`).
     past: Vec<Chat>,
-    next_chat: u64,
+    /// Where chats are kept (none in tests, which never touch the profile).
+    store: Option<ChatStore>,
+    /// The saved chats' index, newest first.
+    saved: Vec<chats::Entry>,
+    /// The chat changed since it was last saved.
+    chat_dirty: bool,
+    saved_at: Instant,
     run: u64,
     cancel: Arc<AtomicBool>,
     pub phase: Phase,
@@ -94,7 +133,23 @@ pub(super) struct AgentUi {
     queue: VecDeque<ToolCall>,
     pub op: Option<Op>,
     ask: Option<Ask>,
-    steps: u32,
+    /// How many steps this message may still take before checking in.
+    budget: Budget,
+    /// The calls running or queued: (tool, input), to spot one going in circles.
+    calls: HashMap<String, (String, String)>,
+    /// The model's last word on what it's doing, for the check-in.
+    note: String,
+    /// What's remembered about the user (none in tests, which never touch the profile).
+    memory: Option<Memory>,
+    /// The panel shows the memory view.
+    memory_view: bool,
+    /// Sites whose notes this chat has been given.
+    memory_hosts: HashSet<String>,
+    /// Where this task's rows start, for what the user typed in it.
+    task_rows: usize,
+    /// Memory requests on their way: what each needs to screen its answer.
+    extracts: HashMap<u64, Extract>,
+    next_extract: u64,
     started: Option<Instant>,
     /// The history's length before this task's message (a refused task is taken back to it).
     checkpoint: usize,
@@ -136,11 +191,16 @@ pub(super) struct AgentUi {
 
 impl AgentUi {
     pub fn load() -> AgentUi {
-        let settings = session::load_agent().map(|t| Settings::from_json(&t)).unwrap_or_default();
+        // Tests never read the real profile.
+        let saved = if cfg!(test) { None } else { session::load_agent() };
+        let settings = saved.map(|t| Settings::from_json(&t)).unwrap_or_default();
         let grants = Grants { sites: settings.sites.clone(), ..Default::default() };
         let provider = settings.provider.unwrap_or(Provider::Anthropic);
         let model = settings.model_for(provider);
-        AgentUi {
+        // Tests never read or write the real profile's chats.
+        let store = if cfg!(test) { None } else { Some(ChatStore::new(session::user_data_dir().join("chats"))) };
+        let memory = if cfg!(test) { None } else { Some(Memory::new(session::user_data_dir().join("memory"))) };
+        let mut a = AgentUi {
             open: false,
             ready: [false; 2],
             views: [None, None],
@@ -148,9 +208,12 @@ impl AgentUi {
             pane: 0,
             sent: [String::new(), String::new()],
             dirty: true,
-            chat: Chat::new(1, provider, model),
+            chat: Chat::new(chats::new_id(), provider, model),
             past: Vec::new(),
-            next_chat: 2,
+            store,
+            saved: Vec::new(),
+            chat_dirty: false,
+            saved_at: Instant::now(),
             run: 0,
             cancel: Arc::new(AtomicBool::new(false)),
             phase: Phase::Idle,
@@ -158,7 +221,15 @@ impl AgentUi {
             queue: VecDeque::new(),
             op: None,
             ask: None,
-            steps: 0,
+            budget: Budget::default(),
+            calls: HashMap::new(),
+            note: String::new(),
+            memory,
+            memory_view: false,
+            memory_hosts: HashSet::new(),
+            task_rows: 0,
+            extracts: HashMap::new(),
+            next_extract: MEMORY_RUNS,
             started: None,
             checkpoint: 0,
             last_run: None,
@@ -189,7 +260,260 @@ impl AgentUi {
             kick: false,
             settings,
             grants,
+        };
+        a.restore_chats();
+        a
+    }
+
+    /// At startup: drop what the retention setting no longer keeps, and reopen the last chat
+    /// as it was (a task the browser closed on offers Continue; nothing restarts by itself).
+    fn restore_chats(&mut self) {
+        let Some(store) = &self.store else { return };
+        store.purge(self.settings.keep_chats, chats::now());
+        self.saved = store.index();
+        if let Some(chat) = self.saved.first().and_then(|e| store.load(e.id)) {
+            self.chat = self.adopt(chat);
         }
+    }
+
+    /// A chat read from disk: its rows get fresh ids (row ids are per run), and a task the
+    /// browser closed on is settled.
+    fn adopt(&mut self, mut chat: Chat) -> Chat {
+        for r in &mut chat.rows {
+            self.next_row += 1;
+            r.id = self.next_row;
+        }
+        if chats::settle(&mut chat, &mut self.next_row) {
+            self.chat_dirty = true;
+        }
+        chat
+    }
+
+    /// Write the chat if it changed: at most every `SAVE_EVERY` while it runs, at once otherwise
+    /// (or when `now`). Nothing is written when chats aren't kept.
+    pub fn save_chat(&mut self, now: bool) {
+        if !self.chat_dirty || self.settings.keep_chats == Keep::Never || self.chat.rows.is_empty() {
+            return;
+        }
+        if !now && self.busy() && self.saved_at.elapsed() < SAVE_EVERY {
+            return;
+        }
+        let Some(store) = &self.store else { return };
+        store.save(&self.chat, chats::now());
+        self.saved = store.index();
+        self.chat_dirty = false;
+        self.saved_at = Instant::now();
+    }
+
+    /// The message that starts a task: messages sent while it worked, what the user asked, the
+    /// tab context and, in a chat's first message only, what's remembered (the system prompt
+    /// never changes, so memory goes here).
+    fn compose(&mut self, text: &str, context: &str, hosts: &[String]) -> String {
+        let mut message = std::mem::take(&mut self.pending).join("\n\n");
+        if !message.is_empty() {
+            message.push_str("\n\n");
+        }
+        message.push_str(text);
+        message.push_str(context);
+        if self.chat.history.is_empty() && self.settings.memory {
+            if let Some(block) = self.memory.as_ref().and_then(|m| m.context(hosts)) {
+                message.push_str("\n\n");
+                message.push_str(&block);
+                self.memory_hosts.extend(hosts.iter().filter_map(|h| memory::valid_host(h)));
+                self.tell_memory();
+            }
+        }
+        message
+    }
+
+    /// Once: the agent keeps notes, and where to see them.
+    fn tell_memory(&mut self) {
+        if !self.settings.memory_told {
+            self.settings.memory_told = true;
+            self.save_settings();
+            self.add_row(RowKind::Notice, MEMORY_NOTICE, "");
+        }
+    }
+
+    /// After a task: ask for anything worth remembering. With the user's own "remember that …"
+    /// or "forget that …", just their words (even with memory off); otherwise, with memory on,
+    /// what they typed, the answer and the steps that failed. Returns the request to send:
+    /// (its number, system, input).
+    fn memory_request(&mut self) -> Option<(u64, String)> {
+        let memory = self.memory.as_ref()?;
+        let rows = self.chat.rows.get(self.task_rows..).unwrap_or_default();
+        let typed: Vec<String> = rows.iter().filter(|r| r.kind == RowKind::User).map(|r| r.text.clone()).collect();
+        let explicit: Vec<String> = typed.iter().filter(|t| memory::is_explicit(t)).cloned().collect();
+        let (by, input) = if !explicit.is_empty() {
+            ("user", memory::explicit_prompt(&explicit, memory))
+        } else if self.settings.memory && !typed.is_empty() {
+            let answer = rows.iter().rev().find(|r| r.kind == RowKind::Text).map(|r| r.text.clone()).unwrap_or_default();
+            let failed: Vec<String> = rows
+                .iter()
+                .filter(|r| matches!(r.kind, RowKind::Step { state: StepState::Failed, .. }))
+                .map(|r| format!("{}: {}", r.text, r.detail))
+                .collect();
+            ("auto", memory::extraction_prompt(&typed, &answer, &failed, memory))
+        } else {
+            return None;
+        };
+        let texts = self.chat.history.iter().flat_map(|i| match i {
+            Item::User(t) => vec![t.as_str()],
+            Item::ToolResults(rs) => rs.iter().filter_map(|r| if let ToolOutput::Text(t) = &r.output { Some(t.as_str()) } else { None }).collect(),
+            Item::Assistant(_) => Vec::new(),
+        });
+        let page = memory::page_text(texts);
+        self.next_extract += 1;
+        let run = self.next_extract;
+        self.extracts.insert(run, Extract { chat: self.chat.id, by, page, user: typed.join("\n") });
+        Some((run, input))
+    }
+
+    /// The memory request came back: screen what it proposes, make the changes, and show them
+    /// under the answer (in the chat they came from, if it's still open).
+    fn memory_result(&mut self, run: u64, result: Result<Turn, ProviderError>) {
+        let Some(x) = self.extracts.remove(&run) else { return };
+        let changes = match (result, &self.memory) {
+            (Ok(turn), Some(memory)) => {
+                let (proposed, site_how) = memory::parse_extraction(&turn.text);
+                for (host, text) in site_how {
+                    // How a site works belongs in its site notes (spec 05), not in memory.
+                    log(&format!("memory: site know-how for {host} (for site notes): {text}"));
+                }
+                memory.apply(&memory::screen(proposed, &x.page, &x.user), x.chat, x.by, chats::now())
+            }
+            (Err(e), _) => {
+                log(&format!("memory: {}", e.message()));
+                Vec::new()
+            }
+            (_, None) => return,
+        };
+        if self.chat.id != x.chat {
+            return;
+        }
+        if changes.is_empty() {
+            // The user asked in so many words: say it didn't happen rather than nothing.
+            if x.by == "user" {
+                self.add_row(RowKind::Note, MEMORY_UNCHANGED, "");
+            }
+            return;
+        }
+        self.tell_memory();
+        self.add_row(RowKind::Memory { batch: changes[0].batch, undone: false }, memory::summary(&changes), "");
+    }
+
+    fn memory_undo(&mut self, batch: u64) {
+        if self.memory.as_ref().is_some_and(|m| m.undo(batch, chats::now())) {
+            for r in &mut self.chat.rows {
+                if let RowKind::Memory { batch: b, undone } = &mut r.kind {
+                    if *b == batch {
+                        *undone = true;
+                    }
+                }
+            }
+            self.chat_dirty = true;
+        }
+        self.dirty = true;
+    }
+
+    fn forget_everything(&mut self) {
+        if let Some(m) = &self.memory {
+            m.forget_all();
+        }
+        for r in &mut self.chat.rows {
+            if let RowKind::Memory { undone, .. } = &mut r.kind {
+                *undone = true;
+            }
+        }
+        self.chat_dirty = true;
+        self.dirty = true;
+    }
+
+    /// The model that picks up memory: the provider's cheapest.
+    fn memory_model(&self, p: Provider) -> String {
+        match p {
+            Provider::Anthropic => "claude-haiku-5-5".into(),
+            Provider::OpenAi => openai::KEY_MODELS[openai::KEY_MODELS.len() - 1].0.into(),
+            Provider::ChatGpt => self.models(p).last().map(|(m, _)| m.clone()).unwrap_or_else(|| openai::KEY_MODELS[0].0.into()),
+        }
+    }
+
+    /// The chat menu's list: this run's chats, then saved ones (not the open one).
+    fn chat_list(&self) -> Vec<Value> {
+        let mut seen = vec![self.chat.id];
+        let mut out = Vec::new();
+        for c in &self.past {
+            seen.push(c.id);
+            out.push(json!({ "id": c.id, "title": c.title }));
+        }
+        for e in &self.saved {
+            if !seen.contains(&e.id) {
+                seen.push(e.id);
+                out.push(json!({ "id": e.id, "title": e.title }));
+            }
+        }
+        out
+    }
+
+    /// Show this chat (from this run, or read from disk) instead of the open one.
+    fn open_chat(&mut self, id: u64) {
+        let chat = match self.past.iter().position(|c| c.id == id) {
+            Some(i) => self.past.remove(i),
+            None => match self.store.as_ref().and_then(|s| s.load(id)) {
+                Some(c) => self.adopt(c),
+                None => return,
+            },
+        };
+        self.save_chat(true);
+        let old = std::mem::replace(&mut self.chat, chat);
+        if !old.rows.is_empty() {
+            self.past.insert(0, old);
+            self.past.truncate(MAX_PAST_CHATS);
+        }
+        self.grants.seen.clear();
+        self.grants.user_hosts.clear();
+        self.memory_hosts.clear();
+        self.last_run = None;
+        self.dirty = true;
+    }
+
+    /// Delete a chat and its files. The open one is replaced by a new chat.
+    fn delete_chat(&mut self, id: u64) {
+        self.past.retain(|c| c.id != id);
+        if let Some(store) = &self.store {
+            store.delete(id);
+            self.saved = store.index();
+        }
+        if self.chat.id == id {
+            self.chat = Chat::new(chats::new_id(), self.chat.provider, self.chat.model.clone());
+            self.chat_dirty = false;
+            self.last_run = None;
+        }
+        self.dirty = true;
+    }
+
+    fn delete_all_chats(&mut self) {
+        self.past.clear();
+        self.saved.clear();
+        if let Some(store) = &self.store {
+            store.delete_all();
+        }
+        self.chat = Chat::new(chats::new_id(), self.chat.provider, self.chat.model.clone());
+        self.chat_dirty = false;
+        self.last_run = None;
+        self.dirty = true;
+    }
+
+    fn set_keep_chats(&mut self, keep: Keep) {
+        self.settings.keep_chats = keep;
+        self.save_settings();
+        if let Some(store) = &self.store {
+            store.purge(keep, chats::now());
+            self.saved = store.index();
+        }
+        self.chat_dirty = true;
+        self.save_chat(true);
+        self.dirty = true;
     }
 
     pub fn busy(&self) -> bool {
@@ -226,6 +550,7 @@ impl AgentUi {
         let id = self.next_row;
         self.chat.rows.push(Row { id, kind, text: text.into(), detail: detail.into() });
         self.dirty = true;
+        self.chat_dirty = true;
         id
     }
 
@@ -276,14 +601,15 @@ impl AgentUi {
 
     /// Put the current conversation away and start a new one.
     fn new_chat(&mut self, provider: Provider, model: String) {
-        let old = std::mem::replace(&mut self.chat, Chat::new(self.next_chat, provider, model));
-        self.next_chat += 1;
+        self.save_chat(true);
+        let old = std::mem::replace(&mut self.chat, Chat::new(chats::new_id(), provider, model));
         if !old.rows.is_empty() {
             self.past.insert(0, old);
             self.past.truncate(MAX_PAST_CHATS);
         }
         self.grants.seen.clear();
         self.grants.user_hosts.clear();
+        self.memory_hosts.clear();
         self.last_run = None;
         self.dirty = true;
     }
@@ -308,6 +634,7 @@ impl AgentUi {
 impl Browser {
     fn agent_changed(&mut self) {
         self.agent.dirty = true;
+        self.agent.chat_dirty = true;
         self.ui_dirty = true;
     }
 
@@ -498,13 +825,21 @@ impl Browser {
                 url.clone(),
             ),
             Approval::Consequential { what } => (format!("{what}?"), "This can't be undone.".to_string(), "Go ahead".to_string(), true, String::new()),
+            Approval::CheckIn { used, note } => (
+                format!("Still working: {used} steps so far."),
+                if note.is_empty() { format!("It can take up to {} more steps, or stop and say what's done.", budget::CHECK_IN) } else { note.clone() },
+                "Keep going".to_string(),
+                false,
+                String::new(),
+            ),
         };
+        let no = if matches!(ask.approval, Approval::CheckIn { .. }) { "Stop here" } else { "Not now" };
         json!({
             "id": ask.row,
             "title": title,
             "body": body,
             "yes": yes,
-            "no": "Not now",
+            "no": no,
             "warn": warn,
             "url": url,
             "tab": ask.tab.map(|t| self.tab_json(t)),
@@ -552,7 +887,11 @@ impl Browser {
             "here": a.tab.is_some() && a.tab == self.active,
             "lastRun": a.last_run.map(|(steps, secs)| json!({ "steps": steps, "secs": secs })),
             "dockText": a.dock_text,
-            "history": a.past.iter().map(|c| json!({ "id": c.id, "title": c.title })).collect::<Vec<_>>(),
+            "history": a.chat_list(),
+            "keepChats": a.settings.keep_chats.to_json(),
+            "keepChoices": Keep::CHOICES.iter().map(|k| json!({ "value": k.to_json(), "label": k.label() })).collect::<Vec<_>>(),
+            // Only while the memory view is open.
+            "memory": a.memory_view.then(|| a.memory.as_ref().map(|m| m.to_json(a.settings.memory))).flatten(),
             "draft": a.draft,
             "draftSeq": a.draft_seq,
             "focus": a.focus_seq,
@@ -664,18 +1003,46 @@ impl Browser {
                 self.agent.new_chat(p, model);
                 self.agent.focus_seq += 1;
             }
-            "openChat" if !self.agent.busy() => {
-                let id = msg["id"].as_u64().unwrap_or(0);
-                if let Some(i) = self.agent.past.iter().position(|c| c.id == id) {
-                    let chat = self.agent.past.remove(i);
-                    let old = std::mem::replace(&mut self.agent.chat, chat);
-                    if !old.rows.is_empty() {
-                        self.agent.past.insert(0, old);
+            "openChat" if !self.agent.busy() => self.agent.open_chat(msg["id"].as_u64().unwrap_or(0)),
+            "deleteChat" if !self.agent.busy() => self.agent.delete_chat(msg["id"].as_u64().unwrap_or(0)),
+            "deleteAllChats" if !self.agent.busy() => self.agent.delete_all_chats(),
+            "keepChats" => {
+                let keep = Keep::from_json(&msg["keep"]);
+                if Keep::CHOICES.contains(&keep) {
+                    self.agent.set_keep_chats(keep);
+                }
+            }
+            "continue" if !self.agent.busy() => self.continue_task(),
+            "memoryOpen" => {
+                self.agent.memory_view = self.agent.memory.is_some();
+                self.agent.dirty = true;
+            }
+            "memoryClose" => {
+                self.agent.memory_view = false;
+                self.agent.focus_seq += 1;
+                self.agent.dirty = true;
+            }
+            "memoryEdit" | "memoryDelete" => {
+                let file = msg["file"].as_str().and_then(memory::File::parse);
+                let index = msg["index"].as_u64().map(|i| i as usize);
+                if let (Some(m), Some(file), Some(index)) = (&self.agent.memory, file, index) {
+                    if msg["cmd"] == "memoryEdit" {
+                        m.edit(&file, index, &text("text"), chats::now());
+                    } else {
+                        m.delete(&file, index, chats::now());
                     }
-                    self.agent.grants.seen.clear();
-                    self.agent.grants.user_hosts.clear();
-                    self.agent.last_run = None;
-                    self.agent.dirty = true;
+                }
+                self.agent.dirty = true;
+            }
+            "memorySetEnabled" => {
+                self.agent.settings.memory = msg["on"].as_bool().unwrap_or(true);
+                self.agent.save_settings();
+                self.agent.dirty = true;
+            }
+            "memoryForgetAll" => self.agent.forget_everything(),
+            "memoryUndo" => {
+                if let Some(id) = msg["id"].as_u64() {
+                    self.agent.memory_undo(id);
                 }
             }
             "close" => self.set_agent_open(false),
@@ -703,7 +1070,7 @@ impl Browser {
                 }
             }
             "focusPage" => self.focus_content(),
-            "newChat" | "openChat" => {}
+            "newChat" | "openChat" | "deleteChat" | "deleteAllChats" | "continue" => {}
             other => log(&format!("unknown agent command: {other}")),
         }
     }
@@ -859,6 +1226,30 @@ impl Browser {
     /// The user asked something (panel, new tab page, command bar). `tab`: the tab they asked
     /// from, where the agent starts.
     fn agent_start(&mut self, text: &str, tab: Option<TabId>) {
+        self.agent_start_as(text, None, tab);
+    }
+
+    /// Continue: carry on with a task the browser closed on, in its own chat (and model).
+    fn continue_task(&mut self) {
+        let a = &mut self.agent;
+        if !a.chat.rows.iter().any(|r| r.kind == RowKind::Resume) {
+            return;
+        }
+        if a.settings.provider.is_some_and(|p| p != a.chat.provider) {
+            a.add_row(RowKind::Error { link: None }, format!("This chat ran on {}. Switch back to it to continue.", a.chat.provider.company()), "");
+            return;
+        }
+        for r in &mut a.chat.rows {
+            if r.kind == RowKind::Resume {
+                r.kind = RowKind::Note;
+            }
+        }
+        let tab = self.active;
+        self.agent_start_as("Continue", Some(CONTINUE_TEXT), tab);
+    }
+
+    /// `sent`: what the model gets, if not what the user sees (`text`).
+    fn agent_start_as(&mut self, text: &str, sent: Option<&str>, tab: Option<TabId>) {
         let text = text.trim().to_string();
         if text.is_empty() {
             return;
@@ -881,8 +1272,9 @@ impl Browser {
         }
         let provider = self.agent.settings.provider.expect("set up");
         let model = self.agent.settings.model_for(provider);
-        // A conversation stays on one provider and model.
-        if self.agent.chat.provider != provider || self.agent.chat.model != model {
+        // A conversation stays on one provider and model (a continued one keeps its own model).
+        let resuming = sent.is_some() && self.agent.chat.provider == provider;
+        if !resuming && (self.agent.chat.provider != provider || self.agent.chat.model != model) {
             self.agent.new_chat(provider, model);
         }
         if !self.agent.settings.told.contains(&provider) {
@@ -897,6 +1289,7 @@ impl Browser {
         if self.agent.chat.title.is_empty() {
             self.agent.chat.title = policy::short(&text, 48);
         }
+        self.agent.task_rows = self.agent.chat.rows.len();
         self.agent.add_row(RowKind::User, &text, "");
         let tab = tab.or(self.active).filter(|&t| self.tab(t).is_some() && !self.agent.is_signin_tab(t));
         self.agent.tab = tab;
@@ -905,15 +1298,16 @@ impl Browser {
             Some(t) => format!("\n\n{}", agent::page_block(&t.url, &t.title, &format!("The tab the user is on: tab {}.", t.id))),
             None => String::new(),
         };
-        let mut message = std::mem::take(&mut self.agent.pending).join("\n\n");
-        if !message.is_empty() {
-            message.push_str("\n\n");
-        }
-        message.push_str(&text);
-        message.push_str(&context);
+        // Memory for the site the task starts on and any site the user names.
+        let mut hosts: Vec<String> = tab.and_then(|t| self.tab(t)).and_then(|t| policy::parse_url(&t.url).map(|u| u.host.to_string())).into_iter().collect();
+        hosts.extend(policy::hosts_in(&text));
+        let message = self.agent.compose(sent.unwrap_or(&text), &context, &hosts);
         self.agent.checkpoint = self.agent.chat.history.len();
         self.agent.chat.history.push(Item::User(message));
-        self.agent.steps = 0;
+        self.agent.chat.running = true;
+        self.agent.budget = Budget::default();
+        self.agent.calls.clear();
+        self.agent.note.clear();
         self.agent.started = Some(Instant::now());
         self.agent.last_run = None;
         self.send_request();
@@ -934,6 +1328,9 @@ impl Browser {
         let model = a.chat.model.clone();
         let system = agent::system_prompt(provider.company());
         let body = match provider {
+            Provider::Anthropic if a.chat.trim_here => {
+                anthropic::body_trimmed_here(&model, &a.settings.effort, &system, &actions::anthropic_tools(), &a.chat.history)
+            }
             Provider::Anthropic => anthropic::body(&model, &a.settings.effort, &system, &actions::anthropic_tools(), &a.chat.history),
             _ => openai::body(&model, &system, &actions::openai_tools(), &a.chat.history),
         };
@@ -979,6 +1376,10 @@ impl Browser {
                 self.agent.dirty = true;
             }
             WorkerEvent::SignIn(result) => self.on_sign_in(result),
+            WorkerEvent::Memory { run, result } => {
+                self.agent.memory_result(run, result);
+                self.agent_changed();
+            }
             WorkerEvent::Models { provider, models } => {
                 if provider == Provider::ChatGpt {
                     let current = self.agent.settings.model_for(provider);
@@ -1003,9 +1404,21 @@ impl Browser {
         let turn = match result {
             Ok(t) => t,
             Err(ProviderError::Cancelled) => return,
+            // This model won't clear and compact on the server: trim here from now on.
+            Err(e) if a.chat.provider == Provider::Anthropic && !a.chat.trim_here && anthropic::refuses_context_management(&e) => {
+                log(&format!("{}: no server-side context management ({}); trimming here", a.chat.model, e.message()));
+                a.chat.trim_here = true;
+                return self.send_request();
+            }
             Err(e) => return self.agent_error(e),
         };
         let empty = turn.raw.as_array().is_some_and(Vec::is_empty) || turn.raw.is_null();
+        if turn.raw.as_array().is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "compaction")) {
+            a.add_row(RowKind::Notice, "Older steps were summarized to make room.", "");
+        }
+        if let Some(line) = turn.text.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+            a.note = policy::short(line, 160);
+        }
         match turn.stop {
             Stop::Refusal(category) => {
                 // Not kept: the conversation goes back to before this task's message, so the
@@ -1088,14 +1501,29 @@ impl Browser {
                 self.push_pending();
                 return self.send_request();
             };
-            self.agent.steps += 1;
-            if self.agent.steps > MAX_STEPS {
+            let input = call.input.clone().unwrap_or(Value::Null);
+            let stop = match self.agent.budget.check() {
+                Verdict::Run => None,
+                Verdict::CheckIn => {
+                    // Ask; the call waits. A grant only ever comes from the user's click.
+                    self.agent.next_row += 1;
+                    let id = self.agent.next_row;
+                    let approval = Approval::CheckIn { used: self.agent.budget.used, note: self.agent.note.clone() };
+                    self.agent.queue.push_front(call.clone());
+                    self.agent_ask(call, id, approval, None);
+                    return;
+                }
+                Verdict::Cap => Some(format!("Stopped: this reached {} steps. Send a message to steer it.", budget::HARD_CAP)),
+                Verdict::Circles => Some("Stopped: this was going in circles. Send a message to steer it.".to_string()),
+            };
+            if let Some(why) = stop {
                 self.agent.queue.clear();
-                self.agent.chat.close_calls("Not run: the step limit for one message was reached. Tell the user what's done so far.");
-                self.agent.add_row(RowKind::Notice, format!("Stopped after {MAX_STEPS} steps. Send a message to keep going."), "");
+                self.agent.chat.close_calls("Not run: the task was stopped here. Tell the user what's done so far.");
+                self.agent.add_row(RowKind::Notice, why, "");
                 return self.finish_run();
             }
-            let input = call.input.clone().unwrap_or(Value::Null);
+            self.agent.budget.spend(&call.name, &input);
+            self.agent.calls.insert(call.id.clone(), (call.name.clone(), input.to_string()));
             let (running, done) = tools::phrases(self, &call.name, &input);
             let row = self.agent.add_row(RowKind::Step { state: StepState::Running, undo: false }, running, "");
             self.agent.done_text.insert(row, done);
@@ -1109,7 +1537,21 @@ impl Browser {
 
     /// A call has its result: record it for the model and show it on its row.
     pub(super) fn finish_call(&mut self, call_id: &str, row: u64, outcome: Outcome) {
+        // The first time the agent acts on a site this chat, its notes go with the result.
+        let site = self.agent.tab.and_then(|t| self.tab(t)).and_then(|t| policy::parse_url(&t.url).and_then(|u| memory::valid_host(&u.host)));
         let a = &mut self.agent;
+        let mut outcome = outcome;
+        if let (Outcome::Ok(d), Some(host), Some(m), true) = (&mut outcome, site, &a.memory, a.settings.memory) {
+            if let ToolOutput::Text(t) = &mut d.output {
+                if !a.memory_hosts.contains(&host) {
+                    if let Some(notes) = m.site_context(&host) {
+                        t.push_str("\n\n");
+                        t.push_str(&notes);
+                    }
+                    a.memory_hosts.insert(host);
+                }
+            }
+        }
         let done_text = a.done_text.remove(&row);
         let (result, state, detail, text, undo) = match outcome {
             Outcome::Ok(d) => (
@@ -1125,6 +1567,13 @@ impl Browser {
         let has_undo = undo.is_some();
         if let Some(u) = undo {
             a.undo.insert(row, u);
+        }
+        if let Some((name, input)) = a.calls.remove(call_id) {
+            let said = match &result.output {
+                ToolOutput::Text(t) => t.as_str(),
+                ToolOutput::Image { base64, .. } => base64.as_str(),
+            };
+            a.budget.record(&name, &input, said);
         }
         if let Some(r) = a.row_mut(row) {
             r.kind = RowKind::Step { state, undo: has_undo };
@@ -1153,6 +1602,18 @@ impl Browser {
         let ask = self.agent.ask.take().expect("checked above");
         self.agent.phase = Phase::Acting;
         self.agent_changed();
+        if let Approval::CheckIn { .. } = ask.approval {
+            // The call waits at the front of the queue.
+            if yes {
+                self.agent.budget.grant();
+                return self.next_call();
+            }
+            // Stop here: no more calls, and the model says what's done.
+            self.agent.queue.clear();
+            self.agent.chat.close_calls(STOP_HERE);
+            self.push_pending();
+            return self.send_request();
+        }
         if yes {
             match &ask.approval {
                 Approval::Site { origin } => {
@@ -1209,7 +1670,9 @@ impl Browser {
             self.finish_call(&op.call.id, op.row, Outcome::Failed("Stopped by the user.".into()));
         }
         if let Some(ask) = self.agent.ask.take() {
-            self.finish_call(&ask.call.id, ask.row, Outcome::Declined("Stopped by the user.".into()));
+            if !matches!(ask.approval, Approval::CheckIn { .. }) {
+                self.finish_call(&ask.call.id, ask.row, Outcome::Declined("Stopped by the user.".into()));
+            }
         }
         self.agent.queue.clear();
         self.agent.chat.close_calls("The user stopped the agent before this ran.");
@@ -1228,8 +1691,11 @@ impl Browser {
         a.live_text.clear();
         a.live_note.clear();
         a.live_tool.clear();
+        a.calls.clear();
+        a.chat.running = false;
+        a.chat_dirty = true;
         if let Some(start) = a.started.take() {
-            a.last_run = Some((a.steps, start.elapsed().as_secs()));
+            a.last_run = Some((a.budget.used, start.elapsed().as_secs()));
         }
         a.dock_text = a
             .chat
@@ -1245,7 +1711,28 @@ impl Browser {
         if let Some(t) = tab {
             self.hide_pointer(t);
         }
+        self.extract_memory();
         self.agent_changed();
+        self.agent.save_chat(true);
+    }
+
+    /// Send the memory request for the task that just ended, if there is one to make.
+    fn extract_memory(&mut self) {
+        let a = &mut self.agent;
+        let Some(provider) = a.settings.provider.filter(|&p| p == a.chat.provider) else { return };
+        let auth = match provider {
+            Provider::Anthropic => a.keys.get(creds::ANTHROPIC_KEY).cloned().map(Auth::Key),
+            Provider::OpenAi => a.keys.get(creds::OPENAI_KEY).cloned().map(Auth::Key),
+            Provider::ChatGpt => a.tokens.clone().map(Auth::ChatGpt),
+        };
+        let Some(auth) = auth else { return };
+        let Some((run, input)) = a.memory_request() else { return };
+        let model = a.memory_model(provider);
+        let body = match provider {
+            Provider::Anthropic => anthropic::plain_body(&model, "low", memory::EXTRACT_SYSTEM, &input),
+            _ => openai::plain_body(&model, memory::EXTRACT_SYSTEM, &input, Some(("memory_changes", memory::extract_schema()))),
+        };
+        worker::spawn_memory(Job { run, provider, model, body: body.to_string(), auth, cancel: Arc::new(AtomicBool::new(false)) }, post_from_worker);
     }
 
     // ------------------------------------------------------------ the page side
@@ -1323,5 +1810,215 @@ mod tests {
         assert!(a.script_id.starts_with("_ag"));
         assert!(a.script_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
         assert_ne!(a.script_id, AgentUi::load().script_id);
+    }
+
+    fn temp_store(name: &str) -> ChatStore {
+        let dir = std::env::temp_dir().join(format!("browser-test-agent-{name}-{}-{}", std::process::id(), chats::new_id()));
+        ChatStore::new(dir)
+    }
+
+    fn chat_with(a: &mut AgentUi, title: &str) -> Chat {
+        let mut c = Chat::new(chats::new_id(), Provider::Anthropic, "claude-opus-5-5".into());
+        c.title = title.into();
+        c.history.push(Item::User(title.into()));
+        c.rows.push(Row { id: 1, kind: RowKind::User, text: title.into(), detail: String::new() });
+        a.next_row = a.next_row.max(1);
+        c
+    }
+
+    #[test]
+    fn the_last_chat_comes_back_and_a_closed_task_offers_continue() {
+        let store = temp_store("restore");
+        let mut a = AgentUi::load();
+        let mut old = chat_with(&mut a, "Older");
+        old.rows.push(Row { id: 2, kind: RowKind::Text, text: "Done.".into(), detail: String::new() });
+        store.save(&old, chats::now() - 60);
+        let mut last = chat_with(&mut a, "Label my emails");
+        last.history.push(Item::Assistant(json!([{ "type": "tool_use", "id": "t1", "name": "click", "input": {} }])));
+        last.open_calls = vec!["t1".into()];
+        last.running = true;
+        store.save(&last, chats::now());
+
+        let mut b = AgentUi::load();
+        b.next_row = 40;
+        b.store = Some(store);
+        b.restore_chats();
+        assert_eq!(b.chat.id, last.id, "the most recent chat is open");
+        assert_eq!(b.chat.rows.iter().map(|r| r.id).collect::<Vec<_>>(), [41, 42], "fresh row ids");
+        assert_eq!(b.chat.rows[1].kind, RowKind::Resume);
+        assert!(matches!(b.chat.history.last(), Some(Item::ToolResults(r)) if r[0].is_error));
+        assert!(!b.busy(), "nothing restarts by itself");
+        assert_eq!(b.chat_list(), vec![json!({ "id": old.id, "title": "Older" })]);
+        // Opening the older one puts this one in the list.
+        b.open_chat(old.id);
+        assert_eq!(b.chat.title, "Older");
+        assert_eq!(b.chat_list()[0]["id"], last.id);
+        b.delete_chat(last.id);
+        assert!(b.chat_list().is_empty());
+        assert!(b.store.as_ref().unwrap().load(last.id).is_none());
+        // Deleting the open chat starts a new one.
+        b.delete_chat(old.id);
+        assert!(b.chat.rows.is_empty() && b.chat.id != old.id);
+        b.store.as_ref().unwrap().delete_all();
+    }
+
+    #[test]
+    fn chats_are_saved_unless_the_user_keeps_none() {
+        let mut a = AgentUi::load();
+        a.store = Some(temp_store("keep"));
+        a.chat = chat_with(&mut a, "Plan a trip");
+        a.chat_dirty = true;
+        a.save_chat(false);
+        assert_eq!(a.saved.len(), 1, "saved right away while idle");
+        assert!(!a.chat_dirty);
+        // While it runs, at most every two seconds.
+        a.phase = Phase::Thinking;
+        a.chat_dirty = true;
+        a.save_chat(false);
+        assert!(a.chat_dirty, "too soon");
+        a.save_chat(true);
+        assert!(!a.chat_dirty, "but at once when it must");
+        a.phase = Phase::Idle;
+        a.set_keep_chats(Keep::Never);
+        assert!(a.saved.is_empty());
+        assert!(!a.store.as_ref().unwrap().dir().exists(), "don't keep deletes what was kept");
+        a.chat.title = "Changed".into();
+        a.chat_dirty = true;
+        a.save_chat(true);
+        assert!(!a.store.as_ref().unwrap().dir().exists(), "and writes nothing");
+        a.set_keep_chats(Keep::Days(7));
+        assert_eq!(a.saved.len(), 1, "keeping again saves the open chat");
+        a.delete_all_chats();
+        assert!(a.chat_list().is_empty() && !a.store.as_ref().unwrap().dir().exists());
+    }
+
+    fn with_memory(name: &str) -> AgentUi {
+        let mut a = AgentUi::load();
+        let dir = std::env::temp_dir().join(format!("browser-test-agent-memory-{name}-{}-{}", std::process::id(), chats::new_id()));
+        a.memory = Some(Memory::new(dir));
+        a.settings.memory = true;
+        a.settings.memory_told = false;
+        a
+    }
+
+    fn remember(a: &AgentUi, file: memory::File, text: &str) {
+        let changes = a.memory.as_ref().unwrap().apply(&[memory::Proposed::Add { file, text: text.into() }], 1, "user", 1);
+        assert_eq!(changes.len(), 1, "{text}");
+    }
+
+    fn turn(text: &str) -> Turn {
+        Turn { raw: json!([]), text: text.into(), calls: Vec::new(), stop: Stop::Done, model: "m".into() }
+    }
+
+    #[test]
+    fn memory_goes_in_a_chats_first_message_only_and_never_in_the_system_prompt() {
+        let mut a = with_memory("first");
+        remember(&a, memory::File::User, "Prefers window seats.");
+        remember(&a, memory::File::Site("mail.google.com".into()), "Files receipts under Finance/2026.");
+        let hosts = vec!["mail.google.com".to_string()];
+        let first = a.compose("Book a flight", "
+
+<tab url=\"https://mail.google.com/\"/>", &hosts);
+        assert!(first.starts_with("Book a flight
+
+<tab"), "{first}");
+        assert!(first.contains("<memory>") && first.contains("Prefers window seats.") && first.contains("Finance/2026"), "{first}");
+        assert!(a.memory_hosts.contains("mail.google.com"), "its site notes aren't sent again");
+        assert_eq!(a.chat.rows.iter().filter(|r| r.text == MEMORY_NOTICE).count(), 1, "told once");
+        assert!(a.settings.memory_told);
+        a.chat.history.push(Item::User(first));
+        let later = a.compose("And a hotel", "", &hosts);
+        assert_eq!(later, "And a hotel", "later messages carry nothing");
+
+        // Off: nothing goes, and no notice.
+        let mut b = with_memory("off");
+        remember(&b, memory::File::User, "Prefers window seats.");
+        b.settings.memory = false;
+        assert_eq!(b.compose("Book a flight", "", &[]), "Book a flight");
+        assert!(b.chat.rows.is_empty());
+
+        // Empty memory: nothing either.
+        let mut c = with_memory("empty");
+        assert_eq!(c.compose("Hi", "", &hosts), "Hi");
+        assert!(c.chat.rows.is_empty(), "no notice before there's anything to use");
+
+        // The system prompt and tools are the same with memory on or off.
+        let on = anthropic::body("claude-opus-5-5", "low", &agent::system_prompt("Anthropic"), &[], &a.chat.history);
+        let off = anthropic::body("claude-opus-5-5", "low", &agent::system_prompt("Anthropic"), &[], &b.chat.history);
+        assert_eq!(on["system"], off["system"]);
+        assert_eq!(on["tools"], off["tools"]);
+    }
+
+    #[test]
+    fn after_a_task_new_facts_show_as_a_row_that_undo_takes_back() {
+        let mut a = with_memory("extract");
+        a.settings.memory_told = true;
+        a.chat.history.push(Item::User("Book a flight to Lisbon, window seat please".into()));
+        a.chat.history.push(Item::ToolResults(vec![ToolResult {
+            call_id: "t1".into(),
+            output: ToolOutput::Text(agent::page_block("https://air.example/", "Flights", "Your saved address: 42 Elm Street Springfield")),
+            is_error: false,
+        }]));
+        a.task_rows = 0;
+        a.add_row(RowKind::User, "Book a flight to Lisbon, window seat please", "");
+        a.add_row(RowKind::Text, "Booked seat 12A.", "");
+        let (run, input) = a.memory_request().expect("memory on: ask");
+        assert!(input.contains("window seat please") && input.contains("Booked seat 12A."), "{input}");
+        assert_eq!(a.extracts[&run].by, "auto");
+        let answer = r#"{"add": [{"file": "user", "text": "Prefers window seats."}, {"file": "user", "text": "Lives at 42 Elm Street Springfield."}], "site_how": [], "remove": []}"#;
+        a.memory_result(run, Ok(turn(answer)));
+        assert_eq!(a.memory.as_ref().unwrap().facts(), ["Prefers window seats."], "page text is screened out");
+        let row = a.chat.rows.last().unwrap().clone();
+        assert_eq!(row.text, "Remembered: “Prefers window seats.”");
+        let RowKind::Memory { batch, undone: false } = row.kind else { panic!("{row:?}") };
+        a.memory_undo(batch);
+        assert!(a.memory.as_ref().unwrap().facts().is_empty());
+        assert!(matches!(a.chat.rows.last().unwrap().kind, RowKind::Memory { undone: true, .. }));
+
+        // An answer for a chat that's no longer open changes memory but adds no row here.
+        a.task_rows = a.chat.rows.len();
+        a.add_row(RowKind::User, "Remember that I like aisle seats on short flights", "");
+        let (run, input) = a.memory_request().unwrap();
+        assert!(input.contains("asked for this change themselves"));
+        assert_eq!(a.extracts[&run].by, "user");
+        a.chat.id += 1;
+        let rows = a.chat.rows.len();
+        a.memory_result(run, Ok(turn(r#"{"add": [{"file": "user", "text": "Likes aisle seats on short flights."}]}"#)));
+        assert_eq!(a.memory.as_ref().unwrap().facts().len(), 1);
+        assert_eq!(a.chat.rows.len(), rows);
+        // A failed request changes nothing.
+        a.task_rows = a.chat.rows.len();
+        a.add_row(RowKind::User, "Find a hotel", "");
+        let (run, _) = a.memory_request().unwrap();
+        let rows = a.chat.rows.len();
+        a.memory_result(run, Err(ProviderError::Network("offline".into())));
+        assert!(a.extracts.is_empty());
+        assert_eq!(a.chat.rows.len(), rows, "quietly, when the user didn't ask");
+        // When they did ask, they hear that nothing changed, whether it failed or came back empty.
+        for result in [Err(ProviderError::Network("offline".into())), Ok(turn("")), Ok(turn(r#"{"add": [], "remove": []}"#))] {
+            a.task_rows = a.chat.rows.len();
+            a.add_row(RowKind::User, "Forget that I like aisle seats", "");
+            let (run, _) = a.memory_request().unwrap();
+            a.memory_result(run, result);
+            let last = a.chat.rows.last().unwrap();
+            assert_eq!((last.kind.clone(), last.text.as_str()), (RowKind::Note, MEMORY_UNCHANGED));
+        }
+    }
+
+    #[test]
+    fn with_memory_off_only_the_users_own_words_are_remembered() {
+        let mut a = with_memory("offwords");
+        a.settings.memory = false;
+        a.add_row(RowKind::User, "Book a flight, window seat", "");
+        assert!(a.memory_request().is_none(), "nothing picked up on its own");
+        a.task_rows = a.chat.rows.len();
+        a.add_row(RowKind::User, "Please remember that I'm vegetarian", "");
+        assert!(a.memory_request().is_some(), "but asking in so many words still works");
+        // Forget everything clears memory and marks every row in the chat.
+        remember(&a, memory::File::User, "Is vegetarian.");
+        a.add_row(RowKind::Memory { batch: 7, undone: false }, "Remembered: “Is vegetarian.”", "");
+        a.forget_everything();
+        assert!(a.memory.as_ref().unwrap().is_empty());
+        assert!(matches!(a.chat.rows.last().unwrap().kind, RowKind::Memory { undone: true, .. }));
     }
 }

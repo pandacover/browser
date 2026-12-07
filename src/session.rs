@@ -24,6 +24,10 @@ fn app_data_base() -> PathBuf {
 /// Profile folder. `BROWSER_USER_DATA` overrides it, so tests can run beside a normal
 /// session without sharing (or disturbing) its browser process.
 pub fn user_data_dir() -> PathBuf {
+    // Unit tests never touch the real profile, whatever they end up calling.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("browser-test-profile-{}", std::process::id()));
+    }
     if let Ok(dir) = std::env::var("BROWSER_USER_DATA") {
         return dir.into();
     }
@@ -178,12 +182,12 @@ pub fn save_library(library: &mut Library) {
 /// Written to a temporary file first, so a crash mid-write never loses what was there.
 /// The profile folder is made if needed (WebView2 makes it on Windows; WebKit keeps its own
 /// data elsewhere, so on macOS nothing else does).
-fn write_atomic(path: &Path, text: &str) {
+pub fn write_atomic(path: &Path, text: impl AsRef<[u8]>) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, text).is_ok() {
+    if std::fs::write(&tmp, text.as_ref()).is_ok() {
         let _ = std::fs::rename(&tmp, path);
     }
 }

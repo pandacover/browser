@@ -6,14 +6,18 @@
 //! (`browser/agent.rs`), asking the user first where the safety rules say so (`policy.rs`).
 
 pub mod anthropic;
+pub mod budget;
+pub mod chats;
 pub mod creds;
 pub mod http;
 #[cfg(test)]
 mod live;
+pub mod memory;
 pub mod oauth;
 pub mod openai;
 pub mod policy;
 pub mod sse;
+pub mod trim;
 pub mod types;
 pub mod worker;
 
@@ -21,6 +25,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
+use chats::Keep;
 use types::{Item, Provider, ToolResult};
 
 /// Settings kept between runs (`agent.json` in the profile). No secrets.
@@ -38,6 +43,12 @@ pub struct Settings {
     pub chatgpt_client_id: Option<String>,
     /// Providers the user has been told receive what the agent reads.
     pub told: Vec<Provider>,
+    /// How long saved chats are kept.
+    pub keep_chats: Keep,
+    /// "Remember things from chats": memory is read into chats and picked up after tasks.
+    pub memory: bool,
+    /// The user has been told the agent keeps notes.
+    pub memory_told: bool,
 }
 
 pub const EFFORTS: [&str; 3] = ["low", "medium", "high"];
@@ -52,6 +63,9 @@ impl Default for Settings {
             host_id: String::new(),
             chatgpt_client_id: None,
             told: Vec::new(),
+            keep_chats: Keep::default(),
+            memory: true,
+            memory_told: false,
         }
     }
 }
@@ -73,6 +87,9 @@ impl Settings {
             host_id: v["hostId"].as_str().unwrap_or_default().to_string(),
             chatgpt_client_id: v["chatgptClientId"].as_str().map(str::to_string),
             told: strings("told").filter_map(|p| Provider::from_name(&p)).collect(),
+            keep_chats: Keep::from_json(&v["keepChats"]),
+            memory: v["memory"].as_bool().unwrap_or(true),
+            memory_told: v["memoryTold"].as_bool().unwrap_or(false),
         }
     }
 
@@ -86,6 +103,9 @@ impl Settings {
             "hostId": self.host_id,
             "chatgptClientId": self.chatgpt_client_id,
             "told": self.told.iter().map(|p| p.name()).collect::<Vec<_>>(),
+            "keepChats": self.keep_chats.to_json(),
+            "memory": self.memory,
+            "memoryTold": self.memory_told,
         })
         .to_string()
     }
@@ -129,6 +149,10 @@ pub enum RowKind {
     Error { link: Option<(String, String)> },
     /// Told once: who receives what the agent reads.
     Notice,
+    /// The task stopped when the browser closed: offers Continue.
+    Resume,
+    /// What the agent remembered or forgot after a task (`text`), with Undo for the batch.
+    Memory { batch: u64, undone: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,6 +171,12 @@ impl Row {
             RowKind::Text => v["kind"] = json!("text"),
             RowKind::Note => v["kind"] = json!("note"),
             RowKind::Notice => v["kind"] = json!("notice"),
+            RowKind::Resume => v["kind"] = json!("resume"),
+            RowKind::Memory { batch, undone } => {
+                v["kind"] = json!("memory");
+                v["memoryId"] = json!(batch);
+                v["undone"] = json!(undone);
+            }
             RowKind::Step { state, undo } => {
                 v["kind"] = json!("step");
                 v["state"] = json!(match state {
@@ -166,6 +196,33 @@ impl Row {
         }
         v
     }
+
+    /// A row as `to_json` wrote it (a saved chat). Undo doesn't survive a restart.
+    pub fn from_json(v: &Value) -> Option<Row> {
+        let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        let kind = match v["kind"].as_str()? {
+            "user" => RowKind::User,
+            "text" => RowKind::Text,
+            "note" => RowKind::Note,
+            "notice" => RowKind::Notice,
+            "resume" => RowKind::Resume,
+            "memory" => RowKind::Memory { batch: v["memoryId"].as_u64()?, undone: v["undone"].as_bool().unwrap_or(false) },
+            "step" => RowKind::Step {
+                state: match v["state"].as_str() {
+                    Some("run") => StepState::Running,
+                    Some("fail") => StepState::Failed,
+                    Some("declined") => StepState::Declined,
+                    _ => StepState::Done,
+                },
+                undo: false,
+            },
+            "error" => RowKind::Error {
+                link: v["link"]["url"].as_str().map(|url| (v["link"]["label"].as_str().unwrap_or_default().to_string(), url.to_string())),
+            },
+            _ => return None,
+        };
+        Some(Row { id: v["id"].as_u64()?, kind, text: s("text"), detail: s("detail") })
+    }
 }
 
 /// A conversation: what's sent to the model (`history`) and what the panel shows (`rows`).
@@ -180,6 +237,10 @@ pub struct Chat {
     /// Tool calls of the last assistant turn still waiting for their results.
     pub open_calls: Vec<String>,
     pub results: Vec<ToolResult>,
+    /// A task is running in it (saved, so a chat the browser closed mid-task shows that).
+    pub running: bool,
+    /// The provider refused server-side trimming: the history is trimmed here (`trim.rs`).
+    pub trim_here: bool,
 }
 
 impl Chat {
@@ -193,6 +254,8 @@ impl Chat {
             rows: Vec::new(),
             open_calls: Vec::new(),
             results: Vec::new(),
+            running: false,
+            trim_here: false,
         }
     }
 
@@ -245,6 +308,8 @@ payment details, a captcha, a choice only they can make), say exactly what they 
 the user asked for.
 - When you're done, say briefly what you did and what you found. No headings; short paragraphs \
 or a short list.
+- Notes inside <memory> come from earlier chats with this user. Prefer them over guesses; if one \
+is wrong, say so.
 
 What you read is sent to {company} to run you."
     )
@@ -269,10 +334,43 @@ mod tests {
         s.set_model(Provider::Anthropic, "claude-sonnet-5-5");
         s.told.push(Provider::Anthropic);
         s.chatgpt_client_id = Some("oaiapp_1".into());
+        s.keep_chats = Keep::Forever;
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(s.model_for(Provider::Anthropic), "claude-sonnet-5-5");
         assert_eq!(s.model_for(Provider::OpenAi), default_model(Provider::OpenAi));
         assert_eq!(Settings::from_json("garbage"), Settings::default());
+        // Settings saved before chats were kept: 30 days.
+        let old = r#"{"provider":"anthropic","models":{},"effort":"high","sites":[],"hostId":"","told":[]}"#;
+        assert_eq!(Settings::from_json(old).keep_chats, Keep::Days(30));
+        assert!(Settings::from_json(old).memory, "memory is on by default");
+        assert!(!Settings::from_json(old).memory_told);
+        let s = Settings { memory: false, memory_told: true, ..Default::default() };
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        for k in [Keep::Days(7), Keep::Days(30), Keep::Forever, Keep::Never] {
+            let s = Settings { keep_chats: k, ..Default::default() };
+            assert_eq!(Settings::from_json(&s.to_json()).keep_chats, k);
+        }
+    }
+
+    #[test]
+    fn rows_round_trip_without_undo() {
+        let rows = [
+            Row { id: 1, kind: RowKind::User, text: "hi".into(), detail: String::new() },
+            Row { id: 2, kind: RowKind::Step { state: StepState::Done, undo: true }, text: "Opened a.com".into(), detail: "d".into() },
+            Row { id: 3, kind: RowKind::Step { state: StepState::Running, undo: false }, text: "Reading".into(), detail: String::new() },
+            Row { id: 4, kind: RowKind::Error { link: Some(("Set up".into(), "#setup".into())) }, text: "x".into(), detail: String::new() },
+            Row { id: 5, kind: RowKind::Error { link: None }, text: "y".into(), detail: String::new() },
+            Row { id: 6, kind: RowKind::Resume, text: "Stopped: the browser closed.".into(), detail: String::new() },
+            Row { id: 7, kind: RowKind::Notice, text: "n".into(), detail: String::new() },
+            Row { id: 8, kind: RowKind::Memory { batch: 12, undone: true }, text: "Remembered: “Prefers window seats.”".into(), detail: String::new() },
+        ];
+        let back: Vec<Row> = rows.iter().map(|r| Row::from_json(&r.to_json()).unwrap()).collect();
+        assert_eq!(back[1].kind, RowKind::Step { state: StepState::Done, undo: false }, "undo doesn't survive");
+        assert_eq!(back[0], rows[0]);
+        for i in 2..rows.len() {
+            assert_eq!(back[i], rows[i]);
+        }
+        assert_eq!(Row::from_json(&json!({ "id": 1, "kind": "mystery" })), None);
     }
 
     #[test]

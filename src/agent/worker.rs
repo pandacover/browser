@@ -27,6 +27,8 @@ pub enum WorkerEvent {
     SignIn(Result<Tokens, String>),
     /// The models this account may use.
     Models { provider: Provider, models: Vec<(String, String)> },
+    /// What a task left worth remembering (`spawn_memory`), for that request's number.
+    Memory { run: u64, result: Result<Turn, ProviderError> },
 }
 
 pub type Post = fn(WorkerEvent);
@@ -53,6 +55,15 @@ pub fn spawn(job: Job, post: Post) {
     });
 }
 
+/// The request after a task that picks up what's worth remembering (spec 17).
+pub fn spawn_memory(job: Job, post: Post) {
+    std::thread::spawn(move || {
+        let run = job.run;
+        let result = request(job, post);
+        post(WorkerEvent::Memory { run, result });
+    });
+}
+
 pub(super) fn request(job: Job, post: Post) -> Result<Turn, ProviderError> {
     let mut tokens = match &job.auth {
         Auth::ChatGpt(t) => Some(t.clone()),
@@ -64,7 +75,7 @@ pub(super) fn request(job: Job, post: Post) -> Result<Turn, ProviderError> {
     let mut retried = false;
     loop {
         let (url, headers) = match (&job.auth, &tokens) {
-            (Auth::Key(key), _) if job.provider == Provider::Anthropic => (anthropic::URL, anthropic::headers(key, &job.model)),
+            (Auth::Key(key), _) if job.provider == Provider::Anthropic => (anthropic::URL, anthropic::headers(key, &job.model, &job.body)),
             (Auth::Key(key), _) => (openai::URL, openai::headers(key)),
             (Auth::ChatGpt(_), Some(t)) => (openai::URL, openai::headers(&t.access)),
             (Auth::ChatGpt(_), None) => unreachable!("tokens are set for ChatGPT"),

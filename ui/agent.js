@@ -3,13 +3,20 @@
 //
 // The host sends {type:"state", mode:"panel"|"dock", setup, provider, models, effort, efforts,
 // chat:{id, title, rows}, live:{text, note, tool}, phase:"idle"|"thinking"|"acting"|"asking",
-// step, ask, tab, current, here, lastRun, dockText, history, draft, draftSeq, focus, keys}.
-// Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step", text, detail, state?, undo?, link?}.
+// step, ask, tab, current, here, lastRun, dockText, history, keepChats, keepChoices, draft,
+// draftSeq, focus, keys, memory}. history: saved chats, newest first; keepChoices: [{value, label}].
+// memory, only while the memory view is open: {enabled, about:[{index, text}],
+// sites:[{host, file, notes:[{index, text}]}]}.
+// Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step"|"resume"|"memory", text, detail,
+// state?, undo?, link?, memoryId?, undone?}.
+// A long task's check-in is an ask like any other ("Keep going" / "Stop here").
 //
 // We send: ready | send {text} | stop | approve {id, yes} | undo {id} | setup {provider, key} |
 // signIn | cancelSignIn | changeProvider | closeSetup | useProvider {provider} | forget {provider} |
-// chooseModel {model} | effort {effort} | newChat | openChat {id} | close | open | showMe |
-// openLink {url} | size {width, height} (dock) | focusPage.
+// chooseModel {model} | effort {effort} | newChat | openChat {id} | deleteChat {id} |
+// deleteAllChats | keepChats {keep} | continue | close | open | showMe | openLink {url} |
+// size {width, height} (dock) | focusPage | memoryOpen | memoryClose | memoryEdit {file, index, text} |
+// memoryDelete {file, index} | memorySetEnabled {on} | memoryForgetAll | memoryUndo {id}.
 // Keys never come back from the host: setup only shows "…4f2a".
 
 const host = window.chrome.webview;
@@ -35,6 +42,7 @@ const I = {
   bubble: '<svg viewBox="0 0 16 16"><path d="M8 2.5c3.2 0 5.5 2.1 5.5 4.75S11.2 12 8 12c-.6 0-1.2-.07-1.75-.2L3 13.25l.75-2.6C2.97 9.8 2.5 8.6 2.5 7.25 2.5 4.6 4.8 2.5 8 2.5z"/></svg>',
   globe: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c-2.1 2.4-2.1 9.6 0 12M8 2c2.1 2.4 2.1 9.6 0 12"/></svg>',
   swap: '<svg viewBox="0 0 16 16"><path d="M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13"/></svg>',
+  note: '<svg viewBox="0 0 16 16"><path d="M4.25 2.75h7.5v10.5L8 10.75l-3.75 2.5z"/></svg>',
   read: '<svg viewBox="0 0 16 16"><path d="M3.75 2.75h5.5l3 3v7.5h-8.5zM9.25 2.75v3h3M6 8.5h4M6 10.75h2.75"/></svg>',
 };
 
@@ -48,6 +56,9 @@ let lastFocus = 0;
 let unfolded = new Set(); // step groups the user opened
 let folded = new Set(); // ...or closed
 let setupChoice = ""; // which key form is open
+let allChats = false; // the chat menu shows every saved chat, not just the 20 newest
+const MENU_CHATS = 20;
+let openSites = new Set(); // site groups open in the memory view
 
 // ------------------------------------------------------------------ helpers
 
@@ -159,6 +170,14 @@ function renderTranscript() {
     else if (r.kind === "text") blocks.push({ key, html: `<div class="msg-agent">${rich(r.text)}</div>` });
     else if (r.kind === "note") blocks.push({ key, html: `<div class="divider-note">${esc(r.text)}</div>` });
     else if (r.kind === "notice") blocks.push({ key, html: `<div class="notice">${I.shield}<span>${esc(r.text)}</span></div>` });
+    else if (r.kind === "resume") {
+      const go = running ? "" : `<button class="btn-quiet solo" data-act="continue">Continue</button>`;
+      blocks.push({ key, html: `<div class="resume">${I.warn}<span>${esc(r.text)}</span>${go}</div>` });
+    }
+    else if (r.kind === "memory") {
+      const end = r.undone ? `<span class="undone">Undone</span>` : `<button class="link" data-mem-undo="${r.memoryId}">Undo</button>`;
+      blocks.push({ key, html: `<div class="memory-row ${r.undone ? "is-undone" : ""}">${I.note}<span class="t">${esc(r.text)}</span>${end}</div>` });
+    }
     else if (r.kind === "error") {
       const link = r.link ? `<button class="link" data-link="${esc(r.link.url)}">${esc(r.link.label)}</button>` : "";
       blocks.push({ key, html: `<div class="msg-error">${I.warn}<div class="body">${esc(r.text)}${link ? `<br>${link}` : ""}</div></div>` });
@@ -236,17 +255,84 @@ function renderSetup() {
   }
 }
 
+// ------------------------------------------------------------------ memory
+
+function renderMemory() {
+  const m = state.memory;
+  const line = (file, n) =>
+    `<div class="mem-line"><input class="mem-text" data-file="${esc(file)}" data-index="${n.index}" value="${esc(n.text)}" maxlength="200" spellcheck="true" aria-label="Note"><button class="mem-del" data-mem-del="${esc(file)}" data-index="${n.index}" title="Delete" aria-label="Delete “${esc(n.text)}”">${I.x}</button></div>`;
+  const empty = !m.about.length && !m.sites.length;
+  const about = m.about.length
+    ? m.about.map((n) => line("user", n)).join("")
+    : `<p class="mem-empty">Nothing yet.</p>`;
+  const sites = m.sites
+    .map((s) => {
+      const open = openSites.has(s.host);
+      const count = `${s.notes.length} ${s.notes.length === 1 ? "note" : "notes"}`;
+      return `<div class="mem-site ${open ? "open" : ""}"><button class="mem-site-head" data-site="${esc(s.host)}" aria-expanded="${open}">${open ? I.chev : I.right}<span>${esc(s.host)} — ${count}</span></button>${open ? s.notes.map((n) => line(s.file, n)).join("") : ""}</div>`;
+    })
+    .join("");
+  const html = `
+    <h1>Memory</h1>
+    <p class="lead">${empty
+      ? "Nothing remembered yet. Tell the agent about yourself, or say “remember that …”, and it shows up here."
+      : "Short notes the agent keeps from your chats. Change or delete any of them."}</p>
+    ${empty ? "" : `<h4>About you</h4><div class="mem-group">${about}</div>`}
+    ${m.sites.length ? `<h4>Sites</h4><div class="mem-group">${sites}</div>` : ""}
+    <div class="mem-foot">
+      <button class="mem-switch" role="switch" aria-checked="${m.enabled}" data-mem-enabled="${m.enabled ? "off" : "on"}"><span class="track"><span class="knob"></span></span><span>Remember things from chats</span></button>
+      ${m.enabled ? "" : `<div class="fine">${I.shield}<span>Off: the agent doesn't read or add notes. “Remember that …” still works, and what's here stays until you forget it.</span></div>`}
+      ${empty ? "" : `<button class="btn-quiet solo danger" data-act="forgetAll">Forget everything</button>`}
+    </div>
+    <div class="back-row"><button type="button" class="btn-quiet solo" data-act="memoryClose">Back to the chat</button></div>`;
+  const box = $("#memory");
+  if (box._html === html) return;
+  // Keep what the user is typing and where.
+  const a = document.activeElement;
+  const editing = a && a.classList.contains("mem-text") && box.contains(a) ? { file: a.dataset.file, index: a.dataset.index, value: a.value, start: a.selectionStart } : null;
+  box.innerHTML = html;
+  box._html = html;
+  if (editing) {
+    const el = [...box.querySelectorAll(".mem-text")].find((e) => e.dataset.file === editing.file && e.dataset.index === editing.index);
+    if (el) {
+      el.value = editing.value;
+      el.focus();
+      el.setSelectionRange(editing.start, editing.start);
+    }
+  }
+}
+
+/** A note was edited: blank deletes it, a change saves it. */
+function memoryCommit(el) {
+  const text = el.value.trim();
+  const index = Number(el.dataset.index);
+  if (!text) send("memoryDelete", { file: el.dataset.file, index });
+  else if (text !== el.defaultValue.trim()) send("memoryEdit", { file: el.dataset.file, index, text });
+}
+
+function confirmForget(anchor) {
+  openMenu(anchor, [
+    { heading: "Forget everything the agent remembered? This can't be undone." },
+    { label: "Forget everything", icon: I.x, run: () => send("memoryForgetAll") },
+    { label: "Cancel", run: () => {} },
+  ]);
+}
+
 // ------------------------------------------------------------------ panel
 
 function renderPanel() {
   const s = state;
   const setup = !!s.setup;
-  $("#title").textContent = setup ? "Agent" : s.chat.title || "Agent";
+  // The memory view gives way to a question the agent is asking.
+  const memory = !setup && !!s.memory && !s.ask;
+  $("#title").textContent = setup ? "Agent" : memory ? "Memory" : s.chat.title || "Agent";
   $("#new-chat").disabled = s.phase !== "idle" || !s.chat.rows.length;
   $("#setup").hidden = !setup;
-  $("#transcript").hidden = setup;
-  $("#composer").hidden = setup;
+  $("#memory").hidden = !memory;
+  $("#transcript").hidden = setup || memory;
+  $("#composer").hidden = setup || memory;
   if (setup) return renderSetup();
+  if (memory) return renderMemory();
   renderTranscript();
 
   const tab = s.current;
@@ -352,14 +438,28 @@ function openMenu(anchor, items) {
     .map((it) => {
       if (it === "-") return '<div class="ms"></div>';
       if (it.heading) return `<div class="mlabel">${esc(it.heading)}</div>`;
-      return `<button class="mi" role="menuitem" ${it.disabled ? "disabled" : ""}><span class="tick">${it.on ? I.check : it.icon || ""}</span><span class="l">${esc(it.label)}</span></button>`;
+      const mi = `<button class="mi" role="menuitem" ${it.disabled ? "disabled" : ""}><span class="tick">${it.on ? I.check : it.icon || ""}</span><span class="l">${esc(it.label)}</span></button>`;
+      if (!it.del) return mi;
+      // A chat: open it, or delete it with the button at its end.
+      return `<div class="mi-row">${mi}<button class="mi-del" data-del="${esc(it.delId)}" title="Delete" aria-label="Delete ${esc(it.label)}" ${it.disabled ? "disabled" : ""}>${I.x}</button></div>`;
     })
     .join("");
   const actions = items.filter((it) => it !== "-" && !it.heading);
+  // An item may open another menu (More…, a confirmation): the document's handler mustn't see
+  // the click, or it would close that one.
   menu.querySelectorAll(".mi").forEach((el, i) =>
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
       closeMenu();
       actions[i].run();
+    }),
+  );
+  const dels = actions.filter((it) => it.del);
+  menu.querySelectorAll(".mi-del").forEach((el, i) =>
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeMenu();
+      dels[i].del();
     }),
   );
   menu.hidden = false;
@@ -392,11 +492,36 @@ function chatsMenu() {
   if (s.setup) return;
   const busy = s.phase !== "idle";
   const items = [{ label: "New chat", icon: I.plus, disabled: busy || !s.chat.rows.length, run: () => send("newChat") }];
-  if (s.history.length) {
+  if (s.chat.rows.length) items.push({ label: "Delete this chat", icon: I.x, disabled: busy, run: () => send("deleteChat", { id: s.chat.id }) });
+  const history = s.history || [];
+  if (history.length) {
     items.push("-", { heading: "Earlier" });
-    for (const c of s.history) items.push({ label: c.title || "Untitled", disabled: busy, run: () => send("openChat", { id: c.id }) });
+    const shown = allChats ? history : history.slice(0, MENU_CHATS);
+    for (const c of shown) {
+      items.push({ label: c.title || "Untitled", disabled: busy, run: () => send("openChat", { id: c.id }), delId: c.id, del: () => send("deleteChat", { id: c.id }) });
+    }
+    if (shown.length < history.length) {
+      items.push({ label: "More…", run: () => {
+        allChats = true;
+        chatsMenu();
+      } });
+    }
+  }
+  items.push("-", { label: "Memory", icon: I.note, run: () => send("memoryOpen") });
+  if (s.keepChoices && s.keepChoices.length) {
+    items.push("-", { heading: "Keep chats" });
+    for (const k of s.keepChoices) items.push({ label: k.label, on: k.value === s.keepChats, run: () => send("keepChats", { keep: k.value }) });
+    items.push({ label: "Delete all chats…", disabled: busy, run: confirmDeleteAll });
   }
   openMenu($("#chats"), items);
+}
+
+function confirmDeleteAll() {
+  openMenu($("#chats"), [
+    { heading: "Delete all chats? This can't be undone." },
+    { label: "Delete all chats", icon: I.x, run: () => send("deleteAllChats") },
+    { label: "Cancel", run: () => {} },
+  ]);
 }
 
 // ------------------------------------------------------------------ events
@@ -413,7 +538,7 @@ function render() {
   renderPanel();
   if (state.focus !== lastFocus) {
     lastFocus = state.focus;
-    const target = state.setup ? $('#setup input[name="key"]') || $("#setup .option") : $("#input");
+    const target = state.setup ? $('#setup input[name="key"]') || $("#setup .option") : state.memory ? null : $("#input");
     target?.focus();
   }
 }
@@ -443,6 +568,13 @@ document.addEventListener("click", (e) => {
   const d = el.dataset;
   if (d.approve) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), yes: d.approve === "yes" });
   else if (d.undo) send("undo", { id: Number(d.undo) });
+  else if (d.memUndo) send("memoryUndo", { id: Number(d.memUndo) });
+  else if (d.memDel) send("memoryDelete", { file: d.memDel, index: Number(d.index) });
+  else if (d.memEnabled) send("memorySetEnabled", { on: d.memEnabled === "on" });
+  else if (d.site) {
+    openSites.has(d.site) ? openSites.delete(d.site) : openSites.add(d.site);
+    render();
+  } else if (d.act === "forgetAll") confirmForget(el);
   else if (d.fold) {
     const g = el.closest(".steps");
     const nowFolded = !g.classList.contains("folded");
@@ -474,6 +606,24 @@ document.addEventListener("submit", (e) => {
   }
 });
 
+// A memory note saves when the field loses focus or on Enter; Esc puts it back.
+$("#memory").addEventListener("change", (e) => {
+  if (e.target.classList.contains("mem-text")) memoryCommit(e.target);
+});
+$("#memory").addEventListener("keydown", (e) => {
+  const el = e.target;
+  if (!el.classList.contains("mem-text")) return;
+  if (e.key === "Enter") {
+    e.preventDefault();
+    el.blur();
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    el.value = el.defaultValue;
+    el.blur();
+  }
+});
+
 $("#input").addEventListener("input", fit);
 $("#input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -488,8 +638,10 @@ $("#model").addEventListener("click", (e) => {
 });
 $("#chats").addEventListener("click", (e) => {
   e.stopPropagation();
-  if ($("#menu").hidden) chatsMenu();
-  else closeMenu();
+  if ($("#menu").hidden) {
+    allChats = false;
+    chatsMenu();
+  } else closeMenu();
 });
 $("#new-chat").addEventListener("click", () => send("newChat"));
 $("#close").addEventListener("click", () => send("close"));

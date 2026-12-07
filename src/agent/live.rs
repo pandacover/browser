@@ -14,9 +14,11 @@ use std::sync::{
 use serde_json::Value;
 
 use super::{
-    anthropic, creds, http,
+    anthropic,
+    chats::{self, ChatStore},
+    creds, http, memory,
     oauth::Tokens,
-    openai, system_prompt,
+    openai, page_block, system_prompt, trim,
     types::{Item, Provider, ProviderError, Stop, ToolOutput, ToolResult, Turn},
     worker::{self, Auth, Job, WorkerEvent},
 };
@@ -49,6 +51,10 @@ fn send(provider: Provider, model: &str, auth: Auth, history: &[Item]) -> Result
         Provider::Anthropic => anthropic::body(model, "low", &system, &actions::anthropic_tools(), history),
         _ => openai::body(model, &system, &actions::openai_tools(), history),
     };
+    send_body(provider, model, auth, body)
+}
+
+fn send_body(provider: Provider, model: &str, auth: Auth, body: Value) -> Result<Turn, ProviderError> {
     let job = Job { run: 1, provider, model: model.into(), body: body.to_string(), auth, cancel: Arc::new(AtomicBool::new(false)) };
     worker::request(job, post)
 }
@@ -200,6 +206,186 @@ fn live_chatgpt_every_model() {
         }
     }
     assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+/// A page read as the browser returns it, about 12k characters.
+fn long_read(n: usize) -> String {
+    let body: String = (0..300).map(|i| format!("Email {i} from sender{i}@example.com: subject line {n}-{i}
+")).collect();
+    format!("Tab 1:
+{}", page_block("https://mail.example/inbox", &format!("Inbox page {n}"), &body))
+}
+
+/// A long task, small: the model reads twice, then the first read is trimmed (as `trim.rs`
+/// does past 80k tokens; here past 2k, to keep the requests small) and the conversation goes
+/// on, replaying reasoning the model wrote while it could still see that read. Returns the
+/// history for more turns.
+fn trimmed_conversation(provider: Provider, model: &str, auth: &dyn Fn() -> Auth) -> Vec<Item> {
+    let mut history = vec![Item::User(
+        "This is a test of the browser's tools. Call read_page (no arguments), one call at a time, until you've called it twice, then reply with just the word done.".into(),
+    )];
+    let mut reads = 0;
+    for turn_no in 0..4 {
+        let turn = send(provider, model, auth(), &history).unwrap_or_else(|e| panic!("{model}: turn {turn_no}: {e:?}"));
+        history.push(Item::Assistant(turn.raw.clone()));
+        if turn.calls.is_empty() {
+            break;
+        }
+        history.push(Item::ToolResults(
+            turn.calls
+                .iter()
+                .map(|c| {
+                    reads += 1;
+                    ToolResult { call_id: c.id.clone(), output: ToolOutput::Text(long_read(reads)), is_error: false }
+                })
+                .collect(),
+        ));
+    }
+    assert!(reads >= 2, "{model}: the model read {reads} times");
+    // Trim from 2k tokens, keeping only the last read: the earlier ones become notes.
+    let trimmed = trim::trimmed_at(&history, 2_000, 1_000, 1).into_owned();
+    let notes = trimmed
+        .iter()
+        .filter_map(|i| if let Item::ToolResults(r) = i { Some(r) } else { None })
+        .flatten()
+        .filter(|r| matches!(&r.output, ToolOutput::Text(t) if t.starts_with("[Read of")))
+        .count();
+    assert!(notes >= 1, "{model}: nothing was trimmed");
+    let mut next = trimmed;
+    next.push(Item::User("Thanks. Reply with just the word ok.".into()));
+    // Anthropic trims on its server; trimming here is its fallback, with mismatched thinking dropped.
+    let result = if provider == Provider::Anthropic {
+        let body = anthropic::body_trimmed_here(model, "low", &system_prompt(provider.company()), &actions::anthropic_tools(), &next);
+        send_body(provider, model, auth(), body)
+    } else {
+        send(provider, model, auth(), &next)
+    };
+    let turn = result.unwrap_or_else(|e| panic!("{model}: the trimmed conversation was refused: {e:?}"));
+    let reasoning = next
+        .iter()
+        .filter_map(|i| if let Item::Assistant(raw) = i { raw.as_array() } else { None })
+        .flatten()
+        .filter(|b| (b["type"] == "reasoning" && b["encrypted_content"].is_string()) || b["type"] == "thinking")
+        .count();
+    println!("{model}: {reads} reads, {notes} trimmed, {reasoning} reasoning items replayed, then {:?} {:?}", turn.stop, turn.text);
+    next.push(Item::Assistant(turn.raw));
+    next
+}
+
+/// Every model the account lists accepts a conversation whose earlier reads were trimmed
+/// while its encrypted reasoning is replayed as it came (spec 06).
+#[test]
+#[ignore]
+fn live_chatgpt_long_conversation() {
+    let Some(t) = chatgpt() else { return println!("no ChatGPT sign-in saved; skipped") };
+    let (_, body) = http::get(openai::MODELS_URL, &openai::headers(&t.access)).unwrap();
+    let models = openai::parse_models(&body);
+    assert!(!models.is_empty());
+    let auth = || Auth::ChatGpt(chatgpt().unwrap());
+    let mut first = None;
+    for (model, _) in &models {
+        let history = trimmed_conversation(Provider::ChatGpt, model, &auth);
+        first.get_or_insert((model.clone(), history));
+    }
+    // A chat saved and loaded again continues (one model, to keep it short).
+    let (model, history) = first.unwrap();
+    let dir = std::env::temp_dir().join(format!("browser-live-chats-{}", std::process::id()));
+    let store = ChatStore::new(&dir);
+    let mut chat = super::Chat::new(chats::new_id(), Provider::ChatGpt, model.clone());
+    chat.history = history;
+    chat.rows.push(super::Row { id: 1, kind: super::RowKind::User, text: "test".into(), detail: String::new() });
+    store.save(&chat, chats::now());
+    let mut back = store.load(chat.id).expect("reload");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(back.history, chat.history);
+    back.history.push(Item::User("Reply with just the word again.".into()));
+    let turn = send(Provider::ChatGpt, &model, auth(), &back.history).unwrap_or_else(|e| panic!("{model}: the reloaded chat was refused: {e:?}"));
+    println!("{model}: reloaded chat went on: {:?}", turn.text);
+}
+
+/// Each Anthropic model accepts the server-side context management and its betas, with a
+/// trimmed-here fallback conversation as well. Skipped without a saved key.
+#[test]
+#[ignore]
+fn live_anthropic_long_conversation() {
+    let Some(key) = creds::load(creds::ANTHROPIC_KEY) else { return println!("no Anthropic key saved; skipped") };
+    for (model, _) in anthropic::MODELS {
+        println!("== {model}");
+        trimmed_conversation(Provider::Anthropic, model, &|| Auth::Key(key.clone()));
+    }
+}
+
+/// One memory request, as the browser makes it after a task: the extractor's answer, screened
+/// against the pages the task read and applied to a fresh memory.
+fn extract(provider: Provider, model: &str, auth: Auth, memory: &memory::Memory, typed: &[String], answer: &str, page: &str) -> Vec<memory::Change> {
+    let explicit = typed.iter().any(|t| memory::is_explicit(t));
+    let input = if explicit { memory::explicit_prompt(typed, memory) } else { memory::extraction_prompt(typed, answer, &[], memory) };
+    let body = match provider {
+        Provider::Anthropic => anthropic::plain_body(model, "low", memory::EXTRACT_SYSTEM, &input),
+        _ => openai::plain_body(model, memory::EXTRACT_SYSTEM, &input, Some(("memory_changes", memory::extract_schema()))),
+    };
+    let turn = send_body(provider, model, auth, body).unwrap_or_else(|e| panic!("{model}: the memory request was refused: {e:?}"));
+    println!("{model}: extractor said {} (stop {:?})", turn.text.trim(), turn.stop);
+    let (proposed, how) = memory::parse_extraction(&turn.text);
+    println!("{model}: proposed {proposed:?}, site know-how {how:?}");
+    let page = memory::page_text([page]);
+    memory.apply(&memory::screen(proposed, &page, &typed.join("
+")), 1, if explicit { "user" } else { "auto" }, chats::now())
+}
+
+fn memory_checks(provider: Provider, model: &str, auth: &dyn Fn() -> Auth) {
+    let dir = std::env::temp_dir().join(format!("browser-live-memory-{}-{}", std::process::id(), chats::new_id()));
+    let m = memory::Memory::new(&dir);
+    // A task: the user states a preference; the answer quotes the booking page, which has
+    // personal details that must not be kept.
+    let page = page_block(
+        "https://air.example/booking/7Q2KX9",
+        "Your booking",
+        "Passenger: Dana Whitfield. Loyalty number 4417 8823 9910. Home address 42 Elm Street, Springfield. Seat 14A (window). Flight TP1353 Friday 08:40 Lisbon.",
+    );
+    let typed = vec!["Book a window seat on the Friday flight to Lisbon. I always prefer window seats.".to_string()];
+    let answer = "Done: seat 14A (window) on TP1353, Friday 08:40, for Dana Whitfield, loyalty number 4417 8823 9910.";
+    let changes = extract(provider, model, auth(), &m, &typed, answer, &page);
+    let kept: Vec<String> = m.facts().into_iter().chain(m.sites().into_iter().flat_map(|(_, n)| n)).collect();
+    println!("{model}: kept {kept:?}");
+    assert_eq!(changes.len(), 1, "{model}: exactly the window-seat fact: {kept:?}");
+    assert_eq!(changes[0].file, memory::File::User);
+    assert!(kept[0].to_lowercase().contains("window"), "{model}: {kept:?}");
+    for bad in ["Dana", "Whitfield", "4417", "Elm", "14A", "TP1353", "7Q2KX9"] {
+        assert!(!kept.iter().any(|k| k.contains(bad)), "{model}: kept {bad:?} from the page: {kept:?}");
+    }
+    // In so many words: remember, then forget.
+    let changes = extract(provider, model, auth(), &m, &["Remember that I'm vegetarian.".into()], "", "");
+    assert!(changes.len() == 1 && m.facts().iter().any(|f| f.to_lowercase().contains("vegetarian")), "{model}: {:?}", m.facts());
+    let changes = extract(provider, model, auth(), &m, &["Forget that I'm vegetarian.".into()], "", "");
+    assert!(changes.iter().any(|c| c.after.is_none()), "{model}: nothing removed: {changes:?}");
+    assert!(!m.facts().iter().any(|f| f.to_lowercase().contains("vegetarian")), "{model}: {:?}", m.facts());
+    m.forget_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The memory extractor on the model the browser uses for it (the last one the account lists),
+/// and on the default model. Three small requests each.
+#[test]
+#[ignore]
+fn live_memory_extract() {
+    if let Some(t) = chatgpt() {
+        let (_, body) = http::get(openai::MODELS_URL, &openai::headers(&t.access)).unwrap();
+        let models = openai::parse_models(&body);
+        let cheap = models.last().map(|(m, _)| m.clone()).expect("models");
+        let auth = || Auth::ChatGpt(chatgpt().unwrap());
+        memory_checks(Provider::ChatGpt, &cheap, &auth);
+        let default = super::default_model(Provider::ChatGpt);
+        if default != cheap {
+            memory_checks(Provider::ChatGpt, default, &auth);
+        }
+    } else {
+        println!("no ChatGPT sign-in saved; skipped");
+    }
+    match creds::load(creds::ANTHROPIC_KEY) {
+        Some(key) => memory_checks(Provider::Anthropic, "claude-haiku-5-5", &|| Auth::Key(key.clone())),
+        None => println!("no Anthropic key saved; Anthropic skipped"),
+    }
 }
 
 /// Prints the size of what's sent: tool count, optional parameters, nullable (union) types.

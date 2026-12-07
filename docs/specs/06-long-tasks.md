@@ -1,6 +1,6 @@
 # 06. Long tasks
 
-Status: Proposed · Phase 1 · Size M · Depends on: none
+Status: Built (see "As built" at the end) · Phase 1 · Size M · Depends on: none
 
 ## Problem
 
@@ -80,12 +80,13 @@ Still working: 100 steps so far, about 40 emails labelled.
   The dock shows the same question.
 - **Hard stop:** at 400 steps, or when the same call returns the same result 3 times in a row:
   "Stopped: this was going in circles. Send a message to steer it." (or "…reached 400 steps").
-- **Compaction:** nothing, except one notice row: "Older steps were summarised to make room."
+- **Compaction:** nothing, except one notice row: "Older steps were summarized to make room."
 - **After a restart:** the panel's chat menu lists saved chats, and the last one reopens as it
   was. A task the browser closed in the middle shows "Stopped: the browser closed." with
   **Continue**. Nothing restarts on its own.
-- **Settings → Agent:** "Keep chats for 30 days" (7 days, 30 days, forever, don't keep) and
-  **Delete all chats**. Each chat in the menu has **Delete**.
+- **The chat menu** (there is no Settings page yet): "Keep chats" (7 days, 30 days, Forever,
+  Don't keep; 30 days by default) and **Delete all chats…** (asks first). Each chat in the menu
+  has **Delete**, and the open one has **Delete this chat**.
 
 ## Design
 
@@ -140,10 +141,12 @@ edited: it stays the full record (for persistence and the panel).
 **OpenAI and ChatGPT** (`src/agent/openai.rs`): the ChatGPT route rejects `truncation`, so
 elision is client-side, done in `input()` while building the request.
 
-- `ToolResult` gains `kind: ResultKind { Read, Shot, Action, Other }`, set in `finish_call`
-  from the tool's name.
-- When the history's estimated size (characters / 4) passes 80k tokens, old results are
-  replaced:
+- A result's kind comes from its call's tool name, read from the assistant turn before it
+  (`tool_use` / `function_call`), not a new field on `ToolResult`: it works the same for a chat
+  loaded from disk, and no constructor changes. Reads are `read_page`, `read_list` and `find`;
+  a screenshot is any image result.
+- When the history's estimated size (characters / 4, a screenshot as 1,600 tokens) passes 80k
+  tokens, old results are replaced (`src/agent/trim.rs`):
   - every `Read` result except the last 3 becomes "[Read of “Inbox” — removed to save space.
     Read again if you need it.]"
   - every `Shot` except the last 2 becomes "[Screenshot removed.]".
@@ -200,6 +203,33 @@ don't) start empty, as for a new chat.
 ### macOS
 
 Nothing differs. Screenshots don't exist there, so no `Shot` results.
+
+## As built
+
+- **Anthropic fields** were checked against the live docs (context editing, threshold
+  compaction): `trigger`, `keep`, `clear_at_least` and `exclude_tools` exist as written, both
+  edits and betas are documented for Opus 5.5, Sonnet 5.5 and Haiku 5.5, and a compaction block
+  streams as `content_block_start` plus one `compaction_delta` (handled in the assembler). The
+  docs don't say whether the two edits may go in one request, and no Anthropic key was
+  available to try it live. So if a request comes back 400 naming context management, that chat
+  switches to the fallback for good (`Chat::trim_here`, saved with it): trimming here plus
+  `thinking.block_binding.prefix_mismatch_behavior: "drop_block"` with its beta, chosen by the
+  body in `anthropic::headers`. A `compaction` stop reason carries on like `pause_turn`.
+- **Interrupted tasks:** a chat is saved with `running: true` while a task runs, so a task the
+  browser closed on during a request (not only one with open calls) gets "Stopped: the browser
+  closed." with **Continue** (a `resume` row). Continue shows "Continue" as the user's message
+  and keeps the chat's own model; if the provider was changed since, it says to switch back.
+- **Check-in** is `Approval::CheckIn { used, note }` on the ask card: "Still working: 100 steps
+  so far." with the model's last line before its calls as the second line, **Keep going** /
+  **Stop here** (Esc). Hard stops: "Stopped: this reached 400 steps. Send a message to steer
+  it." and "Stopped: this was going in circles. Send a message to steer it."
+- **Chat ids** are random and below 2^53, so the panel's JavaScript reads them exactly. Rows get
+  fresh ids when a chat is read from disk.
+- **Live:** `live_chatgpt_long_conversation` trims a small two-read conversation (from 2k tokens
+  instead of 80k, to keep requests small) and checks every listed ChatGPT model accepts it, then
+  that a saved and reloaded chat continues. `live_anthropic_long_conversation` does the same on
+  Anthropic (server-side edits on every turn, the fallback on the last) and is skipped without a
+  key.
 
 ## Safety
 

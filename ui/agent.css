@@ -55,6 +55,16 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .divider-note::before, .divider-note::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 .notice { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: var(--r-l); background: var(--strip); box-shadow: inset 0 0 0 1px var(--line-soft); color: var(--muted); font-size: var(--t-s); line-height: 1.45; }
 .notice svg { width: 15px; height: 15px; margin-top: 1px; }
+.resume { display: flex; gap: 10px; align-items: center; padding: 8px 8px 8px 12px; border-radius: var(--r-l); background: var(--strip); box-shadow: inset 0 0 0 1px var(--line-soft); color: var(--text-soft); font-size: var(--t-s); line-height: 1.45; }
+.resume svg { width: 15px; height: 15px; flex: none; color: var(--muted); }
+.resume span { flex: 1; min-width: 0; }
+.resume .btn-quiet { height: 30px; }
+.memory-row { display: flex; gap: 8px; align-items: center; padding: 2px 2px 2px 0; color: var(--muted); font-size: var(--t-s); line-height: 1.45; }
+.memory-row svg { width: 14px; height: 14px; flex: none; }
+.memory-row .t { flex: 1; min-width: 0; }
+.memory-row .link { flex: none; color: var(--text); font-size: inherit; text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 2px; }
+.memory-row.is-undone .t { text-decoration: line-through; text-decoration-color: var(--faint); }
+.memory-row .undone { flex: none; color: var(--faint); }
 .msg-error { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: var(--r-l); background: var(--warn-tint); color: var(--text); font-size: var(--t-s); line-height: 1.45; }
 .msg-error svg { width: 15px; height: 15px; margin-top: 1px; color: var(--warn); }
 .msg-error .body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -141,6 +151,13 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .mi .l { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mi .tick { width: 15px; display: grid; place-items: center; color: var(--text); }
 .mi:disabled { color: var(--faint); }
+.mi-row { display: flex; align-items: center; }
+.mi-row .mi { flex: 1; min-width: 0; }
+.mi-del { flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--r-s); color: var(--faint); opacity: 0; transition: opacity 80ms, background-color 80ms, color 80ms; }
+.mi-del svg { width: 13px; height: 13px; }
+.mi-row:hover .mi-del, .mi-del:focus-visible { opacity: 1; }
+.mi-del:hover:not(:disabled) { background: var(--field); color: var(--text); }
+.mi-del:disabled { display: none; }
 .ms { height: 1px; margin: 6px 4px; background: var(--line); }
 .mlabel { padding: 6px 10px 4px; color: var(--muted); font-size: var(--t-xs); font-weight: 500; }
 
@@ -186,6 +203,27 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .sent li svg { width: 15px; height: 15px; color: var(--muted); }
 .sent li.never { color: var(--muted); }
 .back-row { margin-top: 18px; display: flex; justify-content: center; }
+.memory h4 { margin: 4px 0 8px; font: 400 var(--t-s)/1.3 var(--ui); color: var(--muted); }
+.mem-group { display: flex; flex-direction: column; margin-bottom: 18px; border-radius: var(--r-l); background: var(--raised); box-shadow: 0 0 0 1px var(--line), var(--shadow-sm); overflow: hidden; }
+.mem-line { display: flex; align-items: center; gap: 4px; padding: 3px 4px 3px 2px; }
+.mem-line + .mem-line, .mem-site + .mem-site, .mem-site-head + .mem-line { border-top: 1px solid var(--line-soft); }
+.mem-text { flex: 1; min-width: 0; height: 30px; padding: 0 10px; border: 0; border-radius: var(--r-s); background: transparent; color: var(--text); font: inherit; font-size: var(--t-s); }
+.mem-text:hover { background: var(--strip); }
+.mem-text:focus { outline: none; background: var(--field); box-shadow: inset 0 0 0 1px var(--text); }
+.mem-del { width: 26px; height: 26px; flex: none; display: grid; place-items: center; border-radius: var(--r-s); color: var(--faint); }
+.mem-del:hover { background: var(--hover); color: var(--text); }
+.mem-del svg { width: 13px; height: 13px; }
+.mem-site-head { width: 100%; display: flex; align-items: center; gap: 8px; padding: 9px 12px; text-align: left; color: var(--text-soft); font-size: var(--t-s); }
+.mem-site-head:hover { background: var(--strip); }
+.mem-site-head svg { width: 14px; height: 14px; flex: none; color: var(--faint); }
+.mem-site .mem-line { padding-left: 18px; }
+.mem-empty { margin: 0; padding: 10px 12px; color: var(--faint); font-size: var(--t-s); }
+.mem-foot { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; margin-top: 4px; }
+.mem-switch { display: flex; align-items: center; gap: 10px; color: var(--text); font-size: var(--t-s); }
+.mem-switch .track { width: 30px; height: 18px; flex: none; padding: 2px; border-radius: 9px; background: var(--line-strong); transition: background-color 160ms; }
+.mem-switch .knob { display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--raised); box-shadow: var(--shadow-sm); transition: transform 160ms var(--ease); }
+.mem-switch[aria-checked="true"] .track { background: var(--ink); }
+.mem-switch[aria-checked="true"] .knob { transform: translateX(12px); }
 
 /* ------------------------------------------------------------------ dock */
 /* Its own small window over the page; the host sizes the window to it. */

@@ -516,6 +516,7 @@ pub fn shutdown() {
             if let Some(mut browser) = guard.take() {
                 browser.save_session();
                 session::save_library(&mut browser.library);
+                browser.agent.save_chat(true);
                 browser.close_all();
             }
         }
@@ -2773,6 +2774,7 @@ impl Browser {
                     self.ui_dirty = true;
                 }
                 self.save_session();
+                self.agent.save_chat(false);
                 if self.library.dirty && self.library_saved_at.elapsed() >= LIBRARY_SAVE_EVERY {
                     session::save_library(&mut self.library);
                     self.library_saved_at = Instant::now();
