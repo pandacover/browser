@@ -439,3 +439,47 @@ fn live_act_batch_select() {
         name == "act" && checks && got == want
     });
 }
+
+const GMAIL: &str = "https://mail.google.com/mail/u/0/#inbox";
+
+/// A read_page of a Gmail inbox: the search box, the select-all box, the toolbar and 12 rows,
+/// each opened by its link.
+fn gmail_read() -> String {
+    let mut body = String::from("Search mail\nInbox\n");
+    let mut els = String::from("Elements you can act on (by ref):\ne10 textbox “Search mail”\ne11 button “Search mail”\ne20 checkbox “Select” (not checked)\ne21 button “Refresh”\ne22 button “More”\n");
+    for i in 0..12 {
+        let from = SENDERS[i % SENDERS.len()];
+        body.push_str(&format!("{from} · Message {i} from {from} · Dec {}\n", 1 + i));
+        els.push_str(&format!("e{} checkbox “Select” (not checked) (in “{from} · Message {i}”)\ne{} link “{from} · Message {i} from {from}”\n", 101 + i * 10, 102 + i * 10));
+    }
+    format!("Tab 1:\n{}", super::page_block(GMAIL, "Inbox - Gmail", &format!("{body}\n{els}").trim_end()))
+}
+
+/// 05: with Gmail's note given (as the browser adds it to the first result on Gmail), the model
+/// searches with from: before acting, instead of working through the rows it can see.
+#[test]
+#[ignore]
+fn live_gmail_note_bulk_path() {
+    rate("05 gmail note", |p, m, auth| {
+        let notes = super::skills::built_ins();
+        let mut sent = std::collections::HashSet::new();
+        let mut answer = |c: &super::types::ToolCall| {
+            let mut text = match c.name.as_str() {
+                "get_browser_state" => format!(r#"{{"spaces":[{{"space_id":1,"name":"Home","showing":true,"tabs":[{{"tab_id":1,"title":"Inbox - Gmail","url":"{GMAIL}"}}]}}],"active_tab":1,"working_tab":1}}"#),
+                "read_page" | "find" | "read_list" => gmail_read(),
+                _ => "Done.".into(),
+            };
+            if c.name != "get_browser_state" {
+                super::skills::attach(&mut text, GMAIL, &notes, &[], &mut sent);
+            }
+            text
+        };
+        let reads = ["get_browser_state", "read_page", "find", "read_list", "screenshot", "wait_for", "scroll"];
+        let calls = play(p, m, auth, "Gmail is open in tab 1 and the agent may click and type there. Label all my recent emails from Stripe as Receipts.", &mut answer, &|calls| calls.iter().any(|c| !reads.contains(&c.name.as_str())));
+        let first = calls.iter().find(|c| !reads.contains(&c.name.as_str()));
+        let input = first.and_then(|c| c.input.as_ref().ok()).map(|v| v.to_string()).unwrap_or_default().to_lowercase();
+        let searched = input.contains("from:stripe") || input.contains("from%3astripe");
+        println!("  first action: {:?}; a from: search: {searched}", first.map(|c| &c.name));
+        searched
+    });
+}

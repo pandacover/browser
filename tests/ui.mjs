@@ -1142,6 +1142,58 @@ await check("agent: a batch's question lists each sensitive item (escaped)", asy
   await page.close();
 });
 
+await check("agent: site notes are listed, turned off, edited, reset and added from the model menu", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  await page.click("#model");
+  await page.click("#menu button:has-text('Site notes')");
+  eq((await sent(page)).pop(), { cmd: "notes" });
+  const gmail = { name: "gmail", title: "Gmail", builtIn: true, copy: false, learned: false, on: true, matches: ["https://mail.google.com/*"], text: "---\nname: gmail\n---\nTips" };
+  const shop = { name: "shop", title: "<b>Shop</b>", builtIn: false, copy: false, learned: true, on: false, matches: ["https://shop.example/*"], text: "---\nname: shop\n---\nMine" };
+  const notes = { list: [gmail, shop], errors: [{ file: "bad.md", error: "The header needs a title." }], template: "---\nname: example\n---\nNew", saved: 0, failed: 0, error: "" };
+  await deliver(page, agentState({ notes }));
+  eq(await page.evaluate(() => [document.querySelector("#notes").hidden, document.querySelector("#transcript").hidden, document.querySelector("#composer").hidden]), [false, true, true]);
+  const rows = () => page.evaluate(() => [...document.querySelectorAll("#notes .note")].map((n) => n.innerText.replace(/\s+/g, " ").trim()));
+  eq(await rows(), ["Gmail Built in · On Edit Turn off", "<b>Shop</b> Yours · learned · Off Edit Turn on Delete"]);
+  eq(await page.evaluate(() => document.querySelector("#notes .note b b")), null, "titles are text");
+  eq(await page.evaluate(() => document.querySelector("#notes .errors").innerText.trim()), "bad.md: The header needs a title.");
+  await page.click('[data-note-off="gmail"]');
+  eq((await sent(page)).pop(), { cmd: "noteOff", name: "gmail", off: true });
+  await page.click('[data-note-off="shop"]');
+  eq((await sent(page)).pop(), { cmd: "noteOff", name: "shop", off: false });
+  await page.click('[data-note-delete="shop"]');
+  eq((await sent(page)).pop(), { cmd: "noteDelete", name: "shop" });
+  // Editing a built-in makes the user's copy; a copy can be reset.
+  await page.click('[data-note-edit="gmail"]');
+  eq(await page.evaluate(() => document.querySelector("#notes textarea").value), gmail.text);
+  await page.fill("#notes textarea", "---\nname: gmail\n---\nBetter");
+  await page.click("#notes [data-note-save]");
+  const save = (await sent(page)).pop();
+  eq([save.cmd, save.name, save.text], ["noteSave", "gmail", "---\nname: gmail\n---\nBetter"]);
+  await deliver(page, agentState({ notes: { ...notes, failed: save.seq, error: "The header needs a title." } }));
+  eq(await page.evaluate(() => [document.querySelector("#notes textarea").value, document.querySelector("#notes .error").textContent]), ["---\nname: gmail\n---\nBetter", "The header needs a title."], "a refused save stays open");
+  await page.click("#notes [data-note-save]");
+  const again = (await sent(page)).pop();
+  await deliver(page, agentState({ notes: { ...notes, list: [{ ...gmail, builtIn: false, copy: true }, shop], saved: again.seq } }));
+  eq(await page.evaluate(() => document.querySelector("#notes textarea")), null, "a save closes the editor");
+  eq((await rows())[0], "Gmail Your copy of a built-in · On Edit Turn off Reset");
+  await page.click('[data-note-delete="gmail"]');
+  eq((await sent(page)).pop(), { cmd: "noteDelete", name: "gmail" });
+  // A new note starts from the template; Cancel leaves without saving.
+  await page.click("#notes [data-note-new]");
+  eq(await page.evaluate(() => document.querySelector("#notes textarea").value), notes.template);
+  await page.click("#notes [data-note-cancel]");
+  eq(await page.evaluate(() => document.querySelector("#notes textarea")), null);
+  // A question from a running task isn't hidden behind the notes.
+  const ask = { id: 9, title: "Click these 2 on mail.example.com?", body: "", yes: "Allow", no: "Not now", warn: true, url: "", tab: null };
+  await deliver(page, agentState({ notes, phase: "asking", ask }));
+  eq(await page.evaluate(() => [document.querySelector("#notes").hidden, document.querySelector(".ask h3")?.textContent]), [true, ask.title]);
+  await deliver(page, agentState({ notes }));
+  await page.click("#notes [data-act='closeNotes']");
+  eq((await sent(page)).pop(), { cmd: "closeNotes" });
+  await page.close();
+});
+
 await check("agent: the model menu lists models and effort, and switches provider", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState());

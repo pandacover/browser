@@ -1244,9 +1244,18 @@ impl Browser {
         format!("{summary}\n{}", agent::page_block(v["url"].as_str().unwrap_or_default(), v["title"].as_str().unwrap_or_default(), &body))
     }
 
-    fn op_done(&mut self, output: ToolOutput, detail: Option<String>) -> bool {
+    fn op_done(&mut self, mut output: ToolOutput, detail: Option<String>) -> bool {
         if let Some(op) = self.agent.op.take() {
-            let done = Done { output, text: op.text, detail: detail.unwrap_or_default(), undo: op.undo };
+            let mut detail = detail.unwrap_or_default();
+            // The site's notes (05), the first time this chat works on a page there.
+            let url = self.tab(op.tab).map(|t| t.url.clone()).unwrap_or_default();
+            if let ToolOutput::Text(text) = &mut output {
+                if let Some(title) = self.agent.site_note(&url, text) {
+                    let note = format!("Using notes for {title}");
+                    detail = if detail.is_empty() { note } else { format!("{detail} · {note}") };
+                }
+            }
+            let done = Done { output, text: op.text, detail, undo: op.undo };
             self.finish_call(&op.call.id, op.row, Outcome::Ok(done));
         }
         false

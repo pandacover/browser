@@ -179,6 +179,17 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .waiting { margin-top: 14px; display: flex; align-items: center; gap: 12px; padding: 14px; border-radius: var(--r-l); box-shadow: 0 0 0 1px var(--line); color: var(--text-soft); font-size: var(--t-s); line-height: 1.45; animation: rise 240ms var(--ease) both; }
 .waiting .spin { width: 16px; height: 16px; flex: none; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--text); animation: spin .8s linear infinite; }
 .waiting .grow { flex: 1; }
+.notes-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.note-list { display: flex; flex-direction: column; gap: 2px; }
+.note { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: var(--r-l); background: var(--field); }
+.note .t { display: flex; flex-direction: column; min-width: 0; }
+.note .t b { font-weight: 500; color: var(--text); overflow-wrap: anywhere; }
+.note .t span { color: var(--muted); font-size: var(--t-s); }
+.note-actions { display: flex; gap: 10px; flex: none; }
+.note-actions button.link, .notes button.link { color: var(--text); font-size: var(--t-s); text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 2px; }
+.notes .errors { margin: 12px 0 0; padding-left: 18px; color: var(--muted); font-size: var(--t-s); line-height: 1.5; }
+.note-text { flex: 1; min-height: 260px; width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-l); background: var(--field); color: var(--text); font: 12.5px/1.5 "Cascadia Mono", Consolas, ui-monospace, monospace; resize: vertical; }
+.notes .actions { margin-top: 12px; }
 .setup-error { margin-top: 14px; padding: 10px 12px; border-radius: var(--r-l); background: var(--warn-tint); color: var(--text); font-size: var(--t-s); line-height: 1.45; }
 .sent { margin: 26px 0 0; }
 .sent h4 { margin: 0 0 12px; font: 400 var(--t)/1.3 var(--ui); color: var(--muted); }

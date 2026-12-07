@@ -127,6 +127,16 @@ pub(super) struct AgentUi {
     draft: Option<String>,
     draft_seq: u64,
     focus_seq: u64,
+    /// Site notes (05): all of them, the user's files that couldn't be read, and the panel's
+    /// list (open, the last save it took or refused, and why).
+    skills: Vec<crate::agent::skills::Skill>,
+    skill_errors: Vec<(String, String)>,
+    /// The file each of the user's notes was read from, by name.
+    skill_files: Vec<(String, String)>,
+    notes_open: bool,
+    notes_saved: u64,
+    notes_failed: u64,
+    notes_error: String,
     /// The name `ui/agent-page.js` installs itself under, random per run of the browser.
     pub script_id: String,
     /// Something finished outside the event that started it (a tab loaded, a tab closed):
@@ -140,7 +150,14 @@ impl AgentUi {
         let grants = Grants { sites: settings.sites.clone(), ..Default::default() };
         let provider = settings.provider.unwrap_or(Provider::Anthropic);
         let model = settings.model_for(provider);
-        AgentUi {
+        let mut ui = AgentUi {
+            skills: Vec::new(),
+            skill_errors: Vec::new(),
+            skill_files: Vec::new(),
+            notes_open: false,
+            notes_saved: 0,
+            notes_failed: 0,
+            notes_error: String::new(),
             open: false,
             ready: [false; 2],
             views: [None, None],
@@ -189,7 +206,9 @@ impl AgentUi {
             kick: false,
             settings,
             grants,
-        }
+        };
+        ui.reload_skills();
+        ui
     }
 
     pub fn busy(&self) -> bool {
@@ -578,6 +597,7 @@ impl Browser {
             "draftSeq": a.draft_seq,
             "focus": a.focus_seq,
             "keys": { "toggle": actions::shortcut("Ctrl+J") },
+            "notes": a.notes_json(self.active.and_then(|t| self.tab(t)).map_or("", |t| t.url.as_str())),
         })
     }
 
@@ -608,6 +628,7 @@ impl Browser {
                 self.agent_start(&text("text"), tab);
             }
             "stop" => self.stop_agent("Stopped."),
+            cmd @ ("notes" | "closeNotes" | "noteSave" | "noteOff" | "noteDelete") => self.notes_message(cmd, &msg),
             "approve" => {
                 if let Some(id) = msg["id"].as_u64() {
                     self.approve(id, msg["yes"].as_bool().unwrap_or(false));
@@ -921,11 +942,15 @@ impl Browser {
         self.agent.add_row(RowKind::User, &text, "");
         let tab = tab.or(self.active).filter(|&t| self.tab(t).is_some() && !self.agent.is_signin_tab(t));
         self.agent.tab = tab;
-        let context = match tab.and_then(|t| self.tab(t)) {
+        let mut context = match tab.and_then(|t| self.tab(t)) {
             Some(t) if t.url == NEW_TAB_URL || t.url.is_empty() => format!("\n\n(The user is on tab {}, a new tab page.)", t.id),
             Some(t) => format!("\n\n{}", agent::page_block(&t.url, &t.title, &format!("The tab the user is on: tab {}.", t.id))),
             None => String::new(),
         };
+        // The site's notes (05), so the first plan is right.
+        if let Some(url) = tab.and_then(|t| self.tab(t)).map(|t| t.url.clone()) {
+            self.agent.site_note(&url, &mut context);
+        }
         let mut message = std::mem::take(&mut self.agent.pending).join("\n\n");
         if !message.is_empty() {
             message.push_str("\n\n");
@@ -1361,6 +1386,8 @@ fn sensitive_many_items(items: &[String]) -> Vec<String> {
     }
     out
 }
+
+mod notes;
 
 #[cfg(test)]
 mod tests {

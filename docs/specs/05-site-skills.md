@@ -49,11 +49,13 @@ reasoning are replayed against them. So site advice can't go there without break
 ## What the user sees
 
 - When the agent first works on a matching site in a chat, the step row gets a small detail:
-  "Using notes for Gmail". Clicking it opens the note.
-- In Settings → Agent → Site notes, there's a list: "Gmail · built in · On", and the user's own
-  notes. Each row has **Edit**, **Turn off** and, for user notes, **Delete**. **New note** opens
-  a blank file with the header filled in.
-- Editing a built-in makes a user copy ("Your copy of Gmail"), and **Reset** removes the copy.
+  "Using notes for Gmail". (Not clickable yet: rows don't carry a link to a note.)
+- The browser has no Settings page, so the list lives in the agent panel: the model menu's
+  **Site notes** opens it in place of the chat. It lists "Gmail · Built in · On" and the user's
+  own notes. Each row has **Edit**, **Turn off** and, for user notes, **Delete**. **New note**
+  opens an editor with the header filled in for the page on screen. **Done** goes back.
+- Editing a built-in makes a user copy ("Your copy of a built-in"), and **Reset** removes the
+  copy. Files that can't be read are listed under the notes with the reason.
 
 ## Design
 
@@ -70,8 +72,11 @@ match: ["https://mail.google.com/*"]
 Notes, in short imperative lines.
 ```
 
-- `match` is a list of URL globs. `*` matches any run of characters, and the scheme and host
-  must match exactly (no `*` in the host except a leading `*.`).
+- `match` is a list of URL globs (http or https). `*` matches any run of characters, and the
+  scheme and host must match exactly (no `*` in the host except a leading `*.`). `*.example.com`
+  also matches `example.com`, a port is part of the host, a glob with no path matches every
+  path, and the URL's `#fragment` is ignored.
+- `learned: true` marks a note from 17. Other header keys are refused.
 - `name` is unique; a user file with a built-in's name replaces it.
 - A note is at most 4,000 characters. Longer files are refused with that message in Settings.
 
@@ -90,13 +95,21 @@ pub fn load() -> Vec<Skill>;                       // built-ins overlaid by user
 pub fn for_url<'a>(all: &'a [Skill], url: &str, off: &[String]) -> Option<&'a Skill>; // first match, most specific glob wins
 ```
 
+"Most specific" is the matching glob with the most literal (non-`*`) characters, so
+`https://mail.google.com/*` beats `https://*.google.com/*`. `load` is `AgentUi::reload_skills`
+in `src/browser/agent_run/notes.rs` (`session::load_skill_files` reads the folder), run at
+startup, when the notes list opens and after each save.
+
 ### Getting a note into context
 
 The prefix stays fixed and the notes are appended.
 
-1. `AgentUi` gains `notes_sent: HashSet<String>` (skill names), cleared in `new_chat`.
-2. When a page tool finishes (`finish_call`) on a tab whose URL matches a skill not yet in
-   `notes_sent`, Rust appends the note to that tool result's text, after the page block:
+1. `Chat` gains `notes_sent: HashSet<String>` (skill names). Kept on the chat rather than
+   `AgentUi`, a new chat starts empty and a reopened chat keeps what it was given.
+2. When a page tool finishes on a tab whose URL matches a skill not yet in `notes_sent`, Rust
+   appends the note to that tool result's text, after the page block. The hook is `op_done` in
+   `tools.rs`, where every page call that succeeds with text ends (read_page, find, read_list,
+   the actions and `act`); `finish_call` doesn't know the tab:
 
 ```
 <site_notes site="Gmail" from="browser">
@@ -117,8 +130,9 @@ for both providers. The note becomes part of history and is persisted with it (0
 
 Page text can't forge a note:
 
-- `page_block` already escapes `</page>`. It also escapes `<site_notes` inside page text as
-  `&lt;site_notes`.
+- `page_block` already escapes `</page>`. It also escapes `<site_notes` and `</site_notes`
+  inside page text, in any case, as `&lt;site_notes` (`skills::escape_tag`). A note's own body
+  goes through the same escape, so it can't close its block early.
 - Notes are only ever added outside the `<page>` block.
 
 The user's own message also matches: if the active tab matches when the user sends a message,
@@ -177,10 +191,15 @@ check.
 
 ### Panel and Settings
 
-- The step row's detail ("Using notes for Gmail") is set in `finish_call` when a note is
-  appended. `agent.js` shows `detail` already; the click opens Settings at that note.
-- Settings: a list and a plain `<textarea>` editor. Saving validates the front matter and size,
-  then writes with `write_atomic`.
+- The step row's detail ("Using notes for Gmail") is set in `op_done` when a note is appended,
+  after any detail the step already has. `agent.js` shows `detail` already.
+- The notes list: a list and a plain `<textarea>` editor in the panel. The panel sends `notes`,
+  `closeNotes`, `noteSave {name, text, seq}`, `noteOff {name, off}` and `noteDelete {name}`;
+  while it's open the state carries `notes: {list, errors, template, saved, failed, error}`.
+  Saving validates the front matter and size in Rust, then writes `<name>.md` with
+  `write_atomic`; a refused save keeps the editor open with the reason. Only names in the loaded
+  list are deleted or turned off, and a name is checked (lowercase letters, digits, dashes)
+  before it becomes a file name.
 
 ### Learning (17)
 
@@ -221,9 +240,13 @@ Nothing differs.
   - `page_block` escapes `<site_notes`.
 - Unit (`agent_run`): a note is appended once per chat; it's after the page block; `new_chat`
   resets it; the system prompt is byte-identical across chats.
-- Live (`src/agent/live.rs`), for each saved provider: give the model a fake Gmail read plus the
-  Gmail note and "label all my recent emails from Stripe as Receipts". Assert its plan uses a
-  `from:` search and select-all, not opening emails. Check the rate over 5 runs.
+- Live (`src/agent/live.rs`, `live_gmail_note_bulk_path`), for each saved provider: give the
+  model a fake Gmail read plus the Gmail note and "label all my recent emails from Stripe as
+  Receipts". Assert its first action is a `from:` search, not working through the rows it can
+  see. Check the rate over 5 runs. (The run stops at that first action, so select-all isn't
+  checked.)
+- `tests/ui.mjs`: the notes list, turning a note off, editing (a refused save stays open),
+  Reset, New note and Done.
 - Manual, by a person with a test Gmail account: every Gmail note line, before each release
   that changes the note.
 
