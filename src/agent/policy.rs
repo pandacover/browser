@@ -172,6 +172,8 @@ pub enum Approval {
     /// Put the user's files into a page: "Upload cv.pdf to jobs.example.com?" (once per chat
     /// per site).
     Upload { origin: String, names: Vec<String> },
+    /// Run more than a few workers at once (spec 09): "Run 20 workers on greenhouse.io?"
+    Fanout { count: usize, sites: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq)]

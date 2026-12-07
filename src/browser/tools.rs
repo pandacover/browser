@@ -287,6 +287,9 @@ pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String
         }
         "wait_for_download" => pair("Waiting for the download".into(), "Downloaded".into()),
         other => {
+            if let Some(p) = agent::fanout::phrases(other, input) {
+                return p;
+            }
             // A connected server's tool: "Linear · Creating issue".
             if let Some(t) = agent::mcp::find(b.agent.chat_tools(), other) {
                 let label = format!("{} · {}", t.server_name, t.title);
@@ -336,6 +339,10 @@ impl Browser {
             }
         };
         self.offer_google(&input);
+        // Sub-agents (09): run_in_parallel, a worker's finish, and what a worker may use.
+        if let Some(going) = self.start_fanout_call(&call, row, &input) {
+            return going;
+        }
         let Some(action) = actions::find(&call.name).filter(|a| a.tool) else {
             // A connected server's tool?
             if let Some(going) = self.start_mcp_call(&call, row, &input) {
@@ -439,6 +446,9 @@ impl Browser {
         }
         if call.name == "upload_file" {
             return self.begin_upload(call, row, &input, Some(approval));
+        }
+        if let Some(going) = self.run_approved_fanout(&call, row) {
+            return going;
         }
         if actions::find(&call.name).is_none() {
             return self.run_mcp_call(call, row);
@@ -1327,6 +1337,10 @@ impl Browser {
         let (verb, target) = page_target(name, input, &loc);
         let origin = policy::origin_of(&url);
         let page = policy::check_page(&origin, &verb, &target, &self.agent.grants, self.agent.is_signin_tab(tab));
+        // What kind of sensitive target it is (a worker's batch answer depends on it), and an
+        // "Allow for all in this batch" that covers it (09).
+        self.agent.t.sensitive = target.sensitive.clone();
+        let approved = approved.or_else(|| self.agent.batch_allowed(&page, target.sensitive.as_deref()));
         let typing = match name {
             "type_text" => policy::check_typing(&origin, input["text"].as_str().unwrap_or_default(), &self.agent.t.watch.reads),
             _ => Decision::Run,

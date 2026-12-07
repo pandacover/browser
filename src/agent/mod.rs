@@ -8,6 +8,7 @@
 pub mod anthropic;
 pub mod budget;
 pub mod chats;
+pub mod fanout;
 pub mod creds;
 pub mod google;
 pub mod files;
