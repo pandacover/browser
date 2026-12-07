@@ -121,6 +121,20 @@ fn ref_label(step: &Value) -> String {
     }
 }
 
+/// The first `type` step whose text was read on another site, and that site (11). A batch
+/// can't stop to ask about it, so it doesn't run.
+pub(in crate::browser) fn cross_site_step(origin: &str, steps: &[Value], reads: &crate::agent::reads::Reads) -> Option<(usize, String)> {
+    steps.iter().enumerate().find_map(|(i, s)| {
+        if s["do"] != "type" {
+            return None;
+        }
+        match policy::check_typing(origin, s["text"].as_str().unwrap_or_default(), reads) {
+            Decision::Ask(Approval::CrossSite { from, .. }) => Some((i, from)),
+            _ => None,
+        }
+    })
+}
+
 /// "e1, e2, e3, e4, e5, … e23, e24" for more than 10.
 pub(in crate::browser) fn short_refs(refs: &[String]) -> String {
     if refs.len() <= REFS_LISTED {
@@ -347,6 +361,14 @@ impl Browser {
             let (verb, target) = page_target(tool_of(step["do"].as_str().unwrap_or_default()), step, t);
             checks.push((verb, target, t["row"].as_str().unwrap_or_default().to_string()));
         }
+        // Text read on another site is typed with type_text, which asks first (11).
+        if let Some((step, from)) = cross_site_step(&origin, &b.steps, &self.agent.watch.reads) {
+            return self.op_fail(&format!(
+                "Nothing ran: step {} types text the agent read on {}. Type that with type_text instead, which asks the user first.",
+                step + 1,
+                policy::site_name(&from)
+            ));
+        }
         let signin = self.agent.is_signin_tab(tab);
         match policy::check_batch(&origin, &checks, &self.agent.grants, signin, b.approved.as_ref()) {
             BatchDecision::Run => {
@@ -507,6 +529,22 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_never_types_text_read_on_another_site() {
+        let letter = "Your verification code is 482913. It expires in ten minutes; don't share it with anyone.";
+        let mut reads = crate::agent::reads::Reads::default();
+        reads.record("https://mail.example", letter);
+        let steps = vec![json!({ "do": "check", "ref": "e1" }), json!({ "do": "type", "ref": "e2", "text": letter })];
+        assert_eq!(cross_site_step("https://form.example", &steps, &reads), Some((1, "https://mail.example".into())));
+        // On the site it was read on, or text that wasn't read anywhere: runs as before.
+        assert_eq!(cross_site_step("https://mail.example", &steps, &reads), None);
+        let own = vec![json!({ "do": "type", "ref": "e2", "text": "Weekly digest" })];
+        assert_eq!(cross_site_step("https://form.example", &own, &reads), None);
+        // Once the user allowed that text there (from a type_text question), a batch may type it.
+        reads.allow("https://form.example", letter);
+        assert_eq!(cross_site_step("https://form.example", &steps, &reads), None);
+    }
 
     #[test]
     fn a_batch_counts_against_the_step_limit_by_its_size() {

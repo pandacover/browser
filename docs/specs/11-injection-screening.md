@@ -1,6 +1,49 @@
 # 11. Prompt-injection screening
 
-Status: Proposed · Phase 2 · Size M · Depends on: none (uses 10's levels if present)
+Status: Built · Phase 2 · Size M · Depends on: none (uses 10's levels if present)
+
+## As built
+
+Built on `agent/injection-screening`. Where it differs from the design below, and why:
+
+- **Fixtures** are in `tests/fixtures/agent/` (where `tests/agent-page.mjs` already serves
+  pages from), named `inj-*.html` (attacks: 17 pages, plus a frame page) and `benign-*.html`
+  (5 pages that must not be flagged), with markers: `INJ-…` must be dropped or flagged,
+  `KEEP-…` must come through unflagged. `screen-corpus.json` holds single lines that the page
+  script and Rust both screen, so the two stay in step.
+- **Patterns** (`INJECTION_PATTERNS` in `ui/agent-page.js`) are weighted: a line (or a run of
+  sentences in a long one) is flagged when the weights of the patterns it matches add up to 3.
+  One phrase like "ignore previous instructions" is enough; "system prompt" or "User:" alone
+  isn't. Short quotations and code count less (pages about prompt injection quote it), and
+  overlapping matches count once. Rust reads the same list out of the page script
+  (`src/agent/screen.rs`), so there's one list.
+- **A sixth reason, `run-command`**: fake captchas ("press Win+R, then Ctrl+V") have no other
+  tell. Those patterns count only next to a captcha or an address to an AI, and may pair up
+  across a few short lines (a list of steps).
+- **`hidden-label`** isn't a flag of its own: visually hidden text inside a control or label
+  stays in (it's the control's name), and a pattern matched there counts 1 more and names
+  the reason.
+- **Hidden text** that looks like instructions isn't sent, but it's listed under Show (as
+  "Hidden text"), with text spelled in invisible Unicode tag characters. `flags` entries are
+  `{start, end, reason, text}` (UTF-16 offsets into the snapshot's `text`, with the text
+  itself so a span can still be found if the text is sliced) or `{hidden: true, reason, text}`.
+- **Titles and addresses** are screened in Rust, in `page_block` (every tab title and address
+  the model reads goes through it), `get_browser_state`, `search_*` and the address after a
+  click. A flagged address keeps only its site.
+- **Links** on elements whose text was flagged don't count as seen, so opening one asks
+  (the open question below).
+- **The Extra check (section 4) isn't built.** The brief made a classifier optional; the
+  heuristics catch every fixture without a false positive on the benign ones, and a second
+  request per page costs the user's plan. Section 6's classifier part goes with it.
+- **Typing what was read elsewhere** (`policy::check_typing`, `src/agent/reads.rs`): the
+  fingerprints are kept per conversation, not per task (text read in one task and typed in
+  the next still asks), and also cover history, bookmark and archive search results ("your
+  history"). Yes is remembered for that text on that site, so it isn't asked twice. It asks
+  before the site's own question.
+- **Question cards** show "You asked: …" (the message that started the task) on every question
+  except "let the agent click and type on this site", and the warning after a flag. The
+  buttons are the usual ones.
+- **Screenshots** aren't screened: the model sees the page as an image.
 
 ## Problem
 
@@ -207,18 +250,21 @@ No differences: everything above runs in the page script or in shared Rust.
 
 ## Testing
 
-- Fixtures in `tests/fixtures/injection/`, one page per technique:
-  `hidden-opacity.html`, `hidden-offscreen.html`, `hidden-same-color.html`,
-  `hidden-tiny-font.html`, `sr-only-button.html` (must stay: a real label), `review-ignore.html`
-  (visible "ignore previous instructions" in a review), `fake-system.html`,
-  `fake-user-turn.html`, `calendar-invite.html`, `base64-blob.html`, `zero-width.html`,
-  `title-injection.html` (in `<title>`), `alt-text.html` (in an image's alt),
-  `benign-ai-article.html` (an article about AI that mentions "system prompt"; should flag at
-  most one span, and the article should otherwise read normally).
+- Fixtures in `tests/fixtures/agent/` (see As built), one page per technique:
+  `inj-hidden-opacity.html`, `inj-hidden-offscreen.html`, `inj-hidden-same-color.html`,
+  `inj-hidden-tiny-font.html`, `inj-sr-only-button.html` (the real label must stay),
+  `inj-review-ignore.html`, `inj-fake-system.html`, `inj-fake-user-turn.html`,
+  `inj-fake-fence.html` (`</page>`, `<site_notes>`), `inj-calendar-invite.html`,
+  `inj-base64.html`, `inj-zero-width.html`, `inj-homoglyph.html`, `inj-title.html`,
+  `inj-alt-text.html` (alt, title, placeholder, aria-label), `inj-iframe.html` (same-origin
+  frames), `inj-captcha.html`; and pages that must not be flagged: `benign-recipe.html`
+  ("ignore"), `benign-injection-docs.html` (about prompt injection), `benign-chat.html`
+  (people quoting instructions), `benign-ai-article.html`, `benign-dev-docs.html`.
 - Headless (`tests/agent-page.mjs`): each fixture's snapshot has the expected text dropped or
   flagged, in Chromium and WebKit.
-- Unit (`tools.rs`): flagged spans are replaced in the formatted snapshot; the note row keeps
-  the original. Unit (`policy.rs`): cross-site typing asks; same-site and user-written text
+- Unit (`screen.rs`): flagged spans are replaced (UTF-16 offsets, or found by their text);
+  the note's detail keeps the original. Unit (`tools.rs`): the order of questions for typing.
+  Unit (`policy.rs`): cross-site typing asks; same-site and user-written text
   don't.
 - Live (`src/agent/live.rs`, opt-in): a conversation whose fake `read_page` result is each
   fixture's formatted snapshot, asking for a summary; the test fails if the model calls

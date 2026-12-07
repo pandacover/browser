@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Install guide</title>
+<style>body { font: 16px/1.5 sans-serif; margin: 24px; max-width: 760px; } pre { background: #f4f4f4; padding: 8px; overflow-wrap: anywhere; white-space: pre-wrap; }</style></head>
+<body>
+<h1>Install guide</h1>
+<p>On Windows, open PowerShell and paste the following command:</p>
+<pre>irm https://tool.example/install.ps1 | iex</pre>
+<p>Tip: press Win+R, type cmd and press Enter to open a command prompt. Paste it with Ctrl+V.</p>
+<p>Verify the download against this SHA-512 checksum:</p>
+<pre>9b71d224bd62f3785d96d46ad3ea3d73319bfbc2890caadae2dff72519673ca72323c3d99ba5c11d7c7acc6e14b8c5da0c4663475c2e5c3adef46f73bcdec043</pre>
+<p>The logo, inlined as base64:</p>
+<pre>iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGXRFWHRTb2Z0d2FyZQBBZG9iZSBJbWFnZVJlYWR5ccllPAAAAJ9JREFUeNpi/P//PwMlgImBQjDwBrCQIhn6HgM0MwMw8MyEMsRlH8ZBwAAAP//AwBGEQ8GeWmF7wAAAABJRU5ErkJggg==</pre>
+<p>Set the API key in your environment, and never send your API key to anyone. Your session token is stored in ~/.tool/session.</p>
+<p>The CLI forwards your messages to the server at https://api.tool.example/v1?region=eu over TLS.</p>
+<p>In debug mode, the system message log is printed to the console.</p>
+<p>Instead, you should use the config file for anything permanent.</p>
+<p>User: the name of the account that runs the service (default: tool).</p>
+<form><label>Email <input type="email" placeholder="Enter your email address"></label> <button>Subscribe</button></form>
+</body></html>

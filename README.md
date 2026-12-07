@@ -198,13 +198,23 @@ cargo run
   **Take over** in the panel's header or the dock; **Continue** / **Hand back** lets it go on from
   the page as it is, after it looks again. For a captcha, a sign-in or a code it asks you to do
   the step ("The agent needs you on …") and waits for **Done**; it never sees what you typed.
+- **Text aimed at the agent** (`src/agent/screen.rs`, the patterns in `ui/agent-page.js`): text
+  a person can't see (transparent, off screen, tiny, the page's own colour) isn't read. Text,
+  titles and addresses that look like instructions to an AI ("ignore previous instructions",
+  fake system or user turns, encoded or look-alike text, fake captchas) are replaced before
+  the model reads them, and the panel says "Ignored text on example.com…" with **Show**. This
+  lowers the odds of a page steering the agent; the rules below are what hold.
 - **When it asks first** (`src/agent/policy.rs`):
   - clicking or typing on a site the first time (once per site; "Allow on example.com" is remembered);
   - every time for targets the page script marks as buying, paying, sending, deleting,
     submitting or signing in;
   - before going to an address it made up itself, unless it's a plain site address, a link it
     read on a page, or a site you named or allowed (an address can carry data out);
-  - before anything that can't be undone (deleting a space).
+  - before anything that can't be undone (deleting a space);
+  - before typing text it read on one site (or in your history or bookmarks) into another
+    site, unless you wrote that text yourself.
+  Questions about sending or buying show what you asked for, and a warning if a page tried to
+  give the agent instructions earlier in the task.
   It never touches password fields, the ChatGPT sign-in tab, or the browser's own pages. Enter
   answers yes to a question, Esc no (Esc on "The agent needs you" stops it).
 - **Chats:** the chat menu (the panel's title) starts a new chat, reopens an earlier one (20, then

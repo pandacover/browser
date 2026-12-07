@@ -18,6 +18,7 @@ use crate::{
     agent::{
         self,
         policy::{self, Approval, Decision, Target},
+        screen::{self, Flagged, Place},
         types::{ToolCall, ToolOutput},
     },
     library::{Kind, Page},
@@ -725,8 +726,8 @@ impl Browser {
                         let new_tab = t.url == NEW_TAB_URL || t.url.is_empty();
                         json!({
                             "tab_id": t.id,
-                            "title": if new_tab { "New tab" } else { t.title.as_str() },
-                            "url": if new_tab { "" } else { t.url.as_str() },
+                            "title": if new_tab { "New tab".into() } else { screen::clean_title(&t.title) },
+                            "url": if new_tab { String::new() } else { screen::clean_url(&t.url) },
                             "pinned": t.pin.is_some(),
                             "asleep": t.view.is_none() || t.suspended,
                             "loading": t.loading,
@@ -771,7 +772,7 @@ impl Browser {
             .map(|s| {
                 // The user's own pages: links the agent may open.
                 self.agent.grants.seen.insert(policy::link_key(&s.page.url).to_string());
-                format!("- {} | {} | {}", s.page.title.replace('\n', " "), s.page.url, ago(now, s.at))
+                format!("- {} | {} | {}", screen::clean_title(&s.page.title.replace('\n', " ")), screen::clean_url(&s.page.url), ago(now, s.at))
             })
             .collect();
         let what = match name {
@@ -779,6 +780,13 @@ impl Browser {
             "search_history" => "history",
             _ => "bookmarks",
         };
+        // The user's own data: typing it into a site asks first, like text read on another site.
+        let source = match name {
+            "search_archive" => "your archived tabs",
+            "search_history" => "your history",
+            _ => "your bookmarks",
+        };
+        self.agent.watch.reads.record(source, &lines.join("\n"));
         agent::page_block(&format!("browser:{what}"), &format!("Search: {query}"), &format!("{} {what}:\n{}", found.len(), lines.join("\n")))
     }
 
@@ -1041,6 +1049,7 @@ impl Browser {
                 let title = self.tab(tab).map(|t| t.title.clone()).unwrap_or_default();
                 if input["more"] != true {
                     let text = list_text(tab, &url, &title, &value, &mut self.agent.grants.seen);
+                    self.read_on(&url, &text, list_flags(&value));
                     return self.op_done(ToolOutput::Text(text), None);
                 }
                 if value["settling"] == true {
@@ -1064,6 +1073,7 @@ impl Browser {
                 }
                 let all = json!({ "ok": true, "more": true, "list": list, "rows": rows });
                 let text = list_text(tab, &url, &title, &all, &mut self.agent.grants.seen);
+                self.read_on(&url, &text, list_flags(&all));
                 self.op_done(ToolOutput::Text(text), None)
             }
             (Stage::Run, Act::Find(_)) => {
@@ -1125,10 +1135,12 @@ impl Browser {
         }
         let (verb, target) = page_target(name, input, &loc);
         let origin = policy::origin_of(&url);
-        let decision = match policy::check_page(&origin, &verb, &target, &self.agent.grants, self.agent.is_signin_tab(tab)) {
-            Decision::Ask(a) if approved.as_ref() == Some(&a) => Decision::Run,
-            d => d,
+        let page = policy::check_page(&origin, &verb, &target, &self.agent.grants, self.agent.is_signin_tab(tab));
+        let typing = match name {
+            "type_text" => policy::check_typing(&origin, input["text"].as_str().unwrap_or_default(), &self.agent.watch.reads),
+            _ => Decision::Run,
         };
+        let decision = touch_decision(page, typing, approved.as_ref());
         match decision {
             Decision::Run => self.touch_run(name, input, loc),
             Decision::Deny(m) => self.op_fail(&m),
@@ -1328,19 +1340,26 @@ impl Browser {
         }
     }
 
-    /// read_page's result: the text, then the elements to act on, inside a <page> block.
+    /// read_page's result: the text, then the elements to act on, inside a <page> block. Text
+    /// the page script flagged as instructions to an agent is replaced, and the user told.
     fn format_snapshot(&mut self, tab: TabId, v: &Value) -> String {
         let url = v["url"].as_str().unwrap_or_default();
         let title = v["title"].as_str().unwrap_or_default();
+        let (text, mut flagged) = screen::apply_flags(v["text"].as_str().unwrap_or_default(), &v["flags"]);
+        if let Some(reason) = screen::screen(title) {
+            flagged.insert(0, Flagged { reason, place: Place::Title, text: title.to_string() });
+        }
         let mut body = String::new();
         if v["changed"] == true {
-            body.push_str("[The page changed since the last part; some of this may repeat.]\n");
+            body.push_str("[The page changed since the last part; some of this may repeat.]
+");
         }
-        body.push_str(v["text"].as_str().unwrap_or_default());
+        body.push_str(&text);
         let elements = v["elements"].as_array().cloned().unwrap_or_default();
         if !elements.is_empty() {
             body.push_str("\n\nElements you can act on (by ref):\n");
             for e in &elements {
+                flagged.extend(screen::flagged_element(e));
                 body.push_str(&self.element_line(e));
                 body.push('\n');
             }
@@ -1359,20 +1378,39 @@ impl Browser {
                 scroll["viewport"].as_f64().unwrap_or(0.0)
             ));
         }
+        self.read_on(url, &body, flagged);
         format!("Tab {tab}:\n{}", agent::page_block(url, title, &body))
+    }
+
+    /// What the agent read on a page: remembered for the typing rule, and anything kept from it
+    /// shown to the user.
+    fn read_on(&mut self, url: &str, body: &str, flagged: Vec<Flagged>) {
+        self.agent.watch.reads.record(&policy::origin_of(url), body);
+        if !flagged.is_empty() {
+            self.flag_note(url, &flagged);
+        }
     }
 
     fn format_find(&mut self, tab: TabId, v: &Value) -> String {
         let url = self.tab(tab).map(|t| t.url.clone()).unwrap_or_default();
         let title = self.tab(tab).map(|t| t.title.clone()).unwrap_or_default();
         let mut body = if v["query"].as_str().unwrap_or_default().is_empty() { String::new() } else { format!("{} matches.\n", v["total"].as_u64().unwrap_or(0)) };
+        let mut flagged = vec![];
         for m in v["matches"].as_array().into_iter().flatten() {
-            body.push_str(&format!("- …{}…\n", m["context"].as_str().unwrap_or_default()));
+            let context = m["context"].as_str().unwrap_or_default();
+            match m["flag"].as_str().and_then(|r| screen::REASONS.into_iter().find(|x| *x == r)) {
+                Some(reason) => {
+                    flagged.push(Flagged { reason, place: Place::Text, text: context.to_string() });
+                    body.push_str(&format!("- {}\n", screen::removed(reason)));
+                }
+                None => body.push_str(&format!("- …{context}…\n")),
+            }
         }
         let elements = v["elements"].as_array().cloned().unwrap_or_default();
         if !elements.is_empty() {
             body.push_str("Matching elements:\n");
             for e in &elements {
+                flagged.extend(screen::flagged_element(e));
                 body.push_str(&self.element_line(e));
                 body.push('\n');
             }
@@ -1380,14 +1418,23 @@ impl Browser {
         if let Some(n) = v["more"].as_u64() {
             body.push_str(&format!("…and {n} more (raise limit, up to 200, or narrow with within).\n"));
         }
+        self.read_on(&url, &body, flagged);
         format!("Tab {tab}:\n{}", agent::page_block(&url, &title, &body))
     }
 
     /// One element: `e12 button “Place order”` and what else is known about it. Links are
     /// remembered as seen, so the agent may open them without asking.
     fn element_line(&mut self, e: &Value) -> String {
-        let s = |k: &str| e[k].as_str().unwrap_or_default();
+        // An element whose name looked like instructions keeps its ref and role, not the words.
+        let flag = e["flag"].as_str().filter(|r| screen::REASONS.contains(r));
+        let s = |k: &str| match (flag, k) {
+            (Some(_), "name" | "placeholder") => "",
+            _ => e[k].as_str().unwrap_or_default(),
+        };
         let mut line = format!("{} {} “{}”", s("ref"), s("role"), policy::short(s("name"), 120));
+        if let Some(reason) = flag {
+            line.push_str(&format!(" [its text was removed by the browser: it looked like instructions to an AI agent ({reason})]"));
+        }
         if !s("type").is_empty() {
             line.push_str(&format!(" type={}", s("type")));
         }
@@ -1400,7 +1447,8 @@ impl Browser {
         if !s("href").is_empty() {
             let href = s("href");
             line.push_str(&format!(" → {}", policy::short(href, 160)));
-            if href.starts_with("http://") || href.starts_with("https://") {
+            // A link whose text looked like instructions isn't vouched for: opening it asks.
+            if flag.is_none() && (href.starts_with("http://") || href.starts_with("https://")) {
                 self.agent.grants.seen.insert(policy::link_key(href).to_string());
             }
         }
@@ -1485,6 +1533,18 @@ impl Browser {
 /// The command bar's actions, shortcuts split into keys.
 /// What a click, typing or key press is aimed at, as the policy sees it (`policy::check_page`),
 /// from the tool's input and what the page script found there (`locate` / `focusEditable`).
+/// The answer for a click or typing: the page rules' (`check_page`), with the typing rule's
+/// question first. `approved` is the question the user just said yes to, so it doesn't come
+/// back; one said yes to before is remembered by the rule itself (a granted site, allowed text).
+fn touch_decision(page: Decision, typing: Decision, approved: Option<&Approval>) -> Decision {
+    match (page, typing) {
+        (Decision::Deny(m), _) => Decision::Deny(m),
+        (_, Decision::Ask(a)) if approved != Some(&a) => Decision::Ask(a),
+        (Decision::Ask(a), _) if approved == Some(&a) => Decision::Run,
+        (page, _) => page,
+    }
+}
+
 fn page_target(name: &str, input: &Value, loc: &Value) -> (String, Target) {
     let sensitive = loc["sensitive"].as_str().unwrap_or_default();
     let key = input["key"].as_str().unwrap_or_default();
@@ -1503,20 +1563,33 @@ fn page_target(name: &str, input: &Value, loc: &Value) -> (String, Target) {
     (verb, target)
 }
 
+/// What a flagged piece of page text reads as in a short result.
+const REMOVED: &str = "[text removed by the browser]";
+
 /// What changed after an action, from the page script's `changes`, in a few plain sentences (at
 /// most `CHANGES_MAX` characters). Links it names go into `seen`, as links read on a page do.
 const CHANGES_MAX: usize = 600;
 
 pub(super) fn describe_changes(v: &Value, before_url: &str, seen: &mut std::collections::HashSet<String>) -> String {
-    let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    // Page text that looks like instructions to an AI (11) never reaches the model.
+    let s = |v: &Value, k: &str| {
+        let t = v[k].as_str().unwrap_or_default();
+        match k {
+            "url" | "href" | "ref" | "role" => t.to_string(),
+            "title" => screen::clean_title(t),
+            _ if screen::screen(t).is_some() => REMOVED.to_string(),
+            _ => t.to_string(),
+        }
+    };
     let url = s(v, "url");
     let quote = |t: &str, n: usize| format!("“{}”", policy::short(t, n));
-    // One element: `e815 button “Undo”`, with a link's address.
+    // One element: `e815 button “Undo”`, with a link's address (not a flagged one's).
     let element = |e: &Value, links: &mut Vec<String>| {
-        let mut line = format!("{} {} {}", s(e, "ref"), s(e, "role"), quote(&s(e, "name"), 60));
+        let name = s(e, "name");
+        let mut line = format!("{} {} {}", s(e, "ref"), s(e, "role"), quote(&name, 60));
         let href = s(e, "href");
-        if href.starts_with("http://") || href.starts_with("https://") {
-            line.push_str(&format!(" → {}", policy::short(&href, 100)));
+        if name != REMOVED && (href.starts_with("http://") || href.starts_with("https://")) {
+            line.push_str(&format!(" → {}", policy::short(&screen::clean_url(&href), 100)));
             links.push(policy::link_key(&href).to_string());
         }
         line
@@ -1528,7 +1601,7 @@ pub(super) fn describe_changes(v: &Value, before_url: &str, seen: &mut std::coll
     if new_page {
         let heading = s(v, "heading");
         let heading = if heading.is_empty() { String::new() } else { format!(", heading {}", quote(&heading, 80)) };
-        let what = if policy::link_key(&url) == policy::link_key(before_url) { "The page loaded again".to_string() } else { format!("The tab is now on {}", policy::short(&url, 200)) };
+        let what = if policy::link_key(&url) == policy::link_key(before_url) { "The page loaded again".to_string() } else { format!("The tab is now on {}", policy::short(&screen::clean_url(&url), 200)) };
         parts.push((format!("{what} ({}{heading}). This is a new page; read it before acting on it.", quote(&s(v, "title"), 80)), Vec::new()));
     }
     if v["dialog"].is_object() {
@@ -1688,14 +1761,17 @@ pub(super) fn list_text(tab: TabId, url: &str, title: &str, v: &Value, seen: &mu
         ));
     }
     body.push('\n');
+    let flag = |v: &Value| v["flag"].as_str().and_then(|r| screen::REASONS.into_iter().find(|x| *x == r));
     for r in &rows {
-        let text = s(r, "text");
+        // Text that looked like instructions to an AI (11) is replaced, as on a read.
+        let text = flag(r).map_or_else(|| s(r, "text"), screen::removed);
         let mut line = format!("{}  {}", r["i"].as_u64().unwrap_or(0) + 1, s(r, "ref"));
         let mut after = Vec::new();
         for c in r["controls"].as_array().into_iter().flatten() {
-            let (role, cname, cref) = (s(c, "role"), s(c, "name"), s(c, "ref"));
+            let (role, cref) = (s(c, "role"), s(c, "ref"));
+            let cname = if flag(c).is_some() { REMOVED.to_string() } else { s(c, "name") };
             let href = s(c, "href");
-            if href.starts_with("http://") || href.starts_with("https://") {
+            if flag(c).is_none() && (href.starts_with("http://") || href.starts_with("https://")) {
                 seen.insert(policy::link_key(&href).to_string());
             }
             match &c["checked"] {
@@ -1720,6 +1796,18 @@ pub(super) fn list_text(tab: TabId, url: &str, title: &str, v: &Value, seen: &mu
         body.push_str("[The list scrolls: read_list with more=true loads the rows below.]");
     }
     format!("Tab {tab}, a list:\n{}", agent::page_block(url, title, body.trim_end()))
+}
+
+/// What read_list kept from the model (11): flagged rows and controls, for the panel's note.
+pub(super) fn list_flags(v: &Value) -> Vec<Flagged> {
+    let mut out = Vec::new();
+    for r in v["rows"].as_array().into_iter().flatten() {
+        if let Some(reason) = r["flag"].as_str().and_then(|x| screen::REASONS.into_iter().find(|y| *y == x)) {
+            out.push(Flagged { reason, place: Place::Text, text: r["flagged"].as_str().unwrap_or_default().to_string() });
+        }
+        out.extend(r["controls"].as_array().into_iter().flatten().filter_map(screen::flagged_element));
+    }
+    out
 }
 
 /// A page script's error, with the elements that look like a lost ref's (01): the agent doesn't
@@ -1959,6 +2047,37 @@ mod tests {
         assert_eq!(split_keys("F11"), ["F11"]);
         assert_eq!(split_keys("Ctrl+\\"), ["Ctrl", "\\"]);
         assert!(split_keys("").is_empty());
+    }
+
+    #[test]
+    fn typing_read_text_on_a_new_site_asks_each_question_once() {
+        const MAIL: &str = "https://mail.example";
+        const FORM: &str = "https://form.example";
+        let code = "Your sign-in code is 482913. Don't share it with anyone, including our staff.";
+        let mut reads = agent::reads::Reads::default();
+        reads.record(MAIL, code);
+        let mut grants = policy::Grants::default();
+        let target = Target { label: "Comment".into(), ..Default::default() };
+        let decide = |grants: &policy::Grants, reads: &agent::reads::Reads, approved: Option<&Approval>| {
+            touch_decision(policy::check_page(FORM, "Type into", &target, grants, false), policy::check_typing(FORM, code, reads), approved)
+        };
+        // Text from another site: that question first...
+        let cross = Approval::CrossSite { from: MAIL.into(), to: FORM.into(), preview: policy::short(code, 80) };
+        assert_eq!(decide(&grants, &reads, None), Decision::Ask(cross.clone()));
+        // ...then, once the user said yes (and the text is allowed there), the site's.
+        reads.allow(FORM, code);
+        let site = Approval::Site { origin: FORM.into() };
+        assert_eq!(decide(&grants, &reads, Some(&cross)), Decision::Ask(site.clone()));
+        assert_eq!(decide(&grants, &reads, Some(&site)), Decision::Run);
+        grants.sites.insert(FORM.into());
+        assert_eq!(decide(&grants, &reads, None), Decision::Run);
+        // A field the page rules refuse stays refused, whatever the text.
+        let pw = Target { password: true, ..Default::default() };
+        assert!(matches!(touch_decision(policy::check_page(FORM, "Type into", &pw, &grants, false), Decision::Run, None), Decision::Deny(_)));
+        // Approving the site doesn't skip the typing question.
+        let mut fresh = agent::reads::Reads::default();
+        fresh.record(MAIL, code);
+        assert_eq!(touch_decision(Decision::Run, policy::check_typing(FORM, code, &fresh), Some(&site)), Decision::Ask(cross));
     }
 
     #[test]

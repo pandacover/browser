@@ -42,6 +42,7 @@ use crate::{
         oauth::{self, Tokens},
         openai,
         policy::{self, Approval, Grants},
+        screen::{self, Flagged, Watch},
         types::{Item, Live, Provider, ProviderError, Stop, ToolCall, ToolOutput, ToolResult, Turn},
         worker::{self, Auth, Job, WorkerEvent},
     },
@@ -117,6 +118,8 @@ pub(super) struct AgentUi {
     dirty: bool,
     settings: Settings,
     pub grants: Grants,
+    /// What screening for injected instructions remembers (`agent::screen`).
+    pub watch: Watch,
     chat: Chat,
     /// Chats from this run, newest first (the saved ones are also in `saved`).
     past: Vec<Chat>,
@@ -288,6 +291,7 @@ impl AgentUi {
             focus_by_us: None,
             settings,
             grants,
+            watch: Watch::default(),
         };
         a.reload_skills();
         a.restore_chats();
@@ -502,6 +506,7 @@ impl AgentUi {
         self.grants.seen.clear();
         self.grants.user_hosts.clear();
         self.memory_hosts.clear();
+        self.watch.new_chat();
         self.last_run = None;
         self.dirty = true;
     }
@@ -652,6 +657,7 @@ impl AgentUi {
         self.grants.seen.clear();
         self.grants.user_hosts.clear();
         self.memory_hosts.clear();
+        self.watch.new_chat();
         self.last_run = None;
         self.dirty = true;
     }
@@ -887,6 +893,32 @@ impl Browser {
                 let (title, body) = steer::handoff_card(what, origin);
                 (title, body, "Done".to_string(), false, String::new())
             }
+            Approval::CrossSite { from, to, .. } => {
+                // From a site, or from the user's history or bookmarks ("your history").
+                let site = policy::parse_url(from).is_some();
+                let (from, to) = (policy::site_name(from), policy::site_name(to));
+                (
+                    format!("Type text from {from} into {to}?"),
+                    if site {
+                        format!("The agent read this on {from}. Typing it on {to} would share it with that site.")
+                    } else {
+                        format!("This comes from {from}. Typing it on {to} would share it with that site.")
+                    },
+                    "Type it".to_string(),
+                    true,
+                    String::new(),
+                )
+            }
+        };
+        // Questions about sending something show what the user asked for, and a warning if a
+        // page tried to give the agent instructions earlier in the task.
+        let (context, warning) = match &ask.approval {
+            Approval::Site { .. } => (String::new(), String::new()),
+            _ => screen::goal_lines(&self.agent.watch.goal, self.agent.watch.flagged_on.as_deref()),
+        };
+        let preview = match &ask.approval {
+            Approval::CrossSite { preview, .. } => preview.as_str(),
+            _ => "",
         };
         let items = match &ask.approval {
             Approval::SensitiveMany { items, .. } => sensitive_many_items(items),
@@ -903,6 +935,9 @@ impl Browser {
             "warn": warn,
             "url": url,
             "items": items,
+            "preview": preview,
+            "context": context,
+            "warning": warning,
             "tab": ask.tab.map(|t| self.tab_json(t)),
         })
     }
@@ -1333,6 +1368,8 @@ impl Browser {
         }
         self.agent.grants.user_hosts.extend(policy::hosts_in(&text));
         self.agent.dock_until = None;
+        // What the user wrote is theirs to type anywhere.
+        self.agent.watch.reads.record_user(&text);
         if self.agent.busy() {
             // Goes with the next request.
             self.agent.add_row(RowKind::User, &text, "");
@@ -1361,6 +1398,7 @@ impl Browser {
         }
         self.agent.task_rows = self.agent.chat.rows.len();
         self.agent.add_row(RowKind::User, &text, "");
+        self.agent.watch.new_task(&text);
         let tab = tab.or(self.active).filter(|&t| self.tab(t).is_some() && !self.agent.is_signin_tab(t));
         self.agent.tab = tab;
         let mut context = match tab.and_then(|t| self.tab(t)) {
@@ -1713,6 +1751,10 @@ impl Browser {
                 Approval::Url { url } => {
                     self.agent.grants.seen.insert(policy::link_key(url).to_string());
                 }
+                Approval::CrossSite { to, .. } => {
+                    let text = ask.call.input.as_ref().ok().and_then(|i| i["text"].as_str()).unwrap_or_default();
+                    self.agent.watch.reads.allow(to, text);
+                }
                 _ => {}
             }
             if self.run_approved(ask.call, ask.row, ask.approval) {
@@ -1747,6 +1789,17 @@ impl Browser {
             Some(id) => self.approve(id, false),
             // A hand-off has no "Not now": Esc stops.
             None => self.stop_agent("Stopped."),
+        }
+    }
+
+    /// The agent read a page with text that looked like instructions to it: tell the user, once
+    /// per page and task, with what was kept from the model under Show.
+    pub(super) fn flag_note(&mut self, url: &str, flagged: &[Flagged]) {
+        let site = policy::site_name(&policy::origin_of(url));
+        let site = if site.is_empty() { "this page".to_string() } else { site };
+        self.agent.watch.flagged_on = Some(site.clone());
+        if self.agent.watch.noted.insert(policy::link_key(url).to_string()) {
+            self.agent.add_row(RowKind::Note, screen::note(&site), screen::detail(flagged));
         }
     }
 
