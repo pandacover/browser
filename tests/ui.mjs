@@ -1214,6 +1214,90 @@ await check("agent dock: in a card only 160 wide the buttons still fit", async (
   await page.close();
 });
 
+await check("agent: a long task checks in: Keep going and Stop here (Enter, Esc), in the panel and the dock", async () => {
+  const checkIn = { id: 41, title: "Still working: 100 steps so far.", body: "About 40 emails labelled.", yes: "Keep going", no: "Stop here", warn: false, url: "", tab: null };
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ phase: "asking", ask: checkIn, chat: { id: 1, title: "Label emails", rows: steps } }));
+  eq(await page.evaluate(() => [document.querySelector(".ask h3").textContent, document.querySelector(".ask p").textContent]),
+    ["Still working: 100 steps so far.", "About 40 emails labelled."]);
+  eq(await page.evaluate(() => [...document.querySelectorAll(".ask .actions button")].map((b) => b.firstChild.textContent)), ["Keep going", "Stop here"]);
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 41, yes: true });
+  await page.keyboard.press("Escape");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 41, yes: false });
+  await page.click('[data-approve="no"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 41, yes: false });
+  await page.close();
+  const dock = await newPage("agent.html", 380, 52);
+  await deliver(dock, agentState({ mode: "dock", phase: "asking", ask: checkIn, tab: { id: 2, title: "Inbox", url: "https://mail.example/", favicon: "" } }));
+  await fitDock(dock);
+  eq(await dock.evaluate(() => document.querySelector(".dock .ask h3").textContent), "Still working: 100 steps so far.");
+  eq((await allInside(dock, ".dock button")).every(Boolean), true);
+  await dock.click('.dock [data-approve="yes"]');
+  eq((await sent(dock)).pop(), { cmd: "approve", id: 41, yes: true });
+  await dock.close();
+});
+
+await check("agent: a task the browser closed on offers Continue, only while idle", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const rows = [{ id: 1, kind: "user", text: "Label my emails", detail: "" }, ...steps,
+    { id: 9, kind: "resume", text: "Stopped: the browser closed.", detail: "" }];
+  await deliver(page, agentState({ chat: { id: 5, title: "Label my emails", rows } }));
+  eq(await page.evaluate(() => document.querySelector(".resume span").textContent), "Stopped: the browser closed.");
+  await page.click(".resume button");
+  eq((await sent(page)).pop(), { cmd: "continue" });
+  await deliver(page, agentState({ phase: "thinking", chat: { id: 5, title: "Label my emails", rows } }));
+  eq(await page.evaluate(() => document.querySelectorAll(".resume button").length), 0);
+  await page.close();
+});
+
+await check("agent: the chat menu lists saved chats (20, then More…), deletes them, and sets how long they're kept", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const history = Array.from({ length: 23 }, (_, i) => ({ id: 1000 + i, title: `Chat ${i}` }));
+  const keepChoices = [{ value: 7, label: "7 days" }, { value: 30, label: "30 days" }, { value: "forever", label: "Forever" }, { value: "never", label: "Don't keep" }];
+  await deliver(page, agentState({ chat: { id: 9007199254740990, title: "Now", rows: steps }, history, keepChats: 30, keepChoices }));
+  const labels = () => page.evaluate(() => [...document.querySelectorAll("#menu .mi .l")].map((l) => l.textContent));
+  await page.click("#chats");
+  let l = await labels();
+  eq(l.filter((x) => x.startsWith("Chat ")).length, 20);
+  eq(l.includes("More…"), true);
+  eq(l.slice(-6), ["More…", "7 days", "30 days", "Forever", "Don't keep", "Delete all chats…"]);
+  eq(l.slice(0, 2), ["New chat", "Delete this chat"]);
+  const ticked = await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].filter((b) => b.querySelector(".tick svg") && /days|Forever|keep/.test(b.textContent)).map((b) => b.textContent));
+  eq(ticked, ["30 days"]);
+  await page.click("#menu .mi:has-text('More…')");
+  eq((await labels()).filter((x) => x.startsWith("Chat ")).length, 23, "More… shows them all");
+  // Each chat has Delete.
+  await page.click('#menu .mi-del[data-del="1022"]');
+  eq((await sent(page)).pop(), { cmd: "deleteChat", id: 1022 });
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text('Delete this chat')");
+  eq((await sent(page)).pop(), { cmd: "deleteChat", id: 9007199254740990 }, "ids above 2^32 survive");
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text('7 days')");
+  eq((await sent(page)).pop(), { cmd: "keepChats", keep: 7 });
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text(\"Don't keep\")");
+  eq((await sent(page)).pop(), { cmd: "keepChats", keep: "never" });
+  // Delete all asks first.
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text('Delete all chats…')");
+  eq((await sent(page)).filter((m) => m.cmd === "deleteAllChats").length, 0);
+  eq(await page.evaluate(() => document.querySelector("#menu .mlabel").textContent), "Delete all chats? This can't be undone.");
+  await page.click("#menu .mi:has-text('Cancel')");
+  eq((await sent(page)).filter((m) => m.cmd === "deleteAllChats").length, 0);
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text('Delete all chats…')");
+  await page.click("#menu .mi:has-text('Delete all chats')");
+  eq((await sent(page)).pop(), { cmd: "deleteAllChats" });
+  // While it works, nothing in the list can be deleted or opened.
+  await deliver(page, agentState({ phase: "acting", chat: { id: 1, title: "Now", rows: steps }, history, keepChats: 30, keepChoices }));
+  await page.click("#chats");
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi-del")].every((b) => b.disabled)), true);
+  await page.keyboard.press("Escape");
+  await page.close();
+});
+
 await check("agent: talks to the macOS host through window.ipc", async () => {
   const page = await macHostPage("agent.html", 380, 760);
   eq((await ipc(page))[0], { cmd: "ready" });

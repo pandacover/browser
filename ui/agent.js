@@ -3,13 +3,16 @@
 //
 // The host sends {type:"state", mode:"panel"|"dock", setup, provider, models, effort, efforts,
 // chat:{id, title, rows}, live:{text, note, tool}, phase:"idle"|"thinking"|"acting"|"asking",
-// step, ask, tab, current, here, lastRun, dockText, history, draft, draftSeq, focus, keys}.
-// Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step", text, detail, state?, undo?, link?}.
+// step, ask, tab, current, here, lastRun, dockText, history, keepChats, keepChoices, draft,
+// draftSeq, focus, keys}. history: saved chats, newest first; keepChoices: [{value, label}].
+// Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step"|"resume", text, detail, state?, undo?, link?}.
+// A long task's check-in is an ask like any other ("Keep going" / "Stop here").
 //
 // We send: ready | send {text} | stop | approve {id, yes} | undo {id} | setup {provider, key} |
 // signIn | cancelSignIn | changeProvider | closeSetup | useProvider {provider} | forget {provider} |
-// chooseModel {model} | effort {effort} | newChat | openChat {id} | close | open | showMe |
-// openLink {url} | size {width, height} (dock) | focusPage.
+// chooseModel {model} | effort {effort} | newChat | openChat {id} | deleteChat {id} |
+// deleteAllChats | keepChats {keep} | continue | close | open | showMe | openLink {url} |
+// size {width, height} (dock) | focusPage.
 // Keys never come back from the host: setup only shows "…4f2a".
 
 const host = window.chrome.webview;
@@ -48,6 +51,8 @@ let lastFocus = 0;
 let unfolded = new Set(); // step groups the user opened
 let folded = new Set(); // ...or closed
 let setupChoice = ""; // which key form is open
+let allChats = false; // the chat menu shows every saved chat, not just the 20 newest
+const MENU_CHATS = 20;
 
 // ------------------------------------------------------------------ helpers
 
@@ -159,6 +164,10 @@ function renderTranscript() {
     else if (r.kind === "text") blocks.push({ key, html: `<div class="msg-agent">${rich(r.text)}</div>` });
     else if (r.kind === "note") blocks.push({ key, html: `<div class="divider-note">${esc(r.text)}</div>` });
     else if (r.kind === "notice") blocks.push({ key, html: `<div class="notice">${I.shield}<span>${esc(r.text)}</span></div>` });
+    else if (r.kind === "resume") {
+      const go = running ? "" : `<button class="btn-quiet solo" data-act="continue">Continue</button>`;
+      blocks.push({ key, html: `<div class="resume">${I.warn}<span>${esc(r.text)}</span>${go}</div>` });
+    }
     else if (r.kind === "error") {
       const link = r.link ? `<button class="link" data-link="${esc(r.link.url)}">${esc(r.link.label)}</button>` : "";
       blocks.push({ key, html: `<div class="msg-error">${I.warn}<div class="body">${esc(r.text)}${link ? `<br>${link}` : ""}</div></div>` });
@@ -352,14 +361,28 @@ function openMenu(anchor, items) {
     .map((it) => {
       if (it === "-") return '<div class="ms"></div>';
       if (it.heading) return `<div class="mlabel">${esc(it.heading)}</div>`;
-      return `<button class="mi" role="menuitem" ${it.disabled ? "disabled" : ""}><span class="tick">${it.on ? I.check : it.icon || ""}</span><span class="l">${esc(it.label)}</span></button>`;
+      const mi = `<button class="mi" role="menuitem" ${it.disabled ? "disabled" : ""}><span class="tick">${it.on ? I.check : it.icon || ""}</span><span class="l">${esc(it.label)}</span></button>`;
+      if (!it.del) return mi;
+      // A chat: open it, or delete it with the button at its end.
+      return `<div class="mi-row">${mi}<button class="mi-del" data-del="${esc(it.delId)}" title="Delete" aria-label="Delete ${esc(it.label)}" ${it.disabled ? "disabled" : ""}>${I.x}</button></div>`;
     })
     .join("");
   const actions = items.filter((it) => it !== "-" && !it.heading);
+  // An item may open another menu (More…, a confirmation): the document's handler mustn't see
+  // the click, or it would close that one.
   menu.querySelectorAll(".mi").forEach((el, i) =>
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
       closeMenu();
       actions[i].run();
+    }),
+  );
+  const dels = actions.filter((it) => it.del);
+  menu.querySelectorAll(".mi-del").forEach((el, i) =>
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeMenu();
+      dels[i].del();
     }),
   );
   menu.hidden = false;
@@ -392,11 +415,35 @@ function chatsMenu() {
   if (s.setup) return;
   const busy = s.phase !== "idle";
   const items = [{ label: "New chat", icon: I.plus, disabled: busy || !s.chat.rows.length, run: () => send("newChat") }];
-  if (s.history.length) {
+  if (s.chat.rows.length) items.push({ label: "Delete this chat", icon: I.x, disabled: busy, run: () => send("deleteChat", { id: s.chat.id }) });
+  const history = s.history || [];
+  if (history.length) {
     items.push("-", { heading: "Earlier" });
-    for (const c of s.history) items.push({ label: c.title || "Untitled", disabled: busy, run: () => send("openChat", { id: c.id }) });
+    const shown = allChats ? history : history.slice(0, MENU_CHATS);
+    for (const c of shown) {
+      items.push({ label: c.title || "Untitled", disabled: busy, run: () => send("openChat", { id: c.id }), delId: c.id, del: () => send("deleteChat", { id: c.id }) });
+    }
+    if (shown.length < history.length) {
+      items.push({ label: "More…", run: () => {
+        allChats = true;
+        chatsMenu();
+      } });
+    }
+  }
+  if (s.keepChoices && s.keepChoices.length) {
+    items.push("-", { heading: "Keep chats" });
+    for (const k of s.keepChoices) items.push({ label: k.label, on: k.value === s.keepChats, run: () => send("keepChats", { keep: k.value }) });
+    items.push({ label: "Delete all chats…", disabled: busy, run: confirmDeleteAll });
   }
   openMenu($("#chats"), items);
+}
+
+function confirmDeleteAll() {
+  openMenu($("#chats"), [
+    { heading: "Delete all chats? This can't be undone." },
+    { label: "Delete all chats", icon: I.x, run: () => send("deleteAllChats") },
+    { label: "Cancel", run: () => {} },
+  ]);
 }
 
 // ------------------------------------------------------------------ events
@@ -488,8 +535,10 @@ $("#model").addEventListener("click", (e) => {
 });
 $("#chats").addEventListener("click", (e) => {
   e.stopPropagation();
-  if ($("#menu").hidden) chatsMenu();
-  else closeMenu();
+  if ($("#menu").hidden) {
+    allChats = false;
+    chatsMenu();
+  } else closeMenu();
 });
 $("#new-chat").addEventListener("click", () => send("newChat"));
 $("#close").addEventListener("click", () => send("close"));

@@ -4,12 +4,15 @@
 //!   conversation goes every time, its output items replayed in order (encrypted reasoning too);
 //! - the tools are grouped in a namespace;
 //! - no `max_output_tokens`, `temperature`, `metadata` or other fields the plan refuses.
+//! A long conversation goes trimmed (`trim.rs`): the plan refuses `truncation`, so old page
+//! reads and screenshots are replaced here; calls, their ids and the reasoning stay as they are.
 //! A response only counts once `response.completed` arrives.
 
 use serde_json::{Value, json};
 
 use super::{
     sse::SseEvent,
+    trim,
     types::{Item, Live, ProviderError, Stop, ToolCall, ToolOutput, Turn, parse_input},
 };
 
@@ -32,7 +35,7 @@ pub fn body(model: &str, system: &str, tools: &[Value], history: &[Item]) -> Val
     json!({
         "model": model,
         "instructions": system,
-        "input": input(history),
+        "input": input(&trim::trimmed(history)),
         "tools": [{
             "type": "namespace",
             "name": NAMESPACE,
@@ -380,6 +383,29 @@ data: {"type":"response.failed","response":{"error":{"code":"subscription_sharin
         let long = r#"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[]}}
 "#;
         assert_eq!(run(long).unwrap().stop, Stop::MaxTokens);
+    }
+
+    #[test]
+    fn long_conversations_go_trimmed_with_reasoning_and_calls_intact() {
+        let mut history = vec![Item::User("Label my emails.".into())];
+        for i in 0..12 {
+            history.push(Item::Assistant(json!([
+                { "type": "reasoning", "id": format!("rs_{i}"), "summary": [], "encrypted_content": format!("enc{i}") },
+                { "type": "function_call", "id": format!("fc_{i}"), "call_id": format!("call_{i}"), "name": "read_page", "arguments": "{}" },
+            ])));
+            history.push(Item::ToolResults(vec![ToolResult::text(&format!("call_{i}"), crate::agent::page_block("https://mail.example/", "Inbox", &"x".repeat(40_000)))]));
+        }
+        let b = body("m", "s", &[], &history);
+        let input = b["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1 + 12 * 3, "every item still goes");
+        let outputs: Vec<&Value> = input.iter().filter(|i| i["type"] == "function_call_output").collect();
+        assert_eq!(outputs[0]["call_id"], "call_0");
+        assert!(outputs[0]["output"].as_str().unwrap().starts_with("[Read of “Inbox”"));
+        assert!(outputs[11]["output"].as_str().unwrap().contains(&"x".repeat(40_000)), "the last read stays");
+        for (i, r) in input.iter().filter(|i| i["type"] == "reasoning").enumerate() {
+            assert_eq!(r["encrypted_content"], format!("enc{i}"));
+        }
+        assert_eq!(input.iter().filter(|i| i["type"] == "function_call").count(), 12);
     }
 
     #[test]

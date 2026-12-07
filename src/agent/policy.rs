@@ -34,6 +34,9 @@ pub enum Approval {
     Url { url: String },
     /// Can't be undone: "Delete the space “Work”".
     Consequential { what: String },
+    /// A long task used its steps (spec 06): keep going, or stop here? `note` is the model's
+    /// last word on its progress.
+    CheckIn { used: u32, note: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -9,11 +9,17 @@
 //! - Each assistant turn is kept exactly as it streamed in (thinking blocks with their
 //!   signatures, unknown block types too) and sent back unchanged; the history only grows, and
 //!   the system prompt and tools never change within a conversation, so prompt caching works.
+//! - Long conversations are kept small on the server (`context_management`): old tool results
+//!   are cleared, then the conversation is compacted into a summary. Server-side edits leave
+//!   earlier thinking valid, which editing the history here wouldn't. If a model refuses them,
+//!   the chat falls back to trimming here (`trim.rs`) with mismatched thinking dropped
+//!   (`body_trimmed_here`).
 
 use serde_json::{Value, json};
 
 use super::{
     sse::SseEvent,
+    trim,
     types::{Item, Live, ProviderError, Stop, ToolCall, ToolOutput, Turn, parse_input},
 };
 
@@ -21,6 +27,12 @@ pub const URL: &str = "https://api.anthropic.com/v1/messages";
 const VERSION: &str = "2026-10-21";
 const BETA_FALLBACK: &str = "server-side-fallback-2026-07-01";
 const BETA_UPDATES: &str = "thinking-display-updates-2026-08-18";
+/// Clearing old tool results on the server (`clear_tool_uses_20250919`).
+const BETA_CONTEXT: &str = "context-management-2025-06-27";
+/// Compacting the conversation on the server when it gets long (`compact_20260112`).
+const BETA_COMPACT: &str = "compact-2026-01-12";
+/// `thinking.block_binding`, for the fallback that trims the history here.
+const BETA_BINDING: &str = "thinking-binding-controls-2026-08-01";
 pub const MAX_TOKENS: u32 = 64_000;
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
@@ -40,13 +52,20 @@ fn display(model: &str) -> &'static str {
     if model.starts_with("claude-haiku") { "summarized" } else { "updates" }
 }
 
-pub fn headers(key: &str, model: &str) -> Vec<(String, String)> {
+/// The headers for a request. `body` is the request's body: one that trims here (it sets
+/// `thinking.block_binding`) needs that beta instead of the context-management ones.
+pub fn headers(key: &str, model: &str, body: &str) -> Vec<(String, String)> {
     let mut betas = Vec::new();
     if display(model) == "updates" {
         betas.push(BETA_UPDATES);
     }
     if has_fallback(model) {
         betas.push(BETA_FALLBACK);
+    }
+    if body.contains("\"block_binding\":") {
+        betas.push(BETA_BINDING);
+    } else {
+        betas.extend([BETA_CONTEXT, BETA_COMPACT]);
     }
     let mut headers = vec![
         ("x-api-key".into(), key.into()),
@@ -69,8 +88,44 @@ pub fn tool(name: &str, description: &str, schema: Value) -> Value {
     })
 }
 
+/// What the server does with a long conversation. The same on every request of a chat, like
+/// `system` and `tools`: first old tool results are cleared (keeping the last few, and never the
+/// small browser state), then, if it's still long, the conversation is compacted into a summary
+/// (the `compaction` block in a turn, sent back with it).
+pub fn context_management() -> Value {
+    json!({ "edits": [
+        {
+            "type": "clear_tool_uses_20250919",
+            "trigger": { "type": "input_tokens", "value": 100_000 },
+            "keep": { "type": "tool_uses", "value": 6 },
+            "clear_at_least": { "type": "input_tokens", "value": 30_000 },
+            "exclude_tools": ["get_browser_state"],
+        },
+        { "type": "compact_20260112" },
+    ] })
+}
+
 /// The request body. `tools` and `system` must be the same for every request of a conversation.
 pub fn body(model: &str, effort: &str, system: &str, tools: &[Value], history: &[Item]) -> Value {
+    let mut body = base(model, effort, system, tools, history);
+    body["context_management"] = context_management();
+    body
+}
+
+/// The fallback for a model that refuses `context_management`: the history trimmed here, and
+/// thinking whose earlier context changed dropped by the server instead of refused.
+pub fn body_trimmed_here(model: &str, effort: &str, system: &str, tools: &[Value], history: &[Item]) -> Value {
+    let mut body = base(model, effort, system, tools, &trim::trimmed(history));
+    body["thinking"]["block_binding"] = json!({ "prefix_mismatch_behavior": "drop_block" });
+    body
+}
+
+/// A 400 that says the model doesn't take the server-side edits (so the chat trims here).
+pub fn refuses_context_management(e: &ProviderError) -> bool {
+    matches!(e, ProviderError::BadRequest(m) if ["context_management", "clear_tool_uses", "compact_2026", "context-management", "compact-2026"].iter().any(|k| m.contains(k)))
+}
+
+fn base(model: &str, effort: &str, system: &str, tools: &[Value], history: &[Item]) -> Value {
     let mut body = json!({
         "model": model,
         "max_tokens": MAX_TOKENS,
@@ -189,6 +244,8 @@ impl Assembler {
                     }
                     "signature_delta" => append(block, "signature", delta["signature"].as_str().unwrap_or_default()),
                     "input_json_delta" => self.partial[i].push_str(delta["partial_json"].as_str().unwrap_or_default()),
+                    // A compaction block's summary comes in one delta.
+                    "compaction_delta" => append(block, "content", delta["content"].as_str().unwrap_or_default()),
                     "citations_delta" => {
                         if !block["citations"].is_array() {
                             block["citations"] = json!([]);
@@ -272,7 +329,8 @@ impl Assembler {
             Some("tool_use") => Stop::ToolUse,
             Some("max_tokens") | Some("model_context_window_exceeded") => Stop::MaxTokens,
             Some("refusal") => Stop::Refusal(self.refusal_category),
-            Some("pause_turn") => Stop::Paused,
+            // Paused, or stopped right after compacting: send the conversation back to go on.
+            Some("pause_turn") | Some("compaction") => Stop::Paused,
             Some(other) => Stop::Other(other.into()),
             None => Stop::Done,
         };
@@ -427,13 +485,96 @@ data: {"type":"message_stop"}
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["output_config"]["effort"], "medium");
         assert_eq!(body["thinking"]["display"], "updates");
-        let beta = |model: &str| headers("k", model).into_iter().find(|(k, _)| k == "anthropic-beta").map(|(_, v)| v);
-        assert_eq!(beta("claude-sonnet-5-5").as_deref(), Some("thinking-display-updates-2026-08-18,server-side-fallback-2026-07-01"));
-        // Haiku has no fallbacks and writes no progress updates: summaries instead, and no betas.
+        let beta = |model: &str| headers("k", model, "{}").into_iter().find(|(k, _)| k == "anthropic-beta").map(|(_, v)| v);
+        assert_eq!(
+            beta("claude-sonnet-5-5").as_deref(),
+            Some("thinking-display-updates-2026-08-18,server-side-fallback-2026-07-01,context-management-2025-06-27,compact-2026-01-12")
+        );
+        // Haiku has no fallbacks and writes no progress updates: summaries instead.
         let haiku = super::body("claude-haiku-5-5", "low", "s", &[], &[]);
         assert!(haiku.get("fallbacks").is_none());
         assert_eq!(haiku["thinking"]["display"], "summarized");
-        assert_eq!(beta("claude-haiku-5-5"), None);
+        assert_eq!(beta("claude-haiku-5-5").as_deref(), Some("context-management-2025-06-27,compact-2026-01-12"));
+    }
+
+    #[test]
+    fn context_management_is_the_same_on_every_request() {
+        let mut history = vec![Item::User("hi".into())];
+        let first = body("claude-opus-5-5", "medium", "sys", &[], &history);
+        history.push(Item::Assistant(json!([{ "type": "tool_use", "id": "t1", "name": "read_page", "input": {} }])));
+        history.push(Item::ToolResults(vec![ToolResult::text("t1", "x".repeat(500_000))]));
+        let later = body("claude-opus-5-5", "medium", "sys", &[], &history);
+        assert_eq!(first["context_management"], later["context_management"]);
+        let edits = &first["context_management"]["edits"];
+        assert_eq!(edits[0]["type"], "clear_tool_uses_20250919");
+        assert_eq!(edits[0]["trigger"], json!({ "type": "input_tokens", "value": 100_000 }));
+        assert_eq!(edits[0]["keep"], json!({ "type": "tool_uses", "value": 6 }));
+        assert_eq!(edits[0]["clear_at_least"], json!({ "type": "input_tokens", "value": 30_000 }));
+        assert_eq!(edits[0]["exclude_tools"], json!(["get_browser_state"]));
+        assert_eq!(edits[1], json!({ "type": "compact_20260112" }));
+        // Server-side: the history itself goes as it is, however long.
+        assert_eq!(later["messages"][2]["content"][0]["content"][0]["text"].as_str().unwrap().len(), 500_000);
+        for (model, _) in MODELS {
+            let b = body(model, "low", "s", &[], &[]);
+            let h = headers("k", model, &b.to_string());
+            let betas = &h.iter().find(|(k, _)| k == "anthropic-beta").unwrap().1;
+            assert!(betas.contains("context-management-2025-06-27") && betas.contains("compact-2026-01-12"), "{model}: {betas}");
+            assert!(!betas.contains("thinking-binding"), "{model}");
+        }
+    }
+
+    #[test]
+    fn a_compaction_block_streams_in_and_goes_back_unchanged() {
+        let stream = r#"data: {"type":"message_start","message":{"model":"claude-opus-5-5"}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"The user wants their emails labelled; 40 done."}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":"Carrying on."}}
+
+data: {"type":"content_block_stop","index":1}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+
+data: {"type":"message_stop"}
+"#;
+        let turn = run(stream).0.unwrap();
+        assert_eq!(turn.raw[0], json!({ "type": "compaction", "content": "The user wants their emails labelled; 40 done." }));
+        assert_eq!(turn.text, "Carrying on.", "the summary isn't shown as the answer");
+        let history = vec![Item::User("go".into()), Item::Assistant(turn.raw.clone())];
+        assert_eq!(body("claude-opus-5-5", "low", "s", &[], &history)["messages"][1]["content"], turn.raw);
+        // Stopping right after compacting carries on.
+        let paused = stream.replace(r#""stop_reason":"end_turn""#, r#""stop_reason":"compaction""#);
+        assert_eq!(run(&paused).0.unwrap().stop, Stop::Paused);
+    }
+
+    #[test]
+    fn the_fallback_trims_here_and_drops_mismatched_thinking() {
+        let mut history = vec![Item::User("go".into())];
+        for i in 0..12 {
+            history.push(Item::Assistant(json!([
+                { "type": "thinking", "thinking": "t", "signature": format!("s{i}") },
+                { "type": "tool_use", "id": format!("t{i}"), "name": "read_page", "input": {} },
+            ])));
+            history.push(Item::ToolResults(vec![ToolResult::text(&format!("t{i}"), crate::agent::page_block("https://a/", "A", &"x".repeat(40_000)))]));
+        }
+        let b = body_trimmed_here("claude-opus-5-5", "low", "s", &[], &history);
+        assert!(b.get("context_management").is_none());
+        assert_eq!(b["thinking"]["block_binding"], json!({ "prefix_mismatch_behavior": "drop_block" }));
+        assert_eq!(b["thinking"]["type"], "adaptive");
+        let first_result = b["messages"][2]["content"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(first_result.starts_with("[Read of “A”"), "{first_result}");
+        // Thinking goes back as it came.
+        assert_eq!(b["messages"][1]["content"][0]["signature"], "s0");
+        let h = headers("k", "claude-opus-5-5", &b.to_string());
+        let betas = &h.iter().find(|(k, _)| k == "anthropic-beta").unwrap().1;
+        assert!(betas.contains("thinking-binding-controls-2026-08-01") && !betas.contains("context-management"), "{betas}");
+        assert!(refuses_context_management(&ProviderError::BadRequest("context_management.edits.1: Extra inputs are not permitted".into())));
+        assert!(!refuses_context_management(&ProviderError::BadRequest("messages: too long".into())));
+        assert!(!refuses_context_management(&ProviderError::Busy("context_management".into())));
     }
 
     #[test]

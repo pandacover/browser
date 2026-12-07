@@ -64,7 +64,7 @@ pub(super) fn request(job: Job, post: Post) -> Result<Turn, ProviderError> {
     let mut retried = false;
     loop {
         let (url, headers) = match (&job.auth, &tokens) {
-            (Auth::Key(key), _) if job.provider == Provider::Anthropic => (anthropic::URL, anthropic::headers(key, &job.model)),
+            (Auth::Key(key), _) if job.provider == Provider::Anthropic => (anthropic::URL, anthropic::headers(key, &job.model, &job.body)),
             (Auth::Key(key), _) => (openai::URL, openai::headers(key)),
             (Auth::ChatGpt(_), Some(t)) => (openai::URL, openai::headers(&t.access)),
             (Auth::ChatGpt(_), None) => unreachable!("tokens are set for ChatGPT"),

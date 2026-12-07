@@ -55,6 +55,10 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .divider-note::before, .divider-note::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 .notice { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: var(--r-l); background: var(--strip); box-shadow: inset 0 0 0 1px var(--line-soft); color: var(--muted); font-size: var(--t-s); line-height: 1.45; }
 .notice svg { width: 15px; height: 15px; margin-top: 1px; }
+.resume { display: flex; gap: 10px; align-items: center; padding: 8px 8px 8px 12px; border-radius: var(--r-l); background: var(--strip); box-shadow: inset 0 0 0 1px var(--line-soft); color: var(--text-soft); font-size: var(--t-s); line-height: 1.45; }
+.resume svg { width: 15px; height: 15px; flex: none; color: var(--muted); }
+.resume span { flex: 1; min-width: 0; }
+.resume .btn-quiet { height: 30px; }
 .msg-error { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: var(--r-l); background: var(--warn-tint); color: var(--text); font-size: var(--t-s); line-height: 1.45; }
 .msg-error svg { width: 15px; height: 15px; margin-top: 1px; color: var(--warn); }
 .msg-error .body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -141,6 +145,13 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .mi .l { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mi .tick { width: 15px; display: grid; place-items: center; color: var(--text); }
 .mi:disabled { color: var(--faint); }
+.mi-row { display: flex; align-items: center; }
+.mi-row .mi { flex: 1; min-width: 0; }
+.mi-del { flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--r-s); color: var(--faint); opacity: 0; transition: opacity 80ms, background-color 80ms, color 80ms; }
+.mi-del svg { width: 13px; height: 13px; }
+.mi-row:hover .mi-del, .mi-del:focus-visible { opacity: 1; }
+.mi-del:hover:not(:disabled) { background: var(--field); color: var(--text); }
+.mi-del:disabled { display: none; }
 .ms { height: 1px; margin: 6px 4px; background: var(--line); }
 .mlabel { padding: 6px 10px 4px; color: var(--muted); font-size: var(--t-xs); font-weight: 500; }
 

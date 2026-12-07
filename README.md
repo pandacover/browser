@@ -48,7 +48,7 @@ cargo run
 | `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop) |
 | `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
 | `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
-| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`) |
+| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), trimming long conversations (`trim.rs`), saved chats (`chats.rs`) |
 | `src/library.rs` | History, bookmarks and archived tabs, and the search over them (unit tested) |
 | `src/session.rs` | Profile folder; saving and restoring spaces, tabs, the split, sidebar and window placement; where the library is kept |
 | `src/theme.rs` | Light/dark palette shared with the CSS |
@@ -176,8 +176,14 @@ cargo run
   and reopen archived tabs; go to addresses, back and forward; read a page (its text plus
   numbered elements), find on a page, click, type, choose options, press keys, scroll, wait, and
   take a screenshot (Windows). Each step shows in the panel; steps that changed the
-  browser have **Undo**. Steps fold into "N steps · S s" when a task ends. At most 60 steps per
-  message. Stop (or Esc anywhere in the browser while it works) ends the task.
+  browser have **Undo**. Steps fold into "N steps · S s" when a task ends. Every 100 steps of
+  one message it asks whether to keep going ("Still working: 100 steps so far." Keep going /
+  Stop here); it stops at 400, or when the same step gets the same result three times in a row.
+  Stop (or Esc anywhere in the browser while it works) ends the task.
+- **Long conversations** stay small: on Anthropic the server clears old tool results and then
+  compacts the conversation (`context_management`); on OpenAI and ChatGPT, past about 80k tokens,
+  old page reads and screenshots are replaced by a one-line note (`src/agent/trim.rs`). Model
+  turns (thinking, encrypted reasoning, tool calls) always go back unchanged.
 - **How it acts on pages:** on Windows, clicks and key presses are real input (the DevTools
   protocol's `Input.dispatch*`), aimed where `ui/agent-page.js` located the element; typing and
   choosing options go through the page script. On macOS all of it goes through the page script.
@@ -192,7 +198,11 @@ cargo run
   - before anything that can't be undone (deleting a space).
   It never touches password fields, the ChatGPT sign-in tab, or the browser's own pages. Enter
   answers yes to a question, Esc no.
-- **Chats:** the chat menu (the panel's title) starts a new chat or reopens one of the last 20.
+- **Chats:** the chat menu (the panel's title) starts a new chat, reopens an earlier one (20, then
+  More…) or deletes them, and sets how long they're kept (30 days by default; 7 days, forever,
+  or not at all). They're saved in `chats/` in the profile (screenshots as files beside them;
+  never keys or tokens), and the last one comes back after a restart. A task the browser closed
+  on shows "Stopped: the browser closed." with **Continue**; nothing restarts by itself.
 
 ### Spaces, pinned tabs and the archive
 
