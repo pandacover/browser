@@ -164,11 +164,11 @@ pub(super) struct AgentUi {
     pub pane: usize,
     sent: [String; 2],
     dirty: bool,
-    settings: Settings,
+    pub(super) settings: Settings,
     pub grants: Grants,
     /// What screening for injected instructions remembers (`agent::screen`).
     pub watch: Watch,
-    chat: Chat,
+    pub(super) chat: Chat,
     /// Chats from this run, newest first (the saved ones are also in `saved`).
     past: Vec<Chat>,
     /// Where chats are kept (none in tests, which never touch the profile).
@@ -253,7 +253,7 @@ pub(super) struct AgentUi {
     pub script_id: String,
     /// Something finished outside the event that started it (a tab loaded, a tab closed):
     /// carry on at the end of this batch of events.
-    kick: bool,
+    pub(super) kick: bool,
     /// Send now, pausing while the user uses the tab, and hand-offs (07).
     steer: steer::Steer,
     /// Our own last `focus_content` into a tab (Windows: it raises the same focus event as a click).
@@ -577,6 +577,7 @@ impl AgentUi {
         self.memory_hosts.clear();
         self.watch.new_chat();
         self.grants.mcp_chat.clear();
+        self.grants.uploads.clear();
         self.last_run = None;
         self.dirty = true;
     }
@@ -658,11 +659,16 @@ impl AgentUi {
         }
     }
 
-    fn row_mut(&mut self, id: u64) -> Option<&mut Row> {
+    pub(super) fn row_mut(&mut self, id: u64) -> Option<&mut Row> {
         self.chat.rows.iter_mut().rev().find(|r| r.id == id)
     }
 
-    fn add_row(&mut self, kind: RowKind, text: impl Into<String>, detail: impl Into<String>) -> u64 {
+    /// What a running step's row says once it's done, if the call has more to say.
+    pub(super) fn done_text_set(&mut self, row: u64, text: String) {
+        self.done_text.insert(row, text);
+    }
+
+    pub(super) fn add_row(&mut self, kind: RowKind, text: impl Into<String>, detail: impl Into<String>) -> u64 {
         self.next_row += 1;
         let id = self.next_row;
         self.chat.rows.push(Row { id, kind, text: text.into(), detail: detail.into() });
@@ -698,7 +704,7 @@ impl AgentUi {
         self.setup_open || self.settings.provider.is_none_or(|p| !self.configured(p))
     }
 
-    fn save_settings(&mut self) {
+    pub(super) fn save_settings(&mut self) {
         self.settings.rules = self.grants.rules.clone();
         self.settings.switches = self.grants.switches;
         session::save_agent(&self.settings.to_json());
@@ -764,6 +770,7 @@ impl AgentUi {
         self.watch.new_chat();
         self.grants.mcp_chat.clear();
         self.end_task();
+        self.grants.uploads.clear();
         self.last_run = None;
         self.dirty = true;
     }
@@ -787,7 +794,7 @@ impl AgentUi {
 }
 
 impl Browser {
-    fn agent_changed(&mut self) {
+    pub(super) fn agent_changed(&mut self) {
         self.agent.dirty = true;
         self.agent.chat_dirty = true;
         self.ui_dirty = true;
@@ -1044,6 +1051,20 @@ impl Browser {
             Approval::McpDestructive { name, what, .. } => {
                 (format!("Let {name} do this?"), format!("{what}. {name} says this can't be undone."), "Allow".to_string(), true, String::new())
             }
+            Approval::Upload { origin, names } => {
+                let site = policy::site_name(origin);
+                let what = match names.as_slice() {
+                    [one] => policy::short(one, 60),
+                    many => format!("{} files", many.len()),
+                };
+                (
+                    format!("Upload {what} to {site}?"),
+                    format!("The site gets a copy of {}. The agent asks once in each chat for each site.", if names.len() == 1 { "it" } else { "them" }),
+                    "Upload".to_string(),
+                    false,
+                    String::new(),
+                )
+            }
         };
         // Questions about sending something show what the user asked for, and a warning if a
         // page tried to give the agent instructions earlier in the task.
@@ -1057,6 +1078,7 @@ impl Browser {
         };
         let items = match &ask.approval {
             Approval::SensitiveMany { items, .. } => sensitive_many_items(items),
+            Approval::Upload { names, .. } if names.len() > 1 => names.iter().map(|n| policy::short(n, 80)).collect(),
             _ => Vec::new(),
         };
         let no = if matches!(ask.approval, Approval::CheckIn { .. }) { "Stop here" } else { "Not now" };
@@ -1095,6 +1117,7 @@ impl Browser {
             })
         });
         let rows: Vec<Value> = a.chat.rows.iter().map(Row::to_json).collect();
+        let (files, folders) = self.files_json();
         json!({
             "type": "state",
             "mode": mode,
@@ -1134,6 +1157,8 @@ impl Browser {
             "switches": { "history": a.grants.switches.history, "navigate": a.grants.switches.navigate, "act": a.grants.switches.act },
             "siteError": a.site_error,
             "mcp": a.mcp_json(),
+            "files": files,
+            "folders": folders,
         })
     }
 
@@ -1282,6 +1307,13 @@ impl Browser {
                     self.agent.memory_undo(id);
                 }
             }
+            "openFile" | "showFile" => {
+                if let Some(id) = msg["id"].as_u64() {
+                    self.open_file(id, msg["cmd"] == "showFile");
+                }
+            }
+            "addFolder" => self.add_shared_folder(),
+            "removeFolder" => self.remove_shared_folder(&text("path")),
             "close" => self.set_agent_open(false),
             "open" => self.set_agent_open(true),
             "toggle" => self.toggle_agent(),
@@ -1965,6 +1997,10 @@ impl Browser {
             Approval::CrossSite { to, .. } => {
                 let text = ask.call.input.as_ref().ok().and_then(|i| i["text"].as_str()).unwrap_or_default();
                 self.agent.watch.reads.allow(to, text);
+                None
+            }
+            Approval::Upload { origin, .. } => {
+                self.agent.grants.uploads.insert(origin.clone());
                 None
             }
             _ => None,

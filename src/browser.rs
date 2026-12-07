@@ -29,6 +29,7 @@
 //! event synchronously.
 
 mod agent_run;
+mod files;
 mod tools;
 
 use std::{
@@ -43,7 +44,7 @@ use serde_json::{Value, json};
 
 use crate::{
     actions::SPACE_COLORS,
-    agent::worker::WorkerEvent,
+    agent::{files::DownloadState, worker::WorkerEvent},
     library::{Library, Page},
     platform::{self, AGENT_URL, COMMAND_URL, Host, NEW_TAB_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
     session,
@@ -238,6 +239,22 @@ pub enum Event {
     NewTabMessage(TabId, String),
     /// From a worker thread (a model request, a sign-in).
     Agent(WorkerEvent),
+    /// A download in a tab started, or ended.
+    Download(Download),
+    /// The folder the user picked to share with the agent (None: cancelled).
+    FolderPicked(Option<PathBuf>),
+}
+
+/// A download in a tab, as the platform reports it: once when it starts and again when it ends.
+#[derive(Clone, Debug)]
+pub struct Download {
+    /// Unique for this run of the browser.
+    pub id: u64,
+    pub tab: TabId,
+    /// Where the file is (being) saved.
+    pub path: PathBuf,
+    pub state: DownloadState,
+    pub bytes: u64,
 }
 
 /// The browser's own HTML surfaces.
@@ -302,6 +319,12 @@ pub enum WindowAction {
     Close,
     /// Start moving the window from where the cursor is (the sidebar's top row).
     Drag,
+    /// Ask the user for a folder to share with the agent (the system's folder picker, a modal
+    /// loop); `Event::FolderPicked` follows.
+    PickFolder,
+    /// Open a file with its app, or show it in its folder (the agent's outputs and downloads).
+    OpenFile(PathBuf),
+    RevealFile(PathBuf),
 }
 
 /// What the command bar was opened for.
@@ -785,6 +808,8 @@ impl Browser {
             Event::Script(req, result) => self.on_script(req, result),
             Event::NewTabMessage(id, msg) => self.on_new_tab_message(id, &msg),
             Event::Agent(ev) => self.on_worker(ev),
+            Event::Download(d) => self.on_download(d),
+            Event::FolderPicked(path) => self.on_folder_picked(path),
             Event::TabUpdated(id) => self.refresh_tab(id),
             Event::TabNavigating(id, uri) => {
                 if let Some(tab) = self.tab_mut(id) {

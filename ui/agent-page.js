@@ -12,6 +12,12 @@
 // Page content is untrusted data: nothing read from the page is ever evaluated, and the only
 // thing added to window is window.__AGENT__. Elements are remembered through a WeakMap and
 // WeakRefs (no attributes are written to the page), and the ref table is capped.
+//
+// File pickers: the agent can't use the system's file picker, so while it acts (from `locate`
+// or `focusEditable` until `pickerCheck`, at most a few seconds) a click that would open one is
+// stopped and remembered, and the agent is told to use upload_file. That takes a capture click
+// listener on window and wrapping HTMLInputElement.prototype.click and showPicker, which pass
+// straight through at any other time.
 (function () {
   "use strict";
 
@@ -55,6 +61,12 @@
     badSelector: "That CSS selector isn't valid.",
     noCondition: "Give the text, ref or selector to wait for.",
     noDocument: "The page has no document to draw on.",
+    filePicker: "That opens a file picker, which the agent can't use. Use upload_file with ref {ref}.",
+    notFileInput: "That isn't a file input. Use the ref of an element with type=file from read_page (hidden ones are listed too).",
+    noFiles: "Give the files to attach.",
+    oneFile: "That file input takes one file.",
+    badData: "The file's data didn't come through.",
+    cantAttach: "This page doesn't let files be attached this way.",
     failed: "Something went wrong on the page: ",
   };
 
@@ -505,6 +517,12 @@
     else if (attr(el, "aria-checked")) d.checked = attr(el, "aria-checked") === "mixed" ? "mixed" : attr(el, "aria-checked") === "true";
     if (attr(el, "aria-expanded")) d.expanded = attr(el, "aria-expanded") === "true";
     if (isDisabled(el)) d.disabled = true;
+    if (isFileInput(el)) {
+      var acc = attr(el, "accept");
+      if (acc) d.accept = cut(acc, 200);
+      d.multiple = !!el.multiple;
+      if (!shown(el)) d.hidden = true;
+    }
     if (t === "select") {
       d.options = Array.prototype.slice.call(el.options, 0, 30).map(function (o) {
         var opt = { value: cut(o.value, 80), label: cut(collapse(o.label), 80) };
@@ -972,21 +990,27 @@
         } else if (k.nodeType === 1) visit(k, st);
       }
     }
+    // File inputs are often hidden behind a button or a drop zone; upload_file needs them.
+    function hiddenFiles(el) {
+      if (!o.elements) return;
+      var list = isFileInput(el) ? [el] : el.querySelectorAll ? el.querySelectorAll("input[type=file i]") : [];
+      for (var i = 0; i < list.length; i++) { els.push(list[i]); offs.push(out.len); }
+    }
     function visit(el, st) {
       if (overlayUi && el === overlayUi.host) return;
       var t = tagOf(el);
       if (SKIP_TAGS[t] || attr(el, "aria-hidden") === "true") return;
       var cs = styleOf(el), disp = cs.display, r = null;
-      if (disp === "none" || cs.contentVisibility === "hidden") return;
+      if (disp === "none" || cs.contentVisibility === "hidden") return hiddenFiles(el);
       if (disp !== "contents") {
         var rects = el.getClientRects();
-        if (!rects.length) return;
+        if (!rects.length) return hiddenFiles(el);
         r = el.getBoundingClientRect();
-        if ((r.width === 0 || r.height === 0) && /hidden|clip/.test(cs.overflowX + " " + cs.overflowY)) return;
+        if ((r.width === 0 || r.height === 0) && /hidden|clip/.test(cs.overflowX + " " + cs.overflowY)) return hiddenFiles(el);
       }
       var vis = cs.visibility === "visible";
       var interactive = disp !== "contents" && isInteractive(el, t, cs);
-      if (o.elements && vis && interactive && hasArea(el)) { els.push(el); offs.push(out.len); }
+      if (o.elements && ((vis && interactive && hasArea(el)) || (!vis && disp !== "contents" && isFileInput(el)))) { els.push(el); offs.push(out.len); }
       if (!o.text && !o.elements) return;
       if (o.text) {
         var act = st.act || interactive || t === "label";
@@ -1080,7 +1104,8 @@
     t0 = Math.min(t0, text.length);
     e0 = Math.min(e0, els.length);
     var tEnd = Math.min(text.length, t0 + maxChars), e1 = e0;
-    while (e1 < els.length && e1 - e0 < maxEls && offs[e1] < tEnd) e1++;
+    // Elements after the last text (a final input) belong to the last part.
+    while (e1 < els.length && e1 - e0 < maxEls && (offs[e1] < tEnd || tEnd === text.length)) e1++;
     // Too many elements for one part: the text stops where the first one left out starts.
     if (maxEls > 0 && e1 < els.length && e1 - e0 >= maxEls && offs[e1] < tEnd) tEnd = Math.max(t0, offs[e1]);
     if (tEnd < text.length && tEnd > t0) { var c = text.charCodeAt(tEnd - 1); if (c >= 0xd800 && c <= 0xdbff) tEnd--; }
@@ -1706,8 +1731,13 @@
   }
 
   function locate(a) {
-    var el = target(a), hitEl = hitTarget(el);
+    var el = target(a);
+    // A click there would open a file picker, which the agent can't use.
+    var fi = fileInputFor(el);
+    if (fi) fail(pickerError(fi));
+    var hitEl = hitTarget(el);
     if (!hitEl) lost(a.ref, el, ERR.hiddenTwin, ERR.notVisible);
+    armPicker();
     var wasMoving = moving();
     scrollIntoView(hitEl);
     var p = aim(hitEl), role = roleOf(el), name = accName(el), sens = sensitivity(el, role, name);
@@ -1834,10 +1864,13 @@
 
   function click(a) {
     var el = target(a);
+    var fi = fileInputFor(el);
+    if (fi) fail(pickerError(fi));
     if (isPasswordField(el)) fail(ERR.passwordTouch);
     if (!shown(el)) lost(a.ref, el, ERR.hiddenTwin, ERR.notVisible);
     if (isDisabled(el)) fail(ERR.disabled);
     scrollIntoView(el);
+    armPicker();
     var r = pointerClick(el);
     var res = { ok: true, navigated: false };
     if (!r.clicked) res.prevented = true;
@@ -1856,7 +1889,9 @@
   function editingHostOrField(e) { return tagOf(e) === "input" || tagOf(e) === "textarea" || editingHost(e); }
 
   function type(a) {
-    var el = editableTarget(target(a));
+    var raw = target(a), fi = fileInputFor(raw);
+    if (fi) fail(pickerError(fi));
+    var el = editableTarget(raw);
     if (isPasswordField(el)) fail(ERR.password);
     if (!isTextEntry(el)) fail(ERR.notEditable);
     if (isDisabled(el)) fail(ERR.disabled);
@@ -2006,6 +2041,8 @@
     var el = deepActive();
     var token = a.watch ? startWatch(el) : null;
     var res = { ok: true, editable: !!el && el !== el.ownerDocument.body && isEditable(el) };
+    armPicker();
+    if (isFileInput(el)) { res.file = true; res.ref = refFor(el); }
     if (el) {
       res.tag = tagOf(el);
       var sens = sensitivity(el, roleOf(el), accName(el));
@@ -2013,6 +2050,118 @@
     }
     if (token) res.token = token;
     return res;
+  }
+
+  // ------------------------------------------------------------------ file inputs
+  var picker = { until: 0, blocked: null };
+  var PICKER_ARM_MS = 4000;
+
+  function isFileInput(el) { return !!el && el.nodeType === 1 && tagOf(el) === "input" && String(el.type).toLowerCase() === "file"; }
+
+  // The file input a click on el would open: el itself, or the input its label is for.
+  function fileInputFor(el) {
+    if (!el || el.nodeType !== 1) return null;
+    if (isFileInput(el)) return el;
+    var label = tagOf(el) === "label" ? el : el.closest ? el.closest("label") : null;
+    return label && isFileInput(label.control) ? label.control : null;
+  }
+
+  // ...or the one file input inside it (a drop zone).
+  function soleFileInput(el) {
+    var root = el.shadowRoot || el, list = root.querySelectorAll ? root.querySelectorAll("input[type=file i]") : [];
+    return list.length === 1 ? list[0] : null;
+  }
+
+  function uploadTarget(el) {
+    var fi = fileInputFor(el) || soleFileInput(el);
+    if (!fi) fail(ERR.notFileInput);
+    if (isDisabled(fi)) fail(ERR.disabled);
+    return fi;
+  }
+
+  function pickerError(fi) { return ERR.filePicker.replace("{ref}", refFor(fi)); }
+  function armPicker() { picker.until = now() + PICKER_ARM_MS; }
+  function guarding() { return now() < picker.until; }
+  function blockPicker(fi) { if (!picker.blocked) picker.blocked = { ref: refFor(fi), name: accName(fi) }; }
+  function fileNames(fi) { return Array.prototype.map.call(fi.files || [], function (f) { return cut(f.name, 200); }); }
+
+  function onPickerClick(ev) {
+    if (!guarding()) return;
+    var path = ev.composedPath ? ev.composedPath() : [ev.target];
+    var fi = fileInputFor(path[0]);
+    if (fi) { ev.preventDefault(); blockPicker(fi); }
+  }
+
+  function guardPickers(win) {
+    try {
+      var proto = win.HTMLInputElement && win.HTMLInputElement.prototype;
+      ["click", "showPicker"].forEach(function (m) {
+        var orig = proto && proto[m];
+        if (typeof orig !== "function") return;
+        Object.defineProperty(proto, m, {
+          configurable: true, writable: true,
+          value: function () {
+            if (guarding() && String(this.type).toLowerCase() === "file") { blockPicker(this); return undefined; }
+            return orig.apply(this, arguments);
+          },
+        });
+      });
+      win.addEventListener("click", onPickerClick, true);
+    } catch (e) {}
+  }
+
+  // The file input upload_file attaches to, and what it takes.
+  function fileTarget(a) {
+    var el = target(a), fi = uploadTarget(el);
+    var res = { ok: true, ref: refFor(fi), name: accName(fi) || accName(el), multiple: !!fi.multiple, accept: cut(attr(fi, "accept"), 200), shown: shown(fi), count: fi.files ? fi.files.length : 0 };
+    var at = res.shown ? fi : shown(el) ? el : null;
+    if (at) { var p = aim(at); res.x = round(p.x); res.y = round(p.y); }
+    return res;
+  }
+
+  // For the DevTools protocol (Windows): the input itself, for DOM.setFileInputFiles.
+  function fileInputNode(ref) {
+    var el = lookup(ref);
+    return (el && (fileInputFor(el) || soleFileInput(el))) || null;
+  }
+
+  function fileState(a) { return { ok: true, names: fileNames(uploadTarget(target(a))) }; }
+
+  // Where there's no DevTools protocol (macOS): files built from their bytes (base64) and put
+  // into the input with a DataTransfer, then the input and change events a choice fires.
+  function setFiles(a) {
+    var fi = uploadTarget(target(a)), list = Array.isArray(a.files) ? a.files : [];
+    if (!list.length) fail(ERR.noFiles);
+    if (list.length > 1 && !fi.multiple) fail(ERR.oneFile);
+    var win = winOf(fi);
+    if (typeof win.DataTransfer !== "function" || typeof win.File !== "function") fail(ERR.cantAttach);
+    var made = list.map(function (f) {
+      var bin = null;
+      try { bin = win.atob(String(f && f.data || "")); } catch (e) {}
+      if (bin == null) fail(ERR.badData);
+      var bytes = new win.Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new win.File([bytes], String(f.name || "file"), { type: String(f.type || ""), lastModified: Date.now() });
+    });
+    var set = false;
+    try {
+      var dt = new win.DataTransfer();
+      made.forEach(function (f) { dt.items.add(f); });
+      fi.files = dt.files;
+      set = !!fi.files && fi.files.length === made.length;
+    } catch (e) {}
+    if (!set) fail(ERR.cantAttach);
+    fire(fi, "input", "Event", { bubbles: true, composed: true });
+    fire(fi, "change", "Event", { bubbles: true });
+    return { ok: true, names: fileNames(fi) };
+  }
+
+  // After a click or key: whether it tried to open a file picker (stopped). Ends the guard.
+  function pickerCheck() {
+    var b = picker.blocked;
+    picker.blocked = null;
+    picker.until = 0;
+    return b ? { ok: true, blocked: true, ref: b.ref, name: b.name } : { ok: true, blocked: false };
   }
 
   // ------------------------------------------------------------------ what an action changed
@@ -2836,11 +2985,17 @@
     glow: entry(glow),
     expect: entry(expect),
     screen: entry(screenApi),
+    fileTarget: entry(fileTarget),
+    fileInputNode: fileInputNode,
+    fileState: entry(fileState),
+    setFiles: entry(setFiles),
+    pickerCheck: entry(pickerCheck),
   };
   Object.freeze(api);
   try {
     W.addEventListener("scroll", function () { lastScroll = now(); }, { capture: true, passive: true });
   } catch (e) {}
+  guardPickers(W);
   try {
     Object.defineProperty(window, NAME, { value: api, configurable: true, enumerable: false, writable: false });
   } catch (e) {}

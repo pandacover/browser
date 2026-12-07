@@ -47,13 +47,15 @@ cargo run
 | `src/browser.rs` | The browser itself, the same on both systems: tabs, spaces, pinning, archiving, split view, layout and the sidebar slide, UI messaging, tab sleeping, fullscreen. Everything native goes through `platform::Host` (the window, its panes, timers) and `platform::View` (one webview) |
 | `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop); `agent_run/connections.rs`: connected MCP servers in a chat and the Tools and connections view |
 | `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
+| `src/browser/files.rs` | The agent's files in the browser: saving, listing and reading files, uploading into a page's file input, the downloads it causes, the panel's outputs and shared folders |
 | `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
-| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT and other OAuth sign-ins (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), trimming long conversations (`trim.rs`), saved chats (`chats.rs`), memory (`memory.rs`), MCP servers (`mcp/`: protocol, stdio and HTTP transports, sign-in, the manager), Gmail and Calendar (`google/`: the built-in connector, its API calls, batches, quota and undo) |
+| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT and other OAuth sign-ins (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), trimming long conversations (`trim.rs`), saved chats (`chats.rs`), memory (`memory.rs`), MCP servers (`mcp/`: protocol, stdio and HTTP transports, sign-in, the manager), Gmail and Calendar (`google/`: the built-in connector, its API calls, batches, quota and undo), the places it may keep and read files and the checks on paths (`files.rs`, unit tested) |
 | `src/library.rs` | History, bookmarks and archived tabs, and the search over them (unit tested) |
 | `src/session.rs` | Profile folder; saving and restoring spaces, tabs, the split, sidebar and window placement; where the library is kept |
 | `src/theme.rs` | Light/dark palette shared with the CSS |
 | `src/win/mod.rs` | Windows: Win32 window and message loop, WebView2 setup and events, keyboard shortcuts |
 | `src/win/frame.rs` | Windows: custom window frame (no title bar), hit-testing, the child "panes" that hold webviews, the command bar's popup window |
+| `src/win/files.rs`, `src/mac/files.rs` | Downloads in tabs, the Downloads folder, the folder picker, opening a file or showing it in its folder |
 | `src/mac/mod.rs` | macOS: the window (tao), WebKit webviews (wry), pane views, the menu bar and its shortcuts (muda), timers |
 | `build.rs`, `app.manifest` | Embeds the Windows app manifest (OS compatibility, DPI awareness, modern dialogs) |
 | `ui/chrome.html` `.css` `.js` | Sidebar: the space selector (its title), pinned and today tabs with their hover buttons, tab and space menus, space dots, archive button (its own webview, at `https://browser.ui/` on Windows and `browser://ui/` on macOS) |
@@ -175,7 +177,8 @@ cargo run
   make, rename, recolor and delete spaces; split view; search history, bookmarks and the archive,
   and reopen archived tabs; go to addresses, back and forward; read a page (its text plus
   numbered elements), find on a page, click, type, choose options, press keys, scroll, wait, and
-  take a screenshot (Windows). Each step shows in the panel; steps that changed the
+  take a screenshot (Windows); save what it made as a file, read files, attach files to a page's
+  file input, and wait for a download (see Files below). Each step shows in the panel; steps that changed the
   browser have **Undo**. Steps fold into "N steps · S s" when a task ends. Every 100 steps of
   one message it asks whether to keep going ("Still working: 100 steps so far." Keep going /
   Stop here); it stops at 400, or when the same step gets the same result three times in a row.
@@ -214,6 +217,7 @@ cargo run
   - before anything that can't be undone (deleting a space);
   - before typing text it read on one site (or in your history or bookmarks) into another
     site, unless you wrote that text yourself.
+  - before uploading a file to a site, once per site in each chat ("Upload cv.pdf to jobs.example.com?").
   Questions about sending or buying show what you asked for, and a warning if a page tried to
   give the agent instructions earlier in the task.
   It never touches password fields, the ChatGPT sign-in tab, or the browser's own pages. Enter
@@ -238,6 +242,20 @@ cargo run
   changing events ask every time, naming who it reaches; deleting, trashing and marking spam
   aren't offered. Disconnecting revokes the sign-in at Google. Without it, working in Gmail's
   or Calendar's pages offers to connect.
+- **Files** (`src/agent/files.rs`, `src/browser/files.rs`): the agent saves what it made
+  (`save_file`: csv, md, txt, html or json, up to 10 MB) as new files in `Downloads/Agent/`; a
+  name in use gets " (2)", nothing is overwritten, and CSV gets a UTF-8 BOM, RFC 4180 quoting and
+  formula-looking cells made text. It reads (`read_file`) and uploads (`upload_file`) only its
+  outputs, the downloads it caused in the chat, and folders you share from the chat menu (**Files
+  the agent can use** → Add a folder…; kept as `sharedFolders` in `agent.json`). Paths are checked
+  on the real (canonical) path, so `..` and links that lead out are refused. A chat's files show
+  as chips under the steps that made them and in a strip above the message box ("2 files ·
+  listings.csv · summary.md"), each with Open (documents and pictures only) and Show in folder.
+  Clicking a file input never opens a picker: the page script stops it and tells the agent to use
+  `upload_file`. On Windows a file goes into the input through the DevTools protocol
+  (`DOM.setFileInputFiles`); on macOS the page script builds it from its bytes (up to 25 MB).
+  Downloads in the tab the agent works in, while it works, are followed to the end
+  (`wait_for_download`). `BROWSER_DOWNLOADS` overrides the Downloads folder (for tests).
 - **Chats:** the chat menu (the panel's title) starts a new chat, reopens an earlier one (20, then
   More…) or deletes them, and sets how long they're kept (30 days by default; 7 days, forever,
   or not at all). They're saved in `chats/` in the profile (screenshots as files beside them;
@@ -319,8 +337,8 @@ bookmarks and session. What's different:
   window buttons are hidden) and hide with it; the sidebar's top row starts after them, so its
   button sits to their right. Drag the sidebar's top row (or empty space in a card's toolbar)
   to move the window.
-- **The agent** works the same, except that it clicks and types through the page script (WebKit
-  has no DevTools protocol here) and takes no screenshots. ⌘J opens it; keys go in the Keychain.
+- **The agent** works the same, except that it clicks, types and attaches files through the page
+  script (WebKit has no DevTools protocol here) and takes no screenshots. ⌘J opens it; keys go in the Keychain.
 - **Shortcuts are menu items** with ⌘ (see the table below), which also makes copy, paste,
   undo and select all work in pages. The sidebar's hints show ⌘ too.
 - **Full screen** (⌃⌘F) fills the screen in place. The green button still gives macOS's own

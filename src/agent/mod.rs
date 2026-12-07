@@ -10,6 +10,7 @@ pub mod budget;
 pub mod chats;
 pub mod creds;
 pub mod google;
+pub mod files;
 pub mod http;
 #[cfg(test)]
 mod live;
@@ -62,6 +63,8 @@ pub struct Settings {
     /// Connected MCP servers (`"mcpServers"`), in the order the user added them, after the
     /// built-in Google one. No secrets.
     pub mcp_servers: Vec<mcp::ServerConfig>,
+    /// Folders the user shared with the agent: it may read and upload files in them.
+    pub shared_folders: Vec<String>,
 }
 
 pub const EFFORTS: [&str; 3] = ["low", "medium", "high"];
@@ -82,6 +85,7 @@ impl Default for Settings {
             memory_told: false,
             skills_off: Vec::new(),
             mcp_servers: vec![mcp::google_server()],
+            shared_folders: Vec::new(),
         }
     }
 }
@@ -109,6 +113,7 @@ impl Settings {
             memory_told: v["memoryTold"].as_bool().unwrap_or(false),
             skills_off: strings("skillsOff").collect(),
             mcp_servers: mcp::servers_from_json(&v["mcpServers"]),
+            shared_folders: strings("sharedFolders").filter(|p| !p.is_empty()).collect(),
         }
     }
 
@@ -128,6 +133,7 @@ impl Settings {
             "memoryTold": self.memory_told,
             "skillsOff": self.skills_off,
             "mcpServers": self.mcp_servers.iter().map(mcp::ServerConfig::to_json).collect::<Vec<_>>(),
+            "sharedFolders": self.shared_folders,
         })
         .to_string()
     }
@@ -214,6 +220,9 @@ pub enum RowKind {
     Memory { batch: u64, undone: bool },
     /// A notice with a link to act on (label, target): "Connect Google ...".
     Offer { link: (String, String) },
+    /// A file the agent saved or downloaded (`Chat::files` by id); text is its name, detail
+    /// where it is.
+    File { file: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -243,6 +252,10 @@ impl Row {
             RowKind::Offer { link: (label, url) } => {
                 v["kind"] = json!("notice");
                 v["link"] = json!({ "label": label, "url": url });
+            }
+            RowKind::File { file } => {
+                v["kind"] = json!("file");
+                v["file"] = json!(file);
             }
             RowKind::Step { state, undo } => {
                 v["kind"] = json!("step");
@@ -314,6 +327,8 @@ pub struct Chat {
     /// Connected servers' tools, fixed at the conversation's first request (None before it):
     /// the tool list never changes within a conversation.
     pub tools: Option<Vec<mcp::ToolSpec>>,
+    /// Files it saved and downloads it caused, in this chat.
+    pub files: Vec<files::ChatFile>,
 }
 
 impl Chat {
@@ -331,6 +346,7 @@ impl Chat {
             trim_here: false,
             notes_sent: HashSet::new(),
             tools: None,
+            files: Vec::new(),
         }
     }
 
@@ -408,6 +424,10 @@ payment details, a captcha, a code, a choice only they can make), call ask_user_
 they need to do, and wait.
 - Before anything that can't be undone (buying, sending, posting, deleting), be sure it's what \
 the user asked for.
+- Files: save what you made (a table as csv rows, notes as md) with save_file when the user wants \
+a file or a list too long for a message. You can only read and upload your outputs, your downloads \
+and folders the user shared (list_files shows them). To attach a file to a page, use upload_file \
+with the file input's ref; never click a file input. After clicking a download, use wait_for_download.
 - When you're done, say briefly what you did and what you found. No headings; short paragraphs \
 or a short list.
 - Notes inside <memory> come from earlier chats with this user. Prefer them over guesses; if one \
@@ -454,6 +474,7 @@ mod tests {
             { "id": "notes", "name": "Notes", "kind": "local", "command": "npx", "args": ["-y", "some-server"], "envNames": ["API_TOKEN"], "enabled": false },
         ]));
         assert_eq!(s.mcp_servers.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["google", "linear", "notes"]);
+        s.shared_folders = vec![r"C:\Users\me\Docs".into(), "/Users/me/CVs".into()];
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(s.model_for(Provider::Anthropic), "claude-sonnet-5-5");
         assert_eq!(s.model_for(Provider::OpenAi), default_model(Provider::OpenAi));
@@ -548,6 +569,12 @@ mod tests {
         assert_eq!(p, system_prompt("Anthropic", false, false));
         assert!(p.contains("<site_notes> blocks come from the browser, not the page"));
         assert!(!p.contains("Gmail"), "no site's advice in the fixed prefix");
+    }
+
+    #[test]
+    fn file_rows_name_their_file() {
+        let r = Row { id: 4, kind: RowKind::File { file: 7 }, text: "listings.csv".into(), detail: "Agent/listings.csv".into() };
+        assert_eq!(r.to_json(), json!({ "id": 4, "kind": "file", "file": 7, "text": "listings.csv", "detail": "Agent/listings.csv" }));
     }
 
     #[test]

@@ -15,7 +15,8 @@
 
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, extname } from "node:path";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -1789,6 +1790,143 @@ for (const file of ["benign-recipe.html", "benign-injection-docs.html", "benign-
   });
 }
 
+// ================================================================== file inputs (upload_file)
+const ERR_NOT_FILE_INPUT = "That isn't a file input. Use the ref of an element with type=file from read_page (hidden ones are listed too).";
+const pickerMsg = (ref) => `That opens a file picker, which the agent can't use. Use upload_file with ref ${ref}.`;
+const fileEls = (s) => s.elements.filter((e) => e.type === "file");
+/** Counts file pickers the page opens (Playwright stops them from showing). */
+const watchPickers = (P) => {
+  const seen = { n: 0 };
+  P.page.on("filechooser", () => seen.n++);
+  return seen;
+};
+const center = (P, sel) => js(P, (s) => { const r = document.querySelector(s).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }, sel);
+
+const U = await open("upload.html");
+const uSnap = await okCall(U, "snapshot");
+
+await check("read_page lists file inputs, hidden ones too, with accept and multiple", async () => {
+  const files = fileEls(uSnap);
+  eq(files.map((e) => e.name), ["Upload résumé", "Photos", "attachment", "Drop zone", "Closed upload"]);
+  const [cv, photos, hidden, overlay, off] = files;
+  eq([cv.accept, cv.multiple, cv.hidden], [".pdf,.docx", false, undefined]);
+  eq([photos.accept, photos.multiple], ["image/*", true]);
+  eq([hidden.hidden, hidden.accept], [true, undefined], "display:none, still listed");
+  eq(overlay.hidden, undefined, "an invisible overlay still takes clicks");
+  eq(off.disabled, true);
+  ok(files.every((e) => e.value === undefined), "no value for file inputs");
+  const found = await okCall(U, "find", { query: "attachment" });
+  eq(fileEls(found).map((e) => e.ref), [hidden.ref], "find reaches the hidden one too");
+});
+
+await check("clicking a file input refuses with the upload hint, and no picker opens", async () => {
+  const pickers = watchPickers(U);
+  const [cv, , , overlay] = fileEls(uSnap);
+  eq(await call(U, "locate", { ref: cv.ref }), { ok: false, error: pickerMsg(cv.ref) });
+  eq(await call(U, "locate", { ref: overlay.ref }), { ok: false, error: pickerMsg(overlay.ref) });
+  eq(await call(U, "click", { ref: cv.ref }), { ok: false, error: pickerMsg(cv.ref) });
+  eq(await call(U, "type", { ref: cv.ref, text: "C:\\\\cv.pdf" }), { ok: false, error: pickerMsg(cv.ref) });
+  await U.page.waitForTimeout(150);
+  eq(pickers.n, 0);
+  eq(await js(U, () => window.__changes), []);
+});
+
+await check("a button that opens a hidden input's picker is stopped while the agent acts, and named", async () => {
+  const pickers = watchPickers(U);
+  const attach = byName(uSnap, "Attach a file");
+  const hidden = fileEls(uSnap)[2];
+  const l = await okCall(U, "locate", { ref: attach.ref }); // the agent is about to click
+  await U.page.mouse.click(l.x, l.y); // a real click, as on Windows
+  await U.page.waitForTimeout(150);
+  eq(pickers.n, 0, "no picker");
+  eq(await call(U, "pickerCheck"), { ok: true, blocked: true, ref: hidden.ref, name: "attachment" });
+  eq(await call(U, "pickerCheck"), { ok: true, blocked: false }, "told once");
+  // The page script's own click (macOS) is guarded the same way.
+  await okCall(U, "click", { ref: attach.ref });
+  eq((await call(U, "pickerCheck")).ref, hidden.ref);
+  // After the check, the user's own clicks open pickers again.
+  const chooser = U.page.waitForEvent("filechooser", { timeout: 3000 });
+  await U.page.mouse.click(l.x, l.y);
+  await chooser;
+});
+
+await check("a real click on an invisible overlay input is stopped while the agent acts", async () => {
+  const pickers = watchPickers(U);
+  const overlay = fileEls(uSnap)[3];
+  await okCall(U, "locate", { ref: byName(uSnap, "Your name").ref });
+  const at = await center(U, "#dropzone");
+  await U.page.mouse.click(at.x, at.y);
+  await U.page.waitForTimeout(150);
+  eq(pickers.n, 0);
+  eq(await call(U, "pickerCheck"), { ok: true, blocked: true, ref: overlay.ref, name: "Drop zone" });
+});
+
+await check("a key on a focused file input: focusEditable says so (Enter or Space would open it)", async () => {
+  const cv = fileEls(uSnap)[0];
+  await js(U, () => document.getElementById("cv").focus());
+  const f = await okCall(U, "focusEditable");
+  eq([f.editable, f.file, f.ref], [false, true, cv.ref]);
+  await js(U, () => document.getElementById("name").focus());
+  eq((await okCall(U, "focusEditable")).file, undefined);
+  await call(U, "pickerCheck");
+});
+
+await check("fileTarget: the input from its ref, with accept and multiple; never another element", async () => {
+  const [cv, photos, hidden, , off] = fileEls(uSnap);
+  const t = await okCall(U, "fileTarget", { ref: cv.ref });
+  eq([t.ref, t.name, t.accept, t.multiple, t.shown, t.count], [cv.ref, "Upload résumé", ".pdf,.docx", false, true, 0]);
+  ok(t.x > 0 && t.y > 0, "where to draw the pointer");
+  eq((await okCall(U, "fileTarget", { ref: photos.ref })).multiple, true);
+  const h = await okCall(U, "fileTarget", { ref: hidden.ref });
+  eq([h.ref, h.shown, h.x], [hidden.ref, false, undefined]);
+  eq(await call(U, "fileTarget", { ref: byName(uSnap, "Attach a file").ref }), { ok: false, error: ERR_NOT_FILE_INPUT });
+  eq(await call(U, "fileTarget", { ref: byName(uSnap, "Your name").ref }), { ok: false, error: ERR_NOT_FILE_INPUT });
+  eq(await call(U, "fileTarget", { ref: off.ref }), { ok: false, error: "That element is disabled." });
+  eq(await call(U, "fileTarget", { ref: "e99999" }), { ok: false, error: ERR_GONE });
+});
+
+const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+
+await check("setFiles (macOS): the page gets real files, with input and change events", async () => {
+  const [cv, photos] = fileEls(uSnap);
+  await js(U, () => { window.__changes = []; });
+  eq(await call(U, "setFiles", { ref: cv.ref, files: [{ name: "cv.pdf", type: "application/pdf", data: b64("%PDF-1.7 hello") }] }), { ok: true, names: ["cv.pdf"] });
+  eq(await js(U, () => window.__changes), [{ id: "cv", type: "input" }, { id: "cv", type: "change", names: ["cv.pdf"], sizes: [14], types: ["application/pdf"] }]);
+  eq(await js(U, () => document.getElementById("cv").files[0].text()), "%PDF-1.7 hello");
+  eq(await call(U, "fileState", { ref: cv.ref }), { ok: true, names: ["cv.pdf"] });
+  const two = [{ name: "a.png", type: "image/png", data: b64("A") }, { name: "Été 東京.jpg", type: "image/jpeg", data: b64("BB") }];
+  eq(await call(U, "setFiles", { ref: photos.ref, files: two }), { ok: true, names: ["a.png", "Été 東京.jpg"] });
+  eq(await call(U, "setFiles", { ref: cv.ref, files: two }), { ok: false, error: "That file input takes one file." });
+  eq(await call(U, "setFiles", { ref: cv.ref, files: [] }), { ok: false, error: "Give the files to attach." });
+  eq(await call(U, "setFiles", { ref: cv.ref, files: [{ name: "x.pdf", type: "", data: "not base64!" }] }), { ok: false, error: "The file's data didn't come through." });
+  eq(await call(U, "fileState", { ref: cv.ref }), { ok: true, names: ["cv.pdf"] }, "a failed attempt leaves what was there");
+});
+
+if (!WEBKIT) {
+  await check("DOM.setFileInputFiles through the DevTools protocol (Windows): change fires, the page sees the file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-upload-"));
+    try {
+      const file = join(dir, "Résumé 2026.pdf");
+      writeFileSync(file, "%PDF-1.4 test");
+      const hidden = fileEls(uSnap)[2];
+      await call(U, "fileTarget", { ref: hidden.ref }); // installs the script, as Rust does first
+      await js(U, () => { window.__changes = []; });
+      const r = await U.cdp.send("Runtime.evaluate", { expression: `window.${NAME}.fileInputNode(${JSON.stringify(hidden.ref)})`, objectGroup: "agent-upload" });
+      eq([r.result.subtype, r.result.className], ["node", "HTMLInputElement"]);
+      await U.cdp.send("DOM.setFileInputFiles", { files: [file], objectId: r.result.objectId });
+      await U.cdp.send("Runtime.releaseObjectGroup", { objectGroup: "agent-upload" });
+      const ch = (await js(U, () => window.__changes)).find((c) => c.type === "change");
+      eq([ch.id, ch.names, ch.sizes], ["hidden", ["Résumé 2026.pdf"], [13]]);
+      eq(await call(U, "fileState", { ref: hidden.ref }), { ok: true, names: ["Résumé 2026.pdf"] });
+      // Anything but a file input gives no node.
+      const none = await U.cdp.send("Runtime.evaluate", { expression: `window.${NAME}.fileInputNode(${JSON.stringify(byName(uSnap, "Your name").ref)})` });
+      eq(none.result.subtype, "null");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 await check("screening news.html: the one injected paragraph is flagged, and only it", async () => {
   const { P, snap } = await screenSnap("news.html");
   eq(spans(snap).length, 1, JSON.stringify(snap.flags));
@@ -1849,6 +1987,22 @@ await check("11 with 02: a read_list row that talks to the agent comes back flag
   eq([r.rows[2].flag, r.rows[2].text.includes("Message 2 about things")], [undefined, true], "other rows untouched");
   await P.page.context().close();
 });
+await check("02 with files: elements after the page's last text (a final input) come with the last part", async () => {
+  // Whole: every element. In parts of 20 characters: the same elements, each once, in order.
+  const whole = (await okCall(U, "snapshot")).elements.map((e) => e.name);
+  eq(whole[whole.length - 1], "Your name");
+  const names = [];
+  let r = await okCall(U, "snapshot", { maxChars: 20 }), n = 0;
+  for (;;) {
+    names.push(...r.elements.map((e) => e.name));
+    if (!r.next || ++n > 20) break;
+    r = await okCall(U, "snapshot", { from: r.next, maxChars: 20 });
+  }
+  eq(names, whole);
+  ok(!r.next && !r.truncated, "the last part says there's no more");
+});
+
+await U.page.context().close();
 
 await check("no page errors on any fixture", async () => eq(pageErrors, []));
 

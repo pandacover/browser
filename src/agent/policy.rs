@@ -106,6 +106,8 @@ pub struct Grants {
     pub open_hosts: HashSet<String>,
     /// Connected servers the user let make changes in this conversation ("Allow for this chat").
     pub mcp_chat: BTreeSet<String>,
+    /// Sites the user let the agent upload files to, in this conversation.
+    pub uploads: HashSet<String>,
 }
 
 impl Grants {
@@ -167,6 +169,9 @@ pub enum Approval {
     McpServer { server: String, name: String, what: String, every: bool },
     /// A tool the server says can destroy something: asked every time.
     McpDestructive { server: String, name: String, what: String },
+    /// Put the user's files into a page: "Upload cv.pdf to jobs.example.com?" (once per chat
+    /// per site).
+    Upload { origin: String, names: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -383,6 +388,17 @@ pub fn check_typing(origin: &str, text: &str, reads: &Reads) -> Decision {
     match reads.source(origin, text) {
         Some(from) => Decision::Ask(Approval::CrossSite { from: from.into(), to: origin.into(), preview: short(text, 80) }),
         None => Decision::Run,
+    }
+}
+
+/// Putting files (`names`) into a file input on a page at `origin`: the page rules first (the
+/// site's permission), then the user says yes once per conversation per site, seeing the names.
+pub fn check_upload(origin: &str, names: &[String], g: &Grants, signin_tab: bool) -> Decision {
+    let target = Target { label: names.join(", "), ..Default::default() };
+    match check_page(origin, "Upload to", &target, g, signin_tab) {
+        Decision::Run if g.uploads.contains(origin) => Decision::Run,
+        Decision::Run => Decision::Ask(Approval::Upload { origin: origin.into(), names: names.to_vec() }),
+        other => other,
     }
 }
 
@@ -762,6 +778,23 @@ mod tests {
         let mut r = Reads::default();
         r.record("your history", visit);
         assert!(matches!(check_typing(FORM, visit, &r), Decision::Ask(Approval::CrossSite { from, .. }) if from == "your history"));
+    }
+
+    #[test]
+    fn uploads_need_the_site_then_ask_once_per_chat() {
+        let mut g = Grants::default();
+        let names = vec!["cv.pdf".to_string()];
+        let site = "https://jobs.example.com";
+        assert_eq!(check_upload(site, &names, &g, false), Decision::Ask(Approval::Site { origin: site.into() }));
+        g.set_rule(site, Some(Level::Act));
+        assert_eq!(check_upload(site, &names, &g, false), Decision::Ask(Approval::Upload { origin: site.into(), names: names.clone() }));
+        g.uploads.insert(site.into());
+        assert_eq!(check_upload(site, &names, &g, false), Decision::Run);
+        // Another site asks again; so does the same site with the grant only from another chat.
+        g.set_rule("https://other.com", Some(Level::Act));
+        assert!(matches!(check_upload("https://other.com", &names, &g, false), Decision::Ask(Approval::Upload { .. })));
+        assert!(matches!(check_upload(site, &names, &g, true), Decision::Deny(_)), "never the sign-in tab");
+        assert!(matches!(check_upload("", &names, &g, false), Decision::Deny(_)));
     }
 
     #[test]
