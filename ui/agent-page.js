@@ -47,6 +47,8 @@
     badKey: "That key isn't supported. Use Enter, Escape, Tab, an arrow key, PageUp, PageDown, Home, End, Backspace, Delete, Space or a single character.",
     badDirection: "Scroll with a direction of \"up\", \"down\", \"top\" or \"bottom\", or give a ref.",
     emptyQuery: "Give some text to look for.",
+    badCursor: "That isn't a cursor read_page gave. Read the page again without from.",
+    noList: "There's no list or table here. Read the page, or give within: a ref inside the list.",
     badSelector: "That CSS selector isn't valid.",
     noCondition: "Give the text, ref or selector to wait for.",
     badPoint: "Give the pointer's x and y in CSS pixels.",
@@ -63,7 +65,8 @@
   var MAX_REFS = 5000;
   // prints: what each ref was (role, name, its row's text), to find it again once its node is
   // replaced (01). watch: the one action being watched (01).
-  var state = { seq: 0, byEl: new WeakMap(), byRef: new Map(), passwords: new WeakSet(), prints: new Map(), watch: null, watchSeq: 0 };
+  var state = { seq: 0, byEl: new WeakMap(), byRef: new Map(), passwords: new WeakSet(), prints: new Map(), watch: null, watchSeq: 0,
+    snap: null, snapSeq: 0, returned: new WeakSet(), listWatch: null };
   var pointerUi = null;
   var lastScroll = -1e9; // when the page (or a box in it) last scrolled, for `moving`
 
@@ -578,8 +581,10 @@
   var BLOCK_RE = /^(block|flex|grid|list-item|table|table-row|table-caption|flow-root|table-row-group|table-header-group|table-footer-group|-webkit-box)\b/;
 
   // One pass over the rendered page: its text (when o.text) and its interactive elements.
+  // o.root: start there instead of the body. o.offsets: also note where in the text each element
+  // came (for reading in parts).
   function collect(o) {
-    var out = new Out(o.maxChars), els = [];
+    var out = new Out(o.maxChars), els = [], offs = [];
     function visitKids(node, vis) {
       var kids = kidsOf(node);
       for (var i = 0; i < kids.length; i++) {
@@ -601,7 +606,7 @@
         if ((r.width === 0 || r.height === 0) && /hidden|clip/.test(cs.overflowX + " " + cs.overflowY)) return;
       }
       var vis = cs.visibility === "visible";
-      if (o.elements && vis && disp !== "contents" && isInteractive(el, t, cs) && hasArea(el)) els.push(el);
+      if (o.elements && vis && disp !== "contents" && isInteractive(el, t, cs) && hasArea(el)) { els.push(el); offs.push(out.len); }
       if (!o.text && !o.elements) return;
       var block = BLOCK_RE.test(disp), spaced = !block && /^(inline-|table-cell)/.test(disp);
       if (block || t === "br" || t === "hr") out.nl = true; else if (spaced) out.space = true;
@@ -618,9 +623,9 @@
       } else if (!LEAF_TAGS[t]) visitKids(el, vis);
       if (block) out.nl = true; else if (spaced) out.space = true;
     }
-    var root = D.body || D.documentElement;
+    var root = o.root || D.body || D.documentElement;
     if (root) visit(root);
-    return { text: out.parts.join(""), truncated: out.full, els: els };
+    return { text: out.parts.join(""), truncated: out.full, els: els, offs: offs };
   }
 
   function scrollInfo() {
@@ -628,41 +633,324 @@
     return { y: Math.round(W.scrollY || 0), height: se ? se.scrollHeight : 0, viewport: W.innerHeight };
   }
 
+  // ------------------------------------------------------------------ reading in parts (02)
+  // A read walks the page once (up to READ_FULL_CHARS of text and READ_FULL_ELEMENTS elements)
+  // and keeps that pass; each call returns one part of it. A cursor "s<id>:<text offset>:<element
+  // index>" asks for the next part of the same pass, so parts never overlap. A cheap observer
+  // counts mutations meanwhile; past SNAP_CHANGED the page is walked again, resuming at the same
+  // offsets, and the part says so.
+  var READ_FULL_CHARS = 400000, READ_FULL_ELEMENTS = 5000, SNAP_CHANGED = 100;
+
+  function within(a) {
+    if (a.within == null || a.within === "") return null;
+    var el = target({ ref: a.within });
+    return el;
+  }
+
+  function takeSnap(root, rootRef) {
+    if (state.snap && state.snap.observer) state.snap.observer.disconnect();
+    var c = collect({ maxChars: READ_FULL_CHARS, text: true, elements: true, root: root });
+    var snap = {
+      id: "s" + (++state.snapSeq) + Math.random().toString(36).slice(2, 6), text: c.text, full: c.truncated,
+      els: c.els.slice(0, READ_FULL_ELEMENTS), offs: c.offs.slice(0, READ_FULL_ELEMENTS), count: c.els.length,
+      root: rootRef, mutations: 0, observer: null,
+    };
+    try {
+      snap.observer = new W.MutationObserver(function (r) {
+        snap.mutations += r.length;
+        if (snap.mutations > SNAP_CHANGED) snap.observer.disconnect();
+      });
+      snap.observer.observe(D, { subtree: true, childList: true, characterData: true });
+    } catch (e) {}
+    state.snap = snap;
+    return snap;
+  }
+
   function snapshot(a) {
     var maxChars = int(a.maxChars, 12000, 100, 1000000), maxEls = int(a.maxElements, 250, 0, 5000);
-    var c = collect({ maxChars: maxChars, text: true, elements: true });
-    var els = c.els, extra = {};
-    if (els.length > maxEls) {
-      // Keep what is on screen first, then the rest in page order.
-      var keep = new Set(), i;
-      for (i = 0; i < els.length && keep.size < maxEls; i++) if (inView(els[i])) keep.add(els[i]);
-      for (i = 0; i < els.length && keep.size < maxEls; i++) keep.add(els[i]);
-      extra = { elementsTruncated: true, elementCount: els.length };
-      els = els.filter(function (e) { return keep.has(e); });
+    var t0 = 0, e0 = 0, changed = false, snap;
+    if (a.from != null && a.from !== "") {
+      var m = /^(s[a-z0-9]+):(\d+):(\d+)$/.exec(String(a.from));
+      if (!m) fail(ERR.badCursor);
+      t0 = +m[2]; e0 = +m[3];
+      snap = state.snap;
+      if (snap && snap.observer) snap.observer.takeRecords().forEach(function () { snap.mutations++; });
+      if (!snap || snap.id !== m[1] || snap.mutations > SNAP_CHANGED || (snap.root && !lookup(snap.root))) {
+        var ref = snap && snap.id === m[1] && snap.root && lookup(snap.root) ? snap.root : a.within;
+        snap = takeSnap(within({ within: ref }), ref == null ? "" : String(ref));
+        changed = true;
+      }
+    } else {
+      snap = takeSnap(within(a), a.within == null ? "" : String(a.within));
     }
-    var res = { ok: true, url: String(location.href), title: String(D.title || ""), text: c.text, truncated: c.truncated, elements: els.map(describe), scroll: scrollInfo() };
-    if (extra.elementsTruncated) { res.elementsTruncated = true; res.elementCount = extra.elementCount; }
+    var text = snap.text, els = snap.els, offs = snap.offs;
+    t0 = Math.min(t0, text.length);
+    e0 = Math.min(e0, els.length);
+    var tEnd = Math.min(text.length, t0 + maxChars), e1 = e0;
+    while (e1 < els.length && e1 - e0 < maxEls && offs[e1] < tEnd) e1++;
+    // Too many elements for one part: the text stops where the first one left out starts.
+    if (maxEls > 0 && e1 < els.length && e1 - e0 >= maxEls && offs[e1] < tEnd) tEnd = Math.max(t0, offs[e1]);
+    if (tEnd < text.length && tEnd > t0) { var c = text.charCodeAt(tEnd - 1); if (c >= 0xd800 && c <= 0xdbff) tEnd--; }
+    var more = tEnd < text.length || e1 < els.length;
+    var list = els.slice(e0, e1).filter(function (e) { return e.isConnected; });
+    var res = { ok: true, url: String(location.href), title: String(D.title || ""), text: text.slice(t0, tEnd), truncated: more || snap.full, elements: list.map(describe), scroll: scrollInfo() };
+    if (e0 > 0 || e1 < els.length || snap.count > els.length) { res.elementsTruncated = true; res.elementCount = snap.count; }
+    if (more) res.next = snap.id + ":" + tEnd + ":" + e1;
+    if (t0 > 0 || more) res.part = { from: t0, to: tEnd, length: text.length, elementsFrom: e0, elementsTo: e1 };
+    if (changed) res.changed = true;
     return res;
   }
 
+  // Roles of elements that aren't controls, for find's role filter.
+  var IMPLICIT_ROLES = { tr: "row", li: "listitem", article: "article", table: "table", ul: "list", ol: "list", nav: "navigation", main: "main", form: "form", dialog: "dialog", aside: "complementary", th: "columnheader", td: "cell", section: "region" };
+  function anyRole(el) {
+    var r = roleAttr(el);
+    if (r) return r;
+    var t = tagOf(el);
+    if (/^h[1-6]$/.test(t)) return "heading";
+    return IMPLICIT_ROLES[t] || roleOf(el);
+  }
+
   function find(a) {
-    var q = collapse(a.query);
-    if (!q) fail(ERR.emptyQuery);
-    var limit = int(a.limit, 20, 1, 100), ql = q.toLowerCase();
-    var c = collect({ maxChars: 1000000, text: true, elements: true });
-    var text = c.text, lower = text.toLowerCase(), matches = [], total = 0;
-    for (var i = lower.indexOf(ql); i >= 0; i = lower.indexOf(ql, i + ql.length)) {
-      total++;
-      if (matches.length < limit) {
-        var s = Math.max(0, i - 60), e = Math.min(text.length, i + ql.length + 60);
-        matches.push({ context: (s > 0 ? "\u2026" : "") + text.slice(s, e).replace(/\s*\n\s*/g, " / ") + (e < text.length ? "\u2026" : "") });
+    var q = collapse(a.query), role = collapse(a.role).toLowerCase();
+    if (!q && !role) fail(ERR.emptyQuery);
+    var limit = int(a.limit, 20, 1, 200), ql = q.toLowerCase(), root = within(a);
+    var c = collect({ maxChars: 1000000, text: !!q, elements: true, root: root });
+    var text = c.text, lower = text.toLowerCase(), found = [], total = 0;
+    if (q) {
+      for (var i = lower.indexOf(ql); i >= 0; i = lower.indexOf(ql, i + ql.length)) {
+        total++;
+        if (found.length < limit) {
+          var s = Math.max(0, i - 60), e = Math.min(text.length, i + ql.length + 60);
+          found.push({ context: (s > 0 ? "…" : "") + text.slice(s, e).replace(/\s*\n\s*/g, " / ") + (e < text.length ? "…" : "") });
+        }
       }
     }
-    var elements = [];
-    for (var j = 0; j < c.els.length && elements.length < limit; j++) {
-      if (accName(c.els[j]).toLowerCase().indexOf(ql) >= 0) elements.push(describe(c.els[j]));
+    // Controls come from the walk above; other roles (rows, lists, regions) from every element.
+    var pool = c.els;
+    if (role && !INTERACTIVE_ROLES[role] && role !== "clickable") {
+      pool = [];
+      eachEl(root || D.documentElement, function (el) { if (anyRole(el) === role && shown(el)) pool.push(el); });
+      if (root && anyRole(root) === role) pool.unshift(root);
     }
-    return { ok: true, query: q, total: total, matches: matches, elements: elements };
+    var elements = [], count = 0;
+    for (var j = 0; j < pool.length; j++) {
+      var el = pool[j];
+      if (role && anyRole(el) !== role) continue;
+      if (q && accName(el).toLowerCase().indexOf(ql) < 0) continue;
+      count++;
+      if (elements.length < limit) {
+        var d = describe(el);
+        if (role) d.role = role;
+        elements.push(d);
+      }
+    }
+    var res = { ok: true, query: q, total: total, matches: found, elements: elements };
+    if (role) res.role = role;
+    if (count > elements.length) res.more = count - elements.length;
+    return res;
+  }
+
+  // ------------------------------------------------------------------ lists (02)
+  // A list is a container whose children (a table's rows) mostly share a tag and role, each with
+  // visible text and a control. Roles and list tags weigh more; the best score wins. No site code.
+  var LIST_BONUS = { grid: 3, table: 3, treegrid: 3, listbox: 3, feed: 3, list: 2, tree: 2, menu: 1 };
+  var LIST_TAG_BONUS = { table: 3, tbody: 3, ul: 2, ol: 2, dl: 1 };
+  var CONTROL_SEL = "a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=switch],[role=menuitem],[role=option],[role=tab],[role=radio],[contenteditable=true],[tabindex]";
+  var CHECKABLE = { checkbox: 1, "switch": 1, radio: 1, menuitemcheckbox: 1 };
+  var LIST_MAX = 100, LIST_ROUNDS_MS = 1500, LIST_QUIET_MS = 200;
+
+  function isHeaderRow(r) {
+    var cells = r.children;
+    if (!cells.length) return false;
+    for (var i = 0; i < cells.length; i++) if (tagOf(cells[i]) !== "th" && roleAttr(cells[i]) !== "columnheader") return false;
+    return true;
+  }
+
+  function scoreList(box) {
+    if (box.nodeType !== 1 || box.childElementCount < 2 && tagOf(box) !== "table") return null;
+    var kids = tagOf(box) === "table" ? box.rows : box.children;
+    if (!kids || kids.length < 2) return null;
+    var counts = {}, best = "", n = 0, i, k;
+    for (i = 0; i < kids.length; i++) {
+      k = kids[i];
+      if (SKIP_TAGS[tagOf(k)]) continue;
+      var sg = tagOf(k) + "|" + roleAttr(k);
+      counts[sg] = (counts[sg] || 0) + 1;
+      if (counts[sg] > n) { n = counts[sg]; best = sg; }
+    }
+    if (n < 2) return null;
+    var rows = [], header = null;
+    for (i = 0; i < kids.length; i++) {
+      k = kids[i];
+      if (tagOf(k) + "|" + roleAttr(k) !== best) continue;
+      if (isHeaderRow(k)) { header = header || k; continue; }
+      if (!collapse(k.textContent) || !(k.querySelector(CONTROL_SEL) || isInteractive(k, tagOf(k), styleOf(k))) || !shown(k)) continue;
+      rows.push(k);
+    }
+    if (rows.length < 2) return null;
+    var parent = tagOf(box) === "tbody" ? box.parentElement || box : box, r0 = rows[0];
+    var bonus = (LIST_BONUS[roleAttr(box)] || LIST_BONUS[roleAttr(parent)] || LIST_TAG_BONUS[tagOf(box)] || 0) +
+      (/^(row|listitem|option|article|treeitem)$/.test(roleAttr(r0)) || /^(tr|li|article)$/.test(tagOf(r0)) ? 2 : 0);
+    return { box: box, rows: rows, header: header, score: rows.length * (2 + bonus) };
+  }
+
+  function mainRegion() {
+    var m = D.querySelector("main,[role=main]");
+    return m && shown(m) ? m : D.body || D.documentElement;
+  }
+
+  // The list `within` is in (or holds), or the page's main list.
+  function findList(a) {
+    var start = within(a), best = null;
+    function consider(box) { var s = scoreList(box); if (s && (!best || s.score > best.score)) best = s; }
+    if (start) {
+      for (var e = start; e; e = up(e)) consider(e);
+      eachEl(start, function (k) { consider(k); });
+    } else {
+      var root = mainRegion();
+      consider(root);
+      eachEl(root, function (k) { consider(k); });
+    }
+    if (!best) fail(ERR.noList);
+    return best;
+  }
+
+  function lastOf(list) { return list && list.length ? list[list.length - 1] : null; }
+  function listName(box) {
+    var e, i;
+    for (e = box, i = 0; e && i < 4; e = up(e), i++) {
+      var n = collapse(attr(e, "aria-label"));
+      if (!n && attr(e, "aria-labelledby")) n = collapse(attr(e, "aria-labelledby").split(/\s+/).map(function (id) { var x = byIdNear(e, id); return x ? textOf(x) : ""; }).join(" "));
+      if (!n && tagOf(e) === "table" && e.caption) n = collapse(textOf(e.caption));
+      if (n) return cut(n, 80);
+    }
+    var H = "h1,h2,h3,h4,h5,h6,[role=heading]";
+    for (e = box, i = 0; e && i < 4; e = up(e), i++) {
+      for (var p = e.previousElementSibling, j = 0; p && j < 6; p = p.previousElementSibling, j++) {
+        var h = matches(p, H) ? p : lastOf(p.querySelectorAll(H));
+        if (h) return cut(collapse(textOf(h)), 80);
+      }
+    }
+    return "";
+  }
+
+  var TOTAL_RE = /\d[\d,. ]*\s*[–—-]\s*\d[\d,. ]*\s+of\s+(?:about\s+|many\s+)?[\d,. ]+/i;
+
+  function isControlNotLink(el) {
+    var t = tagOf(el);
+    if (t === "button" || t === "select" || t === "textarea" || t === "input") return true;
+    var r = roleAttr(el);
+    return !!r && r !== "link" && !!INTERACTIVE_ROLES[r];
+  }
+
+  // A row's text, cell by cell (or block by block), without the names of its buttons and boxes.
+  function rowParts(row) {
+    var parts = [], cur = "";
+    function flush() { var t = collapse(cur); if (t) parts.push(t); cur = ""; }
+    (function walk(node) {
+      var kids = kidsOf(node);
+      for (var i = 0; i < kids.length; i++) {
+        var k = kids[i];
+        if (k.nodeType === 3) { cur += k.data; continue; }
+        if (k.nodeType !== 1) continue;
+        var t = tagOf(k);
+        if (SKIP_TAGS[t] || attr(k, "aria-hidden") === "true" || k.hidden || isControlNotLink(k)) continue;
+        var cs = styleOf(k);
+        if (cs.display === "none" || cs.visibility === "hidden") continue;
+        var block = t === "td" || t === "th" || BLOCK_RE.test(cs.display) || /^table-cell/.test(cs.display) || roleAttr(k) === "gridcell" || roleAttr(k) === "cell";
+        if (block) flush();
+        walk(k);
+        if (block) flush();
+      }
+    })(row);
+    flush();
+    return parts;
+  }
+
+  function checkedOf(el) {
+    if (tagOf(el) === "input" && /^(checkbox|radio)$/i.test(el.type)) return !!el.checked;
+    var c = attr(el, "aria-checked");
+    return c ? (c === "mixed" ? "mixed" : c === "true") : undefined;
+  }
+
+  function rowInfo(row) {
+    var els = collect({ maxChars: 0, text: false, elements: true, root: row }).els.filter(function (e) { return e !== row; }).slice(0, 16);
+    return { row: row, controls: els.map(function (e) {
+      var d = brief(e), ch = checkedOf(e);
+      if (ch !== undefined) d.checked = ch;
+      return d;
+    }) };
+  }
+  function key(d) { return d.role + "|" + d.name; }
+
+  // The rows as results: own controls (a checkbox first, then the main link, then the rest; at
+  // most 6), and refs for the controls every row has, in the order of the list's `common`.
+  function rowsOut(infos, sample, all) {
+    var common = [];
+    if (sample.length >= 2) {
+      sample[0].controls.forEach(function (d) {
+        if (CHECKABLE[d.role] || d.role === "link" || common.some(function (c) { return key(c) === key(d); })) return;
+        if (sample.every(function (r) { return r.controls.some(function (x) { return key(x) === key(d); }); })) common.push({ role: d.role, name: d.name });
+      });
+    }
+    var commonKeys = common.map(key);
+    var rows = infos.map(function (info) {
+      var own = info.controls.filter(function (d) { return commonKeys.indexOf(key(d)) < 0; });
+      var checks = own.filter(function (d) { return CHECKABLE[d.role]; }), link = own.filter(function (d) { return d.role === "link"; })[0];
+      var rest = own.filter(function (d) { return !CHECKABLE[d.role] && d !== link; });
+      var ordered = checks.concat(link ? [link] : [], rest).slice(0, 6);
+      var shared = commonKeys.map(function (k) { var d = info.controls.filter(function (x) { return key(x) === k; })[0]; return d ? d.ref : null; });
+      state.returned.add(info.row);
+      return { i: all.indexOf(info.row), ref: refFor(info.row), text: cut(rowParts(info.row).join(" · "), 200), controls: ordered, shared: shared };
+    });
+    return { common: common, rows: rows };
+  }
+
+  function listHeader(L, common) {
+    var h = { name: listName(L.box), count: L.rows.length, common: common };
+    var m = TOTAL_RE.exec(String((D.body && D.body.innerText) || "").slice(0, 200000));
+    if (m) h.total = cut(collapse(m[0]), 40);
+    if (L.header) h.columns = Array.prototype.map.call(L.header.children, function (c) { return cut(collapse(textOf(c)), 40); });
+    var sc = scrollBox(L.box) || pickScroller(L.box), st = scrollState(sc);
+    h.scrolls = st.height > st.viewport + 1;
+    h.atBottom = st.atBottom;
+    return h;
+  }
+
+  // read_list. phase "scroll" scrolls the list's scroller a screen down and starts watching for
+  // new rows; "take" returns rows not returned before, once the list has been quiet for a
+  // moment (Rust waits in between: the page script can't).
+  function rows(a) {
+    var L = findList(a), limit = int(a.limit, 50, 1, LIST_MAX);
+    if (a.phase === "scroll") {
+      var sc = scrollBox(L.box) || pickScroller(L.box), y0 = scrollState(sc).y;
+      scrollTo(sc, y0 + (sc.page ? W.innerHeight : sc.el.clientHeight));
+      var lw = state.listWatch;
+      if (lw && lw.observer) lw.observer.disconnect();
+      lw = state.listWatch = { at: now(), last: now(), observer: null };
+      try {
+        lw.observer = new (winOf(L.box).MutationObserver)(function () { lw.last = now(); });
+        lw.observer.observe(L.box.ownerDocument, { subtree: true, childList: true });
+      } catch (e) {}
+      var st = scrollState(sc);
+      return { ok: true, scrolled: st.y > y0, atBottom: st.atBottom };
+    }
+    if (a.phase === "take") {
+      var w = state.listWatch, t = now();
+      if (w && t - w.last < LIST_QUIET_MS && t - w.at < LIST_ROUNDS_MS) return { ok: true, settling: true };
+      if (w && w.observer) w.observer.disconnect();
+      state.listWatch = null;
+      var fresh = L.rows.filter(function (r) { return !state.returned.has(r); }).slice(0, limit).map(rowInfo);
+      var o = rowsOut(fresh, fresh.length >= 2 ? fresh : L.rows.slice(0, 50).map(rowInfo), L.rows);
+      return { ok: true, list: listHeader(L, o.common), rows: o.rows };
+    }
+    var from = int(a.from, 0, 0, 1e9);
+    var infos = L.rows.slice(from, from + limit).map(rowInfo);
+    var out = rowsOut(infos, infos.length >= 2 ? infos : L.rows.slice(0, 50).map(rowInfo), L.rows);
+    var res = { ok: true, list: listHeader(L, out.common), rows: out.rows };
+    if (from + limit < L.rows.length) res.next = from + limit;
+    return res;
   }
 
   // ------------------------------------------------------------------ events
@@ -1509,6 +1797,7 @@
     check: entry(check),
     focusEditable: entry(focusEditable),
     watch: entry(watch),
+    rows: entry(rows),
     changes: entry(changes),
     pointer: entry(pointer),
     pointerHide: entry(pointerHide),

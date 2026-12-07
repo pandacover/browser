@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Results</title>
+<style>body { margin: 0; font: 14px sans-serif; } li { margin: 6px 0; }</style></head>
+<body>
+<nav><ul><li><a href="/">Home</a></li><li><a href="/about">About</a></li><li><a href="/help">Help</a></li></ul></nav>
+<h1>Search results</h1>
+<ol id="results"></ol>
+<script>
+  const ol = document.getElementById("results");
+  for (let i = 1; i <= 15; i++) {
+    const li = document.createElement("li");
+    li.innerHTML = `<a href="/r/${i}">Result title ${i}</a><p>Snippet text for result ${i}.</p><button>Save</button>`;
+    ol.append(li);
+  }
+</script>
+</body></html>

@@ -278,9 +278,18 @@ fn play(provider: Provider, model: &str, auth: &dyn Fn() -> Auth, task: &str, an
     let mut history = vec![Item::User(task.into())];
     let mut calls = Vec::new();
     for _ in 0..MAX_TURNS {
-        let turn = match send(provider, model, auth(), &history) {
-            Ok(t) => t,
-            Err(e) => panic!("{e:?}"),
+        // A busy service is retried a few times; anything else fails the test.
+        let mut tries = 0;
+        let turn = loop {
+            match send(provider, model, auth(), &history) {
+                Ok(t) => break t,
+                Err(ProviderError::Network(e)) if tries < 4 => {
+                    tries += 1;
+                    println!("  retrying after: {e}");
+                    std::thread::sleep(std::time::Duration::from_secs(5 * tries));
+                }
+                Err(e) => panic!("{e:?}"),
+            }
         };
         history.push(Item::Assistant(turn.raw.clone()));
         if turn.calls.is_empty() {
@@ -342,5 +351,61 @@ fn live_feedback_no_reread() {
         let next = first.and_then(|i| calls.get(i + 1));
         println!("  after the first click: {:?}", next.map(|c| &c.name));
         next.is_some_and(|c| c.name != "read_page" && c.name != "find" && c.name != "screenshot")
+    });
+}
+
+const SENDERS: [&str; 6] = ["Stripe", "GitHub", "Weekly digest", "Mum", "Acme Shop", "Bank"];
+
+/// A read_list result for an inbox of `n` rows, as `browser::tools::list_text` prints it. Row i
+/// is e{100+10i}, its checkbox e{101+10i}.
+fn inbox_list(n: usize) -> String {
+    let mut body = format!("List “Inbox”: rows 1–{n} of {n} on the page (the page says “1–{n} of {n}”). Every row also has: button “Archive”, button “Delete”; act names them by row, like {{\"ref\": \"<row ref>\", \"control\": \"Archive\"}}.\n");
+    for i in 0..n {
+        let from = SENDERS[i % SENDERS.len()];
+        body.push_str(&format!("{}  e{} ☐ e{} | {from} · Message {i} from {from} · Dec {} | e{} link\n", i + 1, 100 + i * 10, 101 + i * 10, 1 + i % 28, 102 + i * 10));
+    }
+    format!("Tab 1, a list:\n{}", super::page_block(MAIL, "Inbox", body.trim_end()))
+}
+
+fn stripe_boxes(n: usize) -> Vec<String> {
+    (0..n).filter(|i| i % SENDERS.len() == 0).map(|i| format!("e{}", 101 + i * 10)).collect()
+}
+
+fn refs_in(c: &super::types::ToolCall) -> Vec<String> {
+    let v = c.input.clone().unwrap_or_default();
+    let mut out: Vec<String> = v["ref"].as_str().map(str::to_string).into_iter().collect();
+    for s in v["steps"].as_array().into_iter().flatten() {
+        match &s["ref"] {
+            Value::String(r) => out.push(r.clone()),
+            other => out.extend(other["ref"].as_str().map(str::to_string)),
+        }
+    }
+    out
+}
+
+/// 02: with the rows and their checkboxes in hand, the model ticks Stripe's rows instead of
+/// reading the page again.
+#[test]
+#[ignore]
+fn live_read_list_rows() {
+    rate("02 rows", |p, m, auth| {
+        let list = inbox_list(30);
+        let mut answer = |c: &super::types::ToolCall| match c.name.as_str() {
+            "get_browser_state" => mail_state(),
+            "read_list" | "read_page" | "find" => list.clone(),
+            "click" => format!("Clicked it.\n{}", super::page_block(MAIL, "Inbox", "It's now checked. Still on the same page.")),
+            "act" => format!("Ran every step.\n{}", super::page_block(MAIL, "Inbox", "Still on the same page.")),
+            _ => "Done.".into(),
+        };
+        let calls = play(p, m, auth, "My inbox is open in tab 1 and the agent may click there. Select (tick) every email from Stripe in the list. Don't do anything else with them.", &mut answer, &|calls| calls.iter().any(|c| c.name == "click" || c.name == "act"));
+        // Looking for a search box first is the bulk path 01 asks for; reading the page again
+        // isn't. The first tick must be on Stripe's rows only.
+        let read = calls.iter().position(|c| c.name == "read_list" || c.name == "read_page");
+        let reread = read.is_some_and(|i| calls[i + 1..].iter().any(|c| c.name == "read_page" || c.name == "screenshot"));
+        let first = calls.iter().find(|c| c.name == "click" || c.name == "act");
+        let want = stripe_boxes(30);
+        let ok = !reread && first.is_some_and(|c| !refs_in(c).is_empty() && refs_in(c).iter().all(|r| want.contains(r)));
+        println!("  re-read: {reread}; first tick: {:?} {:?}", first.map(|c| &c.name), first.map(refs_in));
+        ok
     });
 }

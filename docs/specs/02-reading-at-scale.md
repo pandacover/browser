@@ -65,7 +65,11 @@ Steps read "Reading the list in “Inbox”" (`read_list`) or "Reading more of �
 Page script: `snapshot` keeps the last full `collect()` result in `state.snap = { id, text,
 els, mutations }`. The full pass has no character cap, up to 400,000 characters and 5,000
 elements. Each call returns one slice: 12,000 characters of text and 250 elements. When there's
-more, the result carries `next: "s3:24000:500"` (snap id, text offset, element index).
+more, the result carries `next: "s3:24000:500"` (snap id, text offset, element index). A slice's
+elements are the ones whose place in the text falls inside its text, so a part's controls go
+with its words; when 250 come before the 12,000 characters run out, the text stops where the
+first element left out starts. (The old "on-screen elements first" order is gone: it can't page
+without overlap.) Rust checks a cursor's shape before sending it.
 Each slice keeps the snapshot's other fields, including the `flags` that 11's screening adds
 for the part of the page in that slice.
 
@@ -109,7 +113,8 @@ Finding the list (page script, new `rows(a)`):
 Each row returns:
 
 - `ref`: the row itself
-- `text`: cell texts joined with " · ", cut to 200 characters
+- `text`: cell texts (or block texts) joined with " · ", cut to 200 characters, leaving out the
+  names of buttons, checkboxes and fields (they're in `controls`); link text stays
 - `controls`: at most 6 of its interactive elements, as `{ref, role, name, checked?}`
   - a checkbox first, then the main link, then buttons
   - names that are the same in every row ("Archive", "Delete") are shortened to the role and
@@ -131,14 +136,21 @@ Rows 1–50 of “1–50 of 2,345”. Each row has: checkbox, link to open it, b
 [More rows: read_list from 50, or with more=true to load the next ones.]
 ```
 
-The repeated per-row buttons keep their refs: `e103..e106` belong to row 1 in the same order as
-the header. A `rowControls` table in the page script maps `(row ref, header position)` to the
-control, so `{"ref":"e101","control":"Archive"}` can be resolved too. 03's `act` steps accept
-either form.
+The repeated per-row buttons keep their refs: each row's `shared` lists them in the header's
+order (`null` where a row lacks one), though Rust doesn't print them. Instead of a stored
+`rowControls` table, the page script resolves `{"ref":"e101","control":"Archive"}` on demand: the
+row's first control with that name. 03's `act` steps accept either form. Rust prints the
+header's names as "Every row also has: button “Archive”, …", and the rows as
+`1  e101 ☐ e102 | Stripe · Your receipt from Acme · Dec 6 | e103 link`, with a link's name left
+out when the row's text already has it. The list's name is inside the `<page>` fencing.
 
 `more: true` scrolls the list's scroller (`pickScroller`) by a viewport, waits for mutations to
 go quiet (≤ 1.5 s), and repeats until `limit` new rows or no growth. Rows already returned are
-told apart by node identity (refs), not by text.
+told apart by node identity (refs), not by text. The page script can't wait (every call is
+synchronous), so Rust runs the loop: `rows({phase: "scroll"})` scrolls a screen and starts
+counting mutations, Rust waits 250 ms, then `rows({phase: "take"})` returns the rows not
+returned before, or `{settling: true}` while the list changed in the last 200 ms (at most 1.5 s
+after the scroll), and Rust polls again. At most 10 rounds; a round with no new rows ends it.
 
 Links in rows go into `grants.seen`, as `element_line` does, so opening a row's link doesn't
 ask.
@@ -156,7 +168,9 @@ ask.
 ```
 
 `text` stays required, but may be empty when `role` is given. Rust prints one line per element,
-as now, plus "and N more".
+as now, plus "and N more". Roles that aren't controls (`row`, `listitem`, `list`, `navigation`,
+`form`, `heading`…) match ARIA roles and the tags that imply them (`tr`, `li`, `ul`, `nav`…),
+which is also how to get a `within` ref for a region.
 
 ### Cost
 
