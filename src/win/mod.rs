@@ -41,7 +41,7 @@ use windows::{
 use windows::core::{Error, Result};
 
 use crate::{
-    browser::{self, Command, Corner, Corners, Event, FRAME_MESSAGE, PageState, Rect, Surface, TabId, TimerId, WindowAction},
+    browser::{self, Command, Corner, Corners, Event, FRAME_MESSAGE, PageState, Rect, Surface, TabId, TimerId, USER_INPUT_MESSAGE, WindowAction},
     session,
     theme::{Palette, Rgb},
 };
@@ -1207,8 +1207,8 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
             })),
             &mut token,
         )?;
-        // Our own frame signal, and the new tab page's "ask" and "go"; anything else a page
-        // posts is ignored.
+        // Our own frame signal, the agent page script's "the user clicked or typed here", and the
+        // new tab page's "ask" and "go"; anything else a page posts is ignored.
         view.add_WebMessageReceived(
             &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
@@ -1216,6 +1216,10 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
                     let text = args.TryGetWebMessageAsString(&mut msg).is_ok().then(|| take_pwstr(msg));
                     if let Some(m) = text.as_ref().filter(|m| m.starts_with(FRAME_MESSAGE) && m.len() < 40) {
                         browser::post(Event::TabFramed(m.clone()));
+                        return Ok(());
+                    }
+                    if text.as_deref() == Some(USER_INPUT_MESSAGE) {
+                        browser::post(Event::TabUserInput(id));
                         return Ok(());
                     }
                     let mut source = PWSTR::null();

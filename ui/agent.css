@@ -28,6 +28,9 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .chat-title svg { width: 14px; height: 14px; color: var(--faint); }
 .tb { flex: none; width: 32px; height: 32px; display: grid; place-items: center; border-radius: var(--r); color: var(--text-soft); transition: background-color 120ms, color 120ms; }
 .tb:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+/* Take over / Hand back (07) */
+.tb-text { flex: none; height: 28px; padding: 0 10px; margin-right: 2px; border-radius: 999px; box-shadow: inset 0 0 0 1px var(--line); color: var(--text); font-size: var(--t-s); font-weight: 500; white-space: nowrap; transition: background-color 120ms; }
+.tb-text:hover { background: var(--field); }
 .tb:disabled { color: var(--faint); }
 
 .transcript { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; padding: 16px 2px 18px; scrollbar-width: none; }
@@ -81,6 +84,7 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .step .what small { display: block; margin-top: 2px; color: var(--muted); font-size: var(--t-xs); }
 .step.run .what span { background: linear-gradient(90deg, var(--text-soft) 30%, var(--faint) 50%, var(--text-soft) 70%) 0 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 1.6s linear infinite; }
 .step.declined .what span { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--faint); }
+.step.skipped .what span { color: var(--muted); }
 .undo { flex: none; align-self: flex-start; height: 24px; padding: 0 9px; border-radius: 999px; box-shadow: inset 0 0 0 1px var(--line); color: var(--text-soft); font-size: var(--t-xs); font-weight: 500; transition: background-color 120ms; }
 .undo:hover { background: var(--field); }
 
@@ -102,6 +106,8 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .btn-quiet { background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); color: var(--text); }
 .btn-quiet:hover { background: var(--field); }
 .btn-primary.solo, .btn-quiet.solo { padding: 0 14px; }
+/* Paused while the user uses the tab: the agent's gradient goes grey with it. */
+.ask.paused .ask-head .ico svg { stroke-width: 2.25; }
 
 /* composer */
 .composer { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 12px 10px 10px 12px; border-radius: var(--r-xl); background: var(--raised); box-shadow: 0 0 0 1px var(--line), var(--shadow-md); transition: box-shadow 160ms; }
@@ -128,6 +134,10 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .send { width: 32px; height: 32px; flex: none; border-radius: 50%; display: grid; place-items: center; background: var(--ink); color: var(--on-ink); transition: background-color 120ms; }
 .send:disabled { background: var(--send-off); color: #fff; }
 .send svg { width: 15px; height: 15px; stroke-width: 2; }
+/* Send's menu while the agent works: Send, or Send now. */
+.send-more { width: 22px; height: 32px; flex: none; margin-left: -2px; display: grid; place-items: center; border-radius: var(--r); color: var(--muted); transition: background-color 120ms, color 120ms; }
+.send-more:hover { background: var(--hover); color: var(--text); }
+.send-more svg { width: 14px; height: 14px; }
 .stop { height: 32px; display: inline-flex; align-items: center; gap: 8px; padding: 0 6px 0 12px; border-radius: 999px; background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); color: var(--text); font-weight: 500; font-size: var(--t-s); transition: background-color 120ms; }
 .stop:hover { background: var(--field); }
 .stop .sq { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
@@ -140,6 +150,7 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .mi svg { width: 15px; height: 15px; color: var(--muted); }
 .mi .l { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mi .tick { width: 15px; display: grid; place-items: center; color: var(--text); }
+.mi kbd { margin-left: 12px; }
 .mi:disabled { color: var(--faint); }
 .ms { height: 1px; margin: 6px 4px; background: var(--line); }
 .mlabel { padding: 6px 10px 4px; color: var(--muted); font-size: var(--t-xs); font-weight: 500; }
@@ -207,6 +218,9 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .dock .vr { width: 1px; height: 18px; background: var(--line); margin: 0 2px; flex: none; }
 .dock-link { height: 32px; flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--line); color: var(--text); font-weight: 500; font-size: var(--t-s); transition: background-color 120ms; }
 .dock-link:hover { background: var(--field); }
+.dock-link.primary { background: var(--ink); box-shadow: none; color: var(--on-ink); }
+.dock-link.primary:hover { background: var(--ink); opacity: .85; }
+.dock.paused .node { color: var(--muted); }
 .dock.asking { width: 460px; }
 .dock .eyebrow { display: flex; align-items: center; gap: 8px; padding: 12px 12px 0 16px; color: var(--muted); font-size: var(--t-s); }
 .dock .eyebrow .grow { flex: 1; }
@@ -214,7 +228,8 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .dock .ask { background: none; box-shadow: none; padding: 12px 16px 16px; }
 /* A very narrow card: keep the buttons, drop what only explains. */
 @media (max-width: 299px) {
-  .dock .dock-what, .dock .dock-where, .dock .vr, .dock kbd, .dock .ask-head .ico, .dock .eyebrow > span:not(.grow), .dock-bar [data-act="open"] { display: none; }
+  .dock .dock-what, .dock .dock-where, .dock .vr, .dock kbd, .dock .ask-head .ico, .dock .eyebrow > span:not(.grow), .dock-bar [data-act="open"], .dock-bar [data-act="takeOver"], .dock.paused .node { display: none; }
+  .dock-link, .dock .stop { padding: 0 10px; }
   .dock-bar { gap: 8px; padding: 0 10px; }
   .dock .eyebrow { flex-wrap: wrap; padding: 10px 10px 0; }
   .dock .ask { padding: 10px; }

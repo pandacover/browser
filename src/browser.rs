@@ -88,6 +88,9 @@ const SWAP_TIMEOUT_MS: u32 = 200;
 const TIMER_AGENT: TimerId = 7;
 /// Prefix of the message a page sends (through a script we run) once it has drawn a frame.
 pub const FRAME_MESSAGE: &str = "__browser_frame_";
+/// What the agent's page script posts when the user clicks or types in the page (07). Any page
+/// could post it too; all it can do is pause the agent in its own tab.
+pub const USER_INPUT_MESSAGE: &str = r#"{"type":"userInput"}"#;
 const PEEK_TICK_MS: u32 = 10;
 const SESSION_SAVE_MS: u32 = 2000;
 const PRESENT_TIMEOUT_MS: u32 = 250;
@@ -224,6 +227,8 @@ pub enum Event {
     TabCrashed(TabId),
     /// A tab's webview took keyboard focus (in split view, a click on the other side).
     TabFocused(TabId),
+    /// The user clicked or typed in a tab's page (`USER_INPUT_MESSAGE`).
+    TabUserInput(TabId),
     Command(Command),
     CommandBarDeactivated,
     Resize,
@@ -830,7 +835,13 @@ impl Browser {
                 self.open_tab(url, true, self.active);
             }
             // A click into the other side of a split makes that side the active tab.
-            Event::TabFocused(id) => self.activate_split_side(id),
+            Event::TabFocused(id) => {
+                self.activate_split_side(id);
+                if cfg!(windows) {
+                    self.on_tab_focused_for_agent(id);
+                }
+            }
+            Event::TabUserInput(id) => self.on_user_in_tab(id),
             Event::TabCloseRequested(id) => self.close_tab(id),
             Event::TabFullscreenChanged(id) => self.on_fullscreen_changed(id),
             Event::TabSuspended(id, ok) => {
@@ -2359,7 +2370,10 @@ impl Browser {
             return;
         }
         let Some(tab) = self.active.and_then(|id| self.tab(id)) else { return };
-        if let Some(v) = &tab.view {
+        let (id, view) = (tab.id, tab.view.clone());
+        if let Some(v) = view {
+            // Not the user clicking into the page (see `on_tab_focused_for_agent`).
+            self.note_focus_by_us(id);
             v.focus();
         }
     }

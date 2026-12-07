@@ -44,6 +44,8 @@ pub(super) enum Outcome {
     Failed(String),
     /// The user said no.
     Declined(String),
+    /// Not run or cut short: the user changed the task or started using the tab (07).
+    Skipped(String),
 }
 
 pub(super) struct Done {
@@ -185,6 +187,7 @@ pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String
         "screenshot" => pair("Taking a screenshot".into(), "Took a screenshot".into()),
         "wait_for" if input["text"].is_string() => pair(format!("Waiting for “{}”", s("text")), format!("Saw “{}”", s("text"))),
         "wait_for" => pair("Waiting".into(), "Waited".into()),
+        "ask_user_to" => pair(format!("Waiting for you: {}", s("what")), format!("Done by you: {}", s("what"))),
         other => {
             let label = actions::find(other).map_or(other, |a| a.label).to_string();
             (label.clone(), label)
@@ -196,7 +199,7 @@ impl Browser {
     // ------------------------------------------------------------ running a call
 
     /// The tab a call acts on: its tab_id, or the tab the agent works in, or the active one.
-    fn call_tab(&self, input: &Value) -> Result<TabId, String> {
+    pub(super) fn call_tab(&self, input: &Value) -> Result<TabId, String> {
         let id = input["tab_id"].as_u64().map(|v| v as TabId).or(self.agent.tab.filter(|&t| self.tab(t).is_some())).or(self.active);
         let Some(id) = id else { return Err("There's no tab to work in. Open one with open_tab.".into()) };
         if self.tab(id).is_none() {
@@ -226,6 +229,9 @@ impl Browser {
         if let Err(e) = actions::validate(action, &input) {
             self.finish_call(&call.id, row, Outcome::Failed(e));
             return false;
+        }
+        if action.name == "ask_user_to" {
+            return self.hand_off(call, row, &input);
         }
         let page_act = match action.name {
             "read_page" => Some(Act::Read),
@@ -832,6 +838,7 @@ impl Browser {
                 true
             }
             Act::Touch { name, input, .. } => {
+                self.expect_agent_input(tab_id);
                 if name == "press_key" {
                     self.op_script("focusEditable", json!({}), Stage::Locate)
                 } else {
@@ -1100,7 +1107,7 @@ impl Browser {
 
     /// The edge glow on the tab the agent works in, once per page (a navigation drops it with
     /// the old document); the tab it worked in before loses its ring and glow.
-    fn ensure_glow(&mut self, tab: TabId) {
+    pub(super) fn ensure_glow(&mut self, tab: TabId) {
         if self.agent.glow_tab == Some(tab) {
             return;
         }

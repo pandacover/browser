@@ -234,6 +234,13 @@ pub const ACTIONS: &[Action] = &[
         &[opt("text", Str, "Text to wait for."), opt("ms", Int, "How long to wait, in milliseconds."), TAB],
         Read,
     ),
+    action(
+        "ask_user_to",
+        "Hand to the user",
+        "Hand a step to the user and wait: solving a captcha, signing in, entering a code or password, or a choice only they can make in the page. Say exactly what to do. Returns once they press Done; read the page again after.",
+        &[req("what", Str, "One short instruction, like \"Sign in with your account\"."), TAB],
+        Read,
+    ),
 ];
 
 pub fn find(name: &str) -> Option<&'static Action> {
@@ -369,6 +376,11 @@ mod tests {
             assert!(find(missing).is_none());
         }
         assert!(!find("new_tab").unwrap().tool);
+        // The agent can hand a step to the user (07); the command bar can't.
+        let hand = find("ask_user_to").unwrap();
+        assert!(hand.tool && !hand.palette);
+        assert!(validate(hand, &json!({ "what": "Sign in" })).is_ok());
+        assert!(validate(hand, &json!({})).is_err());
     }
 
     #[test]

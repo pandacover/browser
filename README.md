@@ -185,6 +185,13 @@ cargo run
   to the next; reading sweeps the page, and a soft glow lines the edges of the tab it works in.
   None of it takes clicks or shows in screenshots. Pages the agent reads are fenced as
   untrusted content in what the model sees.
+- **Steering:** a message sent while it works goes with its next request; **Send now** (the menu
+  next to Send, or Ctrl+Enter / ⌘Enter) changes course at once: the step in progress finishes (or
+  is cut short if it only reads) and the rest of that turn is skipped. A click or typing in the
+  tab it works in pauses it (scrolling, moving the mouse and selecting text don't), as does
+  **Take over** in the panel's header or the dock; **Continue** / **Hand back** lets it go on from
+  the page as it is, after it looks again. For a captcha, a sign-in or a code it asks you to do
+  the step ("The agent needs you on …") and waits for **Done**; it never sees what you typed.
 - **When it asks first** (`src/agent/policy.rs`):
   - clicking or typing on a site the first time (once per site; "Allow on example.com" is remembered);
   - every time for targets the page script marks as buying, paying, sending, deleting,
@@ -193,7 +200,7 @@ cargo run
     read on a page, or a site you named or allowed (an address can carry data out);
   - before anything that can't be undone (deleting a space).
   It never touches password fields, the ChatGPT sign-in tab, or the browser's own pages. Enter
-  answers yes to a question, Esc no.
+  answers yes to a question, Esc no (Esc on "The agent needs you" stops it).
 - **Chats:** the chat menu (the panel's title) starts a new chat or reopens one of the last 20.
 
 ### Spaces, pinned tabs and the archive
@@ -294,6 +301,7 @@ bookmarks and session. What's different:
 | Ctrl+S | ⌘S | Hide / show the sidebar |
 | Ctrl+J | ⌘J | Open / close the agent panel |
 | Esc | Esc | While the agent works: stop it (or answer "no" to its question) |
+| Ctrl+Enter | ⌘Enter | In the agent's message box while it works: Send now |
 | F11 | ⌃⌘F | Full screen |
 | Ctrl+F, Ctrl+P, Ctrl+plus/minus | | Find, print, zoom (built into WebView2; not on macOS yet) |
 |  | ⌘Q, ⌘M, ⌘H | Quit, minimize, hide (macOS menus) |

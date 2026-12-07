@@ -1003,6 +1003,166 @@ await check("highlight: survives a page stylesheet with * { all: unset !importan
   await P.page.context().close();
 });
 
+// ================================================================== the user in the agent's tab (07)
+// A click or typing by the user posts {"type":"userInput"} to the browser (WebView2's
+// chrome.webview, or wry's window.ipc on macOS), which pauses the agent. Playwright's mouse and
+// keyboard are trusted input, like the user's.
+const USER_INPUT = '{"type":"userInput"}';
+async function openInput() {
+  const P = await open("user-input.html");
+  await js(P, () => {
+    window.__posted = [];
+    window.chrome = { webview: { postMessage: (m) => window.__posted.push(m) } };
+  });
+  P.snap = await okCall(P, "snapshot");
+  P.ref = (name) => byName(P.snap, name).ref;
+  return P;
+}
+/** How many times `act` told the browser (after the 500 ms quiet time between messages). */
+const told = async (P, act) => {
+  await wait(550);
+  const before = await js(P, () => window.__posted.length);
+  await act();
+  await wait(60);
+  const posted = await js(P, () => window.__posted);
+  ok(posted.every((m) => m === USER_INPUT), `posted ${JSON.stringify(posted)}`);
+  return posted.length - before;
+};
+const centre = async (P, sel) => { const r = await rectOf(P, sel); return [r.x + r.w / 2, r.y + r.h / 2]; };
+const clickAt = async (P, sel) => { const [x, y] = await centre(P, sel); await P.page.mouse.click(x, y); };
+
+await check("user input: a click or typing in the page tells the browser, only while the glow is on", async () => {
+  const P = await openInput();
+  eq(await told(P, () => clickAt(P, "#go")), 0, "no agent working here:");
+  await okCall(P, "glow", { on: true });
+  eq(await told(P, () => clickAt(P, "#go")), 1, "a click:");
+  eq(await js(P, () => window.__goClicks), 2, "the page still gets its clicks");
+  eq(await told(P, async () => { await clickAt(P, "#go"); await clickAt(P, "#go"); }), 1, "at most one message per 500 ms:");
+  await js(P, () => document.getElementById("name").focus());
+  eq(await told(P, () => P.page.keyboard.type("hi")), 1, "typing in a field:");
+  await js(P, () => document.getElementById("note").focus());
+  eq(await told(P, () => P.page.keyboard.press("Backspace")), 1, "editing a contenteditable:");
+  await js(P, () => document.getElementById("go").focus());
+  eq(await told(P, () => P.page.keyboard.press("Enter")), 1, "Enter on a button:");
+  eq(await told(P, () => P.page.keyboard.press("x")), 1, "a page's own one-key shortcut:");
+  await P.page.context().close();
+});
+
+await check("user input: scrolling, moving the mouse, selecting and copying don't count", async () => {
+  const P = await openInput();
+  await okCall(P, "glow", { on: true });
+  eq(await told(P, async () => {
+    await P.page.mouse.move(10, 10);
+    await P.page.mouse.move(300, 200, { steps: 5 });
+  }), 0, "mouse moves:");
+  eq(await told(P, () => P.page.mouse.wheel(0, 300)), 0, "the wheel:");
+  await js(P, () => { document.activeElement?.blur(); scrollTo(0, 0); });
+  eq(await told(P, async () => {
+    for (const k of ["PageDown", "ArrowDown", "End", "Home", "Space", "Shift", "Control"]) await P.page.keyboard.press(k);
+  }), 0, "scrolling keys on the page:");
+  await js(P, () => scrollTo(0, 0));
+  eq(await told(P, async () => {
+    const r = await rectOf(P, "#para");
+    await P.page.mouse.move(r.x + 4, r.y + 8);
+    await P.page.mouse.down();
+    await P.page.mouse.move(r.x + 200, r.y + 8, { steps: 6 });
+    await P.page.mouse.up();
+  }), 0, "selecting text:");
+  ok((await js(P, () => String(getSelection()))).length > 3, "something was selected");
+  const mod = process.platform === "darwin" ? "Meta" : "Control";
+  eq(await told(P, () => P.page.keyboard.press(`${mod}+c`)), 0, "copying:");
+  await js(P, () => document.getElementById("name").focus());
+  eq(await told(P, async () => { await P.page.keyboard.press(`${mod}+a`); await P.page.keyboard.press(`${mod}+c`); }), 0, "select all and copy in a field:");
+  // A press on a box's scrollbar is scrolling (where the engine draws one).
+  const bar = await js(P, () => { const b = document.getElementById("box"); return b.offsetWidth - b.clientWidth; });
+  if (bar > 4) {
+    eq(await told(P, async () => {
+      const r = await rectOf(P, "#box");
+      await P.page.mouse.click(r.x + r.w - bar / 2, r.y + r.h / 2);
+    }), 0, "the scrollbar:");
+  }
+  await P.page.context().close();
+});
+
+await check("user input: the agent's own clicks and typing, and untrusted events, don't count", async () => {
+  const P = await openInput();
+  await okCall(P, "glow", { on: true });
+  eq(await told(P, async () => {
+    await okCall(P, "click", { ref: P.ref("Go") });
+    await okCall(P, "type", { ref: P.ref("Name"), text: "agent" });
+    await okCall(P, "press", { key: "Enter" });
+    await okCall(P, "select", { ref: P.ref("Pick"), value: "Two" });
+  }), 0, "the agent's script input:");
+  eq(await js(P, () => document.getElementById("name").value), "agent");
+  eq(await told(P, () => js(P, () => {
+    const b = document.getElementById("go");
+    b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+    b.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0 }));
+    b.click();
+    document.getElementById("name").dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+  })), 0, "the page's own synthetic events:");
+  await P.page.context().close();
+});
+
+await check("user input: expect({ms}) ignores trusted input until it runs out (the agent's on Windows)", async () => {
+  const P = await openInput();
+  await okCall(P, "glow", { on: true });
+  await wait(550);
+  await okCall(P, "expect", { ms: 600 });
+  eq(await told(P, () => clickAt(P, "#go")), 0, "inside the window:");
+  eq(await told(P, () => clickAt(P, "#go")), 1, "after it:");
+  // Capped, and bad input is harmless.
+  await okCall(P, "expect", { ms: 1e9 });
+  await okCall(P, "expect", { ms: "soon" });
+  await okCall(P, "expect", { ms: 0 });
+  eq(await told(P, () => clickAt(P, "#go")), 1, "ms 0:");
+  await P.page.context().close();
+});
+
+await check("user input: not while paused or after the glow goes; again once it's back", async () => {
+  const P = await openInput();
+  await okCall(P, "glow", { on: true, paused: true });
+  await okCall(P, "highlight", { mode: "paused" });
+  eq(await told(P, () => clickAt(P, "#go")), 0, "paused:");
+  await okCall(P, "highlightHide");
+  await okCall(P, "glow", { on: true });
+  eq(await told(P, () => clickAt(P, "#go")), 1, "continued:");
+  await okCall(P, "highlightHide");
+  eq(await told(P, () => clickAt(P, "#go")), 0, "the task ended:");
+  await okCall(P, "glow", { on: true });
+  await okCall(P, "glow", { on: false });
+  eq(await told(P, () => clickAt(P, "#go")), 0, "glow off:");
+  await P.page.context().close();
+});
+
+await check("user input: a click or typing in a same-origin frame counts", async () => {
+  const P = await openInput();
+  await okCall(P, "glow", { on: true });
+  const f = P.page.frameLocator("#same");
+  eq(await told(P, () => f.locator("#fb").click()), 1, "a click in the frame:");
+  eq(await told(P, () => f.locator("#fi").pressSequentially("x")), 1, "typing in the frame:");
+  await P.page.context().close();
+});
+
+await check("user input: posts through window.ipc where there's no chrome.webview (macOS)", async () => {
+  const P = await openInput();
+  await js(P, () => {
+    delete window.chrome;
+    window.__ipc = [];
+    window.ipc = { postMessage: (m) => window.__ipc.push(m) };
+  });
+  await okCall(P, "glow", { on: true });
+  await wait(550);
+  await clickAt(P, "#go");
+  eq(await js(P, () => window.__ipc), [USER_INPUT]);
+  // Nowhere to post: nothing breaks.
+  await js(P, () => { delete window.ipc; });
+  await wait(550);
+  await clickAt(P, "#go");
+  eq(await js(P, () => window.__goClicks), 2);
+  await P.page.context().close();
+});
+
 const shots = process.env.HIGHLIGHT_SHOTS;
 if (shots) {
   await check("highlight: screenshots of every look on light and dark pages", async () => {

@@ -34,6 +34,8 @@ pub enum Approval {
     Url { url: String },
     /// Can't be undone: "Delete the space “Work”".
     Consequential { what: String },
+    /// A step only the user can do in the page (`ask_user_to`): a captcha, a sign-in, a code.
+    Handoff { what: String, origin: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]

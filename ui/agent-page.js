@@ -1587,6 +1587,7 @@
     ui.glow.classList.toggle("on", ui.glowOn);
     ui.glow.classList.toggle("paused", ui.glowPaused);
     armGlow();
+    if (watching()) hookAll();
     return { ok: true };
   }
   function armGlow() {
@@ -1601,7 +1602,9 @@
   // Every agent call: a glow that timed out comes back.
   function touched() {
     var ui = overlayUi;
-    if (!ui || !ui.glowOn || !ui.host.isConnected) return;
+    if (!ui || !ui.glowOn) return;
+    if (watching()) hookAll();
+    if (!ui.host.isConnected) return;
     ui.glow.classList.add("on");
     armGlow();
   }
@@ -1626,6 +1629,105 @@
   }
   function highlightRestore() {
     if (overlayUi) overlayUi.all.classList.remove("shot");
+    return { ok: true };
+  }
+
+  // ------------------------------------------------------------------ the user in the tab (07)
+  // While the glow is on and not paused, a click or typing by the user in this page (or a
+  // same-origin frame) tells the browser, which pauses the agent. Scrolling, moving the mouse,
+  // selecting text and copying don't count. Only trusted events count; the agent's own input on
+  // Windows (DevTools protocol) is trusted too, so Rust calls expect({ms}) before each click or
+  // key and trusted input is ignored until then. On macOS the agent's input is synthetic anyway.
+  var USER_INPUT = '{"type":"userInput"}';
+  var INPUT_EVERY_MS = 500;
+  var EXPECT_MAX_MS = 5000;
+  var IDLE_KEYS = { Shift: 1, Control: 1, Alt: 1, Meta: 1, AltGraph: 1, CapsLock: 1, NumLock: 1, ScrollLock: 1, Fn: 1, OS: 1,
+    ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1, PageUp: 1, PageDown: 1, Home: 1, End: 1, Unidentified: 1, Dead: 1 };
+  var ACTION_KEYS = { Enter: 1, Escape: 1, Backspace: 1, Delete: 1, Tab: 1 };
+  var watch = { until: 0, last: -1e9, down: false, hooked: typeof WeakSet === "function" ? new WeakSet() : null };
+
+  function watching() { var ui = overlayUi; return !!(ui && ui.glowOn && !ui.glowPaused); }
+  // Listeners on this document and its same-origin frames' (new frames get theirs at the next call).
+  function hookAll() {
+    (function walk(doc, depth) {
+      hookDoc(doc);
+      if (depth > 4) return;
+      var frames = doc.querySelectorAll("iframe, frame");
+      for (var i = 0; i < frames.length && i < 50; i++) {
+        var d = frameDoc(frames[i]);
+        if (d) walk(d, depth + 1);
+      }
+    })(D, 0);
+  }
+  function hookDoc(doc) {
+    if (!watch.hooked || watch.hooked.has(doc)) return;
+    watch.hooked.add(doc);
+    try {
+      doc.addEventListener("pointerdown", onUserDown, true);
+      doc.addEventListener("pointerup", onUserUp, true);
+      doc.addEventListener("keydown", onUserKey, true);
+    } catch (e) {}
+  }
+  function userEvent(e) { return e.isTrusted === true && watching() && now() >= watch.until; }
+  function onUserDown(e) {
+    watch.down = userEvent(e) && e.button === 0 && !onScrollbar(e);
+  }
+  // Counted when the button comes up: a drag that selected text doesn't count.
+  function onUserUp(e) {
+    if (!watch.down || !userEvent(e)) return;
+    watch.down = false;
+    var sel = null;
+    try { sel = winOf(e.target).getSelection(); } catch (x) {}
+    if (sel && !sel.isCollapsed) return;
+    userInput();
+  }
+  function onUserKey(e) {
+    if (userEvent(e) && keyCounts(e)) userInput();
+  }
+  function keyCounts(e) {
+    var k = String(e.key || "");
+    if (!k || IDLE_KEYS[k]) return false;
+    var mod = e.ctrlKey || e.metaKey;
+    var t = (e.composedPath && e.composedPath()[0]) || e.target;
+    if (t && t.nodeType === 1 && (isEditable(t) || editingHost(t) || tagOf(t) === "select")) {
+      // Copying or selecting all changes nothing.
+      return !(mod && /^[ac]$/i.test(k));
+    }
+    if (mod) return false;
+    if (k === " " || k === "Spacebar") return !(t === t.ownerDocument.body || t === t.ownerDocument.documentElement);
+    return k.length === 1 || !!ACTION_KEYS[k];
+  }
+  // A press on the page's or a box's scrollbar is scrolling.
+  function onScrollbar(e) {
+    var t = e.target;
+    if (!t || t.nodeType !== 1) return false;
+    var root = t.ownerDocument.documentElement;
+    if (e.clientX >= root.clientWidth || e.clientY >= root.clientHeight) return true;
+    var scrolls = t.scrollHeight > t.clientHeight || t.scrollWidth > t.clientWidth;
+    return scrolls && t.clientWidth > 0 && (e.offsetX >= t.clientWidth || e.offsetY >= t.clientHeight);
+  }
+  function userInput() {
+    var t = now();
+    if (t - watch.last < INPUT_EVERY_MS) return;
+    watch.last = t;
+    var post = hostPost();
+    if (post) { try { post(USER_INPUT); } catch (e) {} }
+  }
+  // WebView2's chrome.webview, or wry's window.ipc (WebKit).
+  function hostPost() {
+    try {
+      var wv = W.chrome && W.chrome.webview;
+      if (wv && typeof wv.postMessage === "function") return function (m) { wv.postMessage(m); };
+    } catch (e) {}
+    try {
+      var ipc = W.ipc;
+      if (ipc && typeof ipc.postMessage === "function") return function (m) { ipc.postMessage(m); };
+    } catch (e) {}
+    return null;
+  }
+  // expect({ms}): the agent's own trusted input is coming; ignore input until then.
+  function expect(a) {
+    watch.until = now() + int(a.ms, 1500, 0, EXPECT_MAX_MS);
     return { ok: true };
   }
 
@@ -1665,6 +1767,7 @@
     sweep: entry(sweep),
     flash: entry(flash),
     glow: entry(glow),
+    expect: entry(expect),
   };
   Object.freeze(api);
   try {

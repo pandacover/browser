@@ -248,11 +248,13 @@ function renderTabs() {
 function renderAgent(el, agent, existing) {
   const on = !!agent;
   const needs = on && agent.state === "needs";
+  const paused = on && agent.state === "paused";
   const was = el.classList.contains("agent");
   el.classList.toggle("agent", on);
   el.classList.toggle("needs", needs);
+  el.classList.toggle("paused", paused);
   if (on) {
-    setText(el.querySelector(".tab-sub-text"), needs ? "Agent needs your OK" : `Agent · ${agent.step || "working"}`);
+    setText(el.querySelector(".tab-sub-text"), needs ? "Agent needs your OK" : paused ? "Agent paused" : `Agent · ${agent.step || "working"}`);
     // The row opens up once, when the agent starts in a tab already on screen.
     if (!was && existing) {
       el.classList.add("grow-in");
