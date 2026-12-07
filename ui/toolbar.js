@@ -23,6 +23,8 @@ const splitBtn = $("#split");
 const toggleBtn = $("#toggle-sidebar");
 const agentBtn = $("#agent-button");
 const agentLabel = $("#agent-label");
+const pageBtn = $("#page-item");
+const pageLabel = $("#page-item-label");
 
 // On macOS the shortcuts use ⌘. Hints are written the Windows way and translated here
 // (the same table as ui/chrome.js).
@@ -35,7 +37,8 @@ const keys = (hint) => (MAC ? MAC_KEYS.reduce((text, [from, to]) => text.replace
  * sidebarButton: show the sidebar button (the sidebar is hidden or slid out);
  * windowButtons / agentButton: whether this toolbar has them (the last card);
  * agent: "off" | "open" | "busy" | "attn"; running: the agent is working in this card's tab;
- * split: optional, the tab is in split view; sidebar: docked, hidden or peek.
+ * split: optional, the tab is in split view; sidebar: docked, hidden or peek;
+ * pageItem: {label} on pages a site skill knows (the page button; "" shows its icon only), or null.
  */
 let state = {
   tab: null, bookmarked: false, inactive: false, color: "",
@@ -115,6 +118,13 @@ function render() {
   setTitle(agentBtn, keys(AGENT_TITLES[agent]));
   setAttr(agentBtn, "aria-pressed", String(agent === "open"));
 
+  const item = state.pageItem;
+  if (pageBtn.hidden !== !item) pageBtn.hidden = !item;
+  const label = (item && item.label) || "";
+  setText(pageLabel, label);
+  pageBtn.classList.toggle("word", !!label);
+  setAttr(pageBtn, "aria-label", label || "Ask the agent about this page");
+
   let icon = "search";
   let cls = "";
   if (url.startsWith("https:")) icon = "lock";
@@ -144,6 +154,7 @@ address.addEventListener("click", () => send("openCommandBar"));
 bookmarkBtn.addEventListener("click", () => send("toggleBookmark"));
 splitBtn.addEventListener("click", () => send("toggleSplit"));
 agentBtn.addEventListener("click", () => send("toggleAgent"));
+pageBtn.addEventListener("click", () => send("pageItem"));
 
 copyBtn.addEventListener("click", async () => {
   const url = state.tab?.url;

@@ -46,10 +46,12 @@ cargo run
 | `src/main.rs` | Picks the platform and starts it |
 | `src/browser.rs` | The browser itself, the same on both systems: tabs, spaces, pinning, archiving, split view, layout and the sidebar slide, UI messaging, tab sleeping, fullscreen. Everything native goes through `platform::Host` (the window, its panes, timers) and `platform::View` (one webview) |
 | `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop) |
+| `src/browser/entry.rs` | Ways into the agent from a page: the selection pill and its quick actions (through `ui/page-entry.js`), Ctrl+Shift+J, the page's context menu (Windows) and the toolbar's page button |
+| `src/browser/page_kind.rs` | What the page button knows about a page (Gmail threads for now; site skills plug in here) |
 | `src/browser/context.rs` | What a message points at besides its words (`@` mentions of tabs, spaces and bookmarks; a selection, link, image or item from a page) and the blocks the model gets for them, and the recent-history block |
 | `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
 | `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
-| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`) |
+| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), quick actions on selected text (`quick.rs`), Sign in with ChatGPT (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`) |
 | `src/library.rs` | History, bookmarks and archived tabs, and the search over them (unit tested) |
 | `src/prompts.rs` | Saved prompts (`prompts.json`): saving, renaming, most recently used first, sharing as text |
 | `src/session.rs` | Profile folder; saving and restoring spaces, tabs, the split, sidebar and window placement; where the library is kept |
@@ -66,6 +68,7 @@ cargo run
 | `ui/newtab.html` | New tab page: "Where to next?", one box to ask the agent or go to a site, and a few recent sites |
 | `ui/agent.html` `.css` `.js` | The agent: the panel beside the page, and the dock over the page while it works with the panel closed (one page, two modes) |
 | `ui/agent-page.js` | Injected into web pages for the agent: reads the page, finds and locates elements, types, scrolls, and draws the agent's pointer |
+| `ui/page-entry.js` | Injected into web pages once they load: reports the selection and draws the selection pill and the quick-action card (closed shadow root) |
 | `ui/tokens.css`, `ui/fonts/` | Shared colors, type and spacing for every UI page; Inter (OFL), bundled |
 | `ui/prototype/agent-native.html` | The design prototype the UI follows |
 | `ui/mac-host.js` | macOS: gives the UI pages the `chrome.webview` object they use on Windows, over wry's IPC |
@@ -88,16 +91,17 @@ cargo run
   `switchSpace, newSpace, renameSpace, spaceColor, deleteSpace, moveToSpace {id, space}`,
   plus `openCommandBar, toggleSidebar, sidebarWidth, minimize, maximize, close, dragWindow` for the window,
   and `search` (the search row) and `askAboutTab {id}` for the agent.
-  Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark, toggleSplit, toggleAgent` (plus
+  Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark, toggleSplit, toggleAgent, pageItem` (plus
   `ready, toggleSidebar, minimize, maximize, close, dragWindow, reloadUi`), and gets
-  `{type: "state", tab, bookmarked, inactive, color, sidebarButton, windowButtons, sidebar, maximized, split, agent, running}`
+  `{type: "state", tab, bookmarked, inactive, color, sidebarButton, windowButtons, sidebar, maximized, split, agent, running, pageItem}`
   for the tab in its card. The first card's toolbar has the sidebar button and the last one's
   (the right card in split view) the window buttons. Its page commands act on that tab, which first becomes the active one (in
   split view, the other side may be active), so Ctrl+L from either card edits that card's address.
   The command bar sends `present {height}`, `height`, `query {text, seq}` (answered with
   `{type: "suggestions", seq, items}`), `submit {url, newTab}`, `switchTab {id}`, `restore {url}`,
   `ask {text, mentions?}` (to the agent), `composerItems {kind, query, seq}` and `promptUsed {id}` (its `/` and `@` menus), `runAction {name}` (one of the `actions` it was opened with) and `close`.
-  The new tab page sends `{cmd: "ask" | "go", text}` (asking may add `mentions`), `composerItems` and `promptUsed`, and gets `{type: "ntp", tiles}` and `{type: "composerItems", …}`; no other web page can send messages.
+  The new tab page sends `{cmd: "ask" | "go", text}` (asking may add `mentions`), `composerItems` and `promptUsed`, and gets `{type: "ntp", tiles}` and `{type: "composerItems", …}`.
+  Other web pages can only send what `ui/page-entry.js` posts (`"__agent_entry:"` + JSON: `sel`, `act`, `closed`), which is treated as untrusted: a pill's actions need its random token.
 - **Split view:** a second card pane sits right beside the first, a 1 DIP hairline apart (the window's color, so two pages or toolbars of the same color don't merge). The right-hand tab's webview is moved
   into it (on Windows, its host window is reparented with `SetParent`), and back when the split ends. A split shows whenever one of its
   tabs is the active tab; a click into the other side makes that side active (`GotFocus`), and so
@@ -166,7 +170,7 @@ cargo run
 - **Where:** the **Agent** button (Ctrl+J / ⌘J) opens the panel beside the page, in the last card,
   under its toolbar. Ask it there, from the command bar (type anything that isn't an address
   and pick "Ask the agent: …"), from the new tab page, or from a tab's right-click menu ("Ask the
-  agent"). With the panel closed, a small **dock** over the bottom of the page shows what it is
+  agent"), or from a page (below). With the panel closed, a small **dock** over the bottom of the page shows what it is
   doing, its questions, and a Stop button; it goes away a few seconds after the task ends.
 - **What runs it:** the first time, the panel asks: your Anthropic key, your OpenAI key, or
   **Continue with ChatGPT** (Sign in with ChatGPT opens a tab the agent can't see or touch, and
@@ -204,6 +208,16 @@ cargo run
   addresses of pages from the last 7 days that match the message, for one message (or always:
   **Use recent history automatically** in the model menu). The same `/` and `@` work in the
   command bar and on the new tab page.
+
+- **From a page:** select text and pause for a small pill above it: **Ask** (the selection
+  becomes a quoted chip in the composer), **Summarise**, **Rewrite** (in a text field),
+  **Translate** and **⋯** (**Explain**, **Don't show on this site**, **Don't show again**). The
+  quick actions answer in a card under the pill from the provider's cheapest model, with no
+  tools; **Continue in chat** carries on from there, and a rewrite can **Replace** the selected
+  text (Ctrl+Z undoes it). Ctrl+Shift+J (⇧⌘J) asks about the selection without the pill. On
+  Windows the page's right-click menu has **Ask the agent about this** (the selection, link,
+  image or page). On a Gmail thread the toolbar shows **Handle this email**, which opens the
+  agent with the thread as context and a few suggested prompts.
 
 ### Spaces, pinned tabs and the archive
 

@@ -13,6 +13,7 @@ mod live;
 pub mod oauth;
 pub mod openai;
 pub mod policy;
+pub mod quick;
 pub mod sse;
 pub mod types;
 pub mod worker;
@@ -43,6 +44,12 @@ pub struct Settings {
     pub history_auto: bool,
     /// The Recent history chip has explained itself.
     pub history_told: bool,
+    /// The selection pill is off everywhere ("Don't show again").
+    pub pill_off: bool,
+    /// Sites (hosts) where the selection pill doesn't show ("Don't show on this site").
+    pub pill_sites: BTreeSet<String>,
+    /// Providers the user has been told receive the text a quick action works on.
+    pub quick_told: Vec<Provider>,
 }
 
 pub const EFFORTS: [&str; 3] = ["low", "medium", "high"];
@@ -59,6 +66,9 @@ impl Default for Settings {
             told: Vec::new(),
             history_auto: false,
             history_told: false,
+            pill_off: false,
+            pill_sites: BTreeSet::new(),
+            quick_told: Vec::new(),
         }
     }
 }
@@ -82,6 +92,9 @@ impl Settings {
             told: strings("told").filter_map(|p| Provider::from_name(&p)).collect(),
             history_auto: v["historyAuto"].as_bool().unwrap_or(false),
             history_told: v["historyTold"].as_bool().unwrap_or(false),
+            pill_off: v["pillOff"].as_bool().unwrap_or(false),
+            pill_sites: strings("pillSites").collect(),
+            quick_told: strings("quickTold").filter_map(|p| Provider::from_name(&p)).collect(),
         }
     }
 
@@ -97,6 +110,9 @@ impl Settings {
             "told": self.told.iter().map(|p| p.name()).collect::<Vec<_>>(),
             "historyAuto": self.history_auto,
             "historyTold": self.history_told,
+            "pillOff": self.pill_off,
+            "pillSites": self.pill_sites,
+            "quickTold": self.quick_told.iter().map(|p| p.name()).collect::<Vec<_>>(),
         })
         .to_string()
     }
@@ -282,6 +298,9 @@ mod tests {
         s.chatgpt_client_id = Some("oaiapp_1".into());
         s.history_auto = true;
         s.history_told = true;
+        s.pill_off = true;
+        s.pill_sites.insert("mail.example".into());
+        s.quick_told.push(Provider::OpenAi);
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(s.model_for(Provider::Anthropic), "claude-sonnet-5-5");
         assert_eq!(s.model_for(Provider::OpenAi), default_model(Provider::OpenAi));

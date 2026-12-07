@@ -130,6 +130,9 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .ctx-x { width: 20px; height: 20px; flex: none; display: grid; place-items: center; border-radius: 4px; color: var(--muted); }
 .ctx-x:hover { background: var(--hover); color: var(--text); }
 .ctx-x svg { width: 12px; height: 12px; }
+.suggest { display: flex; flex-wrap: wrap; gap: 6px; }
+.sugg { height: 26px; max-width: 100%; padding: 0 10px; border-radius: 13px; box-shadow: inset 0 0 0 1px var(--line); color: var(--text-soft); font-size: var(--t-s); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: background-color 120ms, color 120ms; }
+.sugg:hover { background: var(--field); color: var(--text); }
 .history-note { color: var(--muted); font-size: var(--t-xs); line-height: 1.4; padding: 0 2px; }
 .composer .row { display: flex; align-items: center; gap: 4px; }
 .composer .grow { flex: 1; }

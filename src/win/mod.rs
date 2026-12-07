@@ -41,7 +41,10 @@ use windows::{
 use windows::core::{Error, Result};
 
 use crate::{
-    browser::{self, Command, Corner, Corners, Event, FRAME_MESSAGE, PageState, Rect, Surface, TabId, TimerId, WindowAction},
+    browser::{
+        self, Command, Corner, Corners, ENTRY_MESSAGE, Event, FRAME_MESSAGE, MAX_ENTRY_MESSAGE, PageState, Rect, Surface, TabId, TimerId,
+        WindowAction,
+    },
     session,
     theme::{Palette, Rgb},
 };
@@ -1207,8 +1210,8 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
             })),
             &mut token,
         )?;
-        // Our own frame signal, and the new tab page's "ask" and "go"; anything else a page
-        // posts is ignored.
+        // Our own frame signal, the selection pill's page script (untrusted, like anything a
+        // page posts), and the new tab page's "ask" and "go"; anything else is ignored.
         view.add_WebMessageReceived(
             &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
@@ -1216,6 +1219,10 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
                     let text = args.TryGetWebMessageAsString(&mut msg).is_ok().then(|| take_pwstr(msg));
                     if let Some(m) = text.as_ref().filter(|m| m.starts_with(FRAME_MESSAGE) && m.len() < 40) {
                         browser::post(Event::TabFramed(m.clone()));
+                        return Ok(());
+                    }
+                    if let Some(rest) = text.as_ref().and_then(|m| m.strip_prefix(ENTRY_MESSAGE)).filter(|r| r.len() <= MAX_ENTRY_MESSAGE) {
+                        browser::post(Event::PageEntry(id, rest.to_string()));
                         return Ok(());
                     }
                     let mut source = PWSTR::null();
@@ -1236,6 +1243,7 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
             })),
             &mut token,
         )?;
+        add_ask_to_context_menu(id, view)?;
         view.add_ContainsFullScreenElementChanged(
             &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |_, _| {
                 browser::post(Event::TabFullscreenChanged(id));
@@ -1287,6 +1295,76 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
     Ok(())
 }
 
+/// "Ask the agent about this" at the top of a web page's context menu, on the selection, the
+/// link or the image under the pointer, or the page. What it's about comes from WebView2's own
+/// event, not from the page.
+unsafe fn add_ask_to_context_menu(id: TabId, view: &ICoreWebView2) -> Result<()> {
+    let (Ok(v11), Ok(env)) = (
+        view.cast::<ICoreWebView2_11>(),
+        view.cast::<ICoreWebView2_2>().and_then(|v| unsafe { v.Environment() }).and_then(|e| e.cast::<ICoreWebView2Environment9>()),
+    ) else {
+        return Ok(()); // an older runtime: no menu item
+    };
+    let mut token = 0i64;
+    unsafe {
+        v11.add_ContextMenuRequested(
+            &ContextMenuRequestedEventHandler::create(Box::new(move |sender, args| {
+                let (Some(sender), Some(args)) = (sender, args) else { return Ok(()) };
+                let mut source = PWSTR::null();
+                sender.Source(&mut source)?;
+                let source = take_pwstr(source);
+                if !(source.starts_with("https://") || source.starts_with("http://")) || source.starts_with(UI_ORIGIN) {
+                    return Ok(());
+                }
+                let what = context_target(&args.ContextMenuTarget()?)?;
+                let item = env.CreateContextMenuItem(w!("Ask the agent about this"), None::<&IStream>, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND)?;
+                let mut t = 0i64;
+                item.add_CustomItemSelected(
+                    &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                        browser::post(Event::ContextAsk(id, what.clone()));
+                        Ok(())
+                    })),
+                    &mut t,
+                )?;
+                let separator = env.CreateContextMenuItem(w!(""), None::<&IStream>, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR)?;
+                let items = args.MenuItems()?;
+                items.InsertValueAtIndex(0, &separator)?;
+                items.InsertValueAtIndex(0, &item)?;
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+}
+
+/// What the context menu was opened on: {kind: "selection", text} | {kind: "link", url, text}
+/// | {kind: "image", src, alt} | {kind: "page"}.
+fn context_target(t: &ICoreWebView2ContextMenuTarget) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let text = |get: unsafe fn(&ICoreWebView2ContextMenuTarget, *mut PWSTR) -> Result<()>| -> Result<String> {
+        let mut s = PWSTR::null();
+        unsafe { get(t, &mut s) }?;
+        Ok(take_pwstr(s))
+    };
+    let has = |get: unsafe fn(&ICoreWebView2ContextMenuTarget, *mut BOOL) -> Result<()>| -> Result<bool> {
+        let mut b = BOOL::default();
+        unsafe { get(t, &mut b) }?;
+        Ok(b.as_bool())
+    };
+    if has(ICoreWebView2ContextMenuTarget::HasSelection)? {
+        return Ok(json!({ "kind": "selection", "text": text(ICoreWebView2ContextMenuTarget::SelectionText)? }));
+    }
+    if has(ICoreWebView2ContextMenuTarget::HasLinkUri)? {
+        return Ok(json!({ "kind": "link", "url": text(ICoreWebView2ContextMenuTarget::LinkUri)?, "text": text(ICoreWebView2ContextMenuTarget::LinkText)? }));
+    }
+    let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND::default();
+    unsafe { t.Kind(&mut kind) }?;
+    if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE && has(ICoreWebView2ContextMenuTarget::HasSourceUri)? {
+        return Ok(json!({ "kind": "image", "src": text(ICoreWebView2ContextMenuTarget::SourceUri)?, "alt": "" }));
+    }
+    Ok(json!({ "kind": "page" }))
+}
+
 /// Browser keyboard shortcuts, active whether focus is in a page or in the UI.
 unsafe fn register_accelerators(controller: &ICoreWebView2Controller) -> Result<()> {
     let mut token = 0i64;
@@ -1330,6 +1408,7 @@ fn command_for_key(vk: VIRTUAL_KEY) -> Option<Command> {
         (false, false, true, VK_RIGHT) => Forward,
         (true, false, false, VK_S) => ToggleSidebar,
         (true, false, false, VK_J) => ToggleAgent,
+        (true, true, false, VK_J) => AskSelection,
         // Esc stops the agent only while it's working; otherwise it's the page's.
         (false, false, false, VK_ESCAPE) if browser::agent_busy() => StopAgent,
         (false, false, false, VK_F11) => ToggleFullscreen,

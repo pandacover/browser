@@ -726,6 +726,32 @@ await check("toolbar fits a narrow split card without overflowing", async () => 
   await deliver(bar1, toolbarState);
 });
 
+await check("toolbar page button (spec 22): only on pages with an item; names it, or shows its icon; a click asks the host", async () => {
+  const look = () => bar1.evaluate(() => {
+    const e = document.querySelector("#page-item");
+    return { display: getComputedStyle(e).display, text: e.innerText.trim(), label: e.getAttribute("aria-label"), icon: !!e.querySelector("svg"), width: Math.round(e.getBoundingClientRect().width) };
+  });
+  await deliver(bar1, toolbarState);
+  eq((await look()).display, "none", "no item: no button");
+  await deliver(bar1, { ...toolbarState, pageItem: { label: "Handle this email" } });
+  const named = await look();
+  eq([named.display, named.text, named.label, named.icon], ["flex", "Handle this email", "Handle this email", true]);
+  const [omni, item, star] = [await rect(bar1, "#omnibox"), await rect(bar1, "#page-item"), await rect(bar1, "#bookmark")];
+  if (!(omni.right <= item.left && item.right <= star.left)) throw new Error("not beside the address");
+  if (item.top < 0 || item.bottom > 52) throw new Error("taller than the toolbar");
+  await bar1.click("#page-item");
+  eq((await sent(bar1)).at(-1), { cmd: "pageItem" });
+  await deliver(bar1, { ...toolbarState, pageItem: { label: "" } });
+  const plain = await look();
+  eq([plain.display, plain.text, plain.label, plain.icon, plain.width], ["grid", "", "Ask the agent about this page", true, 32]);
+  // A narrow card: the words go, nothing overflows.
+  await bar1.setViewportSize({ width: 300, height: 52 });
+  await deliver(bar1, { ...toolbarState, sidebarButton: false, pageItem: { label: "Handle this email" } });
+  eq([(await look()).width, await bar1.evaluate(() => document.documentElement.scrollWidth <= innerWidth)], [32, true], "narrow");
+  await bar1.setViewportSize({ width: 1000, height: 52 });
+  await deliver(bar1, toolbarState);
+});
+
 await check("the toolbar's sidebar button lands exactly where the sidebar's is", async () => {
   await deliver(bar1, toolbarState);
   await deliver(ui, baseState);
@@ -1497,6 +1523,41 @@ await check("composer: the user's message shows its chips in the transcript", as
   const rows = [{ id: 1, kind: "user", text: "compare @Flights to Lisbon and @Work", detail: "" }];
   await deliver(page, agentState({ chat: { id: 1, title: "t", rows }, chips: { 1: [{ kind: "tab", label: "Flights to Lisbon" }, { kind: "space", label: "Work <b>" }] } }));
   eq(await page.evaluate(() => [...document.querySelectorAll(".msg-chips .mchip")].map((c) => [c.dataset.kind, c.textContent])), [["tab", "Flights to Lisbon"], ["space", "Work <b>"]]);
+  await page.close();
+});
+
+// ------------------------------------------------------------------ ways in from a page (spec 22)
+await check("panel: a selection from a page is a quoted chip in the context row; × removes it", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ attached: [{ id: 4, kind: "selection", label: "“The quick brown fox jumps over the lazy dog <b>”" }, { id: 5, kind: "link", label: "Pricing" }] }));
+  eq(await page.evaluate(() => [...document.querySelectorAll("#attached .attached-chip")].map((c) => [c.dataset.kind, c.textContent])),
+    [["selection", "“The quick brown fox jumps over the lazy dog <b>”"], ["link", "Pricing"]]);
+  const chip = await rect(page, '#attached .attached-chip[data-kind="selection"]');
+  if (chip.width > 221) throw new Error(`a long selection chip is cut: ${chip.width}`);
+  await page.click('[data-detach="4"]');
+  eq((await sent(page)).at(-1), { cmd: "detach", id: 4 });
+  await page.close();
+});
+
+await check("panel: the page button's suggested prompts are chips; a click sends one", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ attached: [{ id: 1, kind: "item", label: "Re: Invoice" }], suggest: ["Draft a reply", "Label it", "Summarise <the> thread"] }));
+  eq(await page.evaluate(() => [...document.querySelectorAll("#suggest .sugg")].map((b) => b.textContent)), ["Draft a reply", "Label it", "Summarise <the> thread"]);
+  await page.click('#suggest .sugg[data-suggest="0"]');
+  eq((await sent(page)).filter((m) => m.cmd === "send").pop(), { cmd: "send", text: "Draft a reply" });
+  eq(await page.evaluate(() => document.querySelector("#input").value), "", "the composer is cleared");
+  await deliver(page, agentState({ suggest: [] }));
+  eq(await page.evaluate(() => document.querySelector("#suggest").hidden), true);
+  await page.close();
+});
+
+await check("panel: after Continue in chat the transcript has the quick action, its selection chip and the answer", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const rows = [{ id: 1, kind: "user", text: "Summarise the selected text.", detail: "" }, { id: 2, kind: "text", text: "A fox jumps over a dog.", detail: "" }];
+  await deliver(page, agentState({ chat: { id: 2, title: "Summarise the selected text.", rows }, chips: { 1: [{ kind: "selection", label: "“The quick brown fox”" }] } }));
+  eq(await page.evaluate(() => [document.querySelector(".msg-user").textContent, [...document.querySelectorAll(".msg-chips .mchip")].map((c) => [c.dataset.kind, c.textContent])]),
+    ["Summarise the selected text.", [["selection", "“The quick brown fox”"]]]);
+  eq(await page.evaluate(() => document.querySelector("#transcript").textContent.includes("A fox jumps over a dog.")), true, "the answer");
   await page.close();
 });
 

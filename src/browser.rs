@@ -30,6 +30,8 @@
 
 mod agent_run;
 mod context;
+mod entry;
+mod page_kind;
 mod tools;
 
 use std::{
@@ -89,6 +91,10 @@ const SWAP_TIMEOUT_MS: u32 = 200;
 const TIMER_AGENT: TimerId = 7;
 /// Prefix of the message a page sends (through a script we run) once it has drawn a frame.
 pub const FRAME_MESSAGE: &str = "__browser_frame_";
+/// What `ui/page-entry.js` posts from a web page starts with this (the rest is JSON).
+pub const ENTRY_MESSAGE: &str = "__agent_entry:";
+/// The longest such message passed on (selections are cut at 20,000 characters).
+pub const MAX_ENTRY_MESSAGE: usize = 256 * 1024;
 const PEEK_TICK_MS: u32 = 10;
 const SESSION_SAVE_MS: u32 = 2000;
 const PRESENT_TIMEOUT_MS: u32 = 250;
@@ -232,6 +238,13 @@ pub enum Event {
     Script(u64, Result<String, String>),
     /// The new tab page in this tab asked for something ("ask" the agent, "go" somewhere).
     NewTabMessage(TabId, String),
+    /// `ui/page-entry.js` in a web page posted this (after ENTRY_MESSAGE): untrusted.
+    PageEntry(TabId, String),
+    /// The page's selection, for Ask (Ctrl+Shift+J), as JSON.
+    PageSelection(TabId, String),
+    /// "Ask the agent about this" in the page's context menu, on what was under the pointer
+    /// (from the engine's own event, not the page): {kind, text, url, src, alt}.
+    ContextAsk(TabId, Value),
     /// From a worker thread (a model request, a sign-in).
     Agent(WorkerEvent),
 }
@@ -286,6 +299,8 @@ pub enum Command {
     ToggleAgent,
     /// Esc while the agent works: say no to its question, or stop it.
     StopAgent,
+    /// Ctrl+Shift+J: ask the agent about the selection (or the page).
+    AskSelection,
 }
 
 /// Window commands from the UI. They run after the current batch of events, once `Browser`
@@ -778,6 +793,9 @@ impl Browser {
             Event::UiMessage(surface @ (Surface::Agent | Surface::AgentDock), msg) => self.on_agent_message(surface, &msg),
             Event::Script(req, result) => self.on_script(req, result),
             Event::NewTabMessage(id, msg) => self.on_new_tab_message(id, &msg),
+            Event::PageEntry(id, msg) => self.on_page_entry(id, &msg),
+            Event::PageSelection(id, json) => self.on_page_selection(id, &json),
+            Event::ContextAsk(id, what) => self.on_context_ask(id, &what),
             Event::Agent(ev) => self.on_worker(ev),
             Event::TabUpdated(id) => self.refresh_tab(id),
             Event::TabNavigating(id, uri) => {
@@ -1089,6 +1107,13 @@ impl Browser {
             // The first card's toolbar has the sidebar button; the last one, the window's.
             "toggleSidebar" => return self.run(Command::ToggleSidebar),
             "toggleAgent" => return self.toggle_agent(),
+            "pageItem" => {
+                self.activate_pane(pane);
+                if let Some(id) = self.pane_tab(pane) {
+                    self.open_page_item(id);
+                }
+                return;
+            }
             "toggleSplit" => return self.run(Command::ToggleSplit),
             "minimize" => return self.window_action(WindowAction::Minimize),
             "close" => return self.window_action(WindowAction::Close),
@@ -1171,6 +1196,8 @@ impl Browser {
             // The agent is working in this card's tab.
             "running": tab.is_some_and(|t| self.agent_busy_tab() == Some(t.id)),
             "split": self.split_shown().is_some(),
+            // The page button: {label} on pages a site skill knows (page_kind.rs).
+            "pageItem": tab.map_or(Value::Null, |t| self.page_button(t.id)),
             "sidebar": self.sidebar_mode(),
             "maximized": self.maximized,
         })
@@ -2343,6 +2370,7 @@ impl Browser {
                 self.set_fullscreen(on);
             }
             Command::ToggleAgent => self.toggle_agent(),
+            Command::AskSelection => self.ask_selection(),
             Command::StopAgent => self.agent_escape(),
         }
     }

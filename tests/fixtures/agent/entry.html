@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Entry points</title>
+<style>
+  /* Hostile CSS: the pill must look the same under it. */
+  html > div, div { display: none !important; color: red !important; font-size: 40px !important; }
+  button { font-size: 30px !important; background: lime !important; }
+  * { letter-spacing: 3px; }
+  body { margin: 0; padding: 120px 40px 40px; font: 16px/1.5 serif; }
+  main, section { display: block; }
+  p { margin: 0 0 16px; }
+  .tall { height: 1600px; }
+</style>
+</head>
+<body>
+<main>
+<p id="para">The quick brown fox jumps over the lazy dog. Then it rests.</p>
+<p id="second">Second paragraph with more words.</p>
+<p id="spaces">      </p>
+<textarea id="ta" rows="3" cols="40">Please fix this sentence quickly.</textarea>
+<input id="field" value="An editable line of text">
+<input id="ro" value="Read only words" readonly>
+<input id="pw" type="password" value="hunter2hunter2">
+<input id="card" name="card_number" value="4111 1111 1111 1111">
+<section id="ce" contenteditable="true">Edit this paragraph freely.</section>
+<iframe id="same" src="frame-same.html" width="300" height="80"></iframe>
+<section class="tall"></section>
+</main>
+</body>
+</html>

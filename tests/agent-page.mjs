@@ -603,6 +603,352 @@ await check("strict CSP / Trusted Types page: read, act and draw the pointer wit
   await P.page.context().close();
 });
 
+// ================================================================== ways in from a page (spec 22)
+// ui/page-entry.js, injected like Rust does (__ENTRY__ replaced, the file evaluated, then a
+// call). A fake host collects what it posts; a hook on attachShadow (set before the script runs,
+// as a hostile page could) lets the checks look inside the closed shadow root.
+const ENTRY_FILE = readFileSync(fileURLToPath(new URL("../ui/page-entry.js", import.meta.url)), "utf8");
+const ENTRY = "__e" + randomBytes(4).toString("hex");
+const ENTRY_SRC = ENTRY_FILE.replaceAll("__ENTRY__", ENTRY);
+const ENTRY_PREFIX = "__agent_entry:";
+
+async function openEntry(file, { host = "webview", ...size } = {}) {
+  const P = await open(file, size);
+  await js(P, (how) => {
+    window.__posted = [];
+    window.__roots = [];
+    const attach = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (o) { const r = attach.call(this, o); window.__roots.push(r); return r; };
+    const sink = { postMessage: (m) => window.__posted.push(m) };
+    if (how === "ipc") window.ipc = sink;
+    else { window.chrome = window.chrome || {}; window.chrome.webview = sink; }
+  }, host);
+  await evalScript(P, ENTRY_SRC);
+  return P;
+}
+const entryCall = async (P, fn, args = {}) => JSON.parse(await evalScript(P, `${ENTRY_SRC}\n;JSON.stringify(window.${ENTRY}.${fn}(${JSON.stringify(args)}))`));
+const posts = async (P) => (await js(P, () => window.__posted.slice())).map((m) => {
+  if (!m.startsWith(ENTRY_PREFIX)) throw new Error(`posted without the prefix: ${m}`);
+  return JSON.parse(m.slice(ENTRY_PREFIX.length));
+});
+const postCount = (P) => js(P, () => window.__posted.length);
+const waitPosts = (P, n) => P.page.waitForFunction((k) => window.__posted.length >= k, n, { timeout: 3000 }).catch(async () => { throw new Error(`waited for ${n} posts, have ${JSON.stringify(await posts(P)).slice(-400)}`); });
+const pause = (P, ms) => P.page.waitForTimeout(ms);
+/** Selects [start, end) of the first text node of #id and returns the range's rect. */
+const selectIn = (P, id, start, end) => js(P, ([id, s, e]) => {
+  const doc = document;
+  const node = doc.getElementById(id).firstChild;
+  const r = doc.createRange();
+  r.setStart(node, s);
+  r.setEnd(node, e);
+  const sel = doc.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(r);
+  const b = r.getBoundingClientRect();
+  return { x: b.left, y: b.top, w: b.width, h: b.height };
+}, [id, start, end]);
+const selectField = (P, id, start, end) => js(P, ([id, s, e]) => {
+  const f = document.getElementById(id);
+  f.focus();
+  f.setSelectionRange(0, 0); // WebKit fires nothing for a range the field already has
+  f.setSelectionRange(s, e);
+  const b = f.getBoundingClientRect();
+  return { x: b.left, y: b.top, w: b.width, h: b.height };
+}, [id, start, end]);
+const unselect = (P) => js(P, () => { document.activeElement?.blur(); getSelection().removeAllRanges(); });
+const nearRect = (got, want, what) => {
+  for (const k of ["x", "y", "w", "h"]) near(got[k], want[k], `${what} ${k}`, 1);
+};
+/** The pill's and card's buttons, as the user sees them. */
+const entryButtons = (P) => js(P, () => {
+  const root = window.__roots[window.__roots.length - 1];
+  if (!root) return [];
+  return [...root.querySelectorAll("button")].filter((b) => b.offsetParent !== null || b.getClientRects().length).map((b) => {
+    const r = b.getBoundingClientRect();
+    return { act: b.dataset.act, label: b.textContent, disabled: b.disabled, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+});
+const clickEntry = async (P, act) => {
+  const b = (await entryButtons(P)).find((x) => x.act === act);
+  if (!b) throw new Error(`no visible ${act} button`);
+  await P.page.mouse.click(b.x, b.y);
+};
+const entryShown = (P) => js(P, () => {
+  const root = window.__roots[window.__roots.length - 1];
+  const box = root && root.querySelector(".b");
+  if (!box || getComputedStyle(box).display === "none") return null;
+  const r = box.getBoundingClientRect();
+  const card = root.querySelector(".c");
+  return { x: r.left, y: r.top, w: r.width, h: r.height, card: getComputedStyle(card).display !== "none" ? root.querySelector(".x").textContent : null };
+});
+/** Selects, waits for the one report, and draws the pill with this token. */
+const pillOn = async (P, token, select) => {
+  const before = await postCount(P);
+  await select();
+  await waitPosts(P, before + 1);
+  const report = (await posts(P)).at(-1);
+  eq(await entryCall(P, "pill", { token, seq: report.seq }), { ok: true, shown: true }, "pill drawn");
+  return report;
+};
+
+await check("entry: installs only window.<name>, non-enumerable; evaluating again keeps it; draws nothing yet", async () => {
+  const P = await openEntry("entry.html");
+  const d = await js(P, (n) => { const x = Object.getOwnPropertyDescriptor(window, n); return [x.enumerable, x.writable, Object.isFrozen(x.value), Object.keys(window).includes(n)]; }, ENTRY);
+  eq(d, [false, false, true, false]);
+  await js(P, (n) => { window.__first = window[n]; }, ENTRY);
+  await evalScript(P, ENTRY_SRC);
+  eq(await js(P, (n) => window.__first === window[n], ENTRY), true, "same object");
+  eq([await postCount(P), await js(P, () => window.__roots.length)], [0, 0], "nothing posted or drawn");
+  await P.page.context().close();
+});
+
+const E = await openEntry("entry.html");
+
+await check("entry: a selection is reported once, 400 ms after it settles, with its text and rect", async () => {
+  await selectIn(E, "para", 4, 9);
+  await pause(E, 150);
+  await selectIn(E, "para", 4, 15);
+  await pause(E, 150);
+  const rect = await selectIn(E, "para", 4, 19);
+  await pause(E, 250);
+  eq(await postCount(E), 0, "nothing before 400 ms");
+  await waitPosts(E, 1);
+  await pause(E, 500);
+  const all = await posts(E);
+  eq(all.length, 1, "one report");
+  const { rect: got, ...rest } = all[0];
+  eq(rest, { t: "sel", seq: 1, text: "quick brown fox", editable: false, lang: await js(E, () => navigator.language), cut: false });
+  nearRect(got, rect, "rect");
+});
+
+await check("entry: the same selection isn't reported twice; clearing reports once; whitespace reports nothing", async () => {
+  await selectIn(E, "para", 4, 19);
+  await pause(E, 600);
+  eq(await postCount(E), 1, "unchanged");
+  await unselect(E);
+  await waitPosts(E, 2);
+  eq((await posts(E))[1], { t: "sel", seq: 2, text: "" });
+  await selectIn(E, "spaces", 0, 6);
+  await pause(E, 600);
+  await unselect(E);
+  await pause(E, 600);
+  eq(await postCount(E), 2, "whitespace and nothing again");
+});
+
+await check("entry: text fields and contenteditable are editable, read-only isn't; password and card fields report nothing", async () => {
+  const seen = async (n) => { await waitPosts(E, n); await pause(E, 450); const p = await posts(E); eq(p.length, n, "count"); return p[n - 1]; };
+  let rect = await selectField(E, "ta", 7, 10);
+  let r = await seen(3);
+  eq([r.text, r.editable], ["fix", true]);
+  nearRect(r.rect, rect, "textarea rect");
+  r = (await selectField(E, "field", 3, 11), await seen(4));
+  eq([r.text, r.editable], ["editable", true]);
+  r = (await selectField(E, "ro", 0, 4), await seen(5));
+  eq([r.text, r.editable], ["Read", false]);
+  await js(E, () => { const p = document.getElementById("pw"); p.focus(); p.select(); });
+  r = await seen(6);
+  eq(r, { t: "sel", seq: 6, text: "" }, "a password field clears it");
+  await js(E, () => { const c = document.getElementById("card"); c.focus(); c.setSelectionRange(0, 4); });
+  await pause(E, 600);
+  eq(await postCount(E), 6, "a card number reports nothing");
+  await js(E, () => document.activeElement.blur());
+  rect = await selectIn(E, "ce", 5, 9);
+  r = await seen(7);
+  eq([r.text, r.editable], ["this", true]);
+  nearRect(r.rect, rect, "contenteditable rect");
+});
+
+await check("entry: a selection in a same-origin frame is reported where it is on screen", async () => {
+  await unselect(E);
+  await waitPosts(E, 8);
+  // The frame's <p> has no id: select its first word by hand.
+  const rect = await js(E, () => {
+    const f = document.getElementById("same"), doc = f.contentDocument, node = doc.querySelector("p").firstChild;
+    const r = doc.createRange();
+    r.setStart(node, 0);
+    r.setEnd(node, 6);
+    doc.getSelection().removeAllRanges();
+    doc.getSelection().addRange(r);
+    const b = r.getBoundingClientRect(), fb = f.getBoundingClientRect();
+    return { x: b.left + fb.left + f.clientLeft, y: b.top + fb.top + f.clientTop, w: b.width, h: b.height };
+  });
+  await waitPosts(E, 9);
+  const r = (await posts(E))[8];
+  eq([r.text, r.editable], ["Inside", false]);
+  nearRect(r.rect, rect, "frame rect");
+  await js(E, () => document.getElementById("same").contentDocument.getSelection().removeAllRanges());
+  await waitPosts(E, 10);
+});
+
+await check("entry: a long selection is cut to 20,000 characters", async () => {
+  const n = await postCount(E);
+  await js(E, () => { const p = document.createElement("p"); p.id = "long"; p.textContent = "word ".repeat(5000); document.querySelector("main").prepend(p); });
+  await selectIn(E, "long", 0, 24999);
+  await waitPosts(E, n + 1);
+  const r = (await posts(E)).at(-1);
+  eq([r.text.length, r.cut], [20000, true]);
+  await unselect(E);
+  await waitPosts(E, n + 2);
+  await js(E, () => document.getElementById("long").remove());
+});
+
+await check("entry: the pill draws in a closed shadow root above the selection, untouched by the page's CSS", async () => {
+  const before = await js(E, () => [document.body.getBoundingClientRect().height, document.documentElement.scrollWidth, document.body.childElementCount]);
+  const report = await pillOn(E, "t1", () => selectIn(E, "para", 4, 19));
+  const host = await js(E, () => {
+    const h = document.documentElement.lastElementChild, cs = getComputedStyle(h);
+    return { body: h === document.body, shadow: h.shadowRoot, display: cs.display, pos: cs.position, pe: cs.pointerEvents, z: cs.zIndex };
+  });
+  eq(host, { body: false, shadow: null, display: "block", pos: "fixed", pe: "none", z: "2147483647" });
+  const box = await entryShown(E);
+  ok(box && box.y + box.h <= report.rect.y - 4, `above the selection: ${JSON.stringify(box)} vs ${JSON.stringify(report.rect)}`);
+  eq((await entryButtons(E)).map((b) => b.label), ["Ask", "Summarise", "Translate", "⋯"], "no Rewrite outside a field");
+  const look = await js(E, () => { const b = window.__roots.at(-1).querySelector("button"), cs = getComputedStyle(b); return [cs.fontSize, cs.color === "rgb(255, 0, 0)", cs.backgroundColor === "rgb(0, 255, 0)", cs.letterSpacing]; });
+  eq(look, ["13px", false, false, "normal"], "page CSS doesn't reach inside");
+  eq(await js(E, () => [document.body.getBoundingClientRect().height, document.documentElement.scrollWidth, document.body.childElementCount]), before, "layout");
+  eq(await entryCall(E, "pill", { token: "t2", seq: report.seq - 1 }), { ok: true, shown: false }, "an older selection");
+  eq((await entryCall(E, "pill", { seq: report.seq })).ok, false, "no token");
+});
+
+await check("entry: the pill's buttons post real clicks with the token and keep the selection; a script's click does nothing", async () => {
+  const n = await postCount(E);
+  await clickEntry(E, "summarise");
+  eq((await posts(E)).slice(n), [{ t: "act", token: "t1", act: "summarise" }]);
+  eq(await js(E, () => getSelection().toString()), "quick brown fox", "the selection stays");
+  await js(E, () => window.__roots.at(-1).querySelector('[data-act="translate"]').click());
+  await pause(E, 100);
+  eq(await postCount(E), n + 1, "an untrusted click");
+  await clickEntry(E, "more");
+  eq((await entryButtons(E)).map((b) => b.label).slice(4), ["Explain", "Don't show on this site", "Don't show again"]);
+  await clickEntry(E, "explain");
+  eq((await posts(E)).at(-1), { t: "act", token: "t1", act: "explain" });
+  await pause(E, 500);
+  eq(await postCount(E), n + 2, "clicking the pill reports no new selection");
+});
+
+await check("entry: the card streams the answer; Copy and Continue in chat once done; a stale token is ignored", async () => {
+  eq(await entryCall(E, "card", { token: "t1", title: "Summary", text: "A fox", done: false }), { ok: true, shown: true });
+  eq((await entryShown(E)).card, "A fox");
+  eq((await entryButtons(E)).filter((b) => b.act === "copy" || b.act === "continue").map((b) => [b.label, b.disabled]), [["Copy", true], ["Continue in chat", true]]);
+  await entryCall(E, "card", { token: "t1", title: "Summary", text: "A fox jumps <b>.", done: true, note: "Selected text is sent to Anthropic." });
+  eq((await entryShown(E)).card, "A fox jumps <b>.");
+  eq((await entryButtons(E)).filter((b) => b.act === "copy" || b.act === "continue").map((b) => b.disabled), [false, false]);
+  eq(await js(E, () => window.__roots.at(-1).querySelector(".n").textContent), "Selected text is sent to Anthropic.");
+  eq(await entryCall(E, "card", { token: "nope", text: "x", done: true }), { ok: true, shown: false });
+  const n = await postCount(E);
+  await clickEntry(E, "continue");
+  eq((await posts(E)).slice(n), [{ t: "act", token: "t1", act: "continue" }]);
+  eq(await entryShown(E), null, "closed");
+  eq(await entryCall(E, "card", { token: "t1", text: "late", done: true }), { ok: true, shown: false }, "a closed card stays closed");
+});
+
+await check("entry: Esc, scrolling and a new selection close the pill; Esc and scrolling tell the browser", async () => {
+  await unselect(E);
+  await waitPosts(E, (await postCount(E)) + 1);
+  await pillOn(E, "t3", () => selectIn(E, "second", 0, 6));
+  await E.page.keyboard.press("Escape");
+  eq([(await posts(E)).at(-1), await entryShown(E)], [{ t: "closed", token: "t3" }, null]);
+  await unselect(E);
+  await waitPosts(E, (await postCount(E)) + 1);
+  await pillOn(E, "t4", () => selectIn(E, "second", 0, 6));
+  await js(E, () => scrollBy(0, 40));
+  await E.page.waitForFunction(() => window.__posted.at(-1).includes('"closed"'), null, { timeout: 2000 });
+  eq([(await posts(E)).at(-1), await entryShown(E)], [{ t: "closed", token: "t4" }, null]);
+  await js(E, () => scrollTo(0, 0));
+  await pillOn(E, "t5", () => selectIn(E, "second", 0, 13));
+  await selectIn(E, "para", 0, 3);
+  await E.page.waitForFunction(() => window.__posted.at(-1) === '__agent_entry:{"t":"closed","token":"t5"}', null, { timeout: 1000 });
+  eq(await entryShown(E), null, "a new selection hides it");
+});
+
+await check("entry: Rewrite shows in fields; Replace puts the rewrite in as the user's own edit (Ctrl+Z undoes it)", async () => {
+  await unselect(E);
+  await pause(E, 500);
+  await pillOn(E, "t6", () => selectField(E, "ta", 7, 10));
+  eq((await entryButtons(E)).map((b) => b.label), ["Ask", "Summarise", "Rewrite", "Translate", "⋯"]);
+  await clickEntry(E, "rewrite");
+  await entryCall(E, "card", { token: "t6", title: "Rewrite", text: "correct", done: true, rewrite: true });
+  eq((await entryButtons(E)).slice(5).map((b) => b.label), ["Replace", "Copy", "Shorter", "More formal"]);
+  const n = await postCount(E);
+  await clickEntry(E, "replace");
+  eq(await js(E, () => document.getElementById("ta").value), "Please correct this sentence quickly.");
+  eq((await posts(E)).slice(n, n + 1), [{ t: "act", token: "t6", act: "replace" }]);
+  eq(await entryShown(E), null);
+  await js(E, () => document.getElementById("ta").focus());
+  await E.page.keyboard.press("ControlOrMeta+z");
+  eq(await js(E, () => document.getElementById("ta").value), "Please fix this sentence quickly.", "undone");
+  // In contenteditable.
+  await js(E, () => document.activeElement.blur());
+  await pause(E, 500);
+  await pillOn(E, "t7", () => selectIn(E, "ce", 5, 9));
+  await entryCall(E, "card", { token: "t7", title: "Rewrite", text: "that", done: true, rewrite: true });
+  await clickEntry(E, "replace");
+  eq(await js(E, () => document.getElementById("ce").textContent), "Edit that paragraph freely.");
+  // The page changing the field: Chromium reports a selection change, which closes the card;
+  // WebKit doesn't, and then Replace sees the text isn't there any more. Nothing is replaced.
+  await js(E, () => document.activeElement.blur());
+  await pause(E, 500);
+  await pillOn(E, "t8", () => selectField(E, "field", 3, 11));
+  await entryCall(E, "card", { token: "t8", title: "Rewrite", text: "changed", done: true, rewrite: true });
+  const m = await postCount(E);
+  await js(E, () => { document.getElementById("field").value = "Something else entirely"; });
+  await pause(E, 150);
+  if (await entryShown(E)) {
+    await clickEntry(E, "replace");
+    eq(await js(E, () => window.__roots.at(-1).querySelector(".e").textContent), "The text changed; select it again.");
+    await entryCall(E, "hide");
+  } else {
+    eq((await posts(E)).at(-1), { t: "closed", token: "t8" });
+  }
+  eq(await js(E, () => document.getElementById("field").value), "Something else entirely");
+  eq((await posts(E)).slice(m).filter((x) => x.act === "replace"), [], "no replace");
+});
+
+await check("entry: current() is the selection now, for Ctrl+Shift+J", async () => {
+  await js(E, () => document.activeElement.blur());
+  await selectIn(E, "para", 4, 9);
+  eq(await entryCall(E, "current"), { ok: true, text: "quick", editable: false, cut: false });
+  await unselect(E);
+  eq(await entryCall(E, "current"), { ok: true, text: "" });
+});
+
+await E.page.context().close();
+
+await check("entry: nothing on a user-select:none page, even after a drag", async () => {
+  const P = await openEntry("noselect.html");
+  const r = await js(P, () => { const b = document.getElementById("locked").getBoundingClientRect(); return [b.left + 2, b.top + b.height / 2, b.right - 2]; });
+  await P.page.mouse.move(r[0], r[1]);
+  await P.page.mouse.down();
+  await P.page.mouse.move(r[2], r[1], { steps: 8 });
+  await P.page.mouse.up();
+  await pause(P, 700);
+  eq(await posts(P), []);
+  eq(await entryCall(P, "current"), { ok: true, text: "" });
+  await P.page.context().close();
+});
+
+await check("entry: on macOS the reports go through window.ipc", async () => {
+  const P = await openEntry("entry.html", { host: "ipc" });
+  await selectIn(P, "second", 0, 6);
+  await waitPosts(P, 1);
+  eq((await posts(P))[0].text, "Second");
+  await P.page.context().close();
+});
+
+await check("entry: a strict CSP / Trusted Types page: reports and draws the pill without violations", async () => {
+  const P = await openEntry("csp.html");
+  await pillOn(P, "c1", () => js(P, () => {
+    const node = document.querySelector("p").firstChild, r = document.createRange();
+    r.setStart(node, 0);
+    r.setEnd(node, 4);
+    getSelection().removeAllRanges();
+    getSelection().addRange(r);
+  }));
+  ok(await entryShown(P), "shown");
+  eq(await js(P, () => window.__violations), []);
+  await P.page.context().close();
+});
+
 await check("no page errors on any fixture", async () => eq(pageErrors, []));
 
 await W.page.context().close();

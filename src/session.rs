@@ -170,7 +170,10 @@ pub fn load_prompts() -> Prompts {
     let path = user_data_dir().join("prompts.json");
     let Ok(text) = std::fs::read_to_string(&path) else { return Prompts::default() };
     Prompts::from_json(&text).unwrap_or_else(|| {
-        let _ = std::fs::rename(&path, user_data_dir().join("prompts.bad.json"));
+        // Unit tests load the panel (AgentUi::load) and must never touch the real profile.
+        if !cfg!(test) {
+            let _ = std::fs::rename(&path, user_data_dir().join("prompts.bad.json"));
+        }
         Prompts::default()
     })
 }

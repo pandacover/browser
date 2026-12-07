@@ -5,7 +5,7 @@
 // chat:{id, title, rows}, live:{text, note, tool}, phase:"idle"|"thinking"|"acting"|"asking",
 // step, ask, tab, current, here, lastRun, dockText, history, draft, draftSeq, focus, keys,
 // prompts:[{id, name, text}], attached:[{id, kind, label}], chips:{rowId: [{kind, label}]},
-// historyAuto, historyTold}.
+// historyAuto, historyTold, suggest:[prompt text] (the page button's suggested prompts)}.
 // Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step", text, detail, state?, undo?, link?}.
 // The composer's / and @ menus are ui/composer.js; it asks composerItems {kind, query, seq} and
 // gets {type:"composerItems", seq, kind, items}.
@@ -272,6 +272,7 @@ function renderPanel() {
     }
   }
   renderAttached();
+  renderSuggest();
   renderHistoryChip();
   renderSheet();
   const busy = s.phase !== "idle";
@@ -332,6 +333,18 @@ function renderAttached() {
     box.innerHTML = html;
     box._html = html;
   }
+}
+
+/** The page button's suggested prompts: a click sends one, with what's attached. */
+function renderSuggest() {
+  const list = state.suggest || [];
+  const html = list.map((t, i) => `<button type="button" class="sugg" data-suggest="${i}">${esc(t)}</button>`).join("");
+  const box = $("#suggest");
+  if (box._html !== html) {
+    box.innerHTML = html;
+    box._html = html;
+  }
+  box.hidden = !list.length;
 }
 
 const historyChipOn = () => (historyOn === null ? !!(state && state.historyAuto) : historyOn);
@@ -633,6 +646,13 @@ document.addEventListener("click", (e) => {
     if (row) openPromptForm({ text: row.text });
   } else if (d.pact) promptAction(d.pact, el);
   else if (d.detach) send("detach", { id: Number(d.detach) });
+  else if (d.suggest) {
+    const text = (state.suggest || [])[Number(d.suggest)];
+    if (text) {
+      composer.setText(text);
+      submit();
+    }
+  }
   else if (el.id === "history-chip") {
     historyOn = !historyChipOn();
     if (historyOn && !state.historyTold && !historyNote) {

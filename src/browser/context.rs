@@ -26,7 +26,6 @@ const MAX_LABEL: usize = 300;
 /// One thing a message points at. Shared by the composer's `@` mentions and the ways into a
 /// task from a page (selection, right-click, the page button).
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // Selection, Link, Image and Item come from a page (spec 22).
 pub enum Context {
     Tab { id: TabId },
     /// `near`: the ref of the element the selection is in, if the page script knows it.
@@ -213,7 +212,7 @@ fn on_tab(world: &dyn World, tab: TabId) -> (String, String, String) {
     }
 }
 
-fn host_of(url: &str) -> Option<String> {
+pub(super) fn host_of(url: &str) -> Option<String> {
     policy::parse_url(url).filter(|u| u.scheme == "https" || u.scheme == "http").map(|u| u.host)
 }
 

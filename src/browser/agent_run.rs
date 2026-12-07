@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use super::{
     AGENT_BUSY, AGENT_PANEL_DIP, Browser, Rect, Surface, TIMER_AGENT, TabId,
     context::{self, Context, SpaceFacts, SpaceId, TabFacts, World},
+    entry::{self, Entry},
     log, now_secs, post_from_worker,
     tools::{self, Op, Outcome, Stage, TICK_MS, Undo},
 };
@@ -31,6 +32,7 @@ use crate::{
         oauth::{self, Tokens},
         openai,
         policy::{self, Approval, Grants},
+        quick,
         types::{Item, Live, Provider, ProviderError, Stop, ToolCall, ToolResult, Turn},
         worker::{self, Auth, Job, WorkerEvent},
     },
@@ -90,7 +92,7 @@ pub(super) struct AgentUi {
     pub pane: usize,
     sent: [String; 2],
     dirty: bool,
-    settings: Settings,
+    pub settings: Settings,
     pub grants: Grants,
     chat: Chat,
     past: Vec<Chat>,
@@ -149,6 +151,10 @@ pub(super) struct AgentUi {
     next_attached: u64,
     /// The chips shown under a user message in the transcript, by row.
     chips: HashMap<u64, Vec<Value>>,
+    /// Prompts the page button suggests (chips under the composer until a message is sent).
+    suggest: Vec<String>,
+    /// The selection pill and its quick actions (`entry.rs`).
+    pub entry: Entry,
 }
 
 impl AgentUi {
@@ -208,6 +214,8 @@ impl AgentUi {
             attached: Vec::new(),
             next_attached: 0,
             chips: HashMap::new(),
+            suggest: Vec::new(),
+            entry: Entry::default(),
             settings,
             grants,
         }
@@ -264,6 +272,14 @@ impl AgentUi {
         self.dirty = true;
     }
 
+    fn auth(&self, p: Provider) -> Option<Auth> {
+        match p {
+            Provider::Anthropic => self.keys.get(creds::ANTHROPIC_KEY).cloned().map(Auth::Key),
+            Provider::OpenAi => self.keys.get(creds::OPENAI_KEY).cloned().map(Auth::Key),
+            Provider::ChatGpt => self.tokens.clone().map(Auth::ChatGpt),
+        }
+    }
+
     fn configured(&self, p: Provider) -> bool {
         match p {
             Provider::Anthropic => self.keys.contains_key(creds::ANTHROPIC_KEY),
@@ -276,7 +292,7 @@ impl AgentUi {
         self.setup_open || self.settings.provider.is_none_or(|p| !self.configured(p))
     }
 
-    fn save_settings(&mut self) {
+    pub(super) fn save_settings(&mut self) {
         self.settings.sites = self.grants.sites.clone();
         session::save_agent(&self.settings.to_json());
     }
@@ -338,7 +354,7 @@ impl Browser {
         self.set_agent_open(!self.agent.open);
     }
 
-    fn set_agent_open(&mut self, open: bool) {
+    pub(super) fn set_agent_open(&mut self, open: bool) {
         self.agent.ensure_creds();
         if open && self.fullscreen {
             self.set_fullscreen(false);
@@ -587,6 +603,7 @@ impl Browser {
             "chips": a.chips.iter().filter(|(row, _)| a.chat.rows.iter().any(|r| r.id == **row)).map(|(row, c)| (row.to_string(), json!(c))).collect::<serde_json::Map<_, _>>(),
             "historyAuto": a.settings.history_auto,
             "historyTold": a.settings.history_told,
+            "suggest": a.suggest,
         })
     }
 
@@ -617,6 +634,7 @@ impl Browser {
                 let mut context: Vec<Context> = std::mem::take(&mut self.agent.attached).into_iter().map(|(_, c)| c).collect();
                 context.extend(Context::mentions(&msg["mentions"]));
                 let history = msg["history"].as_bool().unwrap_or(false);
+                self.agent.suggest.clear();
                 self.agent_start(&text("text"), tab, context, history);
             }
             "composerItems" | "promptUsed" | "promptSave" | "promptEdit" | "promptDelete" | "promptImport" => {
@@ -718,6 +736,7 @@ impl Browser {
                 let p = self.agent.settings.provider.unwrap_or(self.agent.chat.provider);
                 let model = self.agent.settings.model_for(p);
                 self.agent.new_chat(p, model);
+                self.agent.suggest.clear();
                 self.agent.focus_seq += 1;
             }
             "openChat" if !self.agent.busy() => {
@@ -1015,12 +1034,7 @@ impl Browser {
     fn send_request(&mut self) {
         let a = &mut self.agent;
         let Some(provider) = a.settings.provider else { return self.finish_run() };
-        let auth = match provider {
-            Provider::Anthropic => a.keys.get(creds::ANTHROPIC_KEY).cloned().map(Auth::Key),
-            Provider::OpenAi => a.keys.get(creds::OPENAI_KEY).cloned().map(Auth::Key),
-            Provider::ChatGpt => a.tokens.clone().map(Auth::ChatGpt),
-        };
-        let Some(auth) = auth else {
+        let Some(auth) = a.auth(provider) else {
             a.add_row(RowKind::Error { link: Some(("Set up".into(), "#setup".into())) }, "The agent isn't set up.", "");
             return self.finish_run();
         };
@@ -1043,6 +1057,11 @@ impl Browser {
     }
 
     pub(super) fn on_worker(&mut self, ev: WorkerEvent) {
+        if let WorkerEvent::Live { run, .. } | WorkerEvent::Turn { run, .. } = &ev
+            && *run >= entry::QUICK_RUN
+        {
+            return self.on_quick_worker(ev);
+        }
         match ev {
             WorkerEvent::Live { run, live } if run == self.agent.run && self.agent.phase == Phase::Thinking => {
                 match live {
@@ -1375,6 +1394,7 @@ impl Browser {
     }
 
     pub(super) fn on_tab_loaded_for_agent(&mut self, id: TabId) {
+        self.install_page_entry(id);
         if self.agent.op.as_ref().is_some_and(|o| o.tab == id && matches!(o.stage, Stage::Load)) {
             self.agent.kick = true;
         }
@@ -1388,6 +1408,7 @@ impl Browser {
 
     /// A tab closed or unloaded.
     pub(super) fn agent_tab_gone(&mut self, id: TabId) {
+        self.entry_tab_gone(id);
         if self.agent.is_signin_tab(id) {
             if let Some(s) = self.agent.signin.take() {
                 s.cancel.store(true, Ordering::Relaxed);
@@ -1403,6 +1424,53 @@ impl Browser {
             self.agent.tab = None;
             self.agent.dirty = true;
         }
+    }
+
+    // ------------------------------------------------------------ ways in from a page (entry.rs)
+
+    /// What a quick action runs on: the provider, its cheapest model, the auth, and the notice
+    /// to show the first time (or ""). An error says what to do instead.
+    pub(super) fn quick_setup(&mut self) -> Result<(Provider, String, Auth, String), String> {
+        self.agent.ensure_creds();
+        let a = &mut self.agent;
+        let not_set_up = || format!("Set up the agent first: open it with {}.", actions::shortcut("Ctrl+J"));
+        let Some(provider) = a.settings.provider else { return Err(not_set_up()) };
+        let Some(auth) = a.auth(provider) else { return Err(not_set_up()) };
+        let model = quick::cheap_model(provider, &a.settings.model_for(provider), &a.chatgpt_models);
+        let mut note = String::new();
+        if !a.settings.quick_told.contains(&provider) {
+            a.settings.quick_told.push(provider);
+            a.save_settings();
+            note = format!("The selected text is sent to {} to answer.", provider.company());
+        }
+        Ok((provider, model, auth, note))
+    }
+
+    /// Continue in chat: a new chat that starts with the quick action and its answer. While
+    /// the agent works, the selection is attached to the next message instead.
+    pub(super) fn chat_from_quick(&mut self, tab: TabId, selection: Context, asked: &str, message: String, answer: &str, provider: Provider) {
+        if self.agent.busy() {
+            self.attach(selection);
+            return self.set_agent_open(true);
+        }
+        let model = self.agent.settings.model_for(provider);
+        self.agent.new_chat(provider, model);
+        self.agent.suggest.clear();
+        self.agent.chat.title = policy::short(asked, 48);
+        let chip = selection.chip(self);
+        let row = self.agent.add_row(RowKind::User, asked, "");
+        self.agent.chips.insert(row, vec![chip]);
+        self.agent.add_row(RowKind::Text, answer, "");
+        self.agent.chat.history.push(Item::User(message));
+        self.agent.chat.history.push(Item::Assistant(quick::answer_item(provider, answer)));
+        self.agent.tab = Some(tab).filter(|&t| self.tab(t).is_some());
+        self.set_agent_open(true);
+    }
+
+    /// Prompts to offer as chips under the composer (the page button's).
+    pub(super) fn suggest(&mut self, prompts: Vec<String>) {
+        self.agent.suggest = prompts;
+        self.agent.dirty = true;
     }
 
     // ------------------------------------------------------------ the composer: prompts, mentions
