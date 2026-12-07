@@ -84,7 +84,7 @@ cargo run
   `pin, unpin, resetPin, setPinHere, clearToday, openArchive, toggleBookmark, splitWith {id}, separate, toggleSplit`,
   `switchSpace, newSpace, renameSpace, spaceColor, deleteSpace, moveToSpace {id, space}`,
   plus `openCommandBar, toggleSidebar, sidebarWidth, minimize, maximize, close, dragWindow` for the window,
-  and `search` (the search row) and `askAboutTab {id}` for the agent.
+  and `search` (the search row), `askAboutTab {id}` and `agentSite {id, level}` for the agent.
   Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark, toggleSplit, toggleAgent` (plus
   `ready, toggleSidebar, minimize, maximize, close, dragWindow, reloadUi`), and gets
   `{type: "state", tab, bookmarked, inactive, color, sidebarButton, windowButtons, sidebar, maximized, split, agent, running}`
@@ -169,8 +169,8 @@ cargo run
   **Continue with ChatGPT** (Sign in with ChatGPT opens a tab the agent can't see or touch, and
   uses your Plus or Pro plan). Keys and sign-in tokens go only into Windows Credential Manager or
   the macOS Keychain, never into the profile's files or a web page. The panel shows only the
-  last four characters. Settings (provider, model, effort, allowed sites) are in `agent.json` in
-  the profile. The model and effort are picked under the message box.
+  last four characters. Settings (provider, model, effort, site permissions) are in `agent.json`
+  in the profile. The model and effort are picked under the message box.
 - **What it can do:** see your tabs and spaces; open, switch, close, pin, mute and move tabs;
   make, rename, recolor and delete spaces; split view; search history, bookmarks and the archive,
   and reopen archived tabs; go to addresses, back and forward; read a page (its text plus
@@ -184,7 +184,8 @@ cargo run
   A pointer drawn over the page shows where it acts. Pages the agent reads are fenced as
   untrusted content in what the model sees.
 - **When it asks first** (`src/agent/policy.rs`):
-  - clicking or typing on a site the first time (once per site; "Allow on example.com" is remembered);
+  - clicking or typing on a site with no level set: **Allow** (kept), **Only this task**, **Not
+    now**, or under More **Never on example.com**;
   - every time for targets the page script marks as buying, paying, sending, deleting,
     submitting or signing in;
   - before going to an address it made up itself, unless it's a plain site address, a link it
@@ -192,6 +193,11 @@ cargo run
   - before anything that can't be undone (deleting a space).
   It never touches password fields, the ChatGPT sign-in tab, or the browser's own pages. Enter
   answers yes to a question, Esc no.
+- **Site permissions** (the model menu, or a tab's menu → Agent on this site): each site can be
+  **Can act**, **Read only** or **No access** (never read, opened or acted on; its tabs' titles
+  and paths aren't sent), or unset (ask). A site rule like `github.com` covers its subdomains;
+  `http://…` or a port makes it exact. Three switches turn off history search, opening sites
+  you didn't name, and clicking and typing anywhere.
 - **Chats:** the chat menu (the panel's title) starts a new chat or reopens one of the last 20.
 
 ### Spaces, pinned tabs and the archive

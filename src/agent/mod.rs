@@ -17,10 +17,9 @@ pub mod sse;
 pub mod types;
 pub mod worker;
 
-use std::collections::BTreeSet;
-
 use serde_json::{Value, json};
 
+use policy::{Level, Rule, Switches};
 use types::{Item, Provider, ToolResult};
 
 /// Settings kept between runs (`agent.json` in the profile). No secrets.
@@ -30,8 +29,10 @@ pub struct Settings {
     /// The model per provider.
     pub models: Vec<(Provider, String)>,
     pub effort: String,
-    /// Sites the user let the agent click and type on.
-    pub sites: BTreeSet<String>,
+    /// The user's level per site (`"sites"` in the file), sorted by site.
+    pub rules: Vec<Rule>,
+    /// What the agent may do anywhere.
+    pub switches: Switches,
     /// This install's `ext_agent_host_id` for Sign in with ChatGPT.
     pub host_id: String,
     /// The client ID OpenAI issued at the first ChatGPT sign-in.
@@ -48,7 +49,8 @@ impl Default for Settings {
             provider: None,
             models: Vec::new(),
             effort: "medium".into(),
-            sites: BTreeSet::new(),
+            rules: Vec::new(),
+            switches: Switches::default(),
             host_id: String::new(),
             chatgpt_client_id: None,
             told: Vec::new(),
@@ -69,7 +71,8 @@ impl Settings {
                 .filter_map(|(k, m)| Some((Provider::from_name(k)?, m.as_str()?.to_string())))
                 .collect(),
             effort: v["effort"].as_str().filter(|e| EFFORTS.contains(e)).unwrap_or("medium").to_string(),
-            sites: strings("sites").collect(),
+            rules: rules_from_json(&v["sites"]),
+            switches: switches_from_json(&v["switches"]),
             host_id: v["hostId"].as_str().unwrap_or_default().to_string(),
             chatgpt_client_id: v["chatgptClientId"].as_str().map(str::to_string),
             told: strings("told").filter_map(|p| Provider::from_name(&p)).collect(),
@@ -82,7 +85,8 @@ impl Settings {
             "provider": self.provider.map(Provider::name),
             "models": models,
             "effort": self.effort,
-            "sites": self.sites,
+            "sites": self.rules.iter().map(|r| (r.site.clone(), json!(r.level.name()))).collect::<serde_json::Map<String, Value>>(),
+            "switches": { "history": self.switches.history, "navigate": self.switches.navigate, "act": self.switches.act },
             "hostId": self.host_id,
             "chatgptClientId": self.chatgpt_client_id,
             "told": self.told.iter().map(|p| p.name()).collect::<Vec<_>>(),
@@ -98,6 +102,43 @@ impl Settings {
         self.models.retain(|(q, _)| *q != p);
         self.models.push((p, model.to_string()));
     }
+}
+
+/// `"sites"`: an object of site to level, or the first form, an array of origins the user let
+/// the agent click and type on (each becomes Can act). Entries that don't parse are dropped;
+/// two entries for one site keep the stricter level.
+fn rules_from_json(v: &Value) -> Vec<Rule> {
+    let mut rules: Vec<Rule> = Vec::new();
+    let mut add = |site: Option<String>, level: Level| {
+        let Some(site) = site else { return };
+        match rules.iter_mut().find(|r| r.site == site) {
+            Some(r) => r.level = r.level.max(level),
+            None => rules.push(Rule { site, level }),
+        }
+    };
+    match v {
+        Value::Array(old) => {
+            for origin in old.iter().filter_map(Value::as_str).filter(|s| s.contains("://")) {
+                add(policy::stored_site(origin), Level::Act);
+            }
+        }
+        Value::Object(sites) => {
+            for (site, level) in sites {
+                if let Some(level) = level.as_str().and_then(Level::from_name) {
+                    add(policy::stored_site(site), level);
+                }
+            }
+        }
+        _ => {}
+    }
+    rules.sort_by(|a, b| a.site.cmp(&b.site));
+    rules
+}
+
+/// Missing switches are on (as before there were any).
+fn switches_from_json(v: &Value) -> Switches {
+    let on = |k: &str| v[k] != Value::Bool(false);
+    Switches { history: on("history"), navigate: on("navigate"), act: on("act") }
 }
 
 pub fn default_model(p: Provider) -> &'static str {
@@ -265,7 +306,12 @@ mod tests {
     #[test]
     fn settings_round_trip() {
         let mut s = Settings { provider: Some(Provider::ChatGpt), host_id: "urn:uuid:1".into(), ..Default::default() };
-        s.sites.insert("https://a.com".into());
+        s.rules = vec![
+            Rule { site: "https://a.com".into(), level: Level::Act },
+            Rule { site: "mybank.com".into(), level: Level::Blocked },
+            Rule { site: "news.example".into(), level: Level::Read },
+        ];
+        s.switches.history = false;
         s.set_model(Provider::Anthropic, "claude-sonnet-5-5");
         s.told.push(Provider::Anthropic);
         s.chatgpt_client_id = Some("oaiapp_1".into());
@@ -273,6 +319,37 @@ mod tests {
         assert_eq!(s.model_for(Provider::Anthropic), "claude-sonnet-5-5");
         assert_eq!(s.model_for(Provider::OpenAi), default_model(Provider::OpenAi));
         assert_eq!(Settings::from_json("garbage"), Settings::default());
+    }
+
+    #[test]
+    fn old_site_lists_become_can_act() {
+        let s = Settings::from_json(r#"{"provider":"anthropic","sites":["https://github.com","HTTP://Example.com:80","garbage","ftp://x.org",5]}"#);
+        assert_eq!(s.rules, vec![
+            Rule { site: "http://example.com".into(), level: Level::Act },
+            Rule { site: "https://github.com".into(), level: Level::Act },
+        ]);
+        // No switches saved yet: all on, as before.
+        assert_eq!(s.switches, Switches { history: true, navigate: true, act: true });
+        // Saved again, it's the new form.
+        let v: Value = serde_json::from_str(&s.to_json()).unwrap();
+        assert_eq!(v["sites"], json!({ "http://example.com": "act", "https://github.com": "act" }));
+        assert_eq!(v["switches"], json!({ "history": true, "navigate": true, "act": true }));
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+    }
+
+    #[test]
+    fn site_levels_load_checked() {
+        let s = Settings::from_json(
+            r#"{"sites":{"GitHub.com":"act","mybank.com":"blocked","news.example":"read","bad..host":"act","x.com":"maybe","Mybank.com":"act"},"switches":{"navigate":false,"act":"yes"}}"#,
+        );
+        assert_eq!(s.rules, vec![
+            Rule { site: "github.com".into(), level: Level::Act },
+            Rule { site: "mybank.com".into(), level: Level::Blocked },
+            Rule { site: "news.example".into(), level: Level::Read },
+        ]);
+        // Only a real false turns a switch off.
+        assert_eq!(s.switches, Switches { history: true, navigate: false, act: true });
+        assert_eq!(Settings::from_json(r#"{"sites":null}"#).rules, vec![]);
     }
 
     #[test]

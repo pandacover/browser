@@ -442,6 +442,33 @@ await check("pinned tab menu offers unpinning, going back to its page and removi
   eq(await ui.evaluate(() => document.querySelector("#menu").hidden), true, "Escape closes it");
 });
 
+await check("tab menu: Agent on this site shows the site's level and sends the choice", async () => {
+  await deliver(ui, { ...baseState, tabs: [...baseState.tabs.map((t) => (t.id === 5 ? { ...t, url: "https://www.t5.example/a", agentSite: "ask" } : t.id === 3 ? { ...t, agentSite: "read" } : t)),
+    tab(9, { newTab: true, url: "", agentSite: null })] });
+  await ui.click('.tab[data-id="5"]', { button: "right" });
+  const labels = await menuLabels();
+  eq(labels.slice(labels.indexOf("Ask the agent"), labels.indexOf("Ask the agent") + 2), ["Ask the agent", "Agent on this site"]);
+  await clickMenu("Agent on this site");
+  eq(await ui.evaluate(() => document.querySelector("#menu").hidden), false, "the levels replace the menu");
+  eq(await ui.evaluate(() => document.querySelector("#menu .menu-heading").textContent), "Agent on t5.example");
+  eq(await menuLabels(), ["Ask first", "Can act", "Read only", "No access"]);
+  const checked = () => ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].map((b) => b.getAttribute("aria-checked")));
+  eq(await checked(), ["true", "false", "false", "false"]);
+  await ui.evaluate(() => (window.__sent.length = 0));
+  await clickMenu("No access");
+  eq(await sent(ui), [{ cmd: "agentSite", id: 5, level: "blocked" }], "no activate");
+  await ui.click('.tab[data-id="3"]', { button: "right" });
+  await clickMenu("Agent on this site");
+  eq(await checked(), ["false", "false", "true", "false"]);
+  await clickMenu("Ask first");
+  eq((await sent(ui)).pop(), { cmd: "agentSite", id: 3, level: null });
+  // Not for a page that isn't a web site.
+  await ui.click('.tab[data-id="9"]', { button: "right" });
+  eq((await menuLabels()).includes("Agent on this site"), false);
+  await ui.keyboard.press("Escape");
+  await deliver(ui, baseState);
+});
+
 await check("tab states: Asleep (not on hover or the active tab), aging, and the Back pill", async () => {
   await deliver(ui, { ...baseState, tabs: [...baseState.tabs, tab(6, { suspended: true }), tab(7, { aging: true }), tab(8, { suspended: true, pinned: false })], active: 8 });
   await ui.mouse.move(0, 0);
@@ -1118,15 +1145,105 @@ await check("agent: Enter sends; while it works Esc stops; a question takes Ente
   await page.evaluate(() => document.activeElement.blur());
   await page.keyboard.press("Escape");
   eq((await sent(page)).pop(), { cmd: "stop" });
-  const ask = { id: 9, title: "Let the agent click and type on example.org?", body: "It asks once for each site.", yes: "Allow on example.org", no: "Not now", warn: false, url: "", tab: null };
+  const ask = { id: 9, title: "Open this address?", body: "The agent wrote this address itself.", buttons: [{ answer: "once", label: "Open it" }], no: "Not now", more: null, warn: false, url: "https://example.org/?q=1", tab: null };
   await deliver(page, agentState({ phase: "asking", ask, chat: { id: 1, title: "", rows: steps } }));
   eq(await page.evaluate(() => document.querySelector(".ask h3").textContent), ask.title);
   await page.keyboard.press("Enter");
-  eq((await sent(page)).pop(), { cmd: "approve", id: 9, yes: true });
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "once" });
   await page.keyboard.press("Escape");
-  eq((await sent(page)).pop(), { cmd: "approve", id: 9, yes: false });
-  await page.click('[data-approve="yes"]');
-  eq((await sent(page)).pop(), { cmd: "approve", id: 9, yes: true });
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "no" });
+  await page.click('[data-answer="once"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "once" });
+  eq(await page.evaluate(() => document.querySelectorAll(".ask details").length), 0, "no More for other questions");
+  await page.close();
+});
+
+const siteAsk = { id: 9, title: "Let the agent click and type on example.org?", body: "Allow keeps it for this site.",
+  buttons: [{ answer: "always", label: "Allow" }, { answer: "task", label: "Only this task" }], no: "Not now",
+  more: { answer: "never", label: "Never on example.org" }, warn: false, url: "", tab: null };
+
+await check("agent: the site question answers Allow, Only this task, Not now, or (under More) Never", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ phase: "asking", ask: siteAsk, chat: { id: 1, title: "", rows: steps } }));
+  const shown = () => page.evaluate(() => [...document.querySelectorAll(".ask button")].filter((b) => b.getClientRects().length).map((b) => b.firstChild.textContent));
+  eq(await shown(), ["Allow", "Only this task", "Not now"]);
+  await page.click('[data-answer="task"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "task" });
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "always" }, "Enter is the first answer");
+  await page.keyboard.press("Escape");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "no" });
+  await page.click(".ask details summary");
+  eq(await shown(), ["Allow", "Only this task", "Not now", "Never on example.org"]);
+  await page.click('[data-answer="never"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "never" });
+  await page.close();
+});
+
+const sitesState = (over = {}) => agentState({
+  sites: [{ site: "github.com", level: "act" }, { site: "http://localhost:3000", level: "read" }, { site: "mybank.com", level: "blocked" }],
+  switches: { history: true, navigate: false, act: true }, siteError: "", ...over,
+});
+
+await check("agent: Site permissions lists, changes and removes sites, adds one, and sets the switches", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, sitesState());
+  await page.click("#model");
+  await page.click("#menu button:has-text('Site permissions')");
+  const view = () => page.evaluate(() => ["#sites", "#transcript", "#composer"].map((s) => document.querySelector(s).hidden));
+  eq(await view(), [false, true, true]);
+  eq(await page.evaluate(() => document.querySelector("#title").textContent), "Site permissions");
+  const rows = () => page.evaluate(() => [...document.querySelectorAll(".site-row")].map((r) => [r.querySelector(".site-name").textContent, r.querySelector("select").value]));
+  eq(await rows(), [["github.com", "act"], ["http://localhost:3000", "read"], ["mybank.com", "blocked"]]);
+  eq(await page.evaluate(() => [...document.querySelector(".site-row select").options].map((o) => o.textContent)), ["Can act", "Read only", "No access"]);
+  await page.selectOption('.site-row[data-site="github.com"] select', "read");
+  eq((await sent(page)).pop(), { cmd: "setSite", site: "github.com", level: "read" });
+  await page.click('.site-row[data-site="mybank.com"] .remove');
+  eq((await sent(page)).pop(), { cmd: "setSite", site: "mybank.com", level: null });
+  // Adding: the level starts at No access; the host checks what was typed.
+  eq(await page.evaluate(() => document.querySelector("#site-level").value), "blocked");
+  await page.fill("#site-input", "Example.com/path");
+  await page.selectOption("#site-level", "read");
+  await page.click("#site-add");
+  eq((await sent(page)).pop(), { cmd: "setSite", site: "Example.com/path", level: "read" });
+  // Refused: the text stays, with why.
+  await deliver(page, sitesState({ siteError: "That isn't a site address. Type one like example.com." }));
+  eq(await page.evaluate(() => [document.querySelector("#site-input").value, document.querySelector(".site-error").textContent, document.querySelector(".site-error").getAttribute("role")]),
+    ["Example.com/path", "That isn't a site address. Type one like example.com.", "alert"]);
+  await page.press("#site-input", "Enter");
+  eq((await sent(page)).pop(), { cmd: "setSite", site: "Example.com/path", level: "read" });
+  // Accepted: cleared.
+  await deliver(page, sitesState({ sites: [...sitesState().sites, { site: "example.com", level: "read" }] }));
+  eq(await page.evaluate(() => [document.querySelector("#site-input").value, document.querySelectorAll(".site-error").length]), ["", 0]);
+  eq((await rows()).length, 4);
+  // Switches.
+  eq(await page.evaluate(() => [...document.querySelectorAll('#sites input[type="checkbox"]')].map((c) => [c.name, c.checked, c.closest("label").textContent.trim()])),
+    [["history", true, "Search my history and archive"], ["navigate", false, "Open sites I didn't name"], ["act", true, "Click and type on pages"]]);
+  await page.click('#sites input[name="navigate"]');
+  eq((await sent(page)).pop(), { cmd: "setSwitch", name: "navigate", on: true });
+  await page.click('#sites input[name="act"]');
+  eq((await sent(page)).pop(), { cmd: "setSwitch", name: "act", on: false });
+  eq(await page.evaluate(() => document.querySelector("#sites .sites-note").textContent), "Sites not listed: the agent asks before clicking or typing, and can read them.");
+  // Nothing listed.
+  await deliver(page, sitesState({ sites: [] }));
+  eq(await page.evaluate(() => document.querySelector(".sites-empty").textContent), "No sites yet. The agent asks the first time it wants to click or type on one.");
+  await page.click('#sites [data-act="closeSites"]');
+  eq(await view(), [true, false, false]);
+  await page.close();
+});
+
+await check("agent: Esc leaves Site permissions; setup takes over from it", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, sitesState());
+  await page.click("#model");
+  await page.click("#menu button:has-text('Site permissions')");
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press("Escape");
+  eq(await page.evaluate(() => document.querySelector("#sites").hidden), true);
+  await page.click("#model");
+  await page.click("#menu button:has-text('Site permissions')");
+  await deliver(page, sitesState({ setup: { waiting: false, error: null, back: true, hints: {} } }));
+  eq(await page.evaluate(() => [document.querySelector("#sites").hidden, document.querySelector("#setup").hidden]), [true, false]);
   await page.close();
 });
 
@@ -1191,10 +1308,13 @@ await check("agent dock: at the size it asks for, every button is on screen (bus
   await deliver(page, agentState({ mode: "dock", phase: "idle", dockText: "Done. Found two options and put them side by side.", tab }));
   await fitDock(page);
   eq(await allInside(page, ".dock button"), [true, true]);
-  const ask = { id: 9, title: "Click “Place order”?", body: "This could buy, send, delete or sign in on example.org, so the agent always asks first.", yes: "Allow", no: "Not now", warn: true, url: "", tab };
+  const ask = { id: 9, title: "Click “Place order”?", body: "This could buy, send, delete or sign in on example.org, so the agent always asks first.", buttons: [{ answer: "once", label: "Allow" }], no: "Not now", more: null, warn: true, url: "", tab };
   await deliver(page, agentState({ mode: "dock", phase: "asking", ask, tab }));
   await fitDock(page);
   eq(await allInside(page, ".dock button"), [true, true, true, true]);
+  await deliver(page, agentState({ mode: "dock", phase: "asking", ask: { ...siteAsk, tab }, tab }));
+  await fitDock(page);
+  eq((await allInside(page, ".dock button")).every(Boolean), true, "the site question's three answers");
   await page.close();
 });
 
@@ -1207,8 +1327,7 @@ await check("agent dock: in a card only 160 wide the buttons still fit", async (
   await deliver(page, agentState({ mode: "dock", phase: "idle", dockText: "Done.", tab }));
   await fitDock(page, 160);
   eq(await allInside(page, ".dock button"), [true]);
-  const ask = { id: 9, title: "Let the agent click and type on example.org?", body: "It asks once for each site.", yes: "Allow on example.org", no: "Not now", warn: false, url: "", tab };
-  await deliver(page, agentState({ mode: "dock", phase: "asking", ask, tab }));
+  await deliver(page, agentState({ mode: "dock", phase: "asking", ask: { ...siteAsk, tab }, tab }));
   await fitDock(page, 160);
   eq((await allInside(page, ".dock button")).every(Boolean), true);
   await page.close();

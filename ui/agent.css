@@ -186,6 +186,32 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .sent li svg { width: 15px; height: 15px; color: var(--muted); }
 .sent li.never { color: var(--muted); }
 .back-row { margin-top: 18px; display: flex; justify-content: center; }
+/* Site permissions */
+.sites { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 18px 2px 8px; overflow-y: auto; scrollbar-width: none; }
+.sites::-webkit-scrollbar { display: none; }
+.sites h4 { margin: 0 0 10px; font: 500 var(--t-s)/1.3 var(--ui); color: var(--muted); }
+.sites h4 ~ h4 { margin-top: 24px; }
+.site-list { display: flex; flex-direction: column; border-radius: var(--r-l); background: var(--raised); box-shadow: 0 0 0 1px var(--line); overflow: hidden; }
+.site-row { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 12px; }
+.site-row + .site-row { border-top: 1px solid var(--line); }
+.site-name { flex: 1; min-width: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sites select { height: 30px; padding: 0 8px; border-radius: var(--r); border: none; background: var(--field); color: var(--text); font: inherit; font-size: var(--t-s); }
+.site-row .remove { width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--r); color: var(--muted); }
+.site-row .remove:hover { background: var(--field); color: var(--text); }
+.site-row .remove svg { width: 14px; height: 14px; }
+.sites-empty { margin: 0; padding: 12px; color: var(--muted); font-size: var(--t-s); line-height: 1.5; }
+.site-add { display: flex; gap: 8px; margin-top: 10px; }
+.site-add input { flex: 1; min-width: 0; height: 34px; padding: 0 10px; border-radius: var(--r); border: none; background: var(--field); color: var(--text); font: inherit; }
+.site-add select { height: 34px; }
+.site-error { margin-top: 10px; }
+.switches { display: flex; flex-direction: column; gap: 2px; }
+.switch { display: flex; align-items: center; gap: 10px; padding: 6px 2px; color: var(--text); cursor: pointer; }
+.switch input { width: 16px; height: 16px; margin: 0; accent-color: var(--ink); }
+.sites-note { margin: 14px 0 0; color: var(--muted); font-size: var(--t-s); line-height: 1.5; }
+/* A question's More (a site question's Never) */
+.ask .more summary { width: fit-content; color: var(--muted); font-size: var(--t-s); cursor: pointer; }
+.ask .more[open] summary { margin-bottom: 8px; }
+.ask .more:not([open]) > :not(summary) { display: none; }
 
 /* ------------------------------------------------------------------ dock */
 /* Its own small window over the page; the host sizes the window to it. */

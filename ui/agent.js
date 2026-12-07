@@ -3,13 +3,16 @@
 //
 // The host sends {type:"state", mode:"panel"|"dock", setup, provider, models, effort, efforts,
 // chat:{id, title, rows}, live:{text, note, tool}, phase:"idle"|"thinking"|"acting"|"asking",
-// step, ask, tab, current, here, lastRun, dockText, history, draft, draftSeq, focus, keys}.
+// step, ask, tab, current, here, lastRun, dockText, history, draft, draftSeq, focus, keys,
+// sites:[{site, level}], switches:{history, navigate, act}, siteError}.
 // Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step", text, detail, state?, undo?, link?}.
+// A question: {id, title, body, buttons:[{answer, label}], no, more:{answer, label}|null, warn, url, tab}.
 //
-// We send: ready | send {text} | stop | approve {id, yes} | undo {id} | setup {provider, key} |
-// signIn | cancelSignIn | changeProvider | closeSetup | useProvider {provider} | forget {provider} |
-// chooseModel {model} | effort {effort} | newChat | openChat {id} | close | open | showMe |
-// openLink {url} | size {width, height} (dock) | focusPage.
+// We send: ready | send {text} | stop | approve {id, answer:"once"|"task"|"always"|"never"|"no"} |
+// undo {id} | setup {provider, key} | signIn | cancelSignIn | changeProvider | closeSetup |
+// useProvider {provider} | forget {provider} | chooseModel {model} | effort {effort} | newChat |
+// openChat {id} | close | open | showMe | openLink {url} | size {width, height} (dock) | focusPage |
+// setSite {site, level:"act"|"read"|"blocked"|null} | setSwitch {name, on}.
 // Keys never come back from the host: setup only shows "…4f2a".
 
 const host = window.chrome.webview;
@@ -48,6 +51,9 @@ let lastFocus = 0;
 let unfolded = new Set(); // step groups the user opened
 let folded = new Set(); // ...or closed
 let setupChoice = ""; // which key form is open
+let sitesView = false; // Site permissions is open
+let siteSent = false; // a typed site went to the host; its answer clears the field (or says why not)
+let lastAsk = 0;
 
 // ------------------------------------------------------------------ helpers
 
@@ -120,10 +126,20 @@ function stepHtml(r) {
 
 function askHtml(a) {
   if (!a) return "";
+  // The first answer is Enter's; Esc is no. A site question also has "Never" under More.
+  const answers = (a.buttons || [])
+    .map((b, i) => (i === 0
+      ? `<button class="btn-primary" data-answer="${esc(b.answer)}">${esc(b.label)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button>`
+      : `<button class="btn-quiet" data-answer="${esc(b.answer)}">${esc(b.label)}</button>`))
+    .join("");
+  const more = a.more
+    ? `<details class="more"><summary>More</summary><button class="btn-quiet danger" data-answer="${esc(a.more.answer)}">${esc(a.more.label)}</button></details>`
+    : "";
   return `<div class="ask ${a.warn ? "warn" : ""}" data-ask="${a.id}">
     <div class="ask-head"><span class="ico">${a.warn ? I.warn : I.hand}</span><div><h3>${esc(a.title)}</h3><p>${esc(a.body)}</p></div></div>
     ${a.url ? `<div class="url">${esc(a.url)}</div>` : ""}
-    <div class="actions"><button class="btn-primary" data-approve="yes">${esc(a.yes)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button><button class="btn-quiet" data-approve="no">${esc(a.no)}<kbd>Esc</kbd></button></div>
+    <div class="actions">${answers}<button class="btn-quiet" data-answer="no">${esc(a.no)}<kbd>Esc</kbd></button></div>
+    ${more}
   </div>`;
 }
 
@@ -236,17 +252,77 @@ function renderSetup() {
   }
 }
 
+// ------------------------------------------------------------------ site permissions
+
+const LEVELS = [["act", "Can act"], ["read", "Read only"], ["blocked", "No access"]];
+const SWITCHES = [["history", "Search my history and archive"], ["navigate", "Open sites I didn't name"], ["act", "Click and type on pages"]];
+
+function levelSelect(value, attrs) {
+  return `<select ${attrs}>${LEVELS.map(([v, l]) => `<option value="${v}"${v === value ? " selected" : ""}>${l}</option>`).join("")}</select>`;
+}
+
+function renderSites() {
+  const s = state;
+  const box = $("#sites");
+  if (!box._built) {
+    box.innerHTML = `
+      <h4>Sites</h4>
+      <div id="site-list" class="site-list"></div>
+      <form id="site-form" class="site-add" autocomplete="off">
+        <input id="site-input" name="site" placeholder="example.com" spellcheck="false" aria-label="Add a site">
+        ${levelSelect("blocked", 'id="site-level" aria-label="Its level"')}
+        <button id="site-add" class="btn-quiet solo">Add</button>
+      </form>
+      <div id="site-error-box"></div>
+      <h4>The agent may</h4>
+      <div class="switches">${SWITCHES.map(([n, l]) => `<label class="switch"><input type="checkbox" name="${n}"><span>${l}</span></label>`).join("")}</div>
+      <p class="sites-note">Sites not listed: the agent asks before clicking or typing, and can read them.</p>
+      <div class="back-row"><button type="button" class="btn-quiet solo" data-act="closeSites">Back to the chat</button></div>`;
+    box._built = true;
+  }
+  const list = s.sites || [];
+  const rows = list.length
+    ? list.map((r) => `<div class="site-row" data-site="${esc(r.site)}"><span class="site-name">${esc(r.site)}</span>${levelSelect(r.level, `aria-label="Level for ${esc(r.site)}"`)}<button type="button" class="remove" data-remove="${esc(r.site)}" aria-label="Remove ${esc(r.site)}" title="Remove: ask again">${I.x}</button></div>`).join("")
+    : `<p class="sites-empty">No sites yet. The agent asks the first time it wants to click or type on one.</p>`;
+  const listBox = $("#site-list");
+  if (listBox._html !== rows) {
+    listBox.innerHTML = rows;
+    listBox._html = rows;
+  }
+  const err = s.siteError ? `<div class="setup-error site-error" role="alert">${esc(s.siteError)}</div>` : "";
+  const errBox = $("#site-error-box");
+  if (errBox._html !== err) {
+    errBox.innerHTML = err;
+    errBox._html = err;
+  }
+  if (siteSent && !s.siteError) $("#site-input").value = "";
+  siteSent = false;
+  for (const [n] of SWITCHES) box.querySelector(`input[name="${n}"]`).checked = !!(s.switches && s.switches[n]);
+}
+
+function closeSites() {
+  sitesView = false;
+  render();
+  $("#input")?.focus();
+}
+
 // ------------------------------------------------------------------ panel
 
 function renderPanel() {
   const s = state;
   const setup = !!s.setup;
-  $("#title").textContent = setup ? "Agent" : s.chat.title || "Agent";
+  // A new question needs the transcript.
+  if (s.ask && s.ask.id !== lastAsk) sitesView = false;
+  lastAsk = s.ask ? s.ask.id : 0;
+  const sites = !setup && sitesView;
+  $("#title").textContent = setup ? "Agent" : sites ? "Site permissions" : s.chat.title || "Agent";
   $("#new-chat").disabled = s.phase !== "idle" || !s.chat.rows.length;
   $("#setup").hidden = !setup;
-  $("#transcript").hidden = setup;
-  $("#composer").hidden = setup;
+  $("#sites").hidden = !sites;
+  $("#transcript").hidden = setup || sites;
+  $("#composer").hidden = setup || sites;
   if (setup) return renderSetup();
+  if (sites) return renderSites();
   renderTranscript();
 
   const tab = s.current;
@@ -383,7 +459,11 @@ function modelMenu() {
     items.push("-", { heading: "Effort" });
     for (const e of s.efforts) items.push({ label: e[0].toUpperCase() + e.slice(1), on: e === s.effort, run: () => send("effort", { effort: e }) });
   }
-  items.push("-", { label: "Change what runs the agent", icon: I.swap, run: () => send("changeProvider") });
+  items.push("-", { label: "Site permissions…", icon: I.shield, run: () => {
+    sitesView = true;
+    render();
+  } });
+  items.push({ label: "Change what runs the agent", icon: I.swap, run: () => send("changeProvider") });
   openMenu($("#model"), items);
 }
 
@@ -441,7 +521,9 @@ document.addEventListener("click", (e) => {
   }
   if (!el.closest("#menu")) closeMenu();
   const d = el.dataset;
-  if (d.approve) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), yes: d.approve === "yes" });
+  if (d.answer) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), answer: d.answer });
+  else if (d.remove) send("setSite", { site: d.remove, level: null });
+  else if (d.act === "closeSites") closeSites();
   else if (d.undo) send("undo", { id: Number(d.undo) });
   else if (d.fold) {
     const g = el.closest(".steps");
@@ -465,6 +547,13 @@ document.addEventListener("submit", (e) => {
   e.preventDefault();
   const form = e.target;
   if (form.id === "composer") return submit();
+  if (form.id === "site-form") {
+    const site = $("#site-input").value.trim();
+    if (!site) return;
+    siteSent = true;
+    send("setSite", { site, level: $("#site-level").value });
+    return;
+  }
   if (form.dataset.key) {
     const input = form.querySelector('input[name="key"]');
     const key = input.value.trim();
@@ -472,6 +561,13 @@ document.addEventListener("submit", (e) => {
     send("setup", { provider: form.dataset.key, key });
     input.value = "";
   }
+});
+
+document.addEventListener("change", (e) => {
+  const el = e.target;
+  const row = el.closest(".site-row");
+  if (row && el.tagName === "SELECT") send("setSite", { site: row.dataset.site, level: el.value });
+  else if (el.closest(".switches") && el.type === "checkbox") send("setSwitch", { name: el.name, on: el.checked });
 });
 
 $("#input").addEventListener("input", fit);
@@ -505,12 +601,15 @@ document.addEventListener("keydown", (e) => {
   }
   const ask = state && state.ask;
   const typing = e.target.closest?.("textarea, input");
-  if (ask && e.key === "Enter" && !typing) {
+  if (ask && e.key === "Enter" && !typing && ask.buttons && ask.buttons.length) {
     e.preventDefault();
-    send("approve", { id: ask.id, yes: true });
+    send("approve", { id: ask.id, answer: ask.buttons[0].answer });
   } else if (e.key === "Escape" && ask) {
     e.preventDefault();
-    send("approve", { id: ask.id, yes: false });
+    send("approve", { id: ask.id, answer: "no" });
+  } else if (e.key === "Escape" && sitesView && mode === "panel") {
+    e.preventDefault();
+    closeSites();
   } else if (e.key === "Escape" && state && state.phase !== "idle") {
     e.preventDefault();
     send("stop");
