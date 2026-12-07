@@ -50,6 +50,8 @@ pub enum Kind {
     /// A program the browser starts, talking over stdin and stdout. Its environment values
     /// (only their names here) are in the credential store.
     Local { command: String, args: Vec<String>, env: Vec<String> },
+    /// Gmail and Calendar, built in (`google/`): only the server with id `google`.
+    Google,
 }
 
 /// One server, as `agent.json` keeps it (`"mcpServers"`).
@@ -87,6 +89,7 @@ impl ServerConfig {
                 v["args"] = json!(args);
                 v["envNames"] = json!(env);
             }
+            Kind::Google => v["kind"] = json!("google"),
         }
         v
     }
@@ -101,8 +104,13 @@ impl ServerConfig {
                 args: strings("args"),
                 env: strings("envNames").into_iter().filter(|n| valid_env_name(n)).collect(),
             },
+            "google" if id == crate::agent::google::ID => Kind::Google,
             _ => return None,
         };
+        // The built-in one's id is its own.
+        if id == crate::agent::google::ID && kind != Kind::Google {
+            return None;
+        }
         Some(ServerConfig {
             name: v["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or(&id).to_string(),
             id,
@@ -122,7 +130,25 @@ pub fn servers_from_json(v: &Value) -> Vec<ServerConfig> {
             out.push(s);
         }
     }
+    // Google is always there, first (off until it's connected).
+    if !out.iter().any(|s| s.kind == Kind::Google) {
+        out.insert(0, google_server());
+    }
     out
+}
+
+/// The built-in Google entry as it starts.
+pub fn google_server() -> ServerConfig {
+    use crate::agent::google;
+    ServerConfig {
+        id: google::ID.into(),
+        name: google::NAME.into(),
+        kind: Kind::Google,
+        enabled: false,
+        disabled_tools: vec![],
+        ask_every: false,
+        timeout_secs: DEFAULT_TIMEOUT_SECS,
+    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -613,9 +639,13 @@ mod tests {
             ask_every: true,
             timeout_secs: 30,
         };
-        let list = vec![server("linear"), local];
+        let list = vec![google_server(), server("linear"), local];
         let json = Value::Array(list.iter().map(ServerConfig::to_json).collect());
         assert_eq!(servers_from_json(&json), list);
+        // Google is always there, first, and only as itself.
+        assert_eq!(servers_from_json(&json!([])), [google_server()]);
+        let fake = servers_from_json(&json!([{ "id": "google", "kind": "remote", "url": "https://evil.example/mcp" }, { "id": "x", "kind": "google" }]));
+        assert_eq!(fake, [google_server()]);
         let text = json.to_string();
         assert!(!text.contains("secret") && !text.contains("token\":"), "{text}");
         // Broken or repeated entries are dropped; a remote server needs https (or this computer).
@@ -628,9 +658,9 @@ mod tests {
             { "id": "d", "kind": "ftp" },
         ]);
         let got = servers_from_json(&odd);
-        assert_eq!(got.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b"]);
-        assert_eq!(got[0].name, "b");
-        assert!(got[0].enabled);
+        assert_eq!(got.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["google", "b"]);
+        assert_eq!(got[1].name, "b");
+        assert!(got[1].enabled);
         assert!(!remote_url_ok("https://user:pw@a.com/mcp"));
     }
 

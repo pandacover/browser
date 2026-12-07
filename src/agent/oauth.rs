@@ -324,7 +324,8 @@ impl SignIn {
         let request = String::from_utf8_lossy(&buf[..n]);
         let target = request.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or_default();
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        if path != self.path {
+        // An empty path is a redirect URI with none (Google's desktop clients): the request is for "/".
+        if path != self.path && !(self.path.is_empty() && path == "/") {
             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return None;
         }

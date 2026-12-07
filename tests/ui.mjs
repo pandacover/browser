@@ -1380,6 +1380,83 @@ await check("agent: a connected tool asks Allow for this chat, Just this once, o
   await page.close();
 });
 
+const googleServer = (google, over = {}) => server({ id: "google", name: "Google", kind: "google", enabled: false, status: "off", google, ...over });
+const googleState = (google, over = {}, extra = {}) => agentState({
+  mcp: { servers: [googleServer(google, over), server({ id: "linear", name: "Linear", toolCount: 2, tools: linearTools })], error: "", changed: false },
+  ...extra,
+});
+
+await check("agent: Google connects through the user's own client, then says who is connected", async () => {
+  const page = await newPage("agent.html", 380, 900);
+  await deliver(page, googleState({ clientSet: false, connected: false, account: "", granted: [] }));
+  await page.click("#model");
+  await page.click("#menu button:has-text('Tools and connections')");
+  const row = () => page.evaluate(() => {
+    const r = document.querySelector('.mcp-server[data-server="google"]');
+    return [r.querySelector(".mcp-status").textContent, !!r.querySelector("[data-google-connect]"), r.querySelector("[data-mcp-on]")?.checked ?? null];
+  });
+  // Not set up: first, its own row; no switch until it's connected.
+  eq(await page.evaluate(() => document.querySelector(".mcp-server").dataset.server), "google");
+  eq(await row(), ["Gmail and Calendar · Not connected", true, null]);
+  eq(await page.evaluate(() => document.querySelector("#google-setup").hidden), true);
+  // Connect without a client: the three steps and two fields, the secret masked.
+  await page.click("[data-google-connect]");
+  eq(await page.evaluate(() => [document.querySelector("#google-setup").hidden, document.activeElement.name, document.querySelector('#google-setup [name="clientSecret"]').type]), [false, "clientId", "password"]);
+  eq(await page.evaluate(() => [...document.querySelectorAll("#google-setup ol li")].length), 3);
+  eq(await page.evaluate(() => [...document.querySelectorAll("#google-setup [data-link]")].map((b) => new URL(b.dataset.link).host)), ["console.cloud.google.com", "console.cloud.google.com", "console.cloud.google.com", "console.cloud.google.com"]);
+  await page.click("#google-setup button:has-text('Gmail API')");
+  eq((await sent(page)).pop(), { cmd: "openLink", url: "https://console.cloud.google.com/apis/library/gmail.googleapis.com" });
+  // Half filled: nothing goes.
+  const before = (await sent(page)).length;
+  await page.fill('#google-setup [name="clientId"]', "1-abc.apps.googleusercontent.com");
+  await page.click("#google-setup .btn-primary");
+  eq((await sent(page)).length, before);
+  await page.fill('#google-setup [name="clientSecret"]', "GOCSPX-shh");
+  await page.click("#google-setup .btn-primary");
+  eq((await sent(page)).pop(), { cmd: "googleSetup", clientId: "1-abc.apps.googleusercontent.com", clientSecret: "GOCSPX-shh" });
+  // Refused: it stays, with why.
+  await deliver(page, agentState({ mcp: { ...googleState({ clientSet: false, connected: false }).mcp, error: "The client ID ends with .apps.googleusercontent.com." } }));
+  eq(await page.evaluate(() => [document.querySelector("#google-setup").hidden, document.querySelector("#tools .site-error").textContent]), [false, "The client ID ends with .apps.googleusercontent.com."]);
+  // Accepted: it closes, empty, while Google's page is open.
+  await page.click("#google-setup .btn-primary");
+  await deliver(page, googleState({ clientSet: true, connected: false, account: "", granted: [] }, { status: "signingIn" }));
+  eq(await page.evaluate(() => [document.querySelector("#google-setup").hidden, document.querySelector('#google-setup [name="clientSecret"]').value]), [true, ""]);
+  eq(await row(), ["Signing in…", false, null]);
+  // Set up but signed out: Connect goes straight to Google's page.
+  await deliver(page, googleState({ clientSet: true, connected: false, account: "", granted: [] }));
+  await page.click("[data-google-connect]");
+  eq((await sent(page)).pop(), { cmd: "mcpSignIn", id: "google" });
+  // Connected: who, with what; its switch; no Remove.
+  const connected = { clientSet: true, connected: true, account: "tester@example.com", granted: ["Gmail", "Calendar"] };
+  await deliver(page, googleState(connected, { enabled: true, status: "ready", toolCount: 10 }));
+  eq(await row(), ["Connected as tester@example.com · Gmail, Calendar", false, true]);
+  await page.click('[data-mcp-more="google"]');
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].map((b) => b.innerText.trim())), ["Tools", "Change OAuth client…", "Disconnect"]);
+  await page.click("#menu button:has-text('Disconnect')");
+  eq((await sent(page)).pop(), { cmd: "mcpSignOut", id: "google" });
+  await page.click('.mcp-server[data-server="google"] [data-mcp-on]');
+  eq((await sent(page)).pop(), { cmd: "mcpSet", id: "google", enabled: false });
+  await deliver(page, googleState({ ...connected, granted: ["Gmail"] }, { enabled: false, status: "off" }));
+  eq(await row(), ["Connected as tester@example.com · Gmail · Off", false, false]);
+  // Its sign-in ended at Google: Connect again.
+  await deliver(page, googleState(connected, { enabled: true, status: "signin" }));
+  eq(await row(), ["Needs sign-in", true, true]);
+  await page.close();
+});
+
+await check("agent: working in Gmail's pages offers to connect Google, which opens its setup", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const offer = { id: 9, kind: "notice", text: "Connect Google to do this in one step instead of email by email.", detail: "", link: { label: "Connect", url: "#google" } };
+  await deliver(page, googleState({ clientSet: false, connected: false }, {}, { chat: { id: 1, title: "", rows: [...steps, offer] } }));
+  eq(await page.evaluate(() => document.querySelector(".notice.offer").textContent.trim()), "Connect Google to do this in one step instead of email by email. Connect");
+  await page.click(".notice.offer button");
+  eq((await sent(page)).pop(), { cmd: "mcpRefresh" });
+  eq(await page.evaluate(() => [document.querySelector("#tools").hidden, document.querySelector("#google-setup").hidden]), [false, false]);
+  await page.keyboard.press("Escape");
+  eq(await page.evaluate(() => document.querySelector("#tools").hidden), true);
+  await page.close();
+});
+
 await check("agent: the model menu lists models and effort, and switches provider", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState());

@@ -5,9 +5,10 @@
 // chat:{id, title, rows}, live:{text, note, tool}, phase:"idle"|"thinking"|"acting"|"asking",
 // step, ask, tab, current, here, lastRun, dockText, history, draft, draftSeq, focus, keys,
 // sites:[{site, level}], switches:{history, navigate, act}, siteError,
-// mcp:{servers:[{id, name, kind:"remote"|"local", url|command, args, envNames, enabled, askEveryTime,
+// mcp:{servers:[{id, name, kind:"remote"|"local"|"google", url|command, args, envNames, enabled, askEveryTime,
 // disabledTools, status:"idle"|"connecting"|"ready"|"signin"|"signingIn"|"failed"|"off", error,
-// toolCount, tools:[{name, title, on, readOnly, destructive}], skipped}], error, changed}}.
+// toolCount, tools:[{name, title, on, readOnly, destructive}], skipped,
+// google?:{clientSet, connected, account, granted:["Gmail"|"Calendar"]}}], error, changed}}.
 // Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step", text, detail, state?, undo?, link?}.
 // A question: {id, title, body, buttons:[{answer, label}], no, more:{answer, label}|null, warn, url, tab}.
 //
@@ -18,8 +19,9 @@
 // setSite {site, level:"act"|"read"|"blocked"|null} | setSwitch {name, on} | mcpRefresh |
 // mcpAdd {kind:"remote", url, name, token} | mcpAdd {kind:"local", command, args, env, name} |
 // mcpSet {id, enabled} | mcpSet {id, askEveryTime} | mcpTool {id, tool, on} | mcpRemove {id} |
-// mcpSignIn {id} | mcpSignOut {id}. Tokens and environment values go to the host once, which
-// keeps them in the credential store; they never come back.
+// mcpSignIn {id} | mcpSignOut {id} | googleSetup {clientId, clientSecret}. Tokens, environment
+// values and the Google client secret go to the host once, which keeps them in the credential
+// store; they never come back.
 // Keys never come back from the host: setup only shows "…4f2a".
 
 const host = window.chrome.webview;
@@ -66,6 +68,8 @@ let toolsView = false; // Tools and connections is open
 let addKind = ""; // which add form is open: "remote" | "local" | ""
 let serverSent = false; // a new server went to the host; its answer closes the form (or says why not)
 let openServer = ""; // the server whose tools are listed
+let googleSetup = false; // Google's client setup is open
+let googleSent = false; // a Google client went to the host; its answer closes the setup (or says why not)
 let lastAsk = 0;
 
 // ------------------------------------------------------------------ helpers
@@ -187,7 +191,9 @@ function renderTranscript() {
     if (r.kind === "user") blocks.push({ key, html: `<div class="msg-user">${esc(r.text)}</div>` });
     else if (r.kind === "text") blocks.push({ key, html: `<div class="msg-agent">${rich(r.text)}</div>` });
     else if (r.kind === "note") blocks.push({ key, html: `<div class="divider-note">${esc(r.text)}</div>` });
-    else if (r.kind === "notice") blocks.push({ key, html: `<div class="notice">${I.shield}<span>${esc(r.text)}</span></div>` });
+    else if (r.kind === "notice" && r.link) {
+      blocks.push({ key, html: `<div class="notice offer">${I.plug}<span>${esc(r.text)} <button type="button" class="link" data-link="${esc(r.link.url)}">${esc(r.link.label)}</button></span></div>` });
+    } else if (r.kind === "notice") blocks.push({ key, html: `<div class="notice">${I.shield}<span>${esc(r.text)}</span></div>` });
     else if (r.kind === "error") {
       const link = r.link ? `<button class="link" data-link="${esc(r.link.url)}">${esc(r.link.label)}</button>` : "";
       blocks.push({ key, html: `<div class="msg-error">${I.warn}<div class="body">${esc(r.text)}${link ? `<br>${link}` : ""}</div></div>` });
@@ -330,6 +336,14 @@ const STATUS = {
 };
 
 function serverStatus(v) {
+  if (v.kind === "google") {
+    const g = v.google || {};
+    if (!g.connected) return v.status === "signingIn" ? "Signing in…" : "Gmail and Calendar · Not connected";
+    if (v.status === "ready" || v.status === "off") {
+      const who = `Connected as ${g.account || "your account"} · ${(g.granted || []).join(", ")}`;
+      return v.status === "off" ? `${who} · Off` : who;
+    }
+  }
   if (v.status === "ready") return `Connected · ${v.toolCount} ${v.toolCount === 1 ? "tool" : "tools"}`;
   if (v.status === "failed") return `Failed: ${v.error}`;
   return STATUS[v.status] || "";
@@ -341,10 +355,17 @@ function serverRow(v) {
     ? `<div class="mcp-tools">${v.tools.map((t) => `<label class="switch"><input type="checkbox" data-mcp-tool="${esc(t.name)}"${t.on ? " checked" : ""}><span>${esc(t.title)}</span>${t.readOnly ? '<small>reads only</small>' : t.destructive ? '<small class="warn">can delete</small>' : ""}</label>`).join("") || '<p class="sites-empty">No tools listed yet.</p>'}
         <label class="switch ask-every"><input type="checkbox" data-mcp-every${v.askEveryTime ? " checked" : ""}><span>Ask before every tool</span></label></div>`
     : "";
-  const signIn = v.status === "signin" ? `<button type="button" class="btn-quiet solo small" data-mcp-signin="${esc(v.id)}">Sign in</button>` : "";
-  return `<div class="mcp-server" data-server="${esc(v.id)}">
-      <div class="site-row mcp-row"><span class="mcp-dot ${esc(v.status)}"></span><span class="mcp-text"><span class="site-name">${esc(v.name)}</span><small class="mcp-status">${esc(serverStatus(v))}</small></span>${signIn}
-        <label class="mcp-on" title="${v.enabled ? "Turn off" : "Turn on"}"><input type="checkbox" data-mcp-on${v.enabled ? " checked" : ""} aria-label="Use ${esc(v.name)}"></label>
+  const google = v.kind === "google" ? v.google || {} : null;
+  // Google: Connect until it's connected (or when its sign-in ended); its switch once it is.
+  const connect = google && (!google.connected || v.status === "signin") && v.status !== "signingIn";
+  const signIn = connect
+    ? `<button type="button" class="btn-quiet solo small" data-google-connect>Connect</button>`
+    : v.status === "signin" && !google ? `<button type="button" class="btn-quiet solo small" data-mcp-signin="${esc(v.id)}">Sign in</button>` : "";
+  const toggle = google && !google.connected ? "" : `<label class="mcp-on" title="${v.enabled ? "Turn off" : "Turn on"}"><input type="checkbox" data-mcp-on${v.enabled ? " checked" : ""} aria-label="Use ${esc(v.name)}"></label>`;
+  const dot = google && !google.connected ? "idle" : v.status;
+  return `<div class="mcp-server${google ? " google" : ""}" data-server="${esc(v.id)}">
+      <div class="site-row mcp-row"><span class="mcp-dot ${esc(dot)}"></span><span class="mcp-text"><span class="site-name">${esc(v.name)}</span><small class="mcp-status">${esc(serverStatus(v))}</small></span>${signIn}
+        ${toggle}
         <button type="button" class="remove" data-mcp-more="${esc(v.id)}" aria-label="More for ${esc(v.name)}" title="More">${I.dots}</button></div>${tools}</div>`;
 }
 
@@ -357,6 +378,18 @@ function renderTools() {
       <h4>Servers</h4>
       <div id="mcp-list" class="site-list"></div>
       <div id="mcp-note-box"></div>
+      <form id="google-setup" class="mcp-form google-setup" autocomplete="off" hidden>
+        <p class="setup-intro">Gmail and Calendar connect through your own Google Cloud project, so your mail goes only between this computer and Google.</p>
+        <ol>
+          <li>In Google Cloud, make a project and turn on the <button type="button" class="link" data-link="https://console.cloud.google.com/apis/library/gmail.googleapis.com">Gmail API</button> and the <button type="button" class="link" data-link="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com">Google Calendar API</button>.</li>
+          <li>On <button type="button" class="link" data-link="https://console.cloud.google.com/auth/audience">Audience</button>, publish the app (In production). On <button type="button" class="link" data-link="https://console.cloud.google.com/auth/clients">Clients</button>, create a client of type Desktop app.</li>
+          <li>Copy its client ID and client secret here.</li>
+        </ol>
+        <input name="clientId" placeholder="Client ID (….apps.googleusercontent.com)" spellcheck="false" aria-label="Client ID">
+        <input name="clientSecret" type="password" placeholder="Client secret" aria-label="Client secret">
+        <p class="mcp-warn">Google will say the app isn't verified: it's your own app, so continue.</p>
+        <button class="btn-primary solo">Connect</button>
+      </form>
       <h4>Add a server</h4>
       <div class="mcp-kinds">
         <button type="button" class="btn-quiet solo" data-add-kind="remote">Remote server</button>
@@ -402,6 +435,12 @@ function renderTools() {
     addKind = "";
   }
   serverSent = false;
+  if (googleSent && !m.error) {
+    $("#google-setup").reset();
+    googleSetup = false;
+  }
+  googleSent = false;
+  $("#google-setup").hidden = !googleSetup;
   $("#mcp-remote").hidden = addKind !== "remote";
   $("#mcp-local").hidden = addKind !== "local";
   box.querySelectorAll("[data-add-kind]").forEach((b) => b.classList.toggle("on", b.dataset.addKind === addKind));
@@ -416,17 +455,44 @@ function openTools() {
 
 function closeTools() {
   toolsView = false;
+  googleSetup = false;
   render();
   $("#input")?.focus();
+}
+
+function googleServer() {
+  return ((state.mcp && state.mcp.servers) || []).find((x) => x.kind === "google");
+}
+
+// Connect Google: its setup first if there's no client yet.
+function connectGoogle() {
+  const g = googleServer();
+  if (g && g.google && g.google.clientSet) send("mcpSignIn", { id: g.id });
+  else showGoogleSetup();
+}
+
+function showGoogleSetup() {
+  googleSetup = true;
+  render();
+  $('#google-setup input[name="clientId"]')?.focus();
 }
 
 function serverMenu(id, anchor) {
   const v = ((state.mcp && state.mcp.servers) || []).find((x) => x.id === id);
   if (!v) return;
-  const items = [{ label: openServer === id ? "Hide tools" : "Tools", run: () => {
-    openServer = openServer === id ? "" : id;
-    render();
-  } }];
+  const items = [];
+  if (v.kind !== "google" || (v.google && v.google.connected)) {
+    items.push({ label: openServer === id ? "Hide tools" : "Tools", run: () => {
+      openServer = openServer === id ? "" : id;
+      render();
+    } });
+  }
+  if (v.kind === "google") {
+    items.push({ label: v.google && v.google.clientSet ? "Change OAuth client…" : "Set up…", run: showGoogleSetup });
+    if (v.google && v.google.connected) items.push("-", { label: "Disconnect", run: () => send("mcpSignOut", { id }) });
+    openMenu(anchor, items);
+    return;
+  }
   if (v.kind === "remote") {
     items.push({ label: "Sign in", run: () => send("mcpSignIn", { id }) });
     items.push({ label: "Sign out", run: () => send("mcpSignOut", { id }) });
@@ -664,6 +730,7 @@ document.addEventListener("click", (e) => {
     render();
     if (addKind) $(`#mcp-${addKind} input`).focus();
   } else if (d.mcpSignin) send("mcpSignIn", { id: d.mcpSignin });
+  else if ("googleConnect" in d) connectGoogle();
   else if (d.mcpMore) {
     e.stopPropagation();
     serverMenu(d.mcpMore, el);
@@ -677,7 +744,11 @@ document.addEventListener("click", (e) => {
     render();
   } else if (d.link) {
     if (d.link === "#setup") send("changeProvider");
-    else send("openLink", { url: d.link });
+    else if (d.link === "#google") {
+      openTools();
+      const g = googleServer();
+      if (!(g && g.google && g.google.clientSet)) showGoogleSetup();
+    } else send("openLink", { url: d.link });
   } else if (d.choice) {
     setupChoice = setupChoice === d.choice ? "" : d.choice;
     render();
@@ -697,6 +768,13 @@ document.addEventListener("submit", (e) => {
     if (kind === "remote" ? !f.url.trim() : !f.command.trim()) return;
     serverSent = true;
     send("mcpAdd", { kind, ...f });
+    return;
+  }
+  if (form.id === "google-setup") {
+    const f = Object.fromEntries(new FormData(form));
+    if (!f.clientId.trim() || !f.clientSecret.trim()) return;
+    googleSent = true;
+    send("googleSetup", { clientId: f.clientId, clientSecret: f.clientSecret });
     return;
   }
   if (form.id === "site-form") {

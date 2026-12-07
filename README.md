@@ -48,7 +48,7 @@ cargo run
 | `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop); `agent_run/connections.rs`: connected MCP servers in a chat and the Tools and connections view |
 | `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
 | `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
-| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT and other OAuth sign-ins (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), MCP servers (`mcp/`: protocol, stdio and HTTP transports, sign-in, the manager) |
+| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT and other OAuth sign-ins (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), MCP servers (`mcp/`: protocol, stdio and HTTP transports, sign-in, the manager), Gmail and Calendar (`google/`: the built-in connector, its API calls, batches, quota and undo) |
 | `src/library.rs` | History, bookmarks and archived tabs, and the search over them (unit tested) |
 | `src/session.rs` | Profile folder; saving and restoring spaces, tabs, the split, sidebar and window placement; where the library is kept |
 | `src/theme.rs` | Light/dark palette shared with the CSS |
@@ -66,7 +66,7 @@ cargo run
 | `ui/tokens.css`, `ui/fonts/` | Shared colors, type and spacing for every UI page; Inter (OFL), bundled |
 | `ui/prototype/agent-native.html` | The design prototype the UI follows |
 | `ui/mac-host.js` | macOS: gives the UI pages the `chrome.webview` object they use on Windows, over wry's IPC |
-| `tests/` | `address.test.js` (unit), `ui.mjs` (sidebar, toolbar, command bar, new tab and agent pages, headless, fake host), `agent-page.mjs` (the page script against `tests/fixtures/agent/`, headless), `e2e.mjs` (drives the real browser, Windows); `fixtures/mcp/server.mjs`, a fake MCP server for `cargo test` |
+| `tests/` | `address.test.js` (unit), `ui.mjs` (sidebar, toolbar, command bar, new tab and agent pages, headless, fake host), `agent-page.mjs` (the page script against `tests/fixtures/agent/`, headless), `e2e.mjs` (drives the real browser, Windows); `fixtures/mcp/server.mjs`, a fake MCP server, and `fixtures/google/server.mjs`, a fake Gmail, Calendar and Google sign-in, for `cargo test` |
 
 ### How it fits together
 
@@ -206,6 +206,13 @@ cargo run
   per chat (**Allow for this chat**, **Just this once**, **No**); ones it marks destructive ask
   every time, and so does every tool of a server set to "Ask before every tool". A chat keeps
   the tools it started with (at most 80). Results are fenced as untrusted data.
+- **Gmail and Calendar** (Tools and connections → Google → Connect): built in, through the
+  user's own Google Cloud OAuth client ("Desktop app"; the setup links to each step). The agent
+  then searches and reads mail, labels, archives or marks many emails in one call (each change
+  has an Undo), writes drafts, and reads and changes calendar events. Sending a draft and
+  changing events ask every time, naming who it reaches; deleting, trashing and marking spam
+  aren't offered. Disconnecting revokes the sign-in at Google. Without it, working in Gmail's
+  or Calendar's pages offers to connect.
 - **Chats:** the chat menu (the panel's title) starts a new chat or reopens one of the last 20.
 
 ### Spaces, pinned tabs and the archive
@@ -326,8 +333,8 @@ run keeps both builds (the binary with its `ui/` folder) as downloadable artifac
 
 ```powershell
 node tests/address.test.js
-cargo test                 # the MCP client's tests run tests/fixtures/mcp/server.mjs with Node
-                           # (a fake server, stdio and HTTP on 127.0.0.1); skipped without Node
+cargo test                 # the MCP client's and Google connector's tests run fake servers with
+                           # Node (tests/fixtures/mcp and google, on 127.0.0.1); skipped without Node
 node tests/ui.mjs          # sidebar and command bar in a headless Chromium, with a fake host
 $env:BROWSER_ENGINE="webkit"; node tests/ui.mjs   # the same in WebKit, the macOS engine
                                                   # (npx playwright install webkit first)

@@ -192,6 +192,8 @@ pub(super) struct AgentUi {
     mcp_error: String,
     /// The servers changed since this chat's tools were fixed.
     mcp_changed: bool,
+    /// Google's client and account as the view shows them (`google::Session::summary`).
+    google: Value,
 }
 
 impl AgentUi {
@@ -253,6 +255,7 @@ impl AgentUi {
             tools_wait: None,
             mcp_error: String::new(),
             mcp_changed: false,
+            google: Value::Null,
             settings,
             grants,
         }
@@ -306,6 +309,7 @@ impl AgentUi {
             }
         }
         self.tokens = creds::load(creds::CHATGPT).and_then(|t| Tokens::from_json(&t));
+        self.google = agent::google::Session::google().summary();
         self.dirty = true;
     }
 
@@ -1115,7 +1119,7 @@ impl Browser {
         let a = &mut self.agent;
         let model = a.chat.model.clone();
         let connected = a.chat.mcp_tools();
-        let system = agent::system_prompt(provider.company(), !connected.is_empty());
+        let system = agent::system_prompt(provider.company(), !connected.is_empty(), connected.iter().any(|t| t.server == agent::google::ID));
         let body = match provider {
             Provider::Anthropic => {
                 let mut tools = actions::anthropic_tools();

@@ -81,6 +81,8 @@ pub(super) enum Undo {
     Unsplit,
     Split(TabId, TabId),
     Mute(TabId),
+    /// Labels changed in Gmail (on a worker thread: it waits on Google).
+    Google(crate::agent::google::Inverse),
 }
 
 /// What a page call does.
@@ -221,6 +223,7 @@ impl Browser {
                 return false;
             }
         };
+        self.offer_google(&input);
         let Some(action) = actions::find(&call.name).filter(|a| a.tool) else {
             // A connected server's tool?
             if let Some(going) = self.start_mcp_call(&call, row, &input) {
@@ -659,6 +662,13 @@ impl Browser {
                 if let Some(v) = self.tab(id).and_then(|t| t.view.as_ref()) {
                     v.toggle_mute();
                 }
+            }
+            Undo::Google(inv) => {
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::agent::google::Session::google().undo(&inv) {
+                        super::post_from_worker(crate::agent::worker::WorkerEvent::Mcp(crate::agent::mcp::manager::Event::UndoFailed(e)));
+                    }
+                });
             }
         }
         self.ui_dirty = true;

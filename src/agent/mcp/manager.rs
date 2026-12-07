@@ -28,7 +28,7 @@ use super::{
     stdio::Stdio,
 };
 use crate::agent::{
-    creds,
+    creds, google,
     oauth::RefreshError,
     types::ToolOutput,
     worker::{Post, WorkerEvent},
@@ -72,10 +72,13 @@ pub enum Failure {
 
 pub enum Event {
     Listed { server: String, generation: u64, result: Result<Vec<Value>, Failure> },
-    Called { run: u64, call_id: String, output: ToolOutput, is_error: bool },
+    /// `text`: what the step says now, if not the usual; `undo`: how to put it back (Google).
+    Called { run: u64, call_id: String, output: ToolOutput, is_error: bool, text: Option<String>, undo: Option<google::Inverse> },
     /// A sign-in page to open in a sign-in tab.
     SignInPage { server: String, url: String },
     SignedIn { server: String, result: Result<(), String> },
+    /// A Google undo didn't go through.
+    UndoFailed(String),
 }
 
 type Conn = Arc<Mutex<Option<Client>>>;
@@ -184,13 +187,31 @@ impl Manager {
         let conn = self.states.entry(cfg.id.clone()).or_default().conn.clone();
         let (cfg, spec) = (cfg.clone(), spec.clone());
         std::thread::spawn(move || {
-            let (output, is_error) = call(&cfg, &spec, &input, &conn, &cancel);
-            post(WorkerEvent::Mcp(Event::Called { run, call_id, output, is_error }));
+            let (output, is_error, text, undo) = match cfg.kind {
+                Kind::Google => google::Session::google().call(&spec, &input, cancel),
+                _ => {
+                    let (output, is_error) = call(&cfg, &spec, &input, &conn, &cancel);
+                    (output, is_error, None, None)
+                }
+            };
+            post(WorkerEvent::Mcp(Event::Called { run, call_id, output, is_error, text, undo }));
         });
     }
 
     /// Sign in to a remote server: opens its page (`Event::SignInPage`), then waits for it.
     pub fn sign_in(&mut self, cfg: &ServerConfig, cancel: Arc<AtomicBool>, post: Post) {
+        if cfg.kind == Kind::Google {
+            self.states.entry(cfg.id.clone()).or_default().status = Status::SigningIn;
+            let id = cfg.id.clone();
+            std::thread::spawn(move || {
+                let page = |url| post(WorkerEvent::Mcp(Event::SignInPage { server: id.clone(), url }));
+                let result = google::Session::google().sign_in(&cancel, page);
+                if !cancel.load(Ordering::Relaxed) {
+                    post(WorkerEvent::Mcp(Event::SignedIn { server: id, result }));
+                }
+            });
+            return;
+        }
         let Kind::Remote { url } = &cfg.kind else { return };
         let st = self.states.entry(cfg.id.clone()).or_default();
         let www = match &st.status {
@@ -214,9 +235,11 @@ impl Manager {
             .map(|cfg| {
                 let st = self.states.get(&cfg.id);
                 let status = st.map_or(Status::Idle, |s| s.status.clone());
-                let status = if cfg.enabled { status } else { Status::Idle };
+                // A sign-in shows even while it's off (Google is, until it's connected).
+                let shown = cfg.enabled || status == Status::SigningIn;
+                let status = if shown { status } else { Status::Idle };
                 let mut v = cfg.to_json();
-                v["status"] = json!(if cfg.enabled { status.name() } else { "off" });
+                v["status"] = json!(if shown { status.name() } else { "off" });
                 v["error"] = json!(match &status {
                     Status::Failed(m) => m.clone(),
                     _ => String::new(),
@@ -262,6 +285,7 @@ fn connect(cfg: &ServerConfig) -> Result<Client, Failure> {
             let t = Stdio::spawn(command, args, &env).map_err(Failure::Failed)?;
             Client::connect(Box::new(t), &wait).map_err(failed)
         }
+        Kind::Google => Err(Failure::Failed("Google isn't a server to connect to.".into())),
         Kind::Remote { url } => {
             let mut secret = Secret::load(&cfg.id);
             let mut refreshed = false;
@@ -291,6 +315,9 @@ fn connect(cfg: &ServerConfig) -> Result<Client, Failure> {
 }
 
 fn list(cfg: &ServerConfig, conn: &Conn) -> Result<Vec<Value>, Failure> {
+    if cfg.kind == Kind::Google {
+        return google::Session::google().list();
+    }
     let mut slot = conn.lock().unwrap_or_else(|e| e.into_inner());
     for attempt in 0..2 {
         if slot.is_none() {
@@ -422,7 +449,8 @@ mod tests {
         let spec = st.tools.iter().find(|t| t.tool == "add_note").unwrap().clone();
         let cancel = Arc::new(AtomicBool::new(false));
         m.call(&cfg, &spec, json!({ "text": "milk" }), 7, "c1".into(), cancel.clone(), post);
-        let Event::Called { run, call_id, output, is_error } = next() else { panic!() };
+        let Event::Called { run, call_id, output, is_error, text, undo } = next() else { panic!() };
+        assert!(text.is_none() && undo.is_none());
         assert_eq!((run, call_id.as_str(), is_error), (7, "c1", false));
         assert!(matches!(&output, ToolOutput::Text(t) if t.contains("<tool-result server=\"Notes\" tool=\"Adding a note\">\nAdded note 1: milk")));
         // The server crashes mid-call: the call fails, and the next use starts it again.
@@ -461,7 +489,9 @@ mod tests {
         assert!(m.on_listed("nothere", 1, Err(Failure::SignIn("Bearer".into())), Some(&cfg)));
         assert_eq!(m.to_json(&[cfg.clone()])[0]["status"], "signin");
         let off = ServerConfig { enabled: false, ..cfg };
-        assert_eq!(m.to_json(&[off])[0]["status"], "off");
+        assert_eq!(m.to_json(&[off.clone()])[0]["status"], "off");
+        m.states.get_mut("nothere").unwrap().status = Status::SigningIn;
+        assert_eq!(m.to_json(&[off])[0]["status"], "signingIn", "a sign-in shows while it's off");
     }
 
     #[test]

@@ -7,6 +7,8 @@ pub const ANTHROPIC_KEY: &str = "anthropic-key";
 pub const OPENAI_KEY: &str = "openai-key";
 /// Sign in with ChatGPT's tokens, as JSON (`oauth::Tokens`).
 pub const CHATGPT: &str = "chatgpt";
+/// The Google connector's OAuth client and tokens, as JSON (`google::Account`).
+pub const GOOGLE: &str = "google";
 
 const SERVICE: &str = "browser-agent";
 
