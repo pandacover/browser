@@ -91,6 +91,8 @@ pub(super) struct AgentUi {
     pub phase: Phase,
     /// The tab it works in.
     pub tab: Option<TabId>,
+    /// The tab whose page shows the working highlight's edge glow (until it navigates).
+    pub glow_tab: Option<TabId>,
     queue: VecDeque<ToolCall>,
     pub op: Option<Op>,
     ask: Option<Ask>,
@@ -155,6 +157,7 @@ impl AgentUi {
             cancel: Arc::new(AtomicBool::new(false)),
             phase: Phase::Idle,
             tab: None,
+            glow_tab: None,
             queue: VecDeque::new(),
             op: None,
             ask: None,
@@ -1242,8 +1245,9 @@ impl Browser {
         a.dock_until = Some(Instant::now() + DOCK_LINGER);
         AGENT_BUSY.set(false);
         self.host.kill_timer(TIMER_AGENT);
-        if let Some(t) = tab {
-            self.hide_pointer(t);
+        let glow = self.agent.glow_tab.filter(|&g| Some(g) != tab);
+        for t in [tab, glow].into_iter().flatten() {
+            self.hide_highlight(t);
         }
         self.agent_changed();
     }
@@ -1293,6 +1297,13 @@ impl Browser {
         }
     }
 
+    /// A tab started loading a new page: the old document's highlight went with it.
+    pub(super) fn on_tab_navigating_for_agent(&mut self, id: TabId) {
+        if self.agent.glow_tab == Some(id) {
+            self.agent.glow_tab = None;
+        }
+    }
+
     /// A tab closed or unloaded.
     pub(super) fn agent_tab_gone(&mut self, id: TabId) {
         if self.agent.is_signin_tab(id) {
@@ -1309,6 +1320,9 @@ impl Browser {
         if self.agent.tab == Some(id) {
             self.agent.tab = None;
             self.agent.dirty = true;
+        }
+        if self.agent.glow_tab == Some(id) {
+            self.agent.glow_tab = None;
         }
     }
 }

@@ -53,7 +53,7 @@ Neither highlights the element itself. That's this spec.
   line and the sidebar's "Agent · …" row stay as they are.
 - **Click:** a rounded ring appears around the target, 4 px outside its box, with a faint tint
   (8%). A label sits on the ring's top-left edge: "Clicking · Label as". On the click, the ring
-  pulses once (a quick inset).
+  pulses once (a quick inset shadow; it doesn't change the ring's size).
 - **Type:** the ring sits on the field with "Typing · Search mail". A thin bar along the ring's
   bottom edge fills while the text goes in.
 - **Choose:** "Choosing · Newest first". **Key:** "Pressing Enter" on the focused element, or
@@ -97,14 +97,25 @@ at the next page action's `Load` stage.
 
 The pointer gives way to a highlight. In `ui/agent-page.js`:
 
-- `highlight({ ref, mode, label, progress })`:
+- `highlight({ ref, mode, label, detail, progress, keepDone })`:
   - `mode` is one of `click | type | choose | key | fail | paused`
-  - `progress` is `{ i, n }` for batches
-  - it resolves the element by ref and draws the ring, so Rust no longer passes coordinates.
-- `highlightDone({ ok })`: success fades the ring; failure shows the `fail` look.
-- `sweep({ label })`: the reading band. `flash({ refs })` gives `find`'s brief outlines.
+  - `label` is the verb ("Clicking"); the page adds " · " and then `progress` ("7 of 24"),
+    else `detail` (the option for `choose`), else the element's accessible name, each cut to
+    40 characters. Rust never sends what's being typed.
+  - `progress` is `{ i, n }` for batches; `keepDone` gives the item a ✓ badge when it's done.
+    Badges stay until a highlight without `keepDone` (the batch is over) or `highlightHide`.
+  - `key` without a ref rings the focused element, or the page edge if nothing is focused.
+  - `{ mode: "paused" }` without a ref dims whatever is showing (07).
+  - it resolves the element by ref and draws the ring, so Rust no longer passes coordinates. An
+    unknown ref fails with the usual "no longer on the page" error.
+- `highlightDone({ ok })`: success keeps the ring until 1.5 s without a new step (so the next
+  one slides); failure shows the `fail` look ("Couldn't click", "Couldn't type") first. With no
+  step showing it does nothing.
+- `sweep({ label })`: the reading band. `flash({ refs })` gives `find`'s brief outlines and
+  returns how many it drew.
 - `glow({ on, paused })`: the edge glow.
-- `highlightHide()`: removes everything (replaces `pointerHide`).
+- `highlightHide()`: removes everything (replaces `pointerHide`). `highlightHide({ forShot:
+  true })` hides it all at once and keeps the state, until `highlightRestore()`.
 
 The ring follows its element. While shown, a `requestAnimationFrame` loop reads
 `getBoundingClientRect()` (plus `frameOffset` for same-origin frames, as `aim` does) and moves
@@ -117,8 +128,8 @@ Ring geometry:
 
 - `border-radius` is the element's own computed radius plus 4 px, capped at 14 px. Tiny targets
   (under 16 px) get a 24 px minimum ring centred on them.
-- The border is 2 px in the accent gradient, with a 1.5 px white outer stroke and the pointer's
-  current drop shadows. That reads on both light and dark pages, as the current pointer does.
+- The border is 2 px in the accent gradient (a masked `::before`, so the inside keeps only the
+  tint), with a 1.5 px white outer stroke and the pointer's current drop shadows. That reads on both light and dark pages, as the current pointer does.
 - The label pill reuses `.tag` styles. It flips below the ring near the top edge, and right
   near the right edge (the existing `flip` logic).
 
@@ -134,23 +145,28 @@ The SVG arrow and its gradient definition go.
 - The host is `pointer-events: none`, so `elementFromPoint` and real clicks pass through it.
   That's also why `hitTest` (the `obscured` check) isn't fooled. Keep a test for it.
 - The tint is at most 8%, and nothing covers the element opaquely.
-- Screenshots hide it: `Act::Screenshot` calls `highlightHide` (keeping the glow state), then
-  captures, then restores. The model sees the page as it is.
-- `collect` already skips the host (`pointerUi.host`). That's renamed to `overlay.host`.
+- Screenshots hide it: `Act::Screenshot` reads the viewport size, calls `highlightHide({forShot:
+  true})` and waits for its result (a new `Stage::Hide`), captures, then sends
+  `highlightRestore`. If hiding fails, the screenshot still goes ahead. The model sees the page as
+  it is.
+- `collect` already skips the host (`pointerUi.host`). That's renamed to `overlayUi.host`.
 
 ### Rust
 
 In `src/browser/tools.rs`:
 
-- In `touch_run`, the `pointer` eval becomes
-  `highlight({ref, mode, label: phrases(...).0 short})`. That happens for `press_key` too, on
-  the focused element.
+- In `touch_run`, the `pointer` eval becomes `highlight(highlight_args(name, input))`: the
+  verb as `label`, plus the option as `detail` for `select_option`. Not `phrases(...).0`: that
+  holds the typed text ("Typing “…”"), which mustn't be drawn into the page. That happens for
+  `press_key` too ("Pressing Enter"), on the focused element.
 - `touch_done` sends `highlightDone({ok:true})`; `op_fail` with an op in a tab sends
   `{ok:false}`.
 - `Act::Read` sends `sweep` before `snapshot`, and `Act::Find` sends `flash` with the found refs
   after.
-- `begin_page` sends `glow({on:true})` once per tab per task. `finish_run` and `stop_agent`
-  call `hide_highlight(tab)` (renamed from `hide_pointer`), which clears ring and glow.
+- `start_act` sends `glow({on:true})` once per page (`AgentUi::glow_tab`, cleared when that
+  tab starts a navigation), and clears the ring and glow from the tab it was in before.
+  `finish_run` (and so `stop_agent`) calls `hide_highlight(tab)` (renamed from
+  `hide_pointer`), which clears ring and glow.
 - Batches (03) pass `progress` and get ✓ badges through `highlight({mode:"click", progress,
   keepDone:true})`. The badges clear on `highlightHide`.
 
@@ -167,7 +183,9 @@ failure to draw never fails an action.
 
 - A navigation drops the overlay with the old document.
 - A 4 s safety timeout hides the ring if Rust stops sending (a crash, a lost tab). The glow
-  times out after 30 s without any agent call, and comes back with the next one.
+  times out after 30 s without any agent call, and comes back with the next one. Batch badges
+  go then too, so the frame loop that keeps them on their items can't run on. A paused ring
+  and a paused glow (07) don't time out: Rust makes no calls while paused.
 - Switching the agent to another tab clears the old tab's ring and glow.
 
 ### macOS
@@ -196,7 +214,9 @@ to hide.
   - batch badges clear on `highlightHide`.
 - Headless screenshots of each mode, light and dark fixture pages, saved for review. No visible
   window.
-- Rust: `touch_run` sends `highlight` for every touch kind, including keys; `finish_run` clears.
+- Rust: `touch_run` sends `highlight` for every touch kind, including keys (tested through
+  `highlight_args`, since `Browser` needs a native window and can't be built in a unit test);
+  `find`'s outlines get at most 20 refs (`found_refs`).
 
 ## Open questions
 

@@ -101,8 +101,11 @@ pub(super) enum Stage {
     Load,
     /// The act's script or DevTools call is running.
     Run,
-    /// Looking at the target (`locate`, or `focusEditable` for a key).
+    /// Looking at the target (`locate`, or `focusEditable` for a key). For a screenshot: the
+    /// viewport's size.
     Locate,
+    /// A screenshot waits for the highlight to hide, then is taken with these parameters.
+    Hide(Value),
     /// Acting on the target `locate` described.
     Touch(Value),
     /// After a click or Enter: a navigation may start; wait for it to finish.
@@ -759,7 +762,7 @@ impl Browser {
                 }
                 self.start_act()
             }
-            Stage::Run | Stage::Locate | Stage::Touch(_) => now < deadline || self.op_fail("The page didn't respond in time."),
+            Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) => now < deadline || self.op_fail("The page didn't respond in time."),
             Stage::Settle { since, summary, url } => {
                 let loading = tab.loading;
                 if (loading && now < deadline) || now.duration_since(since) < SETTLE {
@@ -798,8 +801,12 @@ impl Browser {
         if url.starts_with(UI_ORIGIN) || !(url.starts_with("http://") || url.starts_with("https://")) {
             return self.op_fail("This page is part of the browser itself (or has no address); the agent can't act on it.");
         }
+        self.ensure_glow(tab_id);
         match act {
-            Act::Read => self.op_script("snapshot", json!({ "maxChars": READ_CHARS, "maxElements": READ_ELEMENTS }), Stage::Run),
+            Act::Read => {
+                self.page_eval(tab_id, "sweep", json!({}));
+                self.op_script("snapshot", json!({ "maxChars": READ_CHARS, "maxElements": READ_ELEMENTS }), Stage::Run)
+            }
             Act::Find(q) => self.op_script("find", json!({ "query": q, "limit": 20 }), Stage::Run),
             Act::Scroll(input) => {
                 let mut args = json!({ "direction": input["direction"] });
@@ -867,31 +874,40 @@ impl Browser {
         let (stage, act, tab) = (op.stage.clone(), op.act.clone(), op.tab);
         let value: Value = match result {
             Ok(s) => page_value(&s),
+            // Hiding the highlight is only drawing: the screenshot goes ahead.
+            Err(_) if matches!(stage, Stage::Hide(_)) => Value::Null,
             Err(e) => return self.op_fail(&format!("The page couldn't run that: {e}")),
         };
         let script_error = || value["error"].as_str().unwrap_or("The page script couldn't run on this page.").to_string();
         match (stage, act) {
-            (Stage::Locate, Act::Screenshot) => {
+            // The model sees the page as it is: the highlight hides first (it keeps its state)
+            // and comes back after.
+            (Stage::Locate, Act::Screenshot) => self.op_script("highlightHide", json!({ "forShot": true }), Stage::Hide(screenshot_params(&value))),
+            (Stage::Hide(params), Act::Screenshot) => {
                 let req = self.agent.next_request();
                 let Some(view) = self.tab(tab).and_then(|t| t.view.clone()) else { return self.op_fail("The tab isn't loaded.") };
-                if !view.cdp("Page.captureScreenshot", &screenshot_params(&value).to_string(), req) {
+                if !view.cdp("Page.captureScreenshot", &params.to_string(), req) {
                     return self.op_fail("The screenshot failed.");
                 }
                 self.op_wait(req, Stage::Run)
             }
-            (Stage::Run, Act::Screenshot) => match value["data"].as_str() {
-                Some(data) => {
-                    let note = format!("Screenshot of tab {tab} as it shows now.");
-                    self.op_done(ToolOutput::Image { base64: data.to_string(), media_type: "image/jpeg", note }, None)
+            (Stage::Run, Act::Screenshot) => {
+                self.page_eval(tab, "highlightRestore", json!({}));
+                match value["data"].as_str() {
+                    Some(data) => {
+                        let note = format!("Screenshot of tab {tab} as it shows now.");
+                        self.op_done(ToolOutput::Image { base64: data.to_string(), media_type: "image/jpeg", note }, None)
+                    }
+                    None => self.op_fail("The screenshot failed."),
                 }
-                None => self.op_fail("The screenshot failed."),
-            },
+            }
             (Stage::Run, _) | (Stage::Locate, _) if value["ok"] != true => self.op_fail(&script_error()),
             (Stage::Run, Act::Read) => {
                 let text = self.format_snapshot(tab, &value);
                 self.op_done(ToolOutput::Text(text), None)
             }
             (Stage::Run, Act::Find(_)) => {
+                self.page_eval(tab, "flash", json!({ "refs": found_refs(&value) }));
                 let text = self.format_find(tab, &value);
                 self.op_done(ToolOutput::Text(text), None)
             }
@@ -969,10 +985,8 @@ impl Browser {
         };
         let (x, y) = (loc["x"].as_f64().unwrap_or(0.0), loc["y"].as_f64().unwrap_or(0.0));
         let r = input["ref"].clone();
-        // The agent's pointer, where it's about to act.
-        if name != "press_key" {
-            view.eval(&self.page_call("pointer", &json!({ "x": x, "y": y, "click": name == "click" })));
-        }
+        // The ring on what it's about to act on (fire-and-forget: drawing never fails a step).
+        view.eval(&self.page_call("highlight", &highlight_args(name, input)));
         match name {
             "click" => {
                 let mouse = |kind: &str| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }).to_string();
@@ -1016,6 +1030,9 @@ impl Browser {
     fn touch_done(&mut self, name: &str, input: &Value, loc: &Value, value: &Value) -> bool {
         if value["ok"] == false {
             return self.op_fail(value["error"].as_str().unwrap_or("That didn't work on this page."));
+        }
+        if let Some(tab) = self.agent.op.as_ref().map(|op| op.tab) {
+            self.page_eval(tab, "highlightDone", json!({ "ok": true }));
         }
         let label = policy::short(loc["name"].as_str().unwrap_or_default(), 60);
         let what = if label.is_empty() { "it".to_string() } else { format!("“{label}”") };
@@ -1063,15 +1080,42 @@ impl Browser {
 
     fn op_fail(&mut self, msg: &str) -> bool {
         if let Some(op) = self.agent.op.take() {
+            match (&op.stage, &op.act) {
+                // The ring is on the target: "Couldn't click".
+                (Stage::Touch(_), _) => self.page_eval(op.tab, "highlightDone", json!({ "ok": false })),
+                (_, Act::Screenshot) => self.page_eval(op.tab, "highlightRestore", json!({})),
+                _ => {}
+            }
             self.finish_call(&op.call.id, op.row, Outcome::Failed(msg.to_string()));
         }
         false
     }
 
-    /// Hide the agent's pointer in a tab.
-    pub(super) fn hide_pointer(&self, tab: TabId) {
+    /// A fire-and-forget page call (the highlight's drawing): no result, never fails a step.
+    pub(super) fn page_eval(&self, tab: TabId, f: &str, args: Value) {
         if let Some(v) = self.tab(tab).filter(|t| t.url.starts_with("http")).and_then(|t| t.view.as_ref()) {
-            v.eval(&self.page_call("pointerHide", &json!({})));
+            v.eval(&self.page_call(f, &args));
+        }
+    }
+
+    /// The edge glow on the tab the agent works in, once per page (a navigation drops it with
+    /// the old document); the tab it worked in before loses its ring and glow.
+    fn ensure_glow(&mut self, tab: TabId) {
+        if self.agent.glow_tab == Some(tab) {
+            return;
+        }
+        if let Some(old) = self.agent.glow_tab {
+            self.hide_highlight(old);
+        }
+        self.page_eval(tab, "glow", json!({ "on": true }));
+        self.agent.glow_tab = Some(tab);
+    }
+
+    /// Take the agent's ring, glow, badges and outlines off a tab.
+    pub(super) fn hide_highlight(&mut self, tab: TabId) {
+        self.page_eval(tab, "highlightHide", json!({}));
+        if self.agent.glow_tab == Some(tab) {
+            self.agent.glow_tab = None;
         }
     }
 
@@ -1242,6 +1286,24 @@ fn page_target(name: &str, input: &Value, loc: &Value) -> (String, Target) {
         _ => format!("Press {key} on"),
     };
     (verb, target)
+}
+
+/// What the working highlight says while a touch runs (`highlight` in `ui/agent-page.js`): the
+/// page adds the element's own name ("Clicking · Label as"). Never what's being typed.
+fn highlight_args(name: &str, input: &Value) -> Value {
+    let r = input["ref"].clone();
+    match name {
+        "type_text" => json!({ "ref": r, "mode": "type", "label": "Typing" }),
+        "select_option" => json!({ "ref": r, "mode": "choose", "label": "Choosing", "detail": policy::short(input["value"].as_str().unwrap_or_default(), 40) }),
+        // A key goes to whatever has focus; the page rings that (or its edge).
+        "press_key" => json!({ "mode": "key", "label": policy::short(&format!("Pressing {}", input["key"].as_str().unwrap_or_default()), 40) }),
+        _ => json!({ "ref": r, "mode": "click", "label": "Clicking" }),
+    }
+}
+
+/// The refs `find` found, for its brief outlines on the page (at most 20).
+fn found_refs(v: &Value) -> Value {
+    Value::Array(v["elements"].as_array().into_iter().flatten().filter_map(|e| e["ref"].as_str()).take(20).map(|r| json!(r)).collect())
 }
 
 /// What a script or DevTools call returned: the engine's JSON, in which a page call's result is
@@ -1462,6 +1524,30 @@ mod tests {
         assert_eq!(page_value(r#"{"data":"iVBOR"}"#), json!({ "data": "iVBOR" }));
         assert_eq!(page_value(""), Value::Null);
         assert_eq!(page_value(r#""null""#), Value::Null);
+    }
+
+    #[test]
+    fn every_touch_draws_the_highlight() {
+        let click = highlight_args("click", &json!({ "ref": "e4" }));
+        assert_eq!(click, json!({ "ref": "e4", "mode": "click", "label": "Clicking" }));
+        let typing = highlight_args("type_text", &json!({ "ref": "e5", "text": "secret words" }));
+        assert_eq!(typing, json!({ "ref": "e5", "mode": "type", "label": "Typing" }), "never what's typed");
+        let choose = highlight_args("select_option", &json!({ "ref": "e6", "value": "Newest first" }));
+        assert_eq!(choose, json!({ "ref": "e6", "mode": "choose", "label": "Choosing", "detail": "Newest first" }));
+        // A key goes to the focused element: no ref.
+        let key = highlight_args("press_key", &json!({ "key": "Enter" }));
+        assert_eq!(key, json!({ "mode": "key", "label": "Pressing Enter" }));
+        let long = highlight_args("press_key", &json!({ "key": "x".repeat(100) }));
+        assert!(long["label"].as_str().unwrap().chars().count() <= 40, "{long}");
+    }
+
+    #[test]
+    fn find_flashes_what_it_found() {
+        let found = json!({ "elements": [{ "ref": "e1" }, { "name": "no ref" }, { "ref": "e9" }] });
+        assert_eq!(found_refs(&found), json!(["e1", "e9"]));
+        let many = json!({ "elements": (0..30).map(|i| json!({ "ref": format!("e{i}") })).collect::<Vec<_>>() });
+        assert_eq!(found_refs(&many).as_array().unwrap().len(), 20);
+        assert_eq!(found_refs(&json!({})), json!([]));
     }
 
     #[test]

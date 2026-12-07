@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Highlight</title>
+<style>
+  body { margin: 0; font: 14px/1.4 sans-serif; background: #fff; color: #111; }
+  body.dark { background: #121212; color: #eee; }
+  body.dark button, body.dark select, body.dark input { background: #2a2a2a; color: #eee; border: 1px solid #444; }
+  header { position: fixed; top: 0; left: 0; right: 0; height: 48px; box-sizing: border-box; background: #f4f4f4;
+    display: flex; align-items: center; gap: 8px; padding: 0 16px; z-index: 10; }
+  body.dark header { background: #1d1d1d; }
+  main { padding: 64px 16px 16px; }
+  #box { height: 120px; width: 300px; overflow: auto; border: 1px solid #ccc; }
+  #box .item { height: 40px; display: flex; align-items: center; padding: 0 8px; }
+  #round { border-radius: 30px; padding: 8px 20px; }
+  #soft { border-radius: 6px; padding: 6px 12px; }
+  #square { border-radius: 0; }
+  #tiny { width: 10px; height: 10px; padding: 0; border: 0; background: #888; vertical-align: middle; }
+  #same { width: 320px; height: 110px; border: 4px solid #ccc; padding: 3px; }
+  #list { list-style: none; padding: 0; margin: 0; }
+  #list li { height: 28px; }
+  #far { margin-top: 2400px; }
+</style>
+</head>
+<body>
+<header><button id="menu">Menu</button><input id="search" aria-label="Search mail" placeholder="Search">
+  <button id="settings" style="margin-left: auto">Settings</button></header>
+<main>
+  <p><button id="label">Label as</button> <button id="round">Archive</button> <button id="soft">Soft</button>
+    <button id="square">Square</button> <button id="tiny" aria-label="Tiny"></button></p>
+  <p><select id="sort" aria-label="Sort"><option>Oldest first</option><option>Newest first</option></select></p>
+  <div id="box"></div>
+  <p><iframe id="same" title="Same frame" src="frame-same.html"></iframe></p>
+  <p><button id="removable">Removable</button>
+    <button id="evil">&lt;img src=x onerror="window.__pwned=1"&gt; and a very long name that goes on and on and on</button></p>
+  <ul id="list"></ul>
+  <p id="far"><button id="farbtn">Far button</button></p>
+</main>
+<script>
+  window.__labelClicks = 0;
+  document.getElementById("label").addEventListener("click", () => window.__labelClicks++);
+  const box = document.getElementById("box");
+  for (let i = 1; i <= 12; i++) {
+    const d = document.createElement("div");
+    d.className = "item";
+    const b = document.createElement("button");
+    b.id = "item" + i;
+    b.textContent = "Item " + i;
+    d.append(b);
+    box.append(d);
+  }
+  const list = document.getElementById("list");
+  for (let i = 1; i <= 24; i++) {
+    const li = document.createElement("li");
+    li.innerHTML = '<label><input type="checkbox" id="row' + i + '"> Row ' + i + "</label>";
+    list.append(li);
+  }
+</script>
+</body>
+</html>

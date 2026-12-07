@@ -784,6 +784,7 @@ impl Browser {
                     tab.loading = true;
                     tab.crashed = false;
                 }
+                self.on_tab_navigating_for_agent(id);
                 // Until the new page says otherwise, assume the web's default white
                 // (pages without a background are drawn on this color).
                 let color = if uri.starts_with(UI_ORIGIN) { self.palette.page } else { WHITE };
