@@ -1251,7 +1251,7 @@ await check("agent dock: at the size it asks for, every button is on screen (bus
   const tab = { id: 2, title: "A page with a rather long title about weekend trips", url: "https://example.org/", favicon: "" };
   await deliver(page, agentState({ mode: "dock", phase: "acting", step: "reading the page with the long title and more", tab }));
   await fitDock(page);
-  eq(await allInside(page, ".dock button"), [true, true]);
+  eq(await allInside(page, ".dock button"), [true, true, true]);
   await deliver(page, agentState({ mode: "dock", phase: "idle", dockText: "Done. Found two options and put them side by side.", tab }));
   await fitDock(page);
   eq(await allInside(page, ".dock button"), [true, true]);
@@ -1467,6 +1467,139 @@ await check("agent: a Remembered line under the answer, with Undo", async () => 
   eq(await page.evaluate(() => document.querySelectorAll(".memory-row button").length), 0);
   eq(await page.evaluate(() => document.querySelector(".memory-row .undone").textContent), "Undone");
   await page.close();
+});
+
+// ------------------------------------------------------------------ steering and take over (07)
+const shown = (page, sel) => page.evaluate((s) => { const e = document.querySelector(s); return !!e && !e.hidden && e.getClientRects().length > 0; }, sel);
+const texts = (page, sel) => page.evaluate((s) => [...document.querySelectorAll(s)].filter((e) => e.getClientRects().length).map((e) => e.innerText.trim()), sel);
+
+await check("agent: while it works, Send has a menu with Send now, and Ctrl+Enter sends now", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  eq(await shown(page, "#send-more"), false, "no menu while idle:");
+  await page.click("#input");
+  await page.keyboard.type("first");
+  await page.keyboard.press("Control+Enter");
+  eq((await sent(page)).pop(), { cmd: "send", text: "first" }, "idle, Ctrl+Enter just sends:");
+  await deliver(page, agentState({ phase: "acting", chat: { id: 1, title: "", rows: steps } }));
+  eq(await page.evaluate(() => document.querySelector("#input").placeholder), "Add to the task while it works");
+  await page.keyboard.type("no, the Work label");
+  eq(await shown(page, "#send-more"), true, "the menu next to Send:");
+  await page.click("#send-more");
+  eq(await texts(page, "#menu .mi"), ["Send\nEnter", "Send now\nCtrl+Enter"], "its items:");
+  await page.click("#menu .mi:nth-of-type(2)");
+  eq((await sent(page)).pop(), { cmd: "sendNow", text: "no, the Work label" });
+  eq(await page.evaluate(() => document.querySelector("#input").value), "");
+  await page.click("#input");
+  await page.keyboard.type("later");
+  await page.click("#send-more");
+  await page.click("#menu .mi:nth-of-type(1)");
+  eq((await sent(page)).pop(), { cmd: "send", text: "later" });
+  await page.keyboard.type("now please");
+  await page.keyboard.press("Control+Enter");
+  eq((await sent(page)).pop(), { cmd: "sendNow", text: "now please" });
+  await page.keyboard.type("queued");
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "send", text: "queued" });
+  // Skipped steps look skipped, and the course change shows as a note.
+  const rows = [...steps, { id: 4, kind: "step", text: "Clicking", detail: "Not run", state: "skipped", undo: false },
+    { id: 5, kind: "user", text: "now please", detail: "" }, { id: 6, kind: "note", text: "Changing course…", detail: "" }];
+  await deliver(page, agentState({ phase: "thinking", chat: { id: 1, title: "", rows } }));
+  eq(await page.evaluate(() => document.querySelectorAll(".step.skipped").length), 1);
+  eq(await page.evaluate(() => document.querySelector(".divider-note").textContent), "Changing course…");
+  await page.close();
+});
+
+await check("agent: Take over and Hand back in the header; a paused task says so with Continue and Stop", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  eq(await shown(page, "#takeover"), false, "not while idle:");
+  await deliver(page, agentState({ phase: "acting", chat: { id: 1, title: "", rows: steps } }));
+  eq([await shown(page, "#takeover"), (await texts(page, "#takeover"))[0]], [true, "Take over"]);
+  await page.click("#takeover");
+  eq((await sent(page)).pop(), { cmd: "takeOver" });
+  await deliver(page, agentState({ phase: "acting", paused: { by: "takeover", long: false }, chat: { id: 1, title: "", rows: steps } }));
+  eq((await texts(page, "#takeover"))[0], "Hand back");
+  await page.click("#takeover");
+  eq((await sent(page)).pop(), { cmd: "resume" });
+  eq((await texts(page, ".paused h3"))[0], "Paused while you use this tab");
+  eq(await texts(page, ".paused button"), ["Hand back", "Stop\nEsc"]);
+  // Paused by a click in the tab: Continue.
+  await deliver(page, agentState({ phase: "acting", paused: { by: "input", long: false }, chat: { id: 1, title: "", rows: steps } }));
+  eq(await texts(page, ".paused button"), ["Continue", "Stop\nEsc"]);
+  await page.click(".paused [data-act=resume]");
+  eq((await sent(page)).pop(), { cmd: "resume" });
+  await page.click(".paused [data-act=stop]");
+  eq((await sent(page)).pop(), { cmd: "stop" });
+  await deliver(page, agentState({ phase: "acting", paused: { by: "input", long: true }, chat: { id: 1, title: "", rows: steps } }));
+  eq((await texts(page, ".paused h3"))[0], "Paused. Continue when you're done.");
+  await page.close();
+});
+
+const handoff = (tab = null) => ({ kind: "handoff", id: 12, title: "The agent needs you on accounts.google.com", body: "Sign in with your account, then press Done.",
+  yes: "Done", no: "Not now", warn: false, url: "", tab });
+
+await check("agent: the hand-off card has Show me, Done and Stop; Esc stops instead of saying no", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ phase: "asking", ask: handoff(), chat: { id: 1, title: "", rows: steps } }));
+  eq((await texts(page, ".ask h3"))[0], "The agent needs you on accounts.google.com");
+  eq(await texts(page, ".ask .actions button"), ["Show me", "Done\nEnter", "Stop\nEsc"]);
+  eq(await shown(page, "#takeover"), false, "no Take over on a hand-off:");
+  await page.click('.ask [data-act="showMe"]');
+  eq((await sent(page)).pop(), { cmd: "showMe" });
+  await page.click('.ask [data-approve="yes"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 12, yes: true });
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press("Escape");
+  eq((await sent(page)).pop(), { cmd: "stop" });
+  await page.click('.ask [data-act="stop"]');
+  eq((await sent(page)).pop(), { cmd: "stop" });
+  eq((await sent(page)).filter((m) => m.cmd === "approve" && !m.yes), [], "never a no:");
+  await page.close();
+});
+
+await check("agent dock: Take over while busy; paused, Continue and Stop; a hand-off; all on screen", async () => {
+  const page = await newPage("agent.html", 380, 52);
+  const tab = { id: 2, title: "Inbox", url: "https://mail.example/", favicon: "" };
+  await deliver(page, agentState({ mode: "dock", phase: "acting", step: "clicking", tab }));
+  await fitDock(page);
+  eq(await texts(page, ".dock button"), ["Take over", "Stop\nEsc", "Open chat"]);
+  await page.click('.dock [data-act="takeOver"]');
+  eq((await sent(page)).pop(), { cmd: "takeOver" });
+  await deliver(page, agentState({ mode: "dock", phase: "acting", paused: { by: "input", long: false }, tab }));
+  await fitDock(page);
+  eq((await texts(page, ".dock-what"))[0], "Paused while you use this tab");
+  eq(await texts(page, ".dock button"), ["Continue", "Stop\nEsc", "Open chat"]);
+  eq((await allInside(page, ".dock button")).every(Boolean), true, "paused buttons inside:");
+  await page.click('.dock [data-act="resume"]');
+  eq((await sent(page)).pop(), { cmd: "resume" });
+  await deliver(page, agentState({ mode: "dock", phase: "acting", paused: { by: "takeover", long: true }, tab }));
+  await fitDock(page);
+  eq((await texts(page, ".dock-what"))[0], "Paused. Continue when you're done.");
+  eq((await texts(page, ".dock button"))[0], "Hand back");
+  await deliver(page, agentState({ mode: "dock", phase: "asking", ask: handoff(tab), tab }));
+  await fitDock(page);
+  eq(await texts(page, ".dock .actions button"), ["Show me", "Done\nEnter", "Stop\nEsc"]);
+  eq((await allInside(page, ".dock button")).every(Boolean), true, "hand-off buttons inside:");
+  await page.keyboard.press("Escape");
+  eq((await sent(page)).pop(), { cmd: "stop" });
+  // A narrow card keeps the buttons that act.
+  await page.setViewportSize({ width: 160, height: 52 });
+  await deliver(page, agentState({ mode: "dock", phase: "acting", paused: { by: "input", long: false }, tab }));
+  await fitDock(page, 160);
+  eq((await allInside(page, ".dock button")).every(Boolean), true, "narrow paused buttons inside:");
+  eq(await texts(page, ".dock button"), ["Continue", "Stop"]);
+  await page.close();
+});
+
+await check("the agent's tab in the sidebar: paused says so", async () => {
+  await deliver(ui, { ...baseState, tabs: baseState.tabs.map((t) => (t.id === 5 ? { ...t, agent: { state: "paused", step: "clicking" } } : t)) });
+  const row = await ui.evaluate(() => {
+    const e = document.querySelector('.tab[data-id="5"]');
+    return { cls: [...e.classList].filter((c) => ["agent", "needs", "paused"].includes(c)), sub: e.querySelector(".tab-sub").innerText };
+  });
+  eq(row, { cls: ["agent", "paused"], sub: "Agent paused" });
+  await deliver(ui, baseState);
 });
 
 await check("agent: talks to the macOS host through window.ipc", async () => {

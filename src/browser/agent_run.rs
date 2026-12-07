@@ -14,6 +14,8 @@
 //! Memory (`agent::memory`): a chat's first message carries what's remembered about the user,
 //! and after a task a small request picks up anything new, shown as "Remembered: …" with Undo.
 
+mod steer;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
@@ -130,6 +132,8 @@ pub(super) struct AgentUi {
     pub phase: Phase,
     /// The tab it works in.
     pub tab: Option<TabId>,
+    /// The tab whose page shows the working highlight's edge glow (until it navigates).
+    pub glow_tab: Option<TabId>,
     queue: VecDeque<ToolCall>,
     pub op: Option<Op>,
     ask: Option<Ask>,
@@ -197,6 +201,10 @@ pub(super) struct AgentUi {
     /// Something finished outside the event that started it (a tab loaded, a tab closed):
     /// carry on at the end of this batch of events.
     kick: bool,
+    /// Send now, pausing while the user uses the tab, and hand-offs (07).
+    steer: steer::Steer,
+    /// Our own last `focus_content` into a tab (Windows: it raises the same focus event as a click).
+    focus_by_us: Option<(TabId, Instant)>,
 }
 
 impl AgentUi {
@@ -235,6 +243,7 @@ impl AgentUi {
             cancel: Arc::new(AtomicBool::new(false)),
             phase: Phase::Idle,
             tab: None,
+            glow_tab: None,
             queue: VecDeque::new(),
             op: None,
             ask: None,
@@ -275,6 +284,8 @@ impl AgentUi {
             focus_seq: 0,
             script_id: format!("_ag{}", oauth::random_token(12).replace('-', "_")),
             kick: false,
+            steer: steer::Steer::default(),
+            focus_by_us: None,
             settings,
             grants,
         };
@@ -538,6 +549,11 @@ impl AgentUi {
         self.phase != Phase::Idle
     }
 
+    /// Paused while the user uses the tab: no new call starts (07).
+    pub fn holds_calls(&self) -> bool {
+        self.steer.paused.is_some()
+    }
+
     pub fn is_signin_tab(&self, id: TabId) -> bool {
         self.signin.as_ref().is_some_and(|s| s.tab == Some(id))
     }
@@ -789,6 +805,7 @@ impl Browser {
         match (self.agent.open, self.agent.phase) {
             (true, _) => "open",
             (false, Phase::Asking) => "attn",
+            (false, _) if self.agent.holds_calls() => "attn",
             (false, Phase::Idle) => "off",
             (false, _) => "busy",
         }
@@ -800,7 +817,7 @@ impl Browser {
             return Value::Null;
         }
         json!({
-            "state": if self.agent.phase == Phase::Asking { "needs" } else { "run" },
+            "state": if self.agent.phase == Phase::Asking { "needs" } else if self.agent.holds_calls() { "paused" } else { "run" },
             "step": self.agent.current_step(),
         })
     }
@@ -866,6 +883,10 @@ impl Browser {
                 true,
                 String::new(),
             ),
+            Approval::Handoff { what, origin } => {
+                let (title, body) = steer::handoff_card(what, origin);
+                (title, body, "Done".to_string(), false, String::new())
+            }
         };
         let items = match &ask.approval {
             Approval::SensitiveMany { items, .. } => sensitive_many_items(items),
@@ -873,6 +894,7 @@ impl Browser {
         };
         let no = if matches!(ask.approval, Approval::CheckIn { .. }) { "Stop here" } else { "Not now" };
         json!({
+            "kind": if matches!(ask.approval, Approval::Handoff { .. }) { "handoff" } else { "ask" },
             "id": ask.row,
             "title": title,
             "body": body,
@@ -920,6 +942,7 @@ impl Browser {
             "live": { "text": a.live_text, "note": a.live_note, "tool": a.live_tool },
             "phase": match a.phase { Phase::Idle => "idle", Phase::Thinking => "thinking", Phase::Acting => "acting", Phase::Asking => "asking" },
             "step": a.current_step(),
+            "paused": self.pause_json(),
             "ask": a.ask.as_ref().map(|k| self.ask_json(k)),
             "tab": a.tab.map(|t| self.tab_json(t)),
             "current": self.active.map(|t| self.tab_json(t)),
@@ -965,6 +988,12 @@ impl Browser {
                 self.agent.draft = None;
                 self.agent_start(&text("text"), tab);
             }
+            "sendNow" => {
+                self.agent.draft = None;
+                self.steer(&text("text"));
+            }
+            "takeOver" => self.take_over(),
+            "resume" => self.resume_task(),
             "stop" => self.stop_agent("Stopped."),
             cmd @ ("notes" | "closeNotes" | "noteSave" | "noteOff" | "noteDelete") => self.notes_message(cmd, &msg),
             "approve" => {
@@ -1382,6 +1411,7 @@ impl Browser {
         a.run += 1;
         a.cancel = Arc::new(AtomicBool::new(false));
         a.phase = Phase::Thinking;
+        a.steer.now = false;
         a.live_text.clear();
         a.live_note.clear();
         a.live_tool.clear();
@@ -1457,6 +1487,13 @@ impl Browser {
             }
             Err(e) => return self.agent_error(e),
         };
+        if self.agent.holds_calls() {
+            // Paused: it waits for Continue (or a new message).
+            self.agent.steer.held = Some(turn);
+            self.agent.phase = Phase::Acting;
+            return self.agent_changed();
+        }
+        let a = &mut self.agent;
         let empty = turn.raw.as_array().is_some_and(Vec::is_empty) || turn.raw.is_null();
         if turn.raw.as_array().is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "compaction")) {
             a.add_row(RowKind::Notice, "Older steps were summarized to make room.", "");
@@ -1529,6 +1566,7 @@ impl Browser {
     }
 
     fn push_pending(&mut self) {
+        self.agent.take_reread();
         if !self.agent.pending.is_empty() {
             let text = std::mem::take(&mut self.agent.pending).join("\n\n");
             self.agent.chat.history.push(Item::User(text));
@@ -1538,8 +1576,12 @@ impl Browser {
     /// Run the next tool call of the turn, or send the results back once all are in.
     pub(super) fn next_call(&mut self) {
         loop {
-            if self.agent.phase == Phase::Idle || self.agent.op.is_some() || self.agent.ask.is_some() {
+            if self.agent.phase == Phase::Idle || self.agent.op.is_some() || self.agent.ask.is_some() || self.agent.holds_calls() {
                 return;
+            }
+            if self.agent.steer.now {
+                // Send now, or Continue after a pause: the rest of the turn isn't run.
+                return self.drop_turn();
             }
             let Some(call) = self.agent.queue.pop_front() else {
                 self.agent.chat.close_calls("No result.");
@@ -1608,6 +1650,7 @@ impl Browser {
             ),
             Outcome::Failed(m) => (ToolResult::error(call_id, m.clone()), StepState::Failed, m, None, None),
             Outcome::Declined(m) => (ToolResult::error(call_id, m), StepState::Declined, String::new(), None, None),
+            Outcome::Skipped(m) => (ToolResult::error(call_id, m), StepState::Skipped, "Not run".to_string(), None, None),
         };
         let has_undo = undo.is_some();
         if let Some(u) = undo {
@@ -1659,7 +1702,9 @@ impl Browser {
             self.push_pending();
             return self.send_request();
         }
-        if yes {
+        if yes && matches!(ask.approval, Approval::Handoff { .. }) {
+            self.handoff_done(ask);
+        } else if yes {
             match &ask.approval {
                 Approval::Site { origin } => {
                     self.agent.grants.sites.insert(origin.clone());
@@ -1698,8 +1743,9 @@ impl Browser {
 
     /// Esc: "Not now" to a question on screen, otherwise stop.
     pub(super) fn agent_escape(&mut self) {
-        match self.agent.ask.as_ref().map(|a| a.row) {
+        match self.agent.ask.as_ref().filter(|a| !matches!(a.approval, Approval::Handoff { .. })).map(|a| a.row) {
             Some(id) => self.approve(id, false),
+            // A hand-off has no "Not now": Esc stops.
             None => self.stop_agent("Stopped."),
         }
     }
@@ -1734,6 +1780,7 @@ impl Browser {
         a.queue.clear();
         a.op = None;
         a.ask = None;
+        a.steer = steer::Steer::default();
         a.live_text.clear();
         a.live_note.clear();
         a.live_tool.clear();
@@ -1754,8 +1801,9 @@ impl Browser {
         a.dock_until = Some(Instant::now() + DOCK_LINGER);
         AGENT_BUSY.set(false);
         self.host.kill_timer(TIMER_AGENT);
-        if let Some(t) = tab {
-            self.hide_pointer(t);
+        let glow = self.agent.glow_tab.filter(|&g| Some(g) != tab);
+        for t in [tab, glow].into_iter().flatten() {
+            self.hide_highlight(t);
         }
         self.extract_memory();
         self.agent_changed();
@@ -1809,6 +1857,9 @@ impl Browser {
             self.host.kill_timer(TIMER_AGENT);
             return;
         }
+        if self.agent.pause_tick(Instant::now()) {
+            self.agent_changed();
+        }
         if self.agent.op.is_some() {
             self.agent_continue();
         }
@@ -1818,11 +1869,19 @@ impl Browser {
         if self.agent.op.as_ref().is_some_and(|o| o.tab == id && matches!(o.stage, Stage::Load)) {
             self.agent.kick = true;
         }
+        self.glow_after_load(id);
         // The new tab page gets its tiles.
         if let Some(view) = self.tab(id).and_then(|t| t.view.clone()) {
             if view.state().url.as_deref() == Some(NEW_TAB_URL) {
                 view.post_json(&self.new_tab_tiles().to_string());
             }
+        }
+    }
+
+    /// A tab started loading a new page: the old document's highlight went with it.
+    pub(super) fn on_tab_navigating_for_agent(&mut self, id: TabId) {
+        if self.agent.glow_tab == Some(id) {
+            self.agent.glow_tab = None;
         }
     }
 
@@ -1842,6 +1901,9 @@ impl Browser {
         if self.agent.tab == Some(id) {
             self.agent.tab = None;
             self.agent.dirty = true;
+        }
+        if self.agent.glow_tab == Some(id) {
+            self.agent.glow_tab = None;
         }
     }
 }

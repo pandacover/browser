@@ -3,15 +3,16 @@
 //
 // The host sends {type:"state", mode:"panel"|"dock", setup, provider, models, effort, efforts,
 // chat:{id, title, rows}, live:{text, note, tool}, phase:"idle"|"thinking"|"acting"|"asking",
-// step, ask, tab, current, here, lastRun, dockText, history, keepChats, keepChoices, draft,
-// draftSeq, focus, keys, memory}. history: saved chats, newest first; keepChoices: [{value, label}].
+// step, paused:null|{by:"input"|"takeover", long}, ask:{kind:"ask"|"handoff", ...}, tab, current,
+// here, lastRun, dockText, history, keepChats, keepChoices, draft, draftSeq, focus, keys, memory}.
+// history: saved chats, newest first; keepChoices: [{value, label}].
 // memory, only while the memory view is open: {enabled, about:[{index, text}],
 // sites:[{host, file, notes:[{index, text}]}]}.
 // Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step"|"resume"|"memory", text, detail,
 // state?, undo?, link?, memoryId?, undone?}.
 // A long task's check-in is an ask like any other ("Keep going" / "Stop here").
 //
-// We send: ready | send {text} | stop | approve {id, yes} | undo {id} | setup {provider, key} |
+// We send: ready | send {text} | sendNow {text} | takeOver | resume | stop | approve {id, yes} | undo {id} | setup {provider, key} |
 // signIn | cancelSignIn | changeProvider | closeSetup | useProvider {provider} | forget {provider} |
 // chooseModel {model} | effort {effort} | newChat | openChat {id} | deleteChat {id} |
 // deleteAllChats | keepChats {keep} | continue | close | open | showMe | openLink {url} |
@@ -47,6 +48,8 @@ const I = {
   swap: '<svg viewBox="0 0 16 16"><path d="M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13"/></svg>',
   note: '<svg viewBox="0 0 16 16"><path d="M4.25 2.75h7.5v10.5L8 10.75l-3.75 2.5z"/></svg>',
   read: '<svg viewBox="0 0 16 16"><path d="M3.75 2.75h5.5l3 3v7.5h-8.5zM9.25 2.75v3h3M6 8.5h4M6 10.75h2.75"/></svg>',
+  skip: '<svg viewBox="0 0 16 16"><path d="M4.5 8h7"/></svg>',
+  pause: '<svg viewBox="0 0 16 16"><path d="M6 4v8M10 4v8"/></svg>',
 };
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -127,7 +130,7 @@ function reconcile(box, blocks) {
 
 // ------------------------------------------------------------------ transcript
 
-const STEP_ICON = { run: I.spinner, done: I.check, fail: I.warn, declined: I.x };
+const STEP_ICON = { run: I.spinner, done: I.check, fail: I.warn, declined: I.x, skipped: I.skip };
 
 function stepHtml(r) {
   const undo = r.undo ? `<button class="undo" data-undo="${r.id}">Undo</button>` : "";
@@ -137,11 +140,28 @@ function stepHtml(r) {
 
 function askHtml(a) {
   if (!a) return "";
+  if (a.kind === "handoff") {
+    // The user does a step in the page: no "No", Stop ends the task (Esc too).
+    return `<div class="ask handoff" data-ask="${a.id}">
+    <div class="ask-head"><span class="ico">${I.hand}</span><div><h3>${esc(a.title)}</h3><p>${esc(a.body)}</p></div></div>
+    <div class="actions"><button class="btn-quiet solo" data-act="showMe">Show me</button><button class="btn-primary" data-approve="yes">${esc(a.yes)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button><button class="btn-quiet" data-act="stop">Stop<kbd>Esc</kbd></button></div>
+  </div>`;
+  }
   return `<div class="ask ${a.warn ? "warn" : ""}" data-ask="${a.id}">
     <div class="ask-head"><span class="ico">${a.warn ? I.warn : I.hand}</span><div><h3>${esc(a.title)}</h3><p>${esc(a.body)}</p></div></div>
     ${a.url ? `<div class="url">${esc(a.url)}</div>` : ""}
     ${a.items && a.items.length ? `<ul class="items">${a.items.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
     <div class="actions"><button class="btn-primary" data-approve="yes">${esc(a.yes)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button><button class="btn-quiet" data-approve="no">${esc(a.no)}<kbd>Esc</kbd></button></div>
+  </div>`;
+}
+
+/** The task waits while the user uses its tab (a click there, or Take over). */
+const pausedText = (p) => (p.long ? "Paused. Continue when you're done." : "Paused while you use this tab");
+const resumeLabel = (p) => (p.by === "takeover" ? "Hand back" : "Continue");
+function pausedHtml(p) {
+  return `<div class="ask paused">
+    <div class="ask-head"><span class="ico">${I.pause}</span><div><h3>${esc(pausedText(p))}</h3><p>The agent goes on from the page as you leave it.</p></div></div>
+    <div class="actions"><button class="btn-primary solo" data-act="resume">${resumeLabel(p)}</button><button class="btn-quiet" data-act="stop">Stop<kbd>Esc</kbd></button></div>
   </div>`;
 }
 
@@ -191,6 +211,7 @@ function renderTranscript() {
     }
   }
   if (s.ask) blocks.push({ key: `ask${s.ask.id}`, html: askHtml(s.ask) });
+  else if (s.paused) blocks.push({ key: "paused", html: pausedHtml(s.paused) });
   if (s.phase === "thinking") {
     if (s.live.text) blocks.push({ key: "live", html: `<div class="msg-agent partial">${rich(s.live.text)}</div>`, enter: false });
     else blocks.push({ key: "live-wait", html: `<div class="thinking"><span class="dot"></span><span class="shim">${esc(s.live.note || s.live.tool || "Thinking")}</span></div>` });
@@ -419,8 +440,11 @@ function renderPanel() {
   const input = $("#input");
   input.placeholder = busy ? "Add to the task while it works" : s.chat.rows.length ? "Ask a follow-up" : "Ask about this page, or tell the agent what to do";
   $("#stop").hidden = !busy;
-  $("#send").hidden = busy && !input.value.trim();
-  $("#send").disabled = !input.value.trim();
+  const handoff = s.ask && s.ask.kind === "handoff";
+  $("#takeover").hidden = !busy || handoff;
+  $("#takeover").textContent = s.paused ? "Hand back" : "Take over";
+  $("#takeover").title = s.paused ? "Let the agent go on from the page as it is" : "Pause the agent and use its tab yourself";
+  sendButtons();
   if (s.provider) {
     const html = `${mark(s.provider.id)}<b>${esc(s.provider.modelLabel)}</b>· ${esc(s.provider.account)}${I.chev.replace("<svg", '<svg class="chev"')}`;
     if ($("#model")._html !== html) {
@@ -439,19 +463,36 @@ function fit() {
   const input = $("#input");
   input.style.height = "auto";
   input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
-  if (state) {
-    $("#send").disabled = !input.value.trim();
-    $("#send").hidden = state.phase !== "idle" && !input.value.trim();
-  }
+  sendButtons();
 }
 
-function submit() {
+/** Send shows once there's something to send; while the agent works, with its menu (Send now). */
+function sendButtons() {
+  if (!state) return;
+  const text = $("#input").value.trim();
+  const busy = state.phase !== "idle";
+  $("#send").disabled = !text;
+  $("#send").hidden = busy && !text;
+  $("#send-more").hidden = !busy || !text;
+}
+
+/** Send: with the next request. Send now (while it works): changes course at once. */
+function submit(now = false) {
   const input = $("#input");
   const text = input.value.trim();
   if (!text) return;
-  send("send", { text });
+  send(now && state && state.phase !== "idle" ? "sendNow" : "send", { text });
   input.value = "";
   fit();
+}
+
+function sendMenu() {
+  openMenu($("#send-more"), [
+    { label: "Send", keys: MAC ? "↵" : "Enter", run: () => submit() },
+    { label: "Send now", keys: MAC ? "⌘↵" : "Ctrl+Enter", run: () => submit(true) },
+  ]);
+  // Back to the composer once one is chosen.
+  $("#menu").querySelectorAll(".mi").forEach((el) => el.addEventListener("click", () => $("#input").focus()));
 }
 
 // ------------------------------------------------------------------ dock
@@ -462,13 +503,20 @@ function renderDock() {
   const openChat = `<button class="dock-link" data-act="open">Open chat</button>`;
   const showMe = tab && !s.here ? `<button class="dock-link" data-act="showMe">Show me</button>` : "";
   const where = tab && !s.here ? `<span class="dock-where">${favicon(tab)}<span>${esc(tab.title)}</span></span>` : "";
+  const stop = `<button class="stop" data-act="stop"><span class="sq"></span>Stop<kbd>Esc</kbd></button>`;
   let html;
   if (s.ask) {
     const eyebrow = tab && !s.here ? `Waiting on the ${esc(tab.title)} tab` : "The agent is waiting for you";
-    html = `<div class="dock asking" data-key="ask"><div class="eyebrow">${favicon(tab)}<span>${eyebrow}</span><span class="grow"></span>${showMe}${openChat}</div>${askHtml(s.ask)}</div>`;
+    // A hand-off card has its own Show me.
+    const more = s.ask.kind === "handoff" ? "" : showMe;
+    html = `<div class="dock asking" data-key="ask"><div class="eyebrow">${favicon(tab)}<span>${eyebrow}</span><span class="grow"></span>${more}${openChat}</div>${askHtml(s.ask)}</div>`;
+  } else if (s.phase !== "idle" && s.paused) {
+    const resume = `<button class="dock-link primary" data-act="resume">${resumeLabel(s.paused)}</button>`;
+    html = `<div class="dock paused"><div class="dock-bar"><span class="node">${I.pause}</span><span class="dock-what">${esc(pausedText(s.paused))}</span>${where}<span class="vr"></span>${resume}${stop}${openChat}</div></div>`;
   } else if (s.phase !== "idle") {
     const step = s.step ? s.step[0].toUpperCase() + s.step.slice(1) : "Working";
-    html = `<div class="dock"><div class="dock-bar"><span class="node busy">${I.spinner}</span><span class="dock-what shim">${esc(step)}</span>${where}<span class="vr"></span><button class="stop" data-act="stop"><span class="sq"></span>Stop<kbd>Esc</kbd></button>${openChat}</div></div>`;
+    const takeOver = `<button class="dock-link" data-act="takeOver" title="Pause the agent and use its tab yourself">Take over</button>`;
+    html = `<div class="dock"><div class="dock-bar"><span class="node busy">${I.spinner}</span><span class="dock-what shim">${esc(step)}</span>${where}<span class="vr"></span>${takeOver}${stop}${openChat}</div></div>`;
   } else {
     html = `<div class="dock"><div class="dock-bar"><span class="node ok">${I.check}</span><span class="dock-what">${esc(s.dockText || "Done.")}</span>${where}<span class="vr"></span>${showMe}${openChat}</div></div>`;
   }
@@ -508,7 +556,8 @@ function openMenu(anchor, items) {
     .map((it) => {
       if (it === "-") return '<div class="ms"></div>';
       if (it.heading) return `<div class="mlabel">${esc(it.heading)}</div>`;
-      const mi = `<button class="mi" role="menuitem" ${it.disabled ? "disabled" : ""}><span class="tick">${it.on ? I.check : it.icon || ""}</span><span class="l">${esc(it.label)}</span></button>`;
+      const keys = it.keys ? `<kbd>${esc(it.keys)}</kbd>` : "";
+      const mi = `<button class="mi" role="menuitem" ${it.disabled ? "disabled" : ""}><span class="tick">${it.on ? I.check : it.icon || ""}</span><span class="l">${esc(it.label)}</span>${keys}</button>`;
       if (!it.del) return mi;
       // A chat: open it, or delete it with the button at its end.
       return `<div class="mi-row">${mi}<button class="mi-del" data-del="${esc(it.delId)}" title="Delete" aria-label="Delete ${esc(it.label)}" ${it.disabled ? "disabled" : ""}>${I.x}</button></div>`;
@@ -700,9 +749,15 @@ $("#input").addEventListener("input", fit);
 $("#input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    submit();
+    submit(MAC ? e.metaKey : e.ctrlKey);
   }
 });
+$("#send-more").addEventListener("click", (e) => {
+  e.stopPropagation();
+  if ($("#menu").hidden) sendMenu();
+  else closeMenu();
+});
+$("#takeover").addEventListener("click", () => send(state && state.paused ? "resume" : "takeOver"));
 $("#model").addEventListener("click", (e) => {
   e.stopPropagation();
   if ($("#menu").hidden) modelMenu();
@@ -732,6 +787,10 @@ document.addEventListener("keydown", (e) => {
   if (ask && e.key === "Enter" && !typing) {
     e.preventDefault();
     send("approve", { id: ask.id, yes: true });
+  } else if (e.key === "Escape" && ask && ask.kind === "handoff") {
+    // A hand-off has no "No": Esc stops, as it does while the agent works.
+    e.preventDefault();
+    send("stop");
   } else if (e.key === "Escape" && ask) {
     e.preventDefault();
     send("approve", { id: ask.id, yes: false });
@@ -747,4 +806,5 @@ $("#close").innerHTML = I.x;
 $("#close").title = `Close (${keyLabel("Ctrl+J")})`;
 $("#chats").insertAdjacentHTML("beforeend", I.chev);
 $("#send").innerHTML = I.up;
+$("#send-more").innerHTML = I.chev;
 send("ready");

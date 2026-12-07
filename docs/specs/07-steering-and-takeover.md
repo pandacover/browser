@@ -63,11 +63,13 @@ Scrolling, moving the mouse and selecting text don't pause it. If the user does 
 30 seconds, the dock reads "Paused. Continue when you're done." It never resumes on its own.
 
 **Take over.** The panel's header (and the dock) get **Take over** while a task runs. It
-pauses the task the same way, without needing a click on the page first. The button becomes
-**Hand back**.
+pauses the task the same way, without needing a click on the page first, and brings the tab on
+screen. The button becomes **Hand back** (it shows for any pause; the paused card says
+**Hand back** after Take over and **Continue** after a click in the tab).
 
 **Hand back / Continue.** The agent gets a note "(The user used the tab. Look at the page
-again before acting.)", re-reads the page, and goes on.
+again before acting; refs from before may point at the wrong thing.)", re-reads the page, and
+goes on. Sending a message (either way) while paused also ends the pause, with the same note.
 
 **The agent asks for a hand.** For a captcha, sign-in, code or choice, a card appears in the
 panel and dock, in the same place as today's approval card:
@@ -101,49 +103,40 @@ One new tool in `src/actions.rs` (risk `Read`: it changes nothing by itself):
 }
 ```
 
-It returns `"The user says they're done. The page is now: <url> “<title>”."` or, on Stop,
-the call ends with the run (like any stopped call).
+It returns "The user says they're done." followed by the tab's URL and title in a `<page>`
+block (`agent::page_block`, since the title comes from the page), or, on Stop, the call ends
+with the run (like any stopped call). The step reads "Waiting for you: <what>", then "Done by
+you: <what>".
 
 The system prompt line "When a step needs the user (...), say exactly what they need to do and
 stop" becomes "…call ask_user_to and wait".
 
 ### Send now
 
-`on_agent_message` gets `"sendNow"`. In `agent_run.rs`:
+`on_agent_message` gets `"sendNow"`. The steering state lives in its own module,
+`src/browser/agent_run/steer.rs`, as one `Steer` field on `AgentUi` (`paused`, `now`, `reread`,
+`held`), so 08 can move it into a per-task struct whole. `Browser::steer(text)`:
 
-```rust
-fn steer(&mut self, text: &str) {
-    if !self.agent.busy() { return self.agent_start(text, None); }
-    self.agent.add_row(RowKind::User, text, "");
-    self.agent.pending.push(text.to_string());
-    match self.agent.phase {
-        // A request is streaming: drop it and ask again with the message.
-        Phase::Thinking => {
-            self.agent.cancel.store(true, Ordering::Relaxed);
-            self.agent.run += 1;            // the old turn's events are ignored
-            self.agent.add_row(RowKind::Note, "Changing course…", "");
-            self.push_pending();
-            self.send_request();
-        }
-        // Calls are running or waiting on the user.
-        Phase::Acting | Phase::Asking => {
-            self.agent.steer = true;        // checked in next_call
-            if let Some(op) = &self.agent.op { if op.is_read() { self.cut_op("Skipped: the user changed the task."); } }
-            if let Some(ask) = self.agent.ask.take() { self.finish_call(&ask.call.id, ask.row, Outcome::Declined("The user changed the task.".into())); }
-            self.agent_continue();
-        }
-        Phase::Idle => unreachable!(),
-    }
-}
-```
+- Idle: starts a task, like Send.
+- Otherwise `AgentUi::steer_now` adds the message row, the note row "Changing course…", and the
+  message to `pending`; a pause ends (with the re-read note), and a turn held while paused is
+  dropped (it was planned before this message).
+- Thinking (a request is streaming): the request is cancelled and the run number bumped (its
+  events are ignored), and it's asked again at once with the message (`push_pending`,
+  `send_request`).
+- Acting or Asking: `steer.now` is set (checked in `next_call`); the call in progress is cut if
+  it can be (below); a question waiting is closed as declined ("The user changed the task.").
 
-`next_call` checks `steer` before popping the next call: if set, it clears the queue with
-`chat.close_calls("Not run: the user sent a new message.")`, marks those rows Skipped,
-appends the pending message (`push_pending`) and calls `send_request`. A click or typing step
-already in its `Touch` or `Settle` stage is allowed to finish: cutting it mid-way could leave
-a half-typed field, and its result is useful.
+`next_call` checks `steer.now` before popping the next call: if set (`drop_turn`), each queued
+call gets a "Skipped" row (detail "Not run") and one error result
+(`chat.close_calls("Not run: the user sent a new message.")`, or "…used the tab meanwhile."
+after a pause), the pending message goes into the history, and `send_request` runs.
 
-`Op::is_read()` is true for `Act::Read`, `Find`, `Scroll`, `Screenshot` and `Wait`.
+Cutting the call in progress (`Op::can_cut`): a read (`Op::is_read()`: `Act::Read`, `Find`,
+`Scroll`, `Screenshot` and `Wait`) is cut, and so is a click or typing that hasn't acted yet
+(still loading or looking at its target); its row shows "Skipped" and its result says why
+("Skipped: the user changed the task."). A click or typing already in its `Touch` or `Settle`
+stage finishes: cutting it mid-way could leave a half-typed field, and its result is useful.
 
 The step count (`steps`) carries on: steering is part of the same task.
 
@@ -154,32 +147,50 @@ Two signals, combined in Rust:
 - **Windows:** the tab's controller already raises `Event::TabFocused(id)` on `GotFocus`
   (`src/win/mod.rs`). Agent input goes through the DevTools protocol and doesn't move focus,
   so focus moving into the agent's tab is the user. One catch: `focus_content()` moves focus
-  into the active tab after the panel closes; it sets a `focus_by_us: Option<(TabId, Instant)>`
-  that the handler ignores for 300 ms.
-- **Both systems:** the page script (`ui/agent-page.js`) adds capture-phase listeners for
-  `pointerdown` and `keydown` with `isTrusted`. Agent input from the DevTools protocol is
-  trusted too, so the script ignores events inside an "agent input window": Rust calls a new
-  `expect({ms})` entry before each `Touch` and the script ignores events until it expires.
-  On macOS, agent clicks are dispatched by the script itself (`isTrusted` false), so that
-  window isn't needed there. When the user acts, the script posts `{"type":"userInput"}` to
-  the host. Windows sends it through the existing web message path for tab views; macOS
-  through the tab view's IPC handler (only from the top frame, like the new-tab messages).
+  into the active tab (after the panel closes, Show me, Take over); it sets
+  `AgentUi::focus_by_us: Option<(TabId, Instant)>` that the handler ignores for 300 ms. This
+  also catches a first click into a cross-origin frame, which the page script can't see.
+- **Both systems:** the page script (`ui/agent-page.js`) listens (capture phase, on its
+  document and every same-origin frame's) while the edge glow is on and not paused. Only
+  trusted events count:
+  - a primary-button press and release, counted on release if the selection is collapsed (so
+    selecting text doesn't count), not on a scrollbar;
+  - a key: in a field, a contenteditable or a select, any key but modifiers, navigation keys
+    and Ctrl/⌘+C or +A; elsewhere Enter, Escape, Backspace, Delete, Tab, and printable keys
+    without Ctrl/⌘ (a page's one-key shortcuts), Space unless it scrolls the page. Wheel,
+    mouse moves, arrows, Page Up/Down, Home and End don't count.
 
-In `agent_run.rs`, `on_user_in_tab(id)`: if a task is busy in `id` and not already paused:
-`self.agent.paused = Some(Pause { since: Instant::now(), by: PauseBy::Input })`. A paused
-task:
+  Agent input from the DevTools protocol is trusted too, so the script ignores trusted input
+  inside an "agent input window": Rust calls a new `expect({ms})` entry (Windows only,
+  1500 ms, capped at 5 s in the page) when a click or key starts (`start_act`, before `locate`
+  or `focusEditable`), and the script ignores input until it expires. On macOS, agent clicks
+  and typing are dispatched by the script itself (`isTrusted` false), so that window isn't
+  needed there. When the user acts, the script posts `{"type":"userInput"}`
+  (`USER_INPUT_MESSAGE`, at most every 500 ms) to the host: through `chrome.webview` on
+  Windows (the existing web message handler, exact match) and `window.ipc` on macOS (the tab
+  view's IPC handler, which only takes this exact body from pages other than the new tab
+  page). Both post `Event::TabUserInput(id)`.
 
-- finishes the current call if it's past `Locate` (or cuts it if it's only reading),
+  The glow, and with it the listening, is drawn again as soon as a new page loads in the
+  agent's tab (`glow_after_load`), not only at the agent's next page action.
+
+`on_user_in_tab(id)`: if a task is busy in `id`, not already paused and not handing off in that
+tab: `steer.paused = Some(Pause { since, by: PauseBy::Input, long: false })`. A paused task:
+
+- finishes the current call if it has acted (or cuts it, as for Send now),
 - doesn't start the next call (`next_call` returns early while paused),
-- keeps a streaming model request running; its turn waits in `paused_turn` and runs on Continue.
+- keeps a streaming model request running; its turn waits in `steer.held` and runs on Continue,
+- shows the paused look in the page (`glow({on, paused: true})`, `highlight({mode:"paused"})`).
 
-`Phase` stays as it is (Thinking/Acting). `paused` is a separate flag, so the sidebar marker
-(`agent_tab_marker`) shows `{"state":"paused"}` and the toolbar button `"attn"`.
+`Phase` stays as it is (Thinking/Acting). The pause is a separate field, so the sidebar marker
+(`agent_tab_marker`) shows `{"state":"paused"}` and the toolbar button `"attn"`. After 30 s
+(`agent_tick`) the pause is marked `long` and the dock reads "Paused. Continue when you're done."
 
-On Continue (`"resume"` message) or Hand back, `pending` gets "(The user used the tab. Look at
-the page again before acting; refs from before may point at the wrong thing.)" and the agent
-continues: the queued calls of the current turn are dropped the same way as for Send now, so
-the model sees the note before it acts again.
+On Continue (`"resume"` message) or Hand back, the re-read note "(The user used the tab. Look
+at the page again before acting; refs from before may point at the wrong thing.)" goes with the
+next request, and the agent continues: the queued calls of the current turn (or of the turn
+held while paused) are dropped the same way as for Send now, so the model sees the note before
+it acts again. A question answered while paused still runs its call: that's the user's own yes.
 
 ### The hand-off card
 
@@ -193,24 +204,30 @@ pub enum Approval {
 }
 ```
 
-`ask_json` renders it with the buttons Show me / Done / Stop instead of Allow / Not now.
-`approve(id, true)` finishes the call with the tab's URL and title; there's no "No": Stop is
-`stop_agent`. While a Handoff is up, the page-input pause is off (the user is meant to use the
-tab). `agent_escape` with a Handoff card maps to Stop.
+`ask_json` gives it `"kind": "handoff"`, the title "The agent needs you on <site>" and the body
+"<what>, then press Done."; the panel and dock render Show me / Done / Stop instead of Allow /
+Not now. `approve(id, true)` finishes the call with the tab's URL and title; there's no "No":
+Stop is `stop_agent`. While a Handoff is up, the page-input pause is off for that tab (the user
+is meant to use it), and the tab glows. `agent_escape` with a Handoff card maps to Stop, and so
+does Esc in the panel or dock.
 
 ### Panel, dock, sidebar
 
-- `ui/agent.js`: the Send button gets a split menu (Send / Send now). Ctrl+Enter sends now. The
-  header shows Take over / Hand back while busy. `renderDock` gets a `paused` branch:
-  "Paused while you use this tab" with Continue and Stop.
-- `agent_state` gains `"paused": bool` and the hand-off card.
+- `ui/agent.js`: next to Send, while the agent works, a small menu (Send / Send now). Ctrl+Enter
+  (⌘Enter) sends now. The header shows Take over / Hand back while busy (not during a
+  hand-off). The transcript shows a paused card (Continue or Hand back, Stop). `renderDock`
+  gets Take over in the busy bar and a `paused` branch: "Paused while you use this tab" with
+  Continue (or Hand back) and Stop. Skipped steps get their own look (`state: "skipped"`).
+- `agent_state` gains `"paused": null | {"by": "input" | "takeover", "long": bool}` and
+  `ask.kind` (`"ask"` or `"handoff"`).
 - `ui/chrome.js` `renderAgent`: a third state `"paused"`: "Agent paused".
 
 ### macOS
 
-The same, without the focus signal: the page script's listeners are the only signal, and
-`expect()` isn't needed because agent clicks there are synthetic. Plain-text keyboard input
-the agent types through the script is synthetic too.
+The same, without the focus signal (`TabFocused` from the click monitor isn't used for this:
+it would count scrollbar presses): the page script's listeners are the only signal, and
+`expect()` isn't sent because agent clicks there are synthetic. Plain-text keyboard input the
+agent types through the script is synthetic too.
 
 ## Safety
 
@@ -222,6 +239,8 @@ the agent types through the script is synthetic too.
   is refused like any other call on it.
 - Steering doesn't skip approvals: a call that was waiting on a question is closed as
   declined, and anything new asks again.
+- Any page can post `{"type":"userInput"}` itself. All it can do is pause the agent in its own
+  tab, which the user can continue.
 
 ## Testing
 
@@ -234,7 +253,13 @@ the agent types through the script is synthetic too.
 - Headless (`tests/ui.mjs`): the Send menu, Ctrl+Enter, the paused dock, the hand-off card's
   buttons and Esc.
 - Live (`src/agent/live.rs`): a conversation where a fake `ask_user_to` result comes back and
-  the model reads the page next, on each provider with credentials.
+  the model reads the page next, on each provider with credentials. (Not written yet: this
+  round ran no live tests.)
+- As built: the unit tests are in `steer.rs` (also: Send now while paused, a hand-off doesn't
+  pause on input, our own focus moves, the hand-off card and result, which calls can be cut),
+  and `actions.rs` checks the new tool. `tests/agent-page.mjs` also covers clicks, typing and
+  keys that count, selecting, copying and scrollbars that don't, the agent's own script input,
+  paused and ended states, same-origin frames and the `window.ipc` path.
 
 ## Open questions
 

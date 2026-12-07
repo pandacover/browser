@@ -58,7 +58,7 @@ use wry::{
 };
 
 use crate::{
-    browser::{self, Command, Corner, Corners, Event, PageState, Rect, Surface, TabId, TimerId, WindowAction},
+    browser::{self, Command, Corner, Corners, Event, PageState, Rect, Surface, TabId, TimerId, USER_INPUT_MESSAGE, WindowAction},
     theme::{Palette, Rgb},
 };
 
@@ -804,10 +804,13 @@ impl Host {
                 PageLoadEvent::Finished => browser::post(Event::TabLoaded(id)),
             })
             .with_document_title_changed_handler(move |_| browser::post(Event::TabUpdated(id)))
-            // Only the new tab page may talk to the browser (asking the agent, opening a tile).
+            // Only the new tab page may talk to the browser (asking the agent, opening a tile);
+            // from other pages, only the agent page script's "the user clicked or typed here".
             .with_ipc_handler(move |request: Request<String>| {
                 if request.uri().to_string() == NEW_TAB_URL {
                     browser::post(Event::NewTabMessage(id, request.into_body()));
+                } else if request.body() == USER_INPUT_MESSAGE {
+                    browser::post(Event::TabUserInput(id));
                 }
             })
             // Popups and target=_blank links open as tabs.

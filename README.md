@@ -62,7 +62,7 @@ cargo run
 | `ui/address.js` | Turns typed text into a URL or search |
 | `ui/newtab.html` | New tab page: "Where to next?", one box to ask the agent or go to a site, and a few recent sites |
 | `ui/agent.html` `.css` `.js` | The agent: the panel beside the page, and the dock over the page while it works with the panel closed (one page, two modes) |
-| `ui/agent-page.js` | Injected into web pages for the agent: reads the page, finds and locates elements, types, scrolls, and draws the agent's pointer |
+| `ui/agent-page.js` | Injected into web pages for the agent: reads the page, finds and locates elements, types, scrolls, and draws the working highlight (the ring on what it acts on, the reading sweep, the edge glow) |
 | `ui/tokens.css`, `ui/fonts/` | Shared colors, type and spacing for every UI page; Inter (OFL), bundled |
 | `ui/prototype/agent-native.html` | The design prototype the UI follows |
 | `ui/mac-host.js` | macOS: gives the UI pages the `chrome.webview` object they use on Windows, over wry's IPC |
@@ -187,8 +187,17 @@ cargo run
 - **How it acts on pages:** on Windows, clicks and key presses are real input (the DevTools
   protocol's `Input.dispatch*`), aimed where `ui/agent-page.js` located the element; typing and
   choosing options go through the page script. On macOS all of it goes through the page script.
-  A pointer drawn over the page shows where it acts. Pages the agent reads are fenced as
+  A ring around the element it acts on ("Clicking · Label as") follows that element and slides
+  to the next; reading sweeps the page, and a soft glow lines the edges of the tab it works in.
+  None of it takes clicks or shows in screenshots. Pages the agent reads are fenced as
   untrusted content in what the model sees.
+- **Steering:** a message sent while it works goes with its next request; **Send now** (the menu
+  next to Send, or Ctrl+Enter / ⌘Enter) changes course at once: the step in progress finishes (or
+  is cut short if it only reads) and the rest of that turn is skipped. A click or typing in the
+  tab it works in pauses it (scrolling, moving the mouse and selecting text don't), as does
+  **Take over** in the panel's header or the dock; **Continue** / **Hand back** lets it go on from
+  the page as it is, after it looks again. For a captcha, a sign-in or a code it asks you to do
+  the step ("The agent needs you on …") and waits for **Done**; it never sees what you typed.
 - **When it asks first** (`src/agent/policy.rs`):
   - clicking or typing on a site the first time (once per site; "Allow on example.com" is remembered);
   - every time for targets the page script marks as buying, paying, sending, deleting,
@@ -197,7 +206,7 @@ cargo run
     read on a page, or a site you named or allowed (an address can carry data out);
   - before anything that can't be undone (deleting a space).
   It never touches password fields, the ChatGPT sign-in tab, or the browser's own pages. Enter
-  answers yes to a question, Esc no.
+  answers yes to a question, Esc no (Esc on "The agent needs you" stops it).
 - **Chats:** the chat menu (the panel's title) starts a new chat, reopens an earlier one (20, then
   More…) or deletes them, and sets how long they're kept (30 days by default; 7 days, forever,
   or not at all). They're saved in `chats/` in the profile (screenshots as files beside them;
@@ -311,6 +320,7 @@ bookmarks and session. What's different:
 | Ctrl+S | ⌘S | Hide / show the sidebar |
 | Ctrl+J | ⌘J | Open / close the agent panel |
 | Esc | Esc | While the agent works: stop it (or answer "no" to its question) |
+| Ctrl+Enter | ⌘Enter | In the agent's message box while it works: Send now |
 | F11 | ⌃⌘F | Full screen |
 | Ctrl+F, Ctrl+P, Ctrl+plus/minus | | Find, print, zoom (built into WebView2; not on macOS yet) |
 |  | ⌘Q, ⌘M, ⌘H | Quit, minimize, hide (macOS menus) |

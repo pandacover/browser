@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>User input</title>
+<style>
+  body { margin: 0; padding: 16px; font: 14px/1.4 sans-serif; }
+  #para { width: 400px; }
+  #box { height: 100px; width: 300px; overflow-y: scroll; border: 0; }
+  #box div { height: 40px; }
+  #same { width: 320px; height: 90px; border: 0; }
+  #tall { height: 2000px; }
+</style>
+</head>
+<body>
+<p><button id="go">Go</button> <input id="name" aria-label="Name"> <span id="note" contenteditable="true">Note</span>
+  <select id="pick" aria-label="Pick"><option>One</option><option>Two</option></select></p>
+<p id="para">Some text on the page that the user can select with the mouse without the agent pausing.</p>
+<div id="box"><div>1</div><div>2</div><div>3</div><div>4</div><div>5</div></div>
+<p><iframe id="same" title="Same frame" src="frame-same.html"></iframe></p>
+<div id="tall"></div>
+<script>
+  window.__goClicks = 0;
+  document.getElementById("go").addEventListener("click", () => window.__goClicks++);
+</script>
+</body>
+</html>

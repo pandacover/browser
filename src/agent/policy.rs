@@ -40,6 +40,8 @@ pub enum Approval {
     /// A batch (`act`) with sensitive targets, each listed: "Click “Delete” in “Promo”".
     /// Allowing it covers exactly these items.
     SensitiveMany { origin: String, items: Vec<String> },
+    /// A step only the user can do in the page (`ask_user_to`): a captcha, a sign-in, a code.
+    Handoff { what: String, origin: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]

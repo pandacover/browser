@@ -305,6 +305,8 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
 .tab.needs:not(.active) { background: var(--raised); box-shadow: 0 0 0 1px var(--line), var(--shadow-sm); }
 .tab.needs { color: var(--text); }
 .tab.needs .tab-sub { color: var(--text); font-weight: 500; }
+/* Paused while the user uses the tab (07): the ring stops and goes grey. */
+.tab.paused .tab-sub { color: var(--text-soft); }
 .arc {
   display: none;
   position: absolute;
@@ -322,6 +324,7 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
 @keyframes trace { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
 .tab.needs .arc .track { stroke: url(#agent-grad); }
 .tab.needs .arc .run { display: none; }
+.tab.paused .arc .run { display: none; }
 /* The row opens up once when the agent starts in it. */
 .tab.grow-in { animation: row-open 280ms var(--ease) both; }
 .tab.grow-in .tab-sub { animation: rise 280ms 60ms var(--ease) both; }
