@@ -24,6 +24,10 @@ fn app_data_base() -> PathBuf {
 /// Profile folder. `BROWSER_USER_DATA` overrides it, so tests can run beside a normal
 /// session without sharing (or disturbing) its browser process.
 pub fn user_data_dir() -> PathBuf {
+    // Unit tests never touch the real profile, whatever they end up calling.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("browser-test-profile-{}", std::process::id()));
+    }
     if let Ok(dir) = std::env::var("BROWSER_USER_DATA") {
         return dir.into();
     }
