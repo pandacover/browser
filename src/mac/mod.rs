@@ -68,9 +68,11 @@ use crate::{
 };
 
 mod files;
+mod login;
 mod notify;
 
 pub use files::downloads_dir;
+pub use login::set_start_at_login;
 
 type Res<T> = Result<T, String>;
 
@@ -192,14 +194,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let host = Host::new(window.clone(), palette)?;
     install_click_monitor();
 
-    let urls: Vec<String> = std::env::args().skip(1).collect();
+    let mut urls: Vec<String> = std::env::args().skip(1).collect();
+    // Started to run routines (19): no window until the Dock icon is clicked.
+    let hidden = crate::agent::routines::take_background(&mut urls);
     // Puts the window back where it was last time (if the session is restored).
     let maximized = browser::start(host, urls, palette)?;
     if maximized {
         window.set_maximized(true);
     }
-    window.set_visible(true);
-    window.set_focus();
+    if !hidden {
+        window.set_visible(true);
+        window.set_focus();
+    }
 
     event_loop.run(move |event, _, control_flow| {
         // The menu bar lives as long as the loop.
@@ -230,6 +236,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 WindowEvent::CloseRequested => request_quit(),
                 _ => {}
             },
+            // The Dock icon was clicked while the window was hidden (started for routines).
+            LoopEvent::Reopen { has_visible_windows: false, .. } => {
+                WINDOW.with(|w| {
+                    if let Some(w) = w.borrow().as_ref() {
+                        w.set_visible(true);
+                        w.set_focus();
+                    }
+                });
+            }
             LoopEvent::LoopDestroyed => browser::shutdown(),
             _ => {}
         }
@@ -1010,6 +1025,8 @@ impl Host {
 
     /// Bring the window forward (a notification was clicked).
     pub fn bring_to_front(&self) {
+        // Started hidden (19): the window shows now.
+        self.window.set_visible(true);
         self.window.set_minimized(false);
         self.window.set_focus();
     }

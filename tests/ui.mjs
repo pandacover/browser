@@ -2411,7 +2411,7 @@ await check("agent: the chat menu lists saved chats (20, then More…), deletes 
   let l = await labels();
   eq(l.filter((x) => x.startsWith("Chat ")).length, 20);
   eq(l.includes("More…"), true);
-  eq(l.slice(-8), ["More…", "Memory", "Files the agent can use", "7 days", "30 days", "Forever", "Don't keep", "Delete all chats…"]);
+  eq(l.slice(-9), ["More…", "Memory", "Routines", "Files the agent can use", "7 days", "30 days", "Forever", "Don't keep", "Delete all chats…"]);
   eq(l.slice(0, 2), ["New task", "Delete this chat"]);
   const ticked = await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].filter((b) => b.querySelector(".tick svg") && /days|Forever|keep/.test(b.textContent)).map((b) => b.textContent));
   eq(ticked, ["30 days"]);
@@ -3435,6 +3435,244 @@ await check("voice: the command bar's mic and the panel's dictation work through
   await receive(panel, dict({ state: "listening", seq: 1, text: "hi", key: "⌃Space" }));
   eq(await panel.evaluate(() => [document.querySelector("#input").value, document.querySelector("#mic").title]), ["hi", "Stop listening (⌃Space)"]);
   await panel.close();
+});
+
+// ------------------------------------------------------------------ routines (19)
+const routine = (over = {}) => ({
+  id: "r1", name: "Replies needed", prompt: "List unread email that needs a reply", schedule: { kind: "weekdays", at: "09:00" },
+  report: "changes", provider: "", model: "", paused: false, last_run: 1, next_run: 2, chat: 12, attention: null,
+  last: "Reported: Two emails need a reply", when: "Every weekday at 9:00", next: "Tomorrow 9:00", lastLabel: "Today 9:00", running: false, trigger: false, ...over,
+});
+const routinesOf = (list, over = {}) => ({ list, pausedAll: false, atLogin: false, max: 20, minMinutes: 15, error: "", saved: 0, ...over });
+const priceWatch = routine({ id: "r2", name: "Lamp price", prompt: "Tell me if the price is below 300", schedule: { kind: "trigger", trigger: { kind: "page", url: "https://shop.example/lamp", watch: "Price", minutes: 30 } },
+  when: "When shop.example/lamp changes (checked every 30 minutes)", trigger: true, attention: { question: "shop.example didn't load 3 times in a row.", since: 1 }, last: "", lastLabel: "", next: "Today 9:30" });
+
+await check("routines: the chat menu lists them; the view shows schedule, last and next run, Pause, Run now, Edit, Delete, Pause all and Start at login", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const paused = routine({ id: "r3", name: "Archive Work tabs", paused: true, next: "", when: "Every Monday at 8:30", last: "", lastLabel: "" });
+  await deliver(page, agentState({ routines: routinesOf([routine(), priceWatch, paused]) }));
+  await page.click("#chats");
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mlabel")].map((l) => l.textContent)).then((l) => l.includes("Routines")), true);
+  const items = () => page.evaluate(() => [...document.querySelectorAll("#menu .mi.routine")].map((b) => [b.querySelector(".t").textContent, b.querySelector("small").textContent]));
+  eq(await items(), [
+    ["Replies needed", "Today 9:00 · Reported: Two emails need a reply"],
+    ["Lamp price", "Needs attention"],
+    ["Archive Work tabs", "Paused"],
+  ]);
+  await page.click("#menu .mi.routine >> nth=1");
+  eq((await sent(page)).pop(), { cmd: "routineOpen", id: "r2" });
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text('Manage routines')");
+  eq(await shown(page, "#routines"), true);
+  eq([await shown(page, "#transcript"), await shown(page, "#composer")], [false, false]);
+  eq((await texts(page, "#title"))[0], "Routines");
+  const row = (id) => page.evaluate((id) => {
+    const r = document.querySelector(`#routines .rrow[data-rid="${id}"]`);
+    return [r.querySelector(".rname").textContent, r.querySelector(".rwhen").textContent, r.querySelector(".rlast").textContent, r.querySelector(".rnext").textContent];
+  }, id);
+  eq(await row("r1"), ["Replies needed", "Every weekday at 9:00", "Today 9:00 · Reported: Two emails need a reply", "Next: Tomorrow 9:00"]);
+  eq(await row("r2"), ["Lamp price", "When shop.example/lamp changes (checked every 30 minutes)", "Needs attention: shop.example didn't load 3 times in a row.", "Next check: Today 9:30"]);
+  eq(await row("r3"), ["Archive Work tabs", "Every Monday at 8:30", "Not run yet", "Paused"]);
+  eq(await page.evaluate(() => document.querySelector('#routines .rrow[data-rid="r2"]').classList.contains("attn")), true);
+  // Its buttons.
+  const act = async (id, what) => page.click(`#routines .rrow[data-rid="${id}"] [data-ract="${what}"]`);
+  eq(await texts(page, '#routines .rrow[data-rid="r3"] .pacts button'), ["Resume", "Run now", "Edit", "Delete"]);
+  await act("r1", "pause");
+  eq((await sent(page)).pop(), { cmd: "routinePause", id: "r1", on: true });
+  await act("r3", "pause");
+  eq((await sent(page)).pop(), { cmd: "routinePause", id: "r3", on: false });
+  await act("r1", "run");
+  eq((await sent(page)).pop(), { cmd: "routineRun", id: "r1" });
+  await act("r2", "open");
+  eq((await sent(page)).pop(), { cmd: "routineOpen", id: "r2" });
+  // Delete asks first.
+  await act("r1", "delete");
+  eq((await sent(page)).filter((m) => m.cmd === "routineDelete").length, 0);
+  await page.click("#menu .mi:has-text('Delete routine')");
+  eq((await sent(page)).pop(), { cmd: "routineDelete", id: "r1" });
+  // A running one can't be started again.
+  await deliver(page, agentState({ routines: routinesOf([routine({ running: true })]) }));
+  eq(await page.evaluate(() => document.querySelector('#routines [data-ract="run"]').disabled), true);
+  eq((await texts(page, "#routines .rlast"))[0], "Running now");
+  // Pause all, Start at login.
+  await page.click("#routines input[data-rall]");
+  eq((await sent(page)).pop(), { cmd: "routinePauseAll", on: true });
+  await page.click("#routines input[data-rlogin]");
+  eq((await sent(page)).pop(), { cmd: "routineAtLogin", on: true });
+  await deliver(page, agentState({ routines: routinesOf([routine()], { pausedAll: true, atLogin: true, error: "Windows didn't take the change." }) }));
+  eq(await page.evaluate(() => [document.querySelector("#routines input[data-rall]").checked, document.querySelector("#routines input[data-rlogin]").checked]), [true, true]);
+  eq((await texts(page, "#routines .rerr"))[0], "Windows didn't take the change.");
+  eq((await texts(page, '#routines .rrow[data-rid="r1"] .rnext'))[0], "Paused");
+  // None yet.
+  await deliver(page, agentState({ routines: routinesOf([]) }));
+  eq((await texts(page, "#routines .rempty"))[0].startsWith("No routines yet."), true);
+  await page.click("#routines [data-act=closeRoutines]");
+  eq(await shown(page, "#transcript"), true);
+  // With none, the chat menu still leads to them.
+  await page.click("#chats");
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].some((b) => b.textContent === "Routines")), true);
+  await page.close();
+});
+
+await check("routines: the form (from Repeat… on a sent message, or New routine) sends each kind of When; host errors show; a save closes it", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const rows = [{ id: 1, kind: "user", text: "List unread email that needs a reply", detail: "" }, { id: 2, kind: "text", text: "Two.", detail: "" }];
+  await deliver(page, agentState({ chat: { id: 1, title: "t", rows }, routines: routinesOf([]), models: [{ id: "m", label: "Claude Test" }, { id: "m2", label: "Claude Big" }] }));
+  await page.hover(".msg-user");
+  await page.click(".msg-user-wrap [data-repeat]");
+  eq(await shown(page, "#rsheet"), true);
+  const v = (n) => page.evaluate((n) => document.querySelector(`#rform [name="${n}"]`).value, n);
+  eq([await v("name"), await v("prompt"), await v("kind"), await v("at")], ["", "List unread email that needs a reply", "daily", "09:00"]);
+  eq((await texts(page, "#rform h3"))[0], "New routine");
+  const save = async () => { await page.click("#rform button[type=submit]"); return (await sent(page)).filter((m) => m.cmd === "routineSave").pop(); };
+  let m = await save();
+  eq(m, { cmd: "routineSave", draft: { name: "", prompt: "List unread email that needs a reply", schedule: { kind: "daily", at: "09:00" }, report: "changes", provider: "anthropic", model: "" } });
+  eq(await shown(page, "#rsheet"), true, "open until the host says it's saved");
+  // The host says why not.
+  await deliver(page, agentState({ chat: { id: 1, title: "t", rows }, routines: routinesOf([], { error: "That time has passed." }) }));
+  eq((await texts(page, "#rform .perr"))[0], "That time has passed.");
+  // Each kind shows its own fields.
+  const fields = () => page.evaluate(() => [...document.querySelectorAll("#rform [data-k]")].filter((e) => !e.hidden).map((e) => e.dataset.k));
+  await page.selectOption("#rform [name=kind]", "weekly");
+  eq(await fields(), ["at", "days"]);
+  await page.click('#rform [name=day][value="1"]');
+  await page.click('#rform [name=day][value="4"]');
+  await page.fill("#rform [name=at]", "08:30");
+  await page.fill("#rform [name=name]", "Mon and Thu");
+  await page.click("#rform [name=report][value=every]");
+  await page.selectOption("#rform [name=model]", "m2");
+  m = await save();
+  eq(m.draft, { name: "Mon and Thu", prompt: "List unread email that needs a reply", schedule: { kind: "weekly", days: [1, 4], at: "08:30" }, report: "every", provider: "anthropic", model: "m2" });
+  await page.selectOption("#rform [name=kind]", "every");
+  eq(await fields(), ["minutes"]);
+  eq(await page.evaluate(() => document.querySelector("#rform [name=minutes]").min), "15");
+  await page.fill("#rform [name=minutes]", "60");
+  eq((await save()).draft.schedule, { kind: "every", minutes: 60 });
+  await page.selectOption("#rform [name=kind]", "once");
+  eq(await fields(), ["date", "at"]);
+  await page.fill("#rform [name=date]", "2026-12-08");
+  eq((await save()).draft.schedule, { kind: "once", at: "2026-12-08T08:30" });
+  await page.selectOption("#rform [name=kind]", "trigger");
+  eq(await fields(), ["url", "watch", "check"]);
+  await page.fill("#rform [name=url]", "https://shop.example/lamp");
+  await page.fill("#rform [name=watch]", "Price");
+  eq((await save()).draft.schedule, { kind: "trigger", trigger: { kind: "page", url: "https://shop.example/lamp", watch: "Price", minutes: 30 } });
+  await page.selectOption("#rform [name=kind]", "weekdays");
+  eq(await fields(), ["at"]);
+  // No prompt: nothing goes.
+  const before = (await sent(page)).length;
+  await page.fill("#rform [name=prompt]", "");
+  await page.click("#rform button[type=submit]");
+  eq((await sent(page)).length, before);
+  eq(await page.evaluate(() => document.activeElement.name), "prompt");
+  // "/" in What to do offers saved prompts, like the composer.
+  await page.keyboard.type("/");
+  eq((await sent(page)).filter((m) => m.cmd === "composerItems").pop().kind, "prompt");
+  await page.fill("#rform [name=prompt]", "Check the news");
+  await save();
+  // Saved: it closes.
+  await deliver(page, agentState({ chat: { id: 1, title: "t", rows }, routines: routinesOf([routine()], { saved: 1 }) }));
+  eq(await shown(page, "#rsheet"), false);
+  // Edit fills the form from the routine and saves with its id.
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text('Manage routines')");
+  await page.click('#routines .rrow[data-rid="r1"] [data-ract="edit"]');
+  eq((await texts(page, "#rform h3"))[0], "Edit routine");
+  eq([await v("name"), await v("kind"), await v("at")], ["Replies needed", "weekdays", "09:00"]);
+  m = await save();
+  eq([m.id, m.draft.name, m.draft.schedule], ["r1", "Replies needed", { kind: "weekdays", at: "09:00" }]);
+  await page.keyboard.press("Escape");
+  eq(await shown(page, "#rsheet"), false, "Esc closes it");
+  await page.click("#routines [data-ract=new]");
+  eq([await v("name"), await v("prompt"), await v("kind")], ["", "", "daily"]);
+  await page.close();
+});
+
+await check("routines: a proposal card's Create, Change and Cancel; created and cancelled cards", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const draft = { name: "Replies needed", prompt: "List unread email that needs a reply", schedule: { kind: "weekdays", at: "09:00" }, report: "changes", provider: "", model: "", when: "Every weekday at 9:00" };
+  const card = (state, routineId = null) => ({ id: 7, kind: "proposal", text: "Replies needed", detail: JSON.stringify(draft), state, routine: routineId });
+  const rows = (c) => [{ id: 1, kind: "user", text: "do this every weekday morning", detail: "" }, c];
+  await deliver(page, agentState({ chat: { id: 1, title: "t", rows: rows(card("open")) }, routines: routinesOf([]) }));
+  eq((await texts(page, ".proposal h3"))[0], "New routine — “Replies needed”");
+  eq((await texts(page, ".proposal .ask-head p"))[0], "Every weekday at 9:00 · Report only when something's new");
+  eq(await texts(page, ".proposal .actions button"), ["Create", "Change", "Cancel"]);
+  await page.click(".proposal [data-prop=create]");
+  eq((await sent(page)).pop(), { cmd: "routineCreate", row: 7 });
+  await page.click(".proposal [data-prop=cancel]");
+  eq((await sent(page)).pop(), { cmd: "routineCancel", row: 7 });
+  // Change: the form, filled in; Save sends the user's version for this card.
+  await page.click(".proposal [data-prop=change]");
+  eq(await page.evaluate(() => [document.querySelector("#rform [name=name]").value, document.querySelector("#rform [name=kind]").value, document.querySelector("#rform [name=at]").value]), ["Replies needed", "weekdays", "09:00"]);
+  eq((await texts(page, "#rform button[type=submit]"))[0], "Create");
+  await page.fill("#rform [name=at]", "10:00");
+  await page.click("#rform button[type=submit]");
+  const m = (await sent(page)).pop();
+  eq([m.cmd, m.row, m.id, m.draft.schedule], ["routineSave", 7, undefined, { kind: "weekdays", at: "10:00" }]);
+  await page.keyboard.press("Escape");
+  // Made: no buttons, a way to the list.
+  await deliver(page, agentState({ chat: { id: 1, title: "t", rows: rows(card("created", "r1")) }, routines: routinesOf([routine()]) }));
+  eq(await texts(page, ".proposal .actions button"), []);
+  eq((await texts(page, ".proposal .pstate"))[0], "Created. Routines");
+  await page.click(".proposal [data-act=openRoutines]");
+  eq(await shown(page, "#routines"), true);
+  await page.click("#routines [data-act=closeRoutines]");
+  await deliver(page, agentState({ chat: { id: 1, title: "t", rows: rows(card("cancelled")) }, routines: routinesOf([]) }));
+  eq((await texts(page, ".proposal .pstate"))[0], "Cancelled");
+  eq(await page.evaluate(() => document.querySelector(".proposal").classList.contains("cancelled")), true);
+  await page.close();
+});
+
+await check("routines and Sign-ins: opening one closes the other", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, vaultState({}, { routines: routinesOf([routine()]) }));
+  eq(await shown(page, "#vault"), true);
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text('Manage routines')");
+  eq((await sent(page)).pop(), { cmd: "vaultClose" }, "the host stops sending Sign-ins");
+  eq([await shown(page, "#routines"), await shown(page, "#vault")], [true, false]);
+  eq((await texts(page, "#title"))[0], "Routines");
+  // Back to the chat, then Sign-ins from the model menu: Routines stays closed.
+  await deliver(page, agentState({ routines: routinesOf([routine()]) }));
+  await page.click("#routines [data-act=closeRoutines]");
+  await page.click("#model");
+  await page.click("#menu button:has-text('Sign-ins the agent can use')");
+  eq((await sent(page)).pop(), { cmd: "vaultOpen" });
+  await deliver(page, vaultState({}, { routines: routinesOf([routine()]) }));
+  eq([await shown(page, "#routines"), await shown(page, "#vault")], [false, true]);
+  eq((await texts(page, "#title"))[0], "Sign-ins");
+  await page.close();
+});
+
+await check("routines: a run that found nothing is one folded line; routine tasks have a clock and say Needs attention; Always for this routine answers", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const rows = [
+    { id: 1, kind: "note", text: "Mon 7 Dec 9:00", detail: "" },
+    { id: 2, kind: "text", text: "Two emails need a reply.", detail: "" },
+    { id: 3, kind: "quiet", text: "9:00 — nothing new", detail: "2 steps" },
+  ];
+  const tasks = [
+    { id: 5, title: "Replies needed", state: "needs", step: "", tab: null, ended: null, background: true, focused: false, origin: "routine", unattended: true },
+    { id: 6, title: "Lamp price", state: "run", step: "reading “Lamp”", tab: null, ended: null, background: true, focused: false, origin: "routine", unattended: true },
+    { id: 4, title: "Mine", state: "needs", step: "", tab: null, ended: null, background: false, focused: true, origin: "user", unattended: false },
+  ];
+  await deliver(page, agentState({ chat: { id: 12, title: "Replies needed", rows }, routines: routinesOf([routine()]), tasks, tasksSeq: 0 }));
+  eq(await texts(page, ".quiet-row"), ["9:00 — nothing new"]);
+  eq(await shown(page, ".quiet-detail"), false);
+  await page.click(".quiet-row");
+  eq([await shown(page, ".quiet-detail"), (await texts(page, ".quiet-detail"))[0]], [true, "2 steps"]);
+  await page.click(".quiet-row");
+  eq(await shown(page, ".quiet-detail"), false);
+  await page.click("#chats");
+  const list = await page.evaluate(() => [...document.querySelectorAll("#menu .mi.task")].map((b) => [b.querySelector(".t").textContent, b.querySelector("small").textContent, b.classList.contains("from-routine")]));
+  eq(list, [["Replies needed", "Needs attention", true], ["Lamp price", "Working · Reading “Lamp”", true], ["Mine", "Needs your OK", false]]);
+  await page.keyboard.press("Escape");
+  // A routine's question: Allow, Always for this routine, Only this run.
+  const ask = { id: 9, title: "Let the agent click and type on mail.example?", body: "b", buttons: [{ answer: "always", label: "Allow" }, { answer: "routine", label: "Always for this routine" }, { answer: "task", label: "Only this run" }], no: "Not now", more: null, warn: false, url: "", tab: null };
+  await deliver(page, agentState({ phase: "asking", ask, chat: { id: 12, title: "Replies needed", rows }, routines: routinesOf([routine()]) }));
+  await page.click(".ask [data-answer=routine]");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "routine" });
+  await page.close();
 });
 
 await check("no script errors", async () => eq(errors, []));

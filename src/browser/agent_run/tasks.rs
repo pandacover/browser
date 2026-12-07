@@ -66,12 +66,15 @@ pub(in crate::browser) const WAITING_NOTE: &str = "Waiting to start: other tasks
 pub(in crate::browser) enum Origin {
     /// The user: the panel, the command bar, the new tab page, a page.
     User,
+    /// A routine's run (19), by the routine's id.
+    Routine(String),
 }
 
 impl Origin {
     pub fn name(&self) -> &'static str {
         match self {
             Origin::User => "user",
+            Origin::Routine(_) => "routine",
         }
     }
 }

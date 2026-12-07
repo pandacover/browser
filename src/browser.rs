@@ -670,6 +670,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
     browser.saved_session = browser.session_json();
     browser.host.set_timer(TIMER_SUSPEND, SUSPEND_CHECK_MS);
     browser.host.set_timer(TIMER_SESSION, SESSION_SAVE_MS);
+    browser.routines_start();
     BROWSER.with(|b| *b.borrow_mut() = Some(browser));
 
     platform::start_environment()?;
@@ -3129,6 +3130,7 @@ impl Browser {
             }
             TIMER_AGENT => self.agent_tick(),
             voice_run::TIMER_VOICE => self.voice_tick(),
+            agent_run::TIMER_ROUTINES => self.routines_tick(),
             _ => {}
         }
         // Called straight from the timer, outside the event queue.

@@ -182,6 +182,10 @@ pub enum Approval {
     Card { origin: String, card: String, id: String },
     /// Run more than a few workers at once (spec 09): "Run 20 workers on greenhouse.io?"
     Fanout { count: usize, sites: Vec<String> },
+    /// An unattended run (19) read text on `site` that looked like instructions to the agent:
+    /// it waits for the user before its next step. Yes only lets that step go through its own
+    /// checks.
+    Flagged { site: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]

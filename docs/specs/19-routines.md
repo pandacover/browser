@@ -1,6 +1,6 @@
 # 19. Routines: scheduled and triggered tasks
 
-Status: Proposed · Phase 4 · Size L · Depends on: 08, 18
+Status: Built (see As built) · Phase 4 · Size L · Depends on: 08, 18
 
 ## Problem
 
@@ -187,3 +187,103 @@ Neither exists today (`src/win/mod.rs` and `src/mac/mod.rs` have no tray or logi
   keep pinned) instead of always in an agent tab?
 - How should routines appear if two windows or two browser processes are open?
 - The trigger list depends on 13; a page-change trigger alone may be the first version.
+
+## As built
+
+Where the build differs from the design above, the code is right and this says how.
+
+**Modules.** `src/agent/routines.rs` needs no browser and is unit tested with an injected clock
+and zone: `Schedule` (`once`, `every`, `daily`, `weekdays`, `weekly`, `trigger`), its
+`next_after(utc, zone)`, `check()` (the 15-minute floor, days 1–7 Monday first, an http(s)
+page) and `describe()` ("Every weekday at 9:00"); `Routines` (the list, `paused_all`,
+`at_login`) with `add`/`edit`/`delete`/`set_paused`/`run_now`, `settle(zone)` (recomputes every
+next run on load, each tick, and so after sleep or a time zone change), `plan(now, busy,
+running, zone)` (what to start now), `finished(id, Outcome)`, `needs`/`answered`/`expire`,
+`grant`, `page_checked`, `to_ui`; `Notes` (`memory/routines/<id>.md`, the last 5 reports, one
+line each). `src/browser/agent_run/routines.rs` is the browser side: the timer, starting runs,
+page checks, the panel's messages and the proposal card.
+
+**Time.** No date crate: a `Zone` gives the offset at an instant; `LocalZone` asks the system
+(`SystemTimeToTzSpecificLocalTime` on Windows, `localtime_r` on macOS). A local time in a
+daylight-saving gap runs at the first minute after it; a repeated hour runs once, the first
+time. Each routine keeps a `base` (when its schedule counts from): an `every` routine counts
+from its last run, not from creation, so a restart doesn't shift it.
+
+**Missed runs and slots.** A run due while the browser was closed or the computer slept runs
+once on the first tick (each minute while any routine is active), then counts from now. A
+routine already running when it's due again skips that turn. At most 2 routine runs at once
+(waiting for the user still holds a slot; the user's own tasks don't take routine slots, and
+the 08 limit still applies to all tasks); at most 20 active routines.
+
+**Storage.** `routines.json` is `{version, pausedAll, atLogin, routines: [...]}`; a bare list
+(the shape above) is read too. Each routine also keeps `base`, `attention` ({question, since}),
+`last` (its last run in words), `grants` (sites allowed "Always for this routine"),
+`page_hash`, `fails` and `fired` (a trigger's detail until its run starts).
+
+**A run.** `Origin::Routine(id)`, `background` and `unattended`, in the routine's chat. Each
+run starts a fresh conversation in that chat (`history` cleared, tools fixed again; the rows
+stay): its first message is `run_message` (the prompt, "Triggered by: …", the routine's notes
+in `<routine_notes>`, and for "Only when something's new" an instruction to answer exactly
+"Nothing new"). The row shows the run's time heading, not the prompt. A run gets the shared
+site levels and the routine's `grants` as its task sites, nothing else, and never the tab the
+user has open. Its answer's first line goes in the notes and the list; a "Nothing new" answer
+folds the run's rows into one `RowKind::Quiet` row and notifies no one. Memory extraction (17)
+is skipped for unattended runs.
+
+**Needs attention.** `agent_ask` goes through `AgentUi::hold`: the run waits in
+`Phase::Asking` with its `Ask` as usual, and the routine records the question
+(`routines.json`). Answering (`take_answer`) clears it; "Always for this routine" (answer
+`routine`, shown only on a routine's site question) keeps the origin with the routine.
+`Sensitive`, `Consequential`, `CheckIn` and every other approval still ask each time.
+An unattended run's step-budget check-in doesn't ask: the run stops and says what it did. Text
+aimed at the agent (11) on a page an unattended run read makes its next step wait as
+`Approval::Flagged { site }` ("Keep going" / "Stop here"). Unanswered after 12 hours the run is
+stopped as "Skipped: needed you". The pending `Ask` itself is not persisted (a run can't
+outlive the browser): after a restart the routine still shows the question, and opening it
+clears it and opens its chat, where the interrupted run's **Continue** (06) picks it up.
+
+**Triggers.** Only "Page changed" is built: the 13 connectors have no "messages since" or
+"next event" polling yet, so the email and calendar triggers are left for later. A check opens
+the page in a hidden agent tab that belongs to no task and runs a small script (not
+`read_page`, not the model): the main text, or the smallest element holding the watched words,
+whitespace-normalised and hashed (SHA-256). The first check only records the hash. An error
+page, an HTTP status of 400 or more, or no text counts as a failed load; 3 in a row, or the
+watched words gone, need attention. A page on a No access site can't be watched (refused when
+saved, and needs attention if the level changes later).
+
+**Making one.** The model's tool is `propose_routine {name, prompt, when: once|every|daily|
+weekdays|weekly|page_changes, at, minutes, days, url, watch, report: changes|every}`, risk
+Read: it adds a `RowKind::Proposal` row (the draft in `detail`) and nothing else; a routine's
+own run can't propose. Create/Change/Cancel send `routineCreate`/`routineSave {row}`/
+`routineCancel`. **Repeat…** sits beside **Save as prompt** on a sent message. In the form,
+`/` and `@` work as in the composer; a mention keeps its label as text (a future run has no
+tab to point at).
+
+**Panel.** The chat menu lists routines under **Routines** (their chats aren't under Earlier)
+with **Manage routines…**; the Routines view has each routine's schedule, last run, next run,
+Pause/Resume, Run now, Edit, Delete (asks first; its chat stays), **Pause all routines** and
+**Start at login, hidden, so routines can run**. Task rows of routines show a clock and say
+"Needs attention".
+
+**Start at login.** Windows: the `HKCU\…\Run` value `Browser` = `"<exe>" --background`; started
+so, the window stays hidden behind a notification-area icon (click: open; right-click:
+**Open**, **Pause routines**, **Quit**), and a notification click opens it. macOS:
+`SMAppService.mainAppService` register/unregister (macOS 13+). A login item started that way
+gets no arguments, so it opens its window like any start; `--background` given by hand keeps
+it hidden until the Dock icon is clicked. There is no menu-bar item on macOS; Pause all is in
+the panel. The macOS side is compiled (`cargo check --target aarch64-apple-darwin`) but not
+run here.
+
+**Timer.** `TIMER_ROUTINES` = 19, once a minute while any routine is active or a check is
+under way.
+
+**Tests.** `agent::routines` (20 unit tests: dates, both daylight-saving changes in a
+US-Eastern zone, every kind across month and year ends, a zone move, the floor, JSON, missed
+runs, slots, 20 active, pausing, editing and deleting mid-run, Run now, attention expiry, page
+triggers and results, notes isolation, labels), `browser::agent_run::routines` (12: unattended
+questions, per-routine grants, slots, the folded line, outcomes, fresh conversations,
+proposals, No access pages, routine chats, writing between runs, the computer's zone), the
+login command (Windows), `tests/ui.mjs` (the Routines view and chat menu, the form with every
+kind of When, the proposal card, the folded line and task rows) in Chromium and WebKit, and
+live `live_routine_quiet` (three runs against a fixture page: a report, "Nothing new", the
+price change) and `live_propose_routine`.

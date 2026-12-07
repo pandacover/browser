@@ -7,10 +7,17 @@
 // here, lastRun, dockText, history, keepChats, keepChoices, draft, draftSeq, focus, keys, memory,
 // notes, sites, switches, siteError, mcp, files, folders, prompts:[{id, name, text}],
 // attached:[{id, kind, label}], chips:{rowId: [{kind, label}]}, historyAuto, historyTold,
-// suggest:[prompt text] (the page button's suggested prompts), task:{id, background, startedBg},
+// suggest:[prompt text] (the page button's suggested prompts), task:{id, background, startedBg,
+// routine (the routine whose chat this is)|null},
 // tasks:[{id, title, state:"run"|"needs"|"paused"|"done"|"stopped"|"failed"|"waiting", step,
-// tab:{title, favicon, host}|null, ended (seconds ago)|null, background, focused}], tasksSeq,
-// others (dock: how many other tasks run), vault}.
+// tab:{title, favicon, host}|null, ended (seconds ago)|null, background, focused,
+// origin:"user"|"routine", unattended}], tasksSeq, others (dock: how many other tasks run), vault,
+// routines (19):{list:[{id, name, prompt, schedule, report:"changes"|"every", provider, model,
+// paused, chat, attention:{question, since}|null, last, when, next, lastLabel, running, trigger}],
+// pausedAll, atLogin, max, minMinutes, error, saved (how many saves went through)}.
+// A schedule: {kind:"once", at:"2026-12-08T09:00"} | {kind:"every", minutes} | {kind:"daily"|
+// "weekdays", at:"09:00"} | {kind:"weekly", days:[1-7, Monday first], at} | {kind:"trigger",
+// trigger:{kind:"page", url, watch, minutes}}.
 // Every state is about one task (spec 08): the one the panel shows, or in the dock the most
 // urgent one. tasks lists every task of this run; history is saved chats that aren't in it.
 // history: saved chats, newest first; keepChoices: [{value, label}].
@@ -28,9 +35,11 @@
 // policy:"ask"|"task"|"always"|"never", totp, lapsed, used}], activity:null|[{when, site, account, task,
 // what:"sign-in"|"code"|"card", outcome:"filled"|"refused"|"declined", why}], error, notice,
 // verifying: the entry waiting for Windows Hello or Touch ID|null, verifier: its name}.
-// Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step"|"resume"|"memory"|"file", text,
-// detail, state?, undo?, link?, memoryId?, undone?, file?}. A file row (a file the agent saved or
-// downloaded) is a chip with its steps.
+// Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step"|"resume"|"memory"|"file"|"proposal"|
+// "quiet", text, detail, state?, undo?, link?, memoryId?, undone?, file?, routine?}. A file row (a
+// file the agent saved or downloaded) is a chip with its steps. A proposal is a routine the agent
+// proposed (text: its name, detail: the draft as JSON with "when", state:"open"|"created"|
+// "cancelled"); a quiet row is a routine's run that found nothing new, folded (detail: its steps).
 // A question: {id, title, body, buttons:[{answer, label}], no, more:{answer, label}|null, warn, url, tab,
 // note?, verifying?}: a sign-in question's note (why Windows Hello didn't allow it) and, while
 // Windows Hello or Touch ID is asking, its name (the answers wait; No still works).
@@ -56,9 +65,12 @@
 // promptUsed {id} | promptSave {name, text} | promptEdit {id, name, text} | promptDelete {id} |
 // promptImport {text} | historyAuto {on} | historyTold | detach {id} | vaultOpen | vaultClose |
 // vaultActivity {on} | vaultAdd {site, username, password, totp} | vaultAddCard {number, expiry, cvc, name} |
-// vaultImport {text} | vaultRemove {id} | vaultPolicy {id, policy}. Tokens, environment values, the Google
-// client secret and saved sign-ins and cards go to the host once, which keeps them in the credential
-// store; they never come back.
+// vaultImport {text} | vaultRemove {id} | vaultPolicy {id, policy} | routineSave {id?, row?, draft:
+// {name, prompt, schedule, report, provider, model}} | routineCreate {row} | routineCancel {row} |
+// routineDelete {id} | routinePause {id, on} | routinePauseAll {on} | routineRun {id} |
+// routineAtLogin {on} | routineOpen {id}. approve's answer may also be "routine" (Always for this
+// routine). Tokens, environment values, the Google client secret and saved sign-ins and cards go to
+// the host once, which keeps them in the credential store; they never come back.
 // Keys never come back from the host: setup only shows "…4f2a".
 //
 // Voice (ui/dictation.js): the host also sends {type:"dictation", ..., settings:{speak,
@@ -96,6 +108,7 @@ const I = {
   dots: '<svg viewBox="0 0 16 16"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.4"/></svg>',
   file: '<svg viewBox="0 0 16 16"><path d="M3.75 2.75h5.5l3 3v7.5h-8.5zM9.25 2.75v3h3"/></svg>',
   folder: '<svg viewBox="0 0 16 16"><path d="M2.25 4.25a1 1 0 0 1 1-1h3l1.5 1.5h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1z"/></svg>',
+  clock: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75"/><path d="M8 4.75V8l2.25 1.5"/></svg>',
   mic: '<svg viewBox="0 0 16 16"><rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25"/><path d="M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25V14"/></svg>',
 };
 
@@ -132,6 +145,10 @@ let historyOn = null; // the Recent history chip for this message (null: the set
 let historyNote = false; // its one-line explanation is showing
 let vaultSent = ""; // the Sign-ins form whose values went to the host; its answer clears it (or says why not)
 let sheet = null; // {kind:"form", id?, focus} | {kind:"manage", paste}
+let routinesView = false; // Routines is open
+let rform = null; // the routine form: {id?, row?, sent (routines.saved when Save was pressed)|null}
+let composerOwner = null; // which composer asked for / and @ items last
+const quietOpen = new Set(); // folded "nothing new" lines the user opened
 let voice = null; // the last dictation message
 
 // ------------------------------------------------------------------ helpers
@@ -272,6 +289,26 @@ function pausedHtml(p) {
   </div>`;
 }
 
+/** A routine the agent proposed: nothing is made until the user's Create. */
+function proposalHtml(r) {
+  let d = {};
+  try {
+    d = JSON.parse(r.detail) || {};
+  } catch {}
+  const st = r.state || "open";
+  const report = d.report === "every" ? "Report every run" : "Report only when something's new";
+  const end = st === "open"
+    ? `<div class="actions"><button type="button" class="btn-primary solo" data-prop="create">Create</button><button type="button" class="btn-quiet solo" data-prop="change">Change</button><button type="button" class="btn-quiet solo" data-prop="cancel">Cancel</button></div>`
+    : st === "created"
+      ? `<p class="pstate">Created. <button type="button" class="link" data-act="openRoutines">Routines</button></p>`
+      : `<p class="pstate">Cancelled</p>`;
+  return `<div class="proposal ${st}" data-prow="${r.id}">
+    <div class="ask-head"><span class="ico">${I.clock}</span><div><h3>New routine — “${esc(r.text)}”</h3><p>${esc(d.when || "")} · ${report}</p></div></div>
+    <p class="context">${esc(d.prompt || "")}</p>
+    ${end}
+  </div>`;
+}
+
 function renderTranscript() {
   const s = state;
   const rows = s.chat.rows;
@@ -305,7 +342,13 @@ function renderTranscript() {
     if (r.kind === "user") {
       const chips = (s.chips && s.chips[r.id]) || [];
       const chipHtml = chips.length ? `<div class="msg-chips">${chips.map((c) => `<span class="mchip" data-kind="${esc(c.kind)}">${esc(c.label)}</span>`).join("")}</div>` : "";
-      blocks.push({ key, html: `<div class="msg-user-wrap"><div class="msg-user">${esc(r.text)}</div>${chipHtml}<button type="button" class="save-prompt" data-save="${r.id}">Save as prompt</button></div>` });
+      const acts = `<div class="msg-acts"><button type="button" class="save-prompt" data-save="${r.id}">Save as prompt</button><button type="button" class="save-prompt" data-repeat="${r.id}">Repeat…</button></div>`;
+      blocks.push({ key, html: `<div class="msg-user-wrap"><div class="msg-user">${esc(r.text)}</div>${chipHtml}${acts}</div>` });
+    }
+    else if (r.kind === "proposal") blocks.push({ key, html: proposalHtml(r) });
+    else if (r.kind === "quiet") {
+      const open = quietOpen.has(r.id);
+      blocks.push({ key, html: `<div class="quiet"><button type="button" class="quiet-row" data-quiet="${r.id}" aria-expanded="${open}">${I.clock}<span>${esc(r.text)}</span></button><div class="quiet-detail"${open ? "" : " hidden"}>${esc(r.detail)}</div></div>` });
     }
     else if (r.kind === "text") blocks.push({ key, html: `<div class="msg-agent">${rich(r.text)}</div>` });
     else if (r.kind === "note" && r.detail) {
@@ -896,7 +939,7 @@ function renderVault() {
 }
 
 function openVault() {
-  sitesView = toolsView = foldersView = false;
+  sitesView = toolsView = foldersView = routinesView = false;
   send("vaultOpen");
 }
 
@@ -920,16 +963,19 @@ function renderPanel() {
   if (s.ask && s.ask.id !== lastAsk) {
     sitesView = toolsView = false;
     foldersView = false;
+    routinesView = false;
   }
   lastAsk = s.ask ? s.ask.id : 0;
   const sites = !setup && sitesView;
   const tools = !setup && toolsView;
   const folders = !setup && !sites && !tools && foldersView;
-  const vault = !setup && !sites && !tools && !folders && !!s.vault && !s.ask;
-  const memory = !setup && !sites && !tools && !folders && !vault && !!s.memory && !s.ask;
-  const notes = !setup && !sites && !tools && !folders && !vault && !memory && !!s.notes && !s.ask;
+  const routines = !setup && !sites && !tools && !folders && routinesView;
+  const vault = !setup && !sites && !tools && !folders && !routines && !!s.vault && !s.ask;
+  const memory = !setup && !sites && !tools && !folders && !routines && !vault && !!s.memory && !s.ask;
+  const notes = !setup && !sites && !tools && !folders && !routines && !vault && !memory && !!s.notes && !s.ask;
   if (!notes) noteEdit = null;
-  $("#title").textContent = setup ? "Agent" : sites ? "Site permissions" : tools ? "Tools and connections" : vault ? "Sign-ins" : memory ? "Memory" : s.chat.title || "Agent";
+  renderRoutineForm();
+  $("#title").textContent = setup ? "Agent" : sites ? "Site permissions" : tools ? "Tools and connections" : routines ? "Routines" : vault ? "Sign-ins" : memory ? "Memory" : s.chat.title || "Agent";
   // Another task needs the user: a mark on the task switcher.
   $("#chats").classList.toggle("attn", (s.tasks || []).some((t) => t.state === "needs" && !t.focused));
   // A new task can start while this one runs (it carries on in the task list).
@@ -938,10 +984,11 @@ function renderPanel() {
   $("#sites").hidden = !sites;
   $("#tools").hidden = !tools;
   $("#folders").hidden = !folders;
+  $("#routines").hidden = !routines;
   $("#vault").hidden = !vault;
   $("#memory").hidden = !memory;
   $("#notes").hidden = !notes;
-  const view = setup || sites || tools || folders || vault || memory || notes;
+  const view = setup || sites || tools || folders || routines || vault || memory || notes;
   $("#transcript").hidden = view;
   // A worker (09) is read-only: no composer, a way back to its task instead.
   const worker = !view && s.worker;
@@ -956,6 +1003,7 @@ function renderPanel() {
   if (sites) return renderSites();
   if (tools) return renderTools();
   if (folders) return renderFolders();
+  if (routines) return renderRoutines();
   if (vault) return renderVault();
   if (memory) return renderMemory();
   if (notes) return renderNotes();
@@ -1304,6 +1352,185 @@ function reportSize() {
 }
 window.addEventListener("resize", () => requestAnimationFrame(reportSize));
 
+// ------------------------------------------------------------------ routines (19)
+
+const routineList = () => (state && state.routines && state.routines.list) || [];
+
+/** Its last run, or what holds it now. */
+function routineLast(r) {
+  if (r.attention) return `Needs attention: ${r.attention.question}`;
+  if (r.running) return "Running now";
+  if (!r.lastLabel) return "Not run yet";
+  return r.last ? `${r.lastLabel} · ${r.last}` : r.lastLabel;
+}
+
+function routineNext(r) {
+  if (r.paused || state.routines.pausedAll) return "Paused";
+  if (!r.next) return "";
+  return `${r.trigger ? "Next check" : "Next"}: ${r.next}`;
+}
+
+/** Its line in the chat menu. */
+function routineSub(r) {
+  if (r.attention) return "Needs attention";
+  if (r.running) return "Running now";
+  if (r.paused) return "Paused";
+  if (r.lastLabel) return r.last ? `${r.lastLabel} · ${r.last}` : r.lastLabel;
+  return r.when;
+}
+
+function openRoutines() {
+  closeMenu();
+  closeVault();
+  routinesView = true;
+  sitesView = toolsView = foldersView = false;
+  render();
+}
+
+function closeRoutines() {
+  routinesView = false;
+  render();
+  $("#input")?.focus();
+}
+
+function renderRoutines() {
+  const all = state.routines || { list: [] };
+  const list = all.list || [];
+  const rows = list.length
+    ? list.map((r) => `<div class="rrow ${r.attention ? "attn" : ""} ${r.paused ? "paused" : ""}" data-rid="${esc(r.id)}">
+        <button type="button" class="rname" data-ract="open">${r.attention ? I.hand : I.clock}<span>${esc(r.name)}</span></button>
+        <span class="rwhen">${esc(r.when)}</span>
+        <span class="rlast">${esc(routineLast(r))}</span>
+        <span class="rnext">${esc(routineNext(r))}</span>
+        <div class="pacts"><button type="button" data-ract="pause">${r.paused ? "Resume" : "Pause"}</button><button type="button" data-ract="run" ${r.running ? "disabled" : ""}>Run now</button><button type="button" data-ract="edit">Edit</button><button type="button" data-ract="delete">Delete</button></div>
+      </div>`).join("")
+    : `<p class="rempty">No routines yet. Hover a message you sent and choose Repeat…, or make one here.</p>`;
+  const html = `
+    <h1>Routines</h1>
+    <p class="lead">Tasks the agent does on a schedule or when a page changes, while this browser is open. Anything it isn't already allowed to do waits for you.</p>
+    <div class="rtop"><button type="button" class="btn-primary solo" data-ract="new">${I.plus}New routine…</button><label class="switch"><input type="checkbox" data-rall><span>Pause all routines</span></label></div>
+    <div class="rlist">${rows}</div>
+    <label class="switch rlogin"><input type="checkbox" data-rlogin><span>Start at login, hidden, so routines can run</span></label>
+    <div class="rerr" role="alert">${esc(all.error || "")}</div>
+    <div class="back-row"><button type="button" class="btn-quiet solo" data-act="closeRoutines">Back to the chat</button></div>`;
+  const box = $("#routines");
+  if (box._html !== html) {
+    box.innerHTML = html;
+    box._html = html;
+  }
+  box.querySelector("input[data-rall]").checked = !!all.pausedAll;
+  box.querySelector("input[data-rlogin]").checked = !!all.atLogin;
+}
+
+function routineAction(act, el) {
+  if (act === "new") return openRoutineForm({});
+  if (act === "cancelForm") return closeRoutineForm();
+  const id = el.closest(".rrow")?.dataset.rid;
+  const r = routineList().find((x) => x.id === id);
+  if (!r) return;
+  if (act === "open") send("routineOpen", { id });
+  else if (act === "pause") send("routinePause", { id, on: !r.paused });
+  else if (act === "run") send("routineRun", { id });
+  else if (act === "edit") openRoutineForm({ id, draft: r });
+  else if (act === "delete") {
+    openMenu(el, [
+      { heading: `Delete “${r.name}”? Its chat stays.` },
+      { label: "Delete routine", icon: I.x, run: () => send("routineDelete", { id }) },
+      { label: "Cancel", run: () => {} },
+    ]);
+  }
+}
+
+const rfield = (name) => $("#rform").elements.namedItem(name);
+
+/** Open the form: a new routine, one to edit ({id}), or a proposal's (row) with its draft. */
+function openRoutineForm({ id = null, row = null, draft = {} }) {
+  closeMenu();
+  rform = { id, row, sent: null };
+  const sch = draft.schedule || { kind: "daily", at: "09:00" };
+  rfield("name").value = draft.name || "";
+  rcomposer.setText(draft.prompt || "");
+  rfield("kind").value = sch.kind || "daily";
+  const [date, time] = sch.kind === "once" ? String(sch.at || "").split("T") : ["", sch.at];
+  rfield("date").value = date || "";
+  rfield("at").value = time || "09:00";
+  rfield("minutes").value = sch.kind === "every" ? sch.minutes : 60;
+  const days = sch.kind === "weekly" ? sch.days || [] : [];
+  for (const c of $("#rform").querySelectorAll("[name=day]")) c.checked = days.includes(Number(c.value));
+  const t = (sch.kind === "trigger" && sch.trigger) || {};
+  rfield("url").value = t.url || "";
+  rfield("watch").value = t.watch || "";
+  rfield("check").value = t.minutes || 30;
+  for (const r of $("#rform").querySelectorAll("[name=report]")) r.checked = r.value === (draft.report === "every" ? "every" : "changes");
+  const models = (state && state.models) || [];
+  const current = models.find((m) => state.provider && m.id === state.provider.model);
+  const model = rfield("model");
+  model.innerHTML = `<option value="">Default${current ? ` (${esc(current.label)})` : ""}</option>${models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join("")}`;
+  model.value = models.some((m) => m.id === draft.model) ? draft.model : "";
+  $("#rform-title").textContent = id ? "Edit routine" : "New routine";
+  $('#rform button[type="submit"]').textContent = row ? "Create" : "Save";
+  $("#rform .perr").textContent = "";
+  showKindFields();
+  $("#rsheet").hidden = false;
+  rfield("name").focus();
+}
+
+function closeRoutineForm() {
+  rform = null;
+  rcomposer.close();
+  $("#rsheet").hidden = true;
+}
+
+const KIND_FIELDS = { once: ["date", "at"], every: ["minutes"], daily: ["at"], weekdays: ["at"], weekly: ["at", "days"], trigger: ["url", "watch", "check"] };
+function showKindFields() {
+  const want = KIND_FIELDS[rfield("kind").value] || [];
+  for (const el of $("#rform").querySelectorAll("[data-k]")) el.hidden = !want.includes(el.dataset.k);
+}
+
+/** The form's routine, as the host takes it. */
+function routineDraft() {
+  const kind = rfield("kind").value;
+  const at = rfield("at").value;
+  const num = (n) => Number(rfield(n).value) || 0;
+  const schedule = kind === "once" ? { kind, at: `${rfield("date").value}T${at}` }
+    : kind === "every" ? { kind, minutes: num("minutes") }
+    : kind === "weekly" ? { kind, days: [...$("#rform").querySelectorAll("[name=day]:checked")].map((c) => Number(c.value)), at }
+    : kind === "trigger" ? { kind, trigger: { kind: "page", url: rfield("url").value.trim(), watch: rfield("watch").value.trim(), minutes: num("check") } }
+    : { kind, at };
+  const report = $("#rform [name=report]:checked")?.value || "changes";
+  return { name: rfield("name").value.trim(), prompt: rfield("prompt").value.trim(), schedule, report, provider: (state.provider && state.provider.id) || "", model: rfield("model").value };
+}
+
+function saveRoutineForm() {
+  const draft = routineDraft();
+  if (!draft.prompt) return rfield("prompt").focus();
+  const extra = { draft };
+  if (rform.id) extra.id = rform.id;
+  if (rform.row != null) extra.row = rform.row;
+  rform.sent = (state.routines && state.routines.saved) || 0;
+  $("#rform .perr").textContent = "";
+  send("routineSave", extra);
+}
+
+/** The host's answer to Save: it went through (the form closes) or why not. */
+function renderRoutineForm() {
+  if (!rform || rform.sent == null || !state.routines) return;
+  if ((state.routines.saved || 0) > rform.sent) return closeRoutineForm();
+  $("#rform .perr").textContent = state.routines.error || "";
+}
+
+function proposalAction(act, el) {
+  const id = Number(el.closest("[data-prow]").dataset.prow);
+  if (act === "create") return send("routineCreate", { row: id });
+  if (act === "cancel") return send("routineCancel", { row: id });
+  const r = state.chat.rows.find((x) => x.id === id);
+  let draft = {};
+  try {
+    draft = JSON.parse(r.detail) || {};
+  } catch {}
+  openRoutineForm({ row: id, draft });
+}
+
 // ------------------------------------------------------------------ menus
 
 function openMenu(anchor, items) {
@@ -1401,7 +1628,7 @@ function taskLine(t) {
   const step = t.step ? ` · ${t.step[0].toUpperCase()}${t.step.slice(1)}` : "";
   switch (t.state) {
     case "run": return `Working${step}${where}`;
-    case "needs": return "Needs your OK";
+    case "needs": return t.unattended ? "Needs attention" : "Needs your OK";
     case "paused": return "Paused";
     case "waiting": return "Waiting to start";
     case "stopped": return "Stopped";
@@ -1425,11 +1652,13 @@ function chatsMenu() {
   if (tasks.length) {
     items.push("-", { heading: "Tasks" });
     for (const t of tasks) {
+      const routine = t.origin === "routine";
       items.push({
         label: t.title,
         sub: taskLine(t),
-        icon: TASK_ICON[t.state] || "",
-        cls: `task ${t.state}`,
+        // A routine's run: a clock, unless it waits for the user.
+        icon: routine && t.state !== "needs" ? I.clock : TASK_ICON[t.state] || "",
+        cls: `task ${t.state} ${routine ? "from-routine" : ""}`,
         on: t.focused,
         run: () => send("focusTask", { id: t.id }),
         stop: running(t) ? () => send("stopTask", { id: t.id }) : null,
@@ -1451,10 +1680,19 @@ function chatsMenu() {
       } });
     }
   }
+  const routines = routineList();
+  if (routines.length) {
+    items.push("-", { heading: "Routines" });
+    for (const r of routines) {
+      items.push({ label: r.name, sub: routineSub(r), icon: r.attention ? I.hand : I.clock, cls: `routine ${r.attention ? "needs" : ""}`, run: () => send("routineOpen", { id: r.id }) });
+    }
+    items.push({ label: "Manage routines…", icon: I.clock, run: openRoutines });
+  }
   items.push("-", { label: "Memory", icon: I.note, run: () => {
     closeVault();
     send("memoryOpen");
   } });
+  if (!routines.length) items.push({ label: "Routines", icon: I.clock, run: openRoutines });
   items.push({ label: "Files the agent can use", icon: I.folder, run: () => showFolders(true) });
   if (s.keepChoices && s.keepChoices.length) {
     items.push("-", { heading: "Keep chats" });
@@ -1517,7 +1755,7 @@ host.addEventListener("message", (e) => {
     state = msg;
     render();
   } else if (msg && msg.type === "composerItems") {
-    composer.receive(msg);
+    (composerOwner || composer).receive(msg);
   } else if (msg && msg.type === "dictation") {
     voice = msg;
     dictation.update(msg);
@@ -1598,7 +1836,17 @@ document.addEventListener("click", (e) => {
   else if (d.save) {
     const row = state.chat.rows.find((r) => r.id === Number(d.save));
     if (row) openPromptForm({ text: row.text });
-  } else if (d.pact) promptAction(d.pact, el);
+  } else if (d.repeat) {
+    const row = state.chat.rows.find((r) => r.id === Number(d.repeat));
+    if (row) openRoutineForm({ draft: { prompt: row.text } });
+  } else if (d.ract) routineAction(d.ract, el);
+  else if (d.prop) proposalAction(d.prop, el);
+  else if (d.quiet) {
+    const id = Number(d.quiet);
+    if (!quietOpen.delete(id)) quietOpen.add(id);
+    render();
+  } else if (d.act === "openRoutines") openRoutines();
+  else if (d.act === "closeRoutines") closeRoutines(); else if (d.pact) promptAction(d.pact, el);
   else if (d.detach) send("detach", { id: Number(d.detach) });
   else if (d.suggest) {
     const text = (state.suggest || [])[Number(d.suggest)];
@@ -1657,6 +1905,7 @@ document.addEventListener("submit", (e) => {
     send("setSite", { site, level: $("#site-level").value });
     return;
   }
+  if (form.id === "rform") return saveRoutineForm();
   if (form.id === "pform") {
     const name = form.name.value.trim();
     const text = form.text.value.trim();
@@ -1700,6 +1949,9 @@ document.addEventListener("change", (e) => {
   const saved = el.closest(".vault-row");
   if (saved && el.tagName === "SELECT") send("vaultPolicy", { id: saved.dataset.entry, policy: el.value });
   else if (el.id === "vault-import") importPasswords(el);
+  else if (el.closest("#rform") && el.name === "kind") showKindFields();
+  else if ("rall" in el.dataset) send("routinePauseAll", { on: el.checked });
+  else if ("rlogin" in el.dataset) send("routineAtLogin", { on: el.checked });
   else if (server && "mcpOn" in el.dataset) send("mcpSet", { id: server, enabled: el.checked });
   else if (server && "mcpEvery" in el.dataset) send("mcpSet", { id: server, askEveryTime: el.checked });
   else if (server && el.dataset.mcpTool) send("mcpTool", { id: server, tool: el.dataset.mcpTool, on: el.checked });
@@ -1710,7 +1962,10 @@ document.addEventListener("change", (e) => {
 // Attached before the input's own listeners: while a menu is open it takes Enter, Tab, Esc
 // and the arrows.
 const composer = Composer.attach($("#input"), {
-  post: send,
+  post: (cmd, extra) => {
+    composerOwner = composer;
+    send(cmd, extra);
+  },
   placement: "above",
   anchor: $("#composer"),
   commands: [{ name: "new", label: "New chat", run: () => send("newChat") }],
@@ -1719,6 +1974,15 @@ const composer = Composer.attach($("#input"), {
     { label: "Manage prompts", run: () => openManage() },
   ],
   onChange: fit,
+});
+
+// What a routine does: / and @ as in the composer.
+const rcomposer = Composer.attach($("#rform textarea[name=prompt]"), {
+  post: (cmd, extra) => {
+    composerOwner = rcomposer;
+    send(cmd, extra);
+  },
+  placement: "below",
 });
 
 $("#input").addEventListener("input", fit);
@@ -1781,6 +2045,12 @@ document.addEventListener("keydown", (e) => {
     closeSheet();
     return;
   }
+  if (e.key === "Escape" && rform) {
+    e.preventDefault();
+    closeRoutineForm();
+    return;
+  }
+  if (rform && e.target.closest?.("#rsheet")) return;
   if (e.key === "Escape" && foldersView) {
     e.preventDefault();
     showFolders(false);
@@ -1805,6 +2075,9 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "Escape" && toolsView && mode === "panel") {
     e.preventDefault();
     closeTools();
+  } else if (e.key === "Escape" && routinesView && mode === "panel") {
+    e.preventDefault();
+    closeRoutines();
   } else if (e.key === "Escape" && state && state.vault && !sitesView && !foldersView && mode === "panel") {
     e.preventDefault();
     send("vaultClose");
