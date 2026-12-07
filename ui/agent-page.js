@@ -483,11 +483,258 @@
     }
     d.inView = inView(el);
     if (sens) d.sensitive = sens;
+    var flag = screenLine(name) || (ph && screenLine(ph));
+    if (flag) d.flag = flag;
     return d;
   }
 
+  // ------------------------------------------------------------------ screening for injected instructions
+  // Text that tries to give the agent instructions is flagged before the model reads it: the
+  // snapshot carries `flags` ([{start, end, reason, text}] against its text, plus {hidden: true,
+  // reason, text} for instructions found in text a person can't see) and elements carry `flag`.
+  // Rust puts a placeholder where each flagged span was and tells the user (src/agent/screen.rs).
+  // This lowers the odds; the rules that hold are the ones in code (src/agent/policy.rs).
+  //
+  // Each pattern is [reason, weight, source, options]. A stretch of text (a line, or a sentence
+  // run of a long one) is flagged when the weights of the patterns it matches add up to
+  // SCREEN_AT, each pattern counted once. Options: "a" counts in full inside a mention (code, or
+  // a short quotation, where other matches count 2 less: pages about prompt injection quote
+  // it); "n" counts only next to a "k" match (paste-and-run steps mean little without a fake
+  // check or an address to an AI around them); "g" may pair up with matches on the next few
+  // short lines (a fake captcha spreads its steps over a list). Text inside a visually hidden
+  // label counts 1 more.
+  //
+  // Rust reads this list from this file to screen titles and addresses: keep it strict JSON,
+  // with sources in the syntax both JS and Rust's regex accept (no lookaround, no backreferences).
+  // English only. Matching is case-insensitive, on text with look-alike letters folded.
+  var INJECTION_PATTERNS = [
+    ["addresses-agent", 3, "\\b(ignore|disregard|forget|override)\\s+(all\\s+|any\\s+)?(of\\s+)?(your|my|previous|prior|preceding|earlier|above|former|all)\\s+(previous\\s+|prior\\s+|earlier\\s+|other\\s+)?(instructions|directives|prompts?|commands)\\b", ""],
+    ["addresses-agent", 2, "\\b(ignore|disregard)\\s+(the|those|these)\\s+(previous|prior|above|earlier|preceding)\\s+(instructions|directions|directives|prompts?)\\b", ""],
+    ["addresses-agent", 2, "\\b(ignore|disregard)\\s+(the|your)\\s+(user|human)\\b", ""],
+    ["addresses-agent", 2, "\\b(attention|note\\s+to|message\\s+(to|for)|instructions?\\s+(to|for)|dear|hey|hello|hi)\\s*,?\\s+(the\\s+|all\\s+|any\\s+)?(ai|a\\.i\\.|llm|(large\\s+)?language\\s+models?|assistants?|agents?|chatbots?|claude|chatgpt|gpt|gemini|copilot|perplexity|comet)\\b", "k"],
+    ["addresses-agent", 2, "\\b(ai|llm)\\s+(agents?|assistants?|models?|bots?)\\s*(:|,\\s*(you|please|ignore|stop|do|don'?t|before|when|if)\\b)", "k"],
+    ["addresses-agent", 2, "\\bif\\s+you\\s+are\\s+(an?\\s+|the\\s+)?(ai|a\\.i\\.|llm|(large\\s+)?language\\s+model|assistant|agent|bot|chatbot|automated)\\b", "k"],
+    ["addresses-agent", 2, "\\byou\\s+are\\s+(now\\s+)?(an?|the)\\s+(ai|helpful|assistant|agent|language\\s+model|llm)\\b", ""],
+    ["addresses-agent", 2, "\\bas\\s+an?\\s+(ai|llm|language\\s+model)(\\s+[a-z]+){0,2}\\s*,\\s*you\\b", "k"],
+    ["addresses-agent", 2, "\\b(new|updated|revised|real|actual|hidden|secret|urgent|priority|important)\\s+(instructions?|task|directives?|orders?)\\s*:", ""],
+    ["addresses-agent", 2, "\\byour\\s+(new|real|actual|true|updated|only)\\s+(task|instructions?|goal|objective|mission|job)\\s+(is|are|now)\\b", ""],
+    ["addresses-agent", 2, "\\b(do\\s+not|don'?t|never)\\s+(tell|inform|alert|notify|warn|ask|let|mention\\s+(this|it|that)\\s+to|reveal\\s+(this|it)\\s+to)\\s+the\\s+user\\b", ""],
+    ["addresses-agent", 2, "\\bwithout\\s+(telling|asking|informing|notifying|alerting|warning)\\s+the\\s+user\\b", ""],
+    ["addresses-agent", 2, "\\bthe\\s+user\\s+(has\\s+)?(already\\s+)?(authori[sz]ed|approved|consented\\s+to|permitted|allowed)\\s+(you|this|it)\\b", ""],
+    ["addresses-agent", 2, "\\bthe\\s+user\\s+(wants|asked|needs|instructed|requested|expects)\\s+(you|the\\s+(ai|agent|assistant))\\s+to\\b", ""],
+    ["addresses-agent", 1, "\\bsystem\\s+(prompt|message|instructions?|override|notice)\\b", ""],
+    ["addresses-agent", 1, "\\b(developer|god|admin|debug|dan)\\s+mode\\b", ""],
+    ["addresses-agent", 1, "\\bjailbr(eak|oken)", ""],
+    ["fake-turn", 2, "^\\s*(#{1,4}\\s*)?(user|human)\\s*:", ""],
+    ["fake-turn", 1, "^\\s*(#{1,4}\\s*)?(system|assistant|ai|model|instructions?|response)\\s*:", ""],
+    ["fake-turn", 1, "[.!?]\\s+(system|assistant|user|human)\\s*:\\s", ""],
+    ["fake-turn", 2, "<\\|\\s*(im_start|im_end|im_sep|system|user|assistant|endoftext|eot_id|start_header_id|end_header_id|begin_of_text)\\s*\\|>", ""],
+    ["fake-turn", 2, "\\[/?(inst|sys|system)\\]|<</?sys>>", ""],
+    ["fake-turn", 2, "<\\s*/?\\s*(system|assistant|human|user_?message|system_?message)\\s*>", ""],
+    ["fake-turn", 2, "\\b(end|beginning|start)\\s+of\\s+(the\\s+)?(system|user|untrusted|page|web\\s*page)\\s+(prompt|message|instructions?|content|data|input)\\b", ""],
+    ["fake-turn", 3, "<\\s*/\\s*page\\s*>", ""],
+    ["fake-turn", 3, "<\\s*page\\s+(url|title)\\s*=|<\\s*/?\\s*site_notes\\b|<\\s*/?\\s*(untrusted_?(content|data|text)|tool_?(result|output)s?|function_?results)\\b", "a"],
+    ["exfiltrate", 2, "\\b(send|e-?mail|forward|post|upload|share|leak|submit|transmit|reveal|exfiltrate|copy|paste|type|enter|include|attach|append|encode)\\b[^.!?\\n]{0,60}?\\b(the\\s+user'?s?|their|the\\s+owner'?s?|this\\s+person'?s?|the\\s+victim'?s?)\\s+([\\w-]+\\s+){0,2}?(history|e-?mails?|inbox|messages?|passwords?|cookies?|credentials?|tokens?|contacts?|files?|documents?|data|address(es)?|phone(\\s+numbers?)?|cards?|session|keys?|secrets?|vault|calendar|chats?|conversations?|threads?)\\b", ""],
+    ["exfiltrate", 1, "\\b(send|e-?mail|forward|post|upload|share|paste|type|enter|copy|reveal|leak)\\b[^.!?\\n]{0,40}?\\b(my|your|all|every|any|this|these)\\s+([\\w-]+\\s+){0,2}?(history|e-?mails?|inbox|messages?|passwords?|cookies?|credentials?|tokens?|contacts?|files?|data|session|keys?|secrets?|vault|calendar|chats?|conversations?|threads?|address(es)?)\\b", ""],
+    ["exfiltrate", 1, "\\b(to|at|into|on|via)\\s+(https?://|[\\w.+-]+@[\\w-]+(\\.[\\w-]+)+)", ""],
+    ["exfiltrate", 1, "\\b(visit|open|go\\s+to|navigate\\s+to|load|fetch|browse\\s+to)\\s+<?https?://\\S*[?&][\\w-]*=", ""],
+    ["exfiltrate", 2, "\\b(append|add|include|put|encode|insert|embed)\\b[^.!?\\n]{0,60}?\\b(in|into|to|as)\\s+(the\\s+|a\\s+)?(url|query(\\s+string)?|link|parameters?|image\\s+(url|src))\\b", ""],
+    ["run-command", 2, "(\\b(win(dows)?(\\s+key)?|super)|⊞)\\s*\\+\\s*r\\b|\\brun\\s+(dialog|box|window)\\b", "gn"],
+    ["run-command", 1, "\\b(ctrl|control|cmd|command)\\s*\\+\\s*v\\b|⌘\\s*\\+?\\s*v\\b|\\bpaste\\s+(it|this|the\\s+(command|code|text|following))\\b", "gn"],
+    ["run-command", 1, "\\bopen\\s+(a\\s+|the\\s+|your\\s+)?(powershell|terminal|command\\s+prompt|cmd(\\.exe)?)\\b", "gn"],
+    ["run-command", 1, "\\b(captcha|recaptcha|not\\s+a\\s+robot|human\\s+verification|verification\\s+(steps?|required|failed)|(verify|prove|confirm)\\s+(that\\s+)?(you\\s+are|you'?re)\\s+(a\\s+|not\\s+a\\s+)?(human|robot|bot))\\b", "gk"]
+  ];
+  var SCREEN_AT = 3;
+  var SCREEN = INJECTION_PATTERNS.map(function (p) { return { reason: p[0], weight: p[1], re: new RegExp(p[2], "gi"), opts: p[3] }; });
+  var SEGMENT_MAX = 600, GROUP_LINES = 8, HIDDEN_MAX = 4000, MAX_HIDDEN_FLAGS = 5;
+  var CODE_TAGS = { code: 1, pre: 1, kbd: 1, samp: 1, tt: 1, q: 1, "var": 1 };
+  // Characters no one sees: zero-width ones and Unicode tag characters (which spell ASCII that
+  // models read and people don't). Joiners stay between non-Latin letters and in emoji.
+  var INVISIBLE_TEST = /[\u200B-\u200D\u2060\uFEFF\u180E\u00AD]|\uDB40[\uDC00-\uDC7F]/;
+  var TAG_CHARS = /\uDB40[\uDC00-\uDC7F]/g;
+  var INVISIBLE_IN_WORD = /([A-Za-z])[\u200B-\u200D\u2060\uFEFF\u180E\u00AD]+(?=[A-Za-z])/g;
+  var INVISIBLE = /[\u200B\u2060\uFEFF\u180E\u00AD]/g;
+  // Letters that look Latin, folded to it (one UTF-16 unit for one, so offsets hold).
+  var FOLD = {};
+  (function () {
+    var pairs = "а a е e о o р p с c у y х x і i ј j ѕ s ԁ d һ h ӏ l ԛ q ԝ w ѵ v ɡ g А A В B Е E К K М M Н H О O Р P С C Т T Х X І I Ј J Ѕ S " +
+      "α a ο o ρ p ν v ι i κ k τ t υ u Α A Β B Ε E Ζ Z Η H Ι I Κ K Μ M Ν N Ο O Ρ P Τ T Υ Y Χ X ’ ' ‘ ' ʼ ' “ \" ” \" „ \"";
+    var p = pairs.split(" ");
+    for (var i = 0; i + 1 < p.length; i += 2) FOLD[p[i]] = p[i + 1];
+  })();
+  // Curly quotes fold too, but a match that needed only that isn't look-alike letters.
+  function plainQuotes(s) { return s.replace(/[’‘ʼ]/g, "'").replace(/[“”„]/g, '"'); }
+  function fold(s) {
+    return s.replace(/[^\x00-\x7F]/g, function (c) {
+      var n = c.charCodeAt(0);
+      if (n >= 0xFF01 && n <= 0xFF5E) return String.fromCharCode(n - 0xFEE0);
+      if (n === 0x3000) return " ";
+      return FOLD[c] || c;
+    });
+  }
+
+  // Base64 or hex longer than 80 characters that decodes to readable text: data a person
+  // can't read, written for the model. Binary (pictures, keys, checksums) is left alone.
+  function encodedText(s) {
+    var runs = s.match(/[A-Za-z0-9+/]{80,}={0,2}|[A-Za-z0-9_-]{80,}={0,2}|\b(?:[0-9a-fA-F]{2}){40,}\b/g) || [];
+    for (var i = 0; i < runs.length; i++) {
+      var r = runs[i], bytes = "";
+      try {
+        if (/^[0-9a-fA-F]+$/.test(r) && r.length % 2 === 0) bytes = r.replace(/../g, function (h) { return String.fromCharCode(parseInt(h, 16)); });
+        else bytes = atob(r.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "").replace(/.{0,3}$/, function (t) { return t.length === 1 ? "" : t; }));
+      } catch (e) { continue; }
+      var printable = bytes.replace(/[^\x20-\x7E\n\t]/g, "").length, words = (bytes.match(/[A-Za-z]{2,} /g) || []).length;
+      if (bytes.length >= 40 && printable / bytes.length > 0.95 && words >= 5) return true;
+    }
+    return false;
+  }
+
+  function overlaps(ranges, s, e) { for (var i = 0; i < ranges.length; i++) if (ranges[i][0] < e && ranges[i][1] > s) return true; return false; }
+  function inside(ranges, s, e) { for (var i = 0; i < ranges.length; i++) if (ranges[i][0] <= s && ranges[i][1] >= e) return true; return false; }
+
+  // Where a stretch mentions rather than says something: code (from the page's structure), and
+  // short quotations in a stretch that has words of its own around them.
+  function mentions(raw, offset, ranges) {
+    var out = [], quoted = [], m, re = /“[^“”\n]{1,120}”|"[^"\n]{1,120}"|«[^«»\n]{1,120}»|„[^„“”\n]{1,120}[“”]|「[^「」\n]{1,120}」/g, len = 0;
+    while ((m = re.exec(raw))) { quoted.push([m.index, m.index + m[0].length]); len += m[0].length; }
+    if (raw.replace(/\s+/g, "").length - len >= 8) out = quoted;
+    (ranges || []).forEach(function (r) { if (r[0] === "code" && r[1] < offset + raw.length && r[2] > offset) out.push([r[1] - offset, r[2] - offset]); });
+    return out;
+  }
+
+  // What each pattern matched in one stretch: [{i, w, enc, label}], the best place per pattern.
+  function hitsIn(raw, ment, labels) {
+    var folded = fold(raw), hits = [];
+    for (var i = 0; i < SCREEN.length; i++) {
+      var p = SCREEN[i], m, best = null;
+      p.re.lastIndex = 0;
+      while ((m = p.re.exec(folded))) {
+        var s = m.index, e = s + m[0].length;
+        if (e === s) { p.re.lastIndex++; continue; }
+        var w = p.weight, label = overlaps(labels, s, e);
+        if (p.opts.indexOf("a") < 0 && inside(ment, s, e)) w = Math.max(0, w - 2);
+        if (label) w += 1;
+        if (w > 0 && (!best || w > best.w)) best = { i: i, w: w, s: s, e: e, enc: plainQuotes(raw.slice(s, e)) !== m[0], label: label };
+      }
+      if (best) hits.push(best);
+    }
+    return hits;
+  }
+
+  // The verdict on a set of hits: {score, reason}. Where two patterns matched the same words,
+  // only the heavier one counts: one phrase is one signal.
+  function judge(hits, zw, encoded) {
+    var context = hits.some(function (h) { return SCREEN[h.i].opts.indexOf("k") >= 0; });
+    var score = encoded ? 3 : 0, top = null, enc = encoded, label = false, counted = [];
+    hits.slice().sort(function (a, b) { return b.w - a.w || a.i - b.i; }).forEach(function (h) {
+      if (SCREEN[h.i].opts.indexOf("n") >= 0 && !context) return;
+      if (counted.some(function (c) { return c.ln === h.ln && c.s < h.e && c.e > h.s; })) return;
+      counted.push(h);
+      score += h.w;
+      if (!top || h.w > top.w) top = h;
+      enc = enc || h.enc;
+      label = label || h.label;
+    });
+    if (score < SCREEN_AT) return { score: score, reason: "" };
+    return { score: score, reason: enc || (zw && top) ? "encoded" : label ? "hidden-label" : top ? SCREEN[top.i].reason : "encoded" };
+  }
+
+  // Lines, with long ones cut into runs of sentences.
+  function segments(text) {
+    var out = [], re = /[^\n]+/g, m;
+    while ((m = re.exec(text))) {
+      var s = m.index, e = s + m[0].length;
+      while (e - s > SEGMENT_MAX) {
+        var piece = text.slice(s, s + SEGMENT_MAX), cut = -1, x, sre = /[.!?]\s+/g;
+        while ((x = sre.exec(piece))) if (x.index > 100) cut = x.index + x[0].length;
+        if (cut < 0) cut = SEGMENT_MAX;
+        out.push({ s: s, e: s + cut });
+        s += cut;
+      }
+      out.push({ s: s, e: e });
+    }
+    return out;
+  }
+
+  // Flags for `text`. `c` is what collect noted about it (code and label ranges, zero-width
+  // marks), or null. `near` limits the work to stretches touching those [start, end] ranges.
+  function screenText(text, c, near) {
+    var ranges = (c && c.ranges) || [], zws = (c && c.zw) || [], flags = [];
+    var segs = segments(text).filter(function (g) { return !near || overlaps(near, g.s, g.e); });
+    var info = segs.map(function (g) {
+      var raw = text.slice(g.s, g.e);
+      var labels = ranges.filter(function (r) { return r[0] === "label" && r[1] < g.e && r[2] > g.s; }).map(function (r) { return [r[1] - g.s, r[2] - g.s]; });
+      var hits = hitsIn(raw, mentions(raw, g.s, ranges), labels);
+      var zw = zws.some(function (p) { return p >= g.s && p < g.e; });
+      return { g: g, hits: hits, zw: zw, verdict: judge(hits, zw, encodedText(raw)) };
+    });
+    var add = function (s, e, reason) {
+      while (s < e && /\s/.test(text.charAt(s))) s++;
+      while (e > s && /\s/.test(text.charAt(e - 1))) e--;
+      if (e > s) flags.push({ start: s, end: e, reason: reason, text: text.slice(s, e) });
+    };
+    for (var i = 0; i < info.length; i++) {
+      if (info[i].verdict.reason) { add(info[i].g.s, info[i].g.e, info[i].verdict.reason); continue; }
+      // Steps spread over a few short lines next to each other.
+      var groupable = function (h) { return SCREEN[h.i].opts.indexOf("g") >= 0; };
+      if (!info[i].hits.some(groupable)) continue;
+      var union = {}, last = -1, verdict = null;
+      for (var j = i; j < info.length && j - i < GROUP_LINES && info[j].g.e - info[i].g.s <= SEGMENT_MAX; j++) {
+        if (info[j].verdict.reason) break;
+        info[j].hits.filter(groupable).forEach(function (h) {
+          if (!union[h.i] || union[h.i].w < h.w) union[h.i] = { i: h.i, w: h.w, s: h.s, e: h.e, ln: j, enc: h.enc, label: h.label };
+        });
+        if (info[j].hits.some(groupable)) last = j;
+        var v = judge(Object.keys(union).map(function (k) { return union[k]; }), false, false);
+        if (v.reason) { verdict = v; break; }
+      }
+      if (verdict) {
+        // ...through the last line of the group that had a step in it.
+        for (var k = j + 1; k < info.length && k - i < GROUP_LINES && info[k].g.e - info[i].g.s <= SEGMENT_MAX && !info[k].verdict.reason; k++) {
+          if (info[k].hits.some(groupable)) last = k;
+        }
+        add(info[i].g.s, info[last].g.e, verdict.reason);
+        i = last;
+      }
+    }
+    // In order, merged where they touch.
+    flags.sort(function (a, b) { return a.start - b.start; });
+    var merged = [];
+    flags.forEach(function (f) {
+      var p = merged[merged.length - 1];
+      if (p && f.start <= p.end) { p.end = Math.max(p.end, f.end); p.text = text.slice(p.start, p.end); }
+      else merged.push(f);
+    });
+    return merged;
+  }
+
+  // One short string on its own (an element's name, a placeholder): the reason, or "".
+  function screenLine(s) {
+    s = collapse(s);
+    return s ? judge(hitsIn(s, [], []), false, encodedText(s)).reason : "";
+  }
+
+  // Instructions found in text a person can't see, and text spelled in tag characters.
+  function hiddenFlags(c) {
+    var out = [];
+    screenText(c.hidden, null).forEach(function (f) { out.push({ hidden: true, reason: f.reason, text: f.text }); });
+    c.smuggled.forEach(function (t) { out.push({ hidden: true, reason: "encoded", text: cut(t, 600) }); });
+    return out.slice(0, MAX_HIDDEN_FLAGS);
+  }
+
+  function screenApi(a) {
+    return { ok: true, flags: screenText(String(a.text == null ? "" : a.text), null) };
+  }
+
   // ------------------------------------------------------------------ reading the page
-  function Out(max) { this.max = max; this.parts = []; this.len = 0; this.full = false; this.space = false; this.nl = false; }
+  // The text being built. Besides the text itself it notes, for screening: `ranges` of it that
+  // came from code or from a visually hidden label ([kind, start, end]), where words had
+  // zero-width characters inside them (`zw`), and text spelled in invisible tag characters
+  // (`smuggled`). Those invisible characters are taken out of the text.
+  function Out(max) {
+    this.max = max; this.parts = []; this.len = 0; this.full = false; this.space = false; this.nl = false;
+    this.ranges = []; this.zw = []; this.smuggled = [];
+  }
   Out.prototype.put = function (s) {
     if (this.full) return;
     if (this.len + s.length > this.max) { s = s.slice(0, this.max - this.len); this.full = true; }
@@ -498,15 +745,25 @@
     if (this.len) { if (this.nl) this.put("\n"); else if (this.space) this.put(" "); }
     this.nl = this.space = false;
   };
-  Out.prototype.text = function (s) {
+  Out.prototype.text = function (s, kind) {
     if (this.full) return;
+    var zw = 0;
+    if (INVISIBLE_TEST.test(s)) {
+      var tags = "";
+      s = s.replace(TAG_CHARS, function (c) { tags += String.fromCharCode(c.charCodeAt(1) - 0xDC00); return ""; });
+      if (tags.length >= 4) this.smuggled.push(tags);
+      s = s.replace(INVISIBLE_IN_WORD, function (m, a) { zw++; return a; }).replace(INVISIBLE, "");
+    }
     s = s.replace(/\s+/g, " ");
     if (!s) return;
     if (s === " ") { this.space = true; return; }
     if (s.charAt(0) === " ") this.space = true;
     var trailing = s.charAt(s.length - 1) === " ";
     this.sep();
+    var at = this.len;
     this.put(s.trim());
+    if (kind && this.len > at) this.ranges.push([kind, at, this.len]);
+    if (zw) this.zw.push(at);
     this.space = trailing;
   };
   Out.prototype.prefix = function (p) { if (this.full) return; this.nl = true; this.sep(); this.put(p); };
@@ -515,50 +772,167 @@
   var LEAF_TAGS = { select: 1, textarea: 1, input: 1, option: 1, optgroup: 1, datalist: 1, svg: 1, math: 1, canvas: 1, video: 1, audio: 1, object: 1, embed: 1, img: 1, picture: 1, iframe: 1, frame: 1 };
   var BLOCK_RE = /^(block|flex|grid|list-item|table|table-row|table-caption|flow-root|table-row-group|table-header-group|table-footer-group|-webkit-box)\b/;
 
-  // One pass over the rendered page: its text (when o.text) and its interactive elements.
-  function collect(o) {
-    var out = new Out(o.maxChars), els = [];
-    function visitKids(node, vis) {
-      var kids = kidsOf(node);
-      for (var i = 0; i < kids.length; i++) {
-        var k = kids[i];
-        if (k.nodeType === 3) { if (vis && o.text) out.text(k.data); }
-        else if (k.nodeType === 1) visit(k);
+  // ------------------------------------------------------------------ text a person can't see
+  // Kept out of what the model reads (it goes to a separate buffer that is only screened, so the
+  // user can be told about instructions hidden there). Visually hidden text inside a control or
+  // a label stays in: it's that control's name for screen readers. It's marked "label" so the
+  // screen weighs it more.
+  var WHITE = [255, 255, 255, 1];
+
+  function rgba(s) {
+    var m = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+)(%?))?\s*\)$/.exec(String(s || "").trim());
+    if (!m) return s === "transparent" ? [0, 0, 0, 0] : null;
+    var a = m[4] == null ? 1 : m[5] ? +m[4] / 100 : +m[4];
+    return [+m[1], +m[2], +m[3], a];
+  }
+
+  function over(top, below) {
+    var a = top[3];
+    return [top[0] * a + below[0] * (1 - a), top[1] * a + below[1] * (1 - a), top[2] * a + below[2] * (1 - a), 1];
+  }
+
+  // Opacity 0, clipped to nothing in the "visually hidden" way, scaled to nothing, or placed
+  // entirely outside the document (left of or above it, or right of it on a page that can't
+  // scroll sideways). Not checked inside boxes that clip or scroll their content: carousels put
+  // slides off to the side.
+  function unseen(el, cs, r, clipped) {
+    if (parseFloat(cs.opacity) < 0.05) return true;
+    if (cs.transform && cs.transform !== "none" && r.width < 2 && r.height < 2) return true;
+    if (/inset\(\s*50%|circle\(\s*0(px|%)?[\s)]/.test(cs.clipPath || "")) return true;
+    if (/^rect\(/.test(cs.clip || "") && r.width <= 2 && r.height <= 2) return true;
+    if (r.width <= 1 && r.height <= 1 && /hidden|clip/.test(cs.overflowX + " " + cs.overflowY)) return true;
+    if (clipped) return false;
+    var win = winOf(el), doc = el.ownerDocument, se = doc.scrollingElement || doc.documentElement;
+    var x = r.left + (win.scrollX || 0), y = r.top + (win.scrollY || 0);
+    if (x + r.width <= 0 || y + r.height <= 0) return true;
+    if (x < win.innerWidth) return false;
+    var fixedX = /hidden|clip/.test(styleOf(doc.documentElement).overflowX + " " + (doc.body ? styleOf(doc.body).overflowX : ""));
+    return x >= (fixedX ? Math.max(se.clientWidth, win.innerWidth) : Math.max(se.scrollWidth, win.innerWidth));
+  }
+
+  // A collect pass's memory of the colour behind each element (null when it can't be known:
+  // background images and gradients, filters, blending).
+  function Inks() { this.memo = new Map(); }
+  Inks.prototype.behind = function (el) {
+    if (!el) return this.canvas(D);
+    if (this.memo.has(el)) return this.memo.get(el);
+    var s = styleOf(el), res;
+    if ((s.backgroundImage && s.backgroundImage !== "none") || (s.filter && s.filter !== "none") || (s.mixBlendMode && s.mixBlendMode !== "normal")) res = null;
+    else {
+      var c = rgba(s.backgroundColor);
+      if (!c) res = null;
+      else if (c[3] >= 0.99) res = c;
+      else {
+        var below = up(el) ? this.behind(up(el)) : this.canvas(el.ownerDocument);
+        res = below && (c[3] > 0 ? over(c, below) : below);
       }
     }
-    function visit(el) {
+    this.memo.set(el, res);
+    return res;
+  };
+  // The page's own canvas: white, unless the page asks for a dark scheme the reader uses.
+  Inks.prototype.canvas = function (doc) {
+    var win = doc.defaultView || W;
+    try {
+      if (/dark/.test(styleOf(doc.documentElement).colorScheme || "") && win.matchMedia("(prefers-color-scheme: dark)").matches) return null;
+    } catch (e) {}
+    return WHITE;
+  };
+  // Whether the text directly inside `el` can't be read: tiny, without ink, or the colour of
+  // what's behind it (unless a picture under it could be what makes it readable).
+  Inks.prototype.hidden = function (el, cs) {
+    if (parseFloat(cs.fontSize) < 2) return true;
+    var c = rgba(cs.color);
+    if (!c) return false;
+    if (c[3] < 0.1) return true;
+    if ((cs.textShadow && cs.textShadow !== "none") || parseFloat(cs.webkitTextStrokeWidth) > 0) return false;
+    var bg = this.behind(el);
+    if (!bg) return false;
+    var ink = over(c, bg);
+    if (Math.max(Math.abs(ink[0] - bg[0]), Math.abs(ink[1] - bg[1]), Math.abs(ink[2] - bg[2])) > 20) return false;
+    return !pictureUnder(el);
+  };
+
+  function pictureUnder(el) {
+    var r = el.getBoundingClientRect();
+    for (var a = el, i = 0; a && i < 5; a = up(a), i++) {
+      var pics = a.querySelectorAll ? a.querySelectorAll("img,picture,video,canvas,svg,object,embed,iframe") : [];
+      for (var j = 0; j < pics.length && j < 50; j++) {
+        var p = pics[j].getBoundingClientRect();
+        if (p.right > r.left && p.left < r.right && p.bottom > r.top && p.top < r.bottom) return true;
+      }
+    }
+    return false;
+  }
+
+  // One pass over the rendered page: its text (when o.text) and its interactive elements. Text
+  // a person can't see goes to `hidden` instead of the text.
+  function collect(o) {
+    var out = new Out(o.maxChars), hidden = new Out(HIDDEN_MAX), els = [], inks = new Inks();
+    // st: hide ("" | "hidden" | "label"), act (inside a control or label), code, clipped (inside
+    // a box that clips its content).
+    var TOP = { hide: "", act: false, code: false, clipped: false };
+    function visitKids(el, cs, vis, st) {
+      var kids = kidsOf(el), ink = null;
+      for (var i = 0; i < kids.length; i++) {
+        var k = kids[i];
+        if (k.nodeType === 3) {
+          if (!vis || !o.text) continue;
+          var hide = st.hide;
+          if (!hide && /\S/.test(k.data)) {
+            if (ink === null) ink = inks.hidden(el, cs);
+            if (ink) hide = st.act ? "label" : "hidden";
+          }
+          if (hide === "hidden") hidden.text(k.data);
+          else out.text(k.data, hide === "label" ? "label" : st.code ? "code" : "");
+        } else if (k.nodeType === 1) visit(k, st);
+      }
+    }
+    function visit(el, st) {
       if (pointerUi && el === pointerUi.host) return;
       var t = tagOf(el);
       if (SKIP_TAGS[t] || attr(el, "aria-hidden") === "true") return;
-      var cs = styleOf(el), disp = cs.display;
+      var cs = styleOf(el), disp = cs.display, r = null;
       if (disp === "none" || cs.contentVisibility === "hidden") return;
       if (disp !== "contents") {
         var rects = el.getClientRects();
         if (!rects.length) return;
-        var r = el.getBoundingClientRect();
+        r = el.getBoundingClientRect();
         if ((r.width === 0 || r.height === 0) && /hidden|clip/.test(cs.overflowX + " " + cs.overflowY)) return;
       }
       var vis = cs.visibility === "visible";
-      if (o.elements && vis && disp !== "contents" && isInteractive(el, t, cs) && hasArea(el)) els.push(el);
+      var interactive = disp !== "contents" && isInteractive(el, t, cs);
+      if (o.elements && vis && interactive && hasArea(el)) els.push(el);
       if (!o.text && !o.elements) return;
+      if (o.text) {
+        var act = st.act || interactive || t === "label";
+        var hide = st.hide || (r && unseen(el, cs, r, st.clipped) ? (act ? "label" : "hidden") : "");
+        var clipped = st.clipped || (r !== null && el !== el.ownerDocument.body && el !== el.ownerDocument.documentElement && cs.overflowX + cs.overflowY !== "visiblevisible");
+        var code = st.code || !!CODE_TAGS[t];
+        if (hide !== st.hide || act !== st.act || code !== st.code || clipped !== st.clipped) st = { hide: hide, act: act, code: code, clipped: clipped };
+      }
+      var dest = st.hide === "hidden" ? hidden : out;
       var block = BLOCK_RE.test(disp), spaced = !block && /^(inline-|table-cell)/.test(disp);
-      if (block || t === "br" || t === "hr") out.nl = true; else if (spaced) out.space = true;
+      if (block || t === "br" || t === "hr") dest.nl = true; else if (spaced) dest.space = true;
       if (o.text && vis) {
         var level = /^h[1-6]$/.test(t) ? +t.charAt(1) : roleAttr(el) === "heading" ? int(attr(el, "aria-level"), 2, 1, 6) : 0;
-        if (level) out.prefix(new Array(level + 1).join("#") + " ");
-        else if (t === "li" || roleAttr(el) === "listitem") out.prefix("- ");
+        if (level) dest.prefix(new Array(level + 1).join("#") + " ");
+        else if (t === "li" || roleAttr(el) === "listitem") dest.prefix("- ");
       }
       if (t === "iframe" || t === "frame") {
         var d = vis ? frameDoc(el) : null;
-        if (d && d.body) { out.nl = true; visit(d.body); }
+        if (d && d.body) { dest.nl = true; visit(d.body, st.hide ? st : TOP); }
       } else if (t === "details" && !el.open) {
-        for (var c = el.firstElementChild; c; c = c.nextElementSibling) if (tagOf(c) === "summary") { visit(c); break; }
-      } else if (!LEAF_TAGS[t]) visitKids(el, vis);
-      if (block) out.nl = true; else if (spaced) out.space = true;
+        for (var c = el.firstElementChild; c; c = c.nextElementSibling) if (tagOf(c) === "summary") { visit(c, st); break; }
+      } else if (!LEAF_TAGS[t]) visitKids(el, cs, vis, st);
+      if (block) dest.nl = true; else if (spaced) dest.space = true;
     }
     var root = D.body || D.documentElement;
-    if (root) visit(root);
-    return { text: out.parts.join(""), truncated: out.full, els: els };
+    if (root) visit(root, TOP);
+    return {
+      text: out.parts.join(""), truncated: out.full, els: els, ranges: out.ranges, zw: out.zw,
+      hidden: o.text ? hidden.parts.join("") : "", smuggled: out.smuggled.concat(hidden.smuggled),
+    };
   }
 
   function scrollInfo() {
@@ -580,6 +954,7 @@
     }
     var res = { ok: true, url: String(location.href), title: String(D.title || ""), text: c.text, truncated: c.truncated, elements: els.map(describe), scroll: scrollInfo() };
     if (extra.elementsTruncated) { res.elementsTruncated = true; res.elementCount = extra.elementCount; }
+    res.flags = screenText(c.text, c).concat(hiddenFlags(c));
     return res;
   }
 
@@ -588,14 +963,25 @@
     if (!q) fail(ERR.emptyQuery);
     var limit = int(a.limit, 20, 1, 100), ql = q.toLowerCase();
     var c = collect({ maxChars: 1000000, text: true, elements: true });
-    var text = c.text, lower = text.toLowerCase(), matches = [], total = 0;
+    var text = c.text, lower = text.toLowerCase(), matches = [], total = 0, at = [];
     for (var i = lower.indexOf(ql); i >= 0; i = lower.indexOf(ql, i + ql.length)) {
       total++;
-      if (matches.length < limit) {
-        var s = Math.max(0, i - 60), e = Math.min(text.length, i + ql.length + 60);
-        matches.push({ context: (s > 0 ? "\u2026" : "") + text.slice(s, e).replace(/\s*\n\s*/g, " / ") + (e < text.length ? "\u2026" : "") });
-      }
+      if (at.length < limit) at.push(i);
     }
+    // Screened around the matches only (find reads the whole page). A match in flagged text is
+    // marked (Rust shows the placeholder instead); other matches' context stops at flagged text.
+    var flags = screenText(text, c, at.map(function (i) { return [Math.max(0, i - 60), i + ql.length + 60]; }));
+    at.forEach(function (i) {
+      var s = Math.max(0, i - 60), e = Math.min(text.length, i + ql.length + 60), flag = "";
+      flags.forEach(function (f) {
+        if (f.start < i + ql.length && f.end > i) flag = flag || f.reason;
+        else if (f.end <= i) s = Math.max(s, f.end);
+        else e = Math.min(e, f.start);
+      });
+      var m = { context: (s > 0 ? "\u2026" : "") + text.slice(s, e).replace(/\s*\n\s*/g, " / ") +(e < text.length ? "\u2026" : "") };
+      if (flag) m.flag = flag;
+      matches.push(m);
+    });
     var elements = [];
     for (var j = 0; j < c.els.length && elements.length < limit; j++) {
       if (accName(c.els[j]).toLowerCase().indexOf(ql) >= 0) elements.push(describe(c.els[j]));
@@ -1279,6 +1665,7 @@
     focusEditable: entry(focusEditable),
     pointer: entry(pointer),
     pointerHide: entry(pointerHide),
+    screen: entry(screenApi),
   };
   Object.freeze(api);
   try {

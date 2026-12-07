@@ -183,13 +183,23 @@ cargo run
   choosing options go through the page script. On macOS all of it goes through the page script.
   A pointer drawn over the page shows where it acts. Pages the agent reads are fenced as
   untrusted content in what the model sees.
+- **Text aimed at the agent** (`src/agent/screen.rs`, the patterns in `ui/agent-page.js`): text
+  a person can't see (transparent, off screen, tiny, the page's own colour) isn't read. Text,
+  titles and addresses that look like instructions to an AI ("ignore previous instructions",
+  fake system or user turns, encoded or look-alike text, fake captchas) are replaced before
+  the model reads them, and the panel says "Ignored text on example.com…" with **Show**. This
+  lowers the odds of a page steering the agent; the rules below are what hold.
 - **When it asks first** (`src/agent/policy.rs`):
   - clicking or typing on a site the first time (once per site; "Allow on example.com" is remembered);
   - every time for targets the page script marks as buying, paying, sending, deleting,
     submitting or signing in;
   - before going to an address it made up itself, unless it's a plain site address, a link it
     read on a page, or a site you named or allowed (an address can carry data out);
-  - before anything that can't be undone (deleting a space).
+  - before anything that can't be undone (deleting a space);
+  - before typing text it read on one site (or in your history or bookmarks) into another
+    site, unless you wrote that text yourself.
+  Questions about sending or buying show what you asked for, and a warning if a page tried to
+  give the agent instructions earlier in the task.
   It never touches password fields, the ChatGPT sign-in tab, or the browser's own pages. Enter
   answers yes to a question, Esc no.
 - **Chats:** the chat menu (the panel's title) starts a new chat or reopens one of the last 20.

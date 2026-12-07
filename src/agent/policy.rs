@@ -11,8 +11,13 @@
 //!   the user allowed or named. Anything else shows the full address first. A site address is
 //!   plain without a user name in it and with a host of ordinary length: a long made-up host
 //!   name can carry data too. That narrows what a host name can carry; it doesn't close it.
+//! - Typing text read on one site into another asks first: it's a way out for what the agent
+//!   read (a page can ask it to paste your mail into a form elsewhere). Text the user wrote,
+//!   or read on the same site, doesn't ask.
 
 use std::collections::{BTreeSet, HashSet};
+
+use super::reads::Reads;
 
 #[derive(Default, Debug)]
 pub struct Grants {
@@ -34,6 +39,8 @@ pub enum Approval {
     Url { url: String },
     /// Can't be undone: "Delete the space “Work”".
     Consequential { what: String },
+    /// Type text the agent read on one site (`from`) into another (`to`): the start of it.
+    CrossSite { from: String, to: String, preview: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,6 +172,17 @@ pub fn check_page(origin: &str, verb: &str, target: &Target, g: &Grants, signin_
     if g.sites.contains(origin) { Decision::Run } else { Decision::Ask(Approval::Site { origin: origin.into() }) }
 }
 
+/// Typing `text` on a page at `origin`, after `check_page` let it run.
+pub fn check_typing(origin: &str, text: &str, reads: &Reads) -> Decision {
+    if reads.allowed(origin, text) {
+        return Decision::Run;
+    }
+    match reads.source(origin, text) {
+        Some(from) => Decision::Ask(Approval::CrossSite { from: from.into(), to: origin.into(), preview: short(text, 80) }),
+        None => Decision::Run,
+    }
+}
+
 /// An action that can't be undone.
 pub fn check_consequential(what: String) -> Decision {
     Decision::Ask(Approval::Consequential { what })
@@ -248,6 +266,33 @@ mod tests {
         assert!(matches!(check_page("https://shop.com", "Type into", &pw, &g, false), Decision::Deny(_)));
         assert!(matches!(check_page("https://shop.com", "Click", &plain, &g, true), Decision::Deny(_)));
         assert!(matches!(check_page("", "Click", &plain, &g, false), Decision::Deny(_)));
+    }
+
+    #[test]
+    fn typing_what_was_read_on_another_site_asks() {
+        const MAIL: &str = "https://mail.example";
+        const FORM: &str = "https://form.example";
+        let letter = "Your verification code is 482913. It expires in ten minutes; don't share it with anyone.";
+        let mut r = Reads::default();
+        r.record(MAIL, letter);
+        let ask = Decision::Ask(Approval::CrossSite { from: MAIL.into(), to: FORM.into(), preview: short(letter, 80) });
+        assert_eq!(check_typing(FORM, letter, &r), ask);
+        // On the site it was read on, or text that was never read: as before.
+        assert_eq!(check_typing(MAIL, letter, &r), Decision::Run);
+        assert_eq!(check_typing(FORM, "Jane Doe, 12 Main Street, Springfield, for the delivery on Monday", &r), Decision::Run);
+        // Once the user says yes, that text on that site doesn't ask again.
+        r.allow(FORM, letter);
+        assert_eq!(check_typing(FORM, letter, &r), Decision::Run);
+        // Text the user wrote is theirs to type anywhere.
+        let mut r = Reads::default();
+        r.record(MAIL, letter);
+        r.record_user(&format!("Put this in the form: {letter}"));
+        assert_eq!(check_typing(FORM, letter, &r), Decision::Run);
+        // The user's history and bookmarks count as a source of their own.
+        let visit = "- Lab results for J. Doe, March | https://clinic.example/results/8812 | 2 days ago";
+        let mut r = Reads::default();
+        r.record("your history", visit);
+        assert!(matches!(check_typing(FORM, visit, &r), Decision::Ask(Approval::CrossSite { from, .. }) if from == "your history"));
     }
 
     #[test]

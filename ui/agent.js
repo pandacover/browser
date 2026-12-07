@@ -46,6 +46,7 @@ let mode = "";
 let lastDraftSeq = 0;
 let lastFocus = 0;
 let unfolded = new Set(); // step groups the user opened
+let shown = new Set(); // notes about ignored page text the user opened
 let folded = new Set(); // ...or closed
 let setupChoice = ""; // which key form is open
 
@@ -122,7 +123,10 @@ function askHtml(a) {
   if (!a) return "";
   return `<div class="ask ${a.warn ? "warn" : ""}" data-ask="${a.id}">
     <div class="ask-head"><span class="ico">${a.warn ? I.warn : I.hand}</span><div><h3>${esc(a.title)}</h3><p>${esc(a.body)}</p></div></div>
+    ${a.context ? `<p class="context">${esc(a.context)}</p>` : ""}
     ${a.url ? `<div class="url">${esc(a.url)}</div>` : ""}
+    ${a.preview ? `<div class="preview">${esc(a.preview)}</div>` : ""}
+    ${a.warning ? `<p class="warning">${I.warn}<span>${esc(a.warning)}</span></p>` : ""}
     <div class="actions"><button class="btn-primary" data-approve="yes">${esc(a.yes)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button><button class="btn-quiet" data-approve="no">${esc(a.no)}<kbd>Esc</kbd></button></div>
   </div>`;
 }
@@ -157,7 +161,11 @@ function renderTranscript() {
     const key = `r${r.id}`;
     if (r.kind === "user") blocks.push({ key, html: `<div class="msg-user">${esc(r.text)}</div>` });
     else if (r.kind === "text") blocks.push({ key, html: `<div class="msg-agent">${rich(r.text)}</div>` });
-    else if (r.kind === "note") blocks.push({ key, html: `<div class="divider-note">${esc(r.text)}</div>` });
+    else if (r.kind === "note" && r.detail) {
+      // Text a page aimed at the agent, kept from it: what was there, under Show.
+      const open = shown.has(r.id);
+      blocks.push({ key, html: `<div class="flag-note"><div class="flag-head">${I.shield}<span class="flag-text">${esc(r.text)}</span><button class="link" data-show="${r.id}" aria-expanded="${open}">${open ? "Hide" : "Show"}</button></div><div class="flag-detail"${open ? "" : " hidden"}>${esc(r.detail)}</div></div>` });
+    } else if (r.kind === "note") blocks.push({ key, html: `<div class="divider-note">${esc(r.text)}</div>` });
     else if (r.kind === "notice") blocks.push({ key, html: `<div class="notice">${I.shield}<span>${esc(r.text)}</span></div>` });
     else if (r.kind === "error") {
       const link = r.link ? `<button class="link" data-link="${esc(r.link.url)}">${esc(r.link.label)}</button>` : "";
@@ -443,6 +451,11 @@ document.addEventListener("click", (e) => {
   const d = el.dataset;
   if (d.approve) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), yes: d.approve === "yes" });
   else if (d.undo) send("undo", { id: Number(d.undo) });
+  else if (d.show) {
+    const id = Number(d.show);
+    if (!shown.delete(id)) shown.add(id);
+    render();
+  }
   else if (d.fold) {
     const g = el.closest(".steps");
     const nowFolded = !g.classList.contains("folded");

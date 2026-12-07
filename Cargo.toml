@@ -12,6 +12,9 @@ ureq = { version = "3.6", default-features = false, features = ["native-tls-no-d
 sha2 = "0.11"
 base64 = "0.23"
 getrandom = "0.4"
+# Screening page text for injected instructions: the page script's patterns, run on titles
+# and addresses (src/agent/screen.rs).
+regex = "1"
 
 # Windows: the Microsoft Edge WebView2 engine, driven directly through Win32.
 [target.'cfg(windows)'.dependencies]
