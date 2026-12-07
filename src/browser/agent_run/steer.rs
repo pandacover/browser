@@ -214,7 +214,7 @@ impl Browser {
         }
         if !self.agent.busy() {
             let tab = self.active;
-            return self.agent_start(text, tab);
+            return self.agent_start(text, tab, Vec::new(), false);
         }
         self.agent.grants.user_hosts.extend(policy::hosts_in(text));
         let was_paused = self.agent.steer.paused.is_some();

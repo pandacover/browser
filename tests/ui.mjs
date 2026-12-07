@@ -753,6 +753,32 @@ await check("toolbar fits a narrow split card without overflowing", async () => 
   await deliver(bar1, toolbarState);
 });
 
+await check("toolbar page button (spec 22): only on pages with an item; names it, or shows its icon; a click asks the host", async () => {
+  const look = () => bar1.evaluate(() => {
+    const e = document.querySelector("#page-item");
+    return { display: getComputedStyle(e).display, text: e.innerText.trim(), label: e.getAttribute("aria-label"), icon: !!e.querySelector("svg"), width: Math.round(e.getBoundingClientRect().width) };
+  });
+  await deliver(bar1, toolbarState);
+  eq((await look()).display, "none", "no item: no button");
+  await deliver(bar1, { ...toolbarState, pageItem: { label: "Handle this email" } });
+  const named = await look();
+  eq([named.display, named.text, named.label, named.icon], ["flex", "Handle this email", "Handle this email", true]);
+  const [omni, item, star] = [await rect(bar1, "#omnibox"), await rect(bar1, "#page-item"), await rect(bar1, "#bookmark")];
+  if (!(omni.right <= item.left && item.right <= star.left)) throw new Error("not beside the address");
+  if (item.top < 0 || item.bottom > 52) throw new Error("taller than the toolbar");
+  await bar1.click("#page-item");
+  eq((await sent(bar1)).at(-1), { cmd: "pageItem" });
+  await deliver(bar1, { ...toolbarState, pageItem: { label: "" } });
+  const plain = await look();
+  eq([plain.display, plain.text, plain.label, plain.icon, plain.width], ["grid", "", "Ask the agent about this page", true, 32]);
+  // A narrow card: the words go, nothing overflows.
+  await bar1.setViewportSize({ width: 300, height: 52 });
+  await deliver(bar1, { ...toolbarState, sidebarButton: false, pageItem: { label: "Handle this email" } });
+  eq([(await look()).width, await bar1.evaluate(() => document.documentElement.scrollWidth <= innerWidth)], [32, true], "narrow");
+  await bar1.setViewportSize({ width: 1000, height: 52 });
+  await deliver(bar1, toolbarState);
+});
+
 await check("the toolbar's sidebar button lands exactly where the sidebar's is", async () => {
   await deliver(bar1, toolbarState);
   await deliver(ui, baseState);
@@ -2068,6 +2094,407 @@ await check("agent: talks to the macOS host through window.ipc", async () => {
   eq(await page.evaluate(() => document.querySelector("#composer").hidden), false);
   await page.click("#close");
   eq((await ipc(page)).pop(), { cmd: "close" });
+  await page.close();
+});
+
+// ------------------------------------------------------------------ the composer: / prompts, @ mentions, history (spec 18)
+// The same module (ui/composer.js) runs in the panel, the command bar and the new tab page. It
+// asks its host for what to list ({cmd:"composerItems", kind, query, seq}) and the host answers
+// {type:"composerItems", seq, kind, items}; the fake host here answers from these lists.
+const PROMPTS = [
+  { id: "p1", name: "Triage inbox", text: "Go through my unread email from {when} and label it {how}." },
+  { id: "p2", name: "Summarise page", text: "Summarise this page in three lines." },
+  { id: "p3", name: "Café ☕ notes", text: "Notes about {place}" },
+  { id: "p4", name: "Report", text: "Weekly report" },
+  { id: "p5", name: "Report (2)", text: "Monthly report" },
+];
+const MENTIONS = [
+  { kind: "tab", id: 41, title: "Flights to Lisbon", url: "https://flights.example/lisbon", favicon: "", here: true },
+  { kind: "tab", id: 57, title: "Hotels in Lisbon", url: "https://hotels.example/", favicon: "" },
+  { kind: "tab", id: 60, title: "Weather <script>", url: "https://weather.example/", favicon: "" },
+  { kind: "space", id: 3, name: "Work", color: "#e5484d", tabs: 9 },
+  { kind: "bookmark", url: "https://docs.example/fly", title: "Flying docs", favicon: "" },
+];
+// Answer every composerItems request the page sent since the last call.
+const answerItems = async (page, post = deliver) => {
+  const asks = (await sent(page)).filter((m) => m.cmd === "composerItems");
+  const last = asks.pop();
+  if (!last) throw new Error("no composerItems request");
+  await post(page, { type: "composerItems", seq: last.seq, kind: last.kind, items: last.kind === "prompt" ? PROMPTS : MENTIONS });
+  return last;
+};
+const cLabels = (page) => page.evaluate(() => [...document.querySelectorAll(".cmenu .cmi")].map((b) => b.querySelector(".cl").textContent));
+const cOpen = (page) => page.evaluate(() => !!document.querySelector(".cmenu:not([hidden])"));
+const caretOf = (page, sel) => page.evaluate((s) => { const i = document.querySelector(s); return [i.selectionStart, i.selectionEnd, i.value.slice(i.selectionStart, i.selectionEnd)]; }, sel);
+const itemsAsked = async (page, kind) => (await sent(page)).filter((m) => m.cmd === "composerItems" && m.kind === kind).length;
+
+await check("composer: / at the start lists saved prompts, then commands; typing filters; Enter puts the text in with its first {blank} selected", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ prompts: PROMPTS }));
+  await page.click("#input");
+  await page.keyboard.type("/");
+  const asked = await answerItems(page);
+  eq([asked.kind, asked.query], ["prompt", ""]);
+  eq(await cLabels(page), ["Triage inbox", "Summarise page", "Café ☕ notes", "Report", "Report (2)", "New chat", "New prompt…", "Manage prompts"]);
+  await page.keyboard.type("tri");
+  eq(await cLabels(page), ["Triage inbox"]);
+  await page.keyboard.press("Enter");
+  eq(await page.evaluate(() => document.querySelector("#input").value), PROMPTS[0].text);
+  eq((await caretOf(page, "#input"))[2], "{when}");
+  eq((await sent(page)).filter((m) => m.cmd === "promptUsed").pop(), { cmd: "promptUsed", id: "p1" });
+  eq(await cOpen(page), false);
+  // Tab moves to the next blank, and from the last back to the first.
+  await page.keyboard.press("Tab");
+  eq((await caretOf(page, "#input"))[2], "{how}");
+  await page.keyboard.type("by sender");
+  await page.keyboard.press("Tab");
+  eq((await caretOf(page, "#input"))[2], "{when}");
+  await page.keyboard.type("today");
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "send", text: "Go through my unread email from today and label it by sender." });
+  await page.close();
+});
+
+await check("composer: / only opens at the very start; names with unicode, and repeated names, filter", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  await page.click("#input");
+  await page.keyboard.type("half / way");
+  eq(await itemsAsked(page, "prompt"), 0);
+  eq(await cOpen(page), false);
+  await page.fill("#input", "");
+  await page.keyboard.type("/CAFÉ");
+  await answerItems(page);
+  eq(await cLabels(page), ["Café ☕ notes"]);
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.type("report");
+  eq(await cLabels(page), ["Report", "Report (2)"]);
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Tab");
+  eq(await page.evaluate(() => document.querySelector("#input").value), "Monthly report");
+  // A built-in command: /new starts a new chat and leaves the box empty.
+  await page.fill("#input", "");
+  await page.keyboard.type("/new");
+  await answerItems(page);
+  eq(await cLabels(page), ["New chat", "New prompt…"]);
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "newChat" });
+  eq(await page.evaluate(() => document.querySelector("#input").value), "");
+  // Nothing matches: no menu; Esc closes one without stopping anything.
+  await page.keyboard.type("/zzz");
+  eq(await cOpen(page), false);
+  await page.fill("#input", "");
+  await page.keyboard.type("/");
+  await answerItems(page);
+  await deliver(page, agentState({ phase: "acting" }));
+  await page.keyboard.press("Escape");
+  eq(await cOpen(page), false);
+  eq((await sent(page)).filter((m) => m.cmd === "stop").length, 0, "Esc only closed the menu");
+  await page.close();
+});
+
+await check("composer: @ lists This tab, tabs, spaces and bookmarks; arrows move; Enter inserts a chip; Backspace removes it whole", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  await page.click("#input");
+  await page.keyboard.type("compare @");
+  const asked = await answerItems(page);
+  eq([asked.kind, asked.query], ["mention", ""]);
+  eq(await page.evaluate(() => [...document.querySelectorAll(".cmenu .cmh")].map((h) => h.textContent)), ["Tabs", "Spaces", "Bookmarks"]);
+  eq(await cLabels(page), ["This tab", "Hotels in Lisbon", "Weather <script>", "Work", "Flying docs"]);
+  eq(await page.evaluate(() => document.querySelectorAll(".cmenu script").length), 0, "titles are text");
+  eq(await page.evaluate(() => document.querySelector(".cmenu .cmi.sel .cl").textContent), "This tab");
+  await page.keyboard.press("ArrowDown");
+  eq(await page.evaluate(() => document.querySelector(".cmenu .cmi.sel .cl").textContent), "Hotels in Lisbon");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowUp");
+  eq(await page.evaluate(() => document.querySelector(".cmenu .cmi.sel .cl").textContent), "Flying docs", "wraps");
+  await page.keyboard.type("hot");
+  const q = await answerItems(page);
+  eq(q.query, "hot");
+  eq(await cLabels(page), ["Hotels in Lisbon"]);
+  await page.keyboard.press("Enter");
+  eq(await page.evaluate(() => document.querySelector("#input").value), "compare @Hotels in Lisbon ");
+  eq(await page.evaluate(() => [...document.querySelectorAll(".cbackdrop mark")].map((m) => m.textContent)), ["@Hotels in Lisbon"]);
+  await page.keyboard.type("and @");
+  await answerItems(page);
+  await page.keyboard.press("Enter"); // This tab
+  eq(await page.evaluate(() => document.querySelector("#input").value), "compare @Hotels in Lisbon and @Flights to Lisbon ");
+  // Backspace: the space after the chip, then the whole chip.
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  eq(await page.evaluate(() => document.querySelector("#input").value), "compare @Hotels in Lisbon and ");
+  eq(await page.evaluate(() => document.querySelectorAll(".cbackdrop mark").length), 1);
+  await page.close();
+});
+
+await check("composer: mentions go with the message, once each; a chip edited by hand is just text", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  await page.click("#input");
+  const mention = async (query, label) => {
+    await page.keyboard.type("@" + query);
+    await answerItems(page);
+    eq((await cLabels(page))[0], label);
+    await page.keyboard.press("Enter");
+  };
+  await mention("work", "Work");
+  await page.keyboard.type("vs ");
+  await mention("fly", "Flying docs");
+  await page.keyboard.type("vs ");
+  await mention("work", "Work");
+  await page.keyboard.type("vs ");
+  await mention("weath", "Weather <script>");
+  // Typing inside the last chip ("Weather <script>") breaks it, and doesn't open the menu again.
+  const v = await page.evaluate(() => document.querySelector("#input").value);
+  const at = v.indexOf("<script>");
+  await page.evaluate((i) => document.querySelector("#input").setSelectionRange(i, i), at);
+  await page.keyboard.type("x");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  const msg = (await sent(page)).filter((m) => m.cmd !== "composerItems").pop();
+  eq(msg.cmd, "send");
+  eq(msg.text, "@Work vs @Flying docs vs @Work vs @Weather x<script>");
+  eq(msg.mentions, [{ kind: "space", id: 3 }, { kind: "bookmark", url: "https://docs.example/fly", title: "Flying docs" }]);
+  await page.close();
+});
+
+await check("composer: @ inside a word (name@example.com) and during IME composition opens nothing", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  await page.click("#input");
+  await page.keyboard.type("mail name@example.com");
+  eq(await itemsAsked(page, "mention"), 0);
+  await page.fill("#input", "");
+  // An IME composing: input events marked isComposing, and Enter that commits the text.
+  await page.evaluate(() => {
+    const i = document.querySelector("#input");
+    i.dispatchEvent(new CompositionEvent("compositionstart", { data: "" }));
+    i.value = "こんにちは @";
+    i.dispatchEvent(new InputEvent("input", { data: "@", isComposing: true, inputType: "insertCompositionText" }));
+    i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, keyCode: 229, bubbles: true, cancelable: true }));
+  });
+  eq(await itemsAsked(page, "mention"), 0, "no menu mid-composition");
+  eq((await sent(page)).filter((m) => m.cmd === "send").length, 0, "Enter that commits the IME text doesn't send");
+  // Once it's committed, an @ at a word start works as usual.
+  await page.evaluate(() => document.querySelector("#input").dispatchEvent(new CompositionEvent("compositionend", { data: "こんにちは" })));
+  await page.keyboard.press("End");
+  await page.keyboard.type("fl");
+  eq((await sent(page)).filter((m) => m.cmd === "composerItems").pop().query, "fl");
+  await page.close();
+});
+
+await check("composer: Save as prompt from a sent message; manage, copy as text, delete and paste prompts", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await page.evaluate(() => {
+    window.__copied = [];
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: (t) => { window.__copied.push(t); return Promise.resolve(); } }, configurable: true });
+  });
+  const rows = [{ id: 1, kind: "user", text: "Find flights to Lisbon\nfor {dates}", detail: "" }, { id: 2, kind: "text", text: "Done.", detail: "" }];
+  await deliver(page, agentState({ prompts: PROMPTS, chat: { id: 1, title: "t", rows } }));
+  await page.hover(".msg-user");
+  await page.click(".msg-user-wrap .save-prompt");
+  eq(await page.evaluate(() => [document.querySelector("#pform [name=name]").value, document.querySelector("#pform [name=text]").value]), ["", "Find flights to Lisbon\nfor {dates}"]);
+  eq(await page.evaluate(() => document.activeElement.name), "name");
+  await page.click("#pform button[type=submit]");
+  eq((await sent(page)).filter((m) => m.cmd === "promptSave").length, 0, "no name, nothing saved");
+  await page.keyboard.type("Lisbon flights ✈");
+  await page.click("#pform button[type=submit]");
+  eq((await sent(page)).pop(), { cmd: "promptSave", name: "Lisbon flights ✈", text: "Find flights to Lisbon\nfor {dates}" });
+  eq(await page.evaluate(() => document.querySelector("#sheet").hidden), true);
+  // Manage prompts, from the / menu.
+  await page.click("#input");
+  await page.keyboard.type("/manage");
+  await answerItems(page);
+  await page.keyboard.press("Enter");
+  eq(await page.evaluate(() => document.querySelector("#input").value), "");
+  eq(await page.evaluate(() => [...document.querySelectorAll("#sheet .prow b")].map((b) => b.textContent)), PROMPTS.map((p) => p.name));
+  await page.click('#sheet .prow[data-id="p3"] [data-pact="copy"]');
+  eq(await page.evaluate(() => window.__copied), ["/prompt Café ☕ notes\nNotes about {place}"]);
+  await page.click('#sheet .prow[data-id="p2"] [data-pact="delete"]');
+  eq((await sent(page)).pop(), { cmd: "promptDelete", id: "p2" });
+  await page.click('#sheet .prow[data-id="p4"] [data-pact="edit"]');
+  await page.fill("#pform [name=name]", "Weekly");
+  await page.click("#pform button[type=submit]");
+  eq((await sent(page)).pop(), { cmd: "promptEdit", id: "p4", name: "Weekly", text: "Weekly report" });
+  // Paste prompt: copied text comes back as a prompt; anything else says so.
+  await page.click("#input");
+  await page.keyboard.type("/manage");
+  await answerItems(page);
+  await page.keyboard.press("Enter");
+  await page.click("#sheet [data-pact=paste]");
+  await page.fill("#sheet textarea[name=paste]", "not a prompt");
+  await page.click("#sheet [data-pact=import]");
+  eq(await page.evaluate(() => document.querySelector("#sheet .perr").textContent), "That isn't a copied prompt. It starts with /prompt and a name.");
+  eq((await sent(page)).filter((m) => m.cmd === "promptImport").length, 0);
+  await page.fill("#sheet textarea[name=paste]", "```\r\n/prompt Café ☕ notes\r\nNotes about {place}\r\n```");
+  await page.click("#sheet [data-pact=import]");
+  eq((await sent(page)).pop(), { cmd: "promptImport", text: "```\n/prompt Café ☕ notes\nNotes about {place}\n```" }, "line ends made plain");
+  await page.keyboard.press("Escape");
+  eq(await page.evaluate(() => document.querySelector("#sheet").hidden), true);
+  await page.close();
+});
+
+await check("composer: Recent history is off until clicked, explains itself once, goes with one message; the setting turns it on", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  const chip = () => page.evaluate(() => { const c = document.querySelector("#history-chip"); return c && [c.getAttribute("aria-pressed"), c.innerText.trim()]; });
+  eq(await chip(), ["false", "Recent history"]);
+  await page.click("#history-chip");
+  eq(await chip(), ["true", "Recent history"]);
+  eq(await page.evaluate(() => document.querySelector("#history-note").textContent), "Sends the titles and addresses of pages you visited in the last 7 days that match your message.");
+  eq((await sent(page)).pop(), { cmd: "historyTold" });
+  await page.click("#input");
+  await page.keyboard.type("the solar panels article");
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "send", text: "the solar panels article", history: true });
+  eq(await chip(), ["false", "Recent history"], "for one message");
+  // Told already: no note.
+  await deliver(page, agentState({ historyTold: true }));
+  await page.click("#history-chip");
+  eq(await page.evaluate(() => document.querySelector("#history-note").hidden), true);
+  // The model menu's setting.
+  await page.click("#model");
+  await page.click("#menu button:has-text('Use recent history automatically')");
+  eq((await sent(page)).pop(), { cmd: "historyAuto", on: true });
+  await deliver(page, agentState({ historyAuto: true, historyTold: true }));
+  eq(await chip(), ["true", "Recent history"]);
+  await page.close();
+});
+
+await check("composer: the user's message shows its chips in the transcript", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const rows = [{ id: 1, kind: "user", text: "compare @Flights to Lisbon and @Work", detail: "" }];
+  await deliver(page, agentState({ chat: { id: 1, title: "t", rows }, chips: { 1: [{ kind: "tab", label: "Flights to Lisbon" }, { kind: "space", label: "Work <b>" }] } }));
+  eq(await page.evaluate(() => [...document.querySelectorAll(".msg-chips .mchip")].map((c) => [c.dataset.kind, c.textContent])), [["tab", "Flights to Lisbon"], ["space", "Work <b>"]]);
+  await page.close();
+});
+
+// ------------------------------------------------------------------ ways in from a page (spec 22)
+await check("panel: a selection from a page is a quoted chip in the context row; × removes it", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ attached: [{ id: 4, kind: "selection", label: "“The quick brown fox jumps over the lazy dog <b>”" }, { id: 5, kind: "link", label: "Pricing" }] }));
+  eq(await page.evaluate(() => [...document.querySelectorAll("#attached .attached-chip")].map((c) => [c.dataset.kind, c.textContent])),
+    [["selection", "“The quick brown fox jumps over the lazy dog <b>”"], ["link", "Pricing"]]);
+  const chip = await rect(page, '#attached .attached-chip[data-kind="selection"]');
+  if (chip.width > 221) throw new Error(`a long selection chip is cut: ${chip.width}`);
+  await page.click('[data-detach="4"]');
+  eq((await sent(page)).at(-1), { cmd: "detach", id: 4 });
+  await page.close();
+});
+
+await check("panel: the page button's suggested prompts are chips; a click sends one", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ attached: [{ id: 1, kind: "item", label: "Re: Invoice" }], suggest: ["Draft a reply", "Label it", "Summarise <the> thread"] }));
+  eq(await page.evaluate(() => [...document.querySelectorAll("#suggest .sugg")].map((b) => b.textContent)), ["Draft a reply", "Label it", "Summarise <the> thread"]);
+  await page.click('#suggest .sugg[data-suggest="0"]');
+  eq((await sent(page)).filter((m) => m.cmd === "send").pop(), { cmd: "send", text: "Draft a reply" });
+  eq(await page.evaluate(() => document.querySelector("#input").value), "", "the composer is cleared");
+  await deliver(page, agentState({ suggest: [] }));
+  eq(await page.evaluate(() => document.querySelector("#suggest").hidden), true);
+  await page.close();
+});
+
+await check("panel: after Continue in chat the transcript has the quick action, its selection chip and the answer", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const rows = [{ id: 1, kind: "user", text: "Summarise the selected text.", detail: "" }, { id: 2, kind: "text", text: "A fox jumps over a dog.", detail: "" }];
+  await deliver(page, agentState({ chat: { id: 2, title: "Summarise the selected text.", rows }, chips: { 1: [{ kind: "selection", label: "“The quick brown fox”" }] } }));
+  eq(await page.evaluate(() => [document.querySelector(".msg-user").textContent, [...document.querySelectorAll(".msg-chips .mchip")].map((c) => [c.dataset.kind, c.textContent])]),
+    ["Summarise the selected text.", [["selection", "“The quick brown fox”"]]]);
+  eq(await page.evaluate(() => document.querySelector("#transcript").textContent.includes("A fox jumps over a dog.")), true, "the answer");
+  await page.close();
+});
+
+await check("command bar: name@example.com still navigates; @ and / open only at the start or on the ask row", async () => {
+  await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
+  await type("name@example.com");
+  eq(await bar.evaluate(() => window.__sent.filter((m) => m.cmd === "composerItems").length), 0);
+  await bar.evaluate(() => document.querySelector("#form").requestSubmit());
+  eq((await sent(bar)).pop(), { cmd: "submit", url: await bar.evaluate(() => addressToUrl("name@example.com")), newTab: true });
+  // Mid-text @ with the go row selected: no menu.
+  await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
+  await bar.focus("#query");
+  await bar.keyboard.type("compare @");
+  eq(await bar.evaluate(() => window.__sent.filter((m) => m.cmd === "composerItems").length), 0);
+});
+
+await check("command bar: @ at the start lists mentions in the bar; picking one asks the agent with it; Esc closes only the menu", async () => {
+  await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
+  await bar.focus("#query");
+  await bar.keyboard.type("@hot");
+  await answerItems(bar);
+  eq(await cLabels(bar), ["Hotels in Lisbon"]);
+  eq(await bar.evaluate(() => document.querySelector("#results").hidden), true, "the menu takes the results' place");
+  await bar.keyboard.press("Escape");
+  eq(await cOpen(bar), false);
+  eq((await sent(bar)).filter((m) => m.cmd === "close").length, 0, "the bar stays open");
+  // Dismissed for this @; a new one opens it again.
+  await bar.keyboard.type("e");
+  eq(await cOpen(bar), false);
+  await type("");
+  await bar.keyboard.type("@hot");
+  await answerItems(bar);
+  await bar.keyboard.press("Enter");
+  eq(await bar.evaluate(() => query.value), "@Hotels in Lisbon ");
+  await bar.keyboard.type("for two");
+  eq((await kinds())[0], "ask", "with a mention, asking comes first");
+  await bar.keyboard.press("Enter");
+  eq((await sent(bar)).pop(), { cmd: "ask", text: "@Hotels in Lisbon for two", mentions: [{ kind: "tab", id: 57 }] });
+});
+
+await check("command bar: / at the start runs a saved prompt; the ask row is picked", async () => {
+  await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
+  await bar.focus("#query");
+  await bar.keyboard.type("/sum");
+  await answerItems(bar);
+  eq(await cLabels(bar), ["Summarise page"], "no panel-only entries here");
+  await bar.keyboard.press("Enter");
+  eq(await bar.evaluate(() => query.value), "Summarise this page in three lines.");
+  eq((await kinds())[0], "ask");
+  await bar.keyboard.press("Enter");
+  eq((await sent(bar)).pop(), { cmd: "ask", text: "Summarise this page in three lines." });
+});
+
+await check("new tab page: @ mentions and / prompts; Tab fills blanks, then switches Ask/Go again", async () => {
+  const ntp = await newPage("newtab.html", 1000, 700);
+  await ntp.keyboard.type("/tri");
+  await answerItems(ntp);
+  eq(await cLabels(ntp), ["Triage inbox"]);
+  await ntp.keyboard.press("Enter");
+  eq((await caretOf(ntp, "#text"))[2], "{when}");
+  await ntp.keyboard.press("Tab");
+  eq((await caretOf(ntp, "#text"))[2], "{how}");
+  eq(await ntp.evaluate(() => document.querySelector("#mode-ask").getAttribute("aria-checked")), "true", "Tab moved to the blank, not to Go");
+  await ntp.fill("#text", "");
+  await ntp.keyboard.type("book @");
+  await answerItems(ntp);
+  await ntp.keyboard.press("Enter");
+  await ntp.keyboard.type("for Friday");
+  await ntp.keyboard.press("Enter");
+  eq((await sent(ntp)).pop(), { cmd: "ask", text: "book @Flights to Lisbon for Friday", mentions: [{ kind: "tab", id: 41 }] });
+  await ntp.fill("#text", "");
+  await ntp.keyboard.type("x");
+  await ntp.keyboard.press("Tab");
+  eq(await ntp.evaluate(() => document.querySelector("#mode-go").getAttribute("aria-checked")), "true", "without blanks, Tab switches as before");
+  await ntp.close();
+});
+
+await check("new tab page on macOS: composer items arrive through __browserReceive", async () => {
+  const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+  page.on("pageerror", (e) => errors.push(`newtab.html (mac): ${e.message}`));
+  await page.addInitScript(() => {
+    window.__ipc = [];
+    window.ipc = { postMessage: (m) => window.__ipc.push(JSON.parse(m)) };
+  });
+  await page.goto(UI + "newtab.html");
+  await page.keyboard.type("@");
+  const req = (await page.evaluate(() => window.__ipc)).pop();
+  eq([req.cmd, req.kind], ["composerItems", "mention"]);
+  await page.evaluate((m) => window.__browserReceive(m), { type: "composerItems", seq: req.seq, kind: "mention", items: MENTIONS });
+  eq(await cLabels(page), ["This tab", "Hotels in Lisbon", "Weather <script>", "Work", "Flying docs"]);
   await page.close();
 });
 

@@ -45,4 +45,45 @@ for (const [input, expected] of cases) {
   }
 }
 console.log(`${cases.length - failed}/${cases.length} address cases passed`);
-process.exit(failed ? 1 : 0);
+
+// The composer's "@" (ui/composer.js) must not take an address or an email for a mention: only
+// an "@" that starts a word opens the mention menu. [text, caret (null: the end), expected, taken].
+const { mentionAt, promptAt, promptFromText, promptToText } = require("../ui/composer.js");
+const mentionCases = [
+  ["user@example.com", null, null],
+  ["mailto:someone@example.com", null, null],
+  ["https://user:pw@host.example/", null, null],
+  ["name@", null, null],
+  ["@", null, { start: 0, query: "" }],
+  ["compare @fli", null, { start: 8, query: "fli" }],
+  ["compare @Flights to", null, { start: 8, query: "Flights to" }],
+  ["(@work", null, { start: 1, query: "work" }],
+  ["line one\n@x", null, { start: 9, query: "x" }],
+  ["@a\nb", null, null],
+  ["@first then @", null, { start: 12, query: "" }],
+  ["@first then", null, null, [0]],
+  ["@abc", 2, { start: 0, query: "a" }],
+];
+let mentionFailed = 0;
+for (const [text, caret, want, taken] of mentionCases) {
+  const got = mentionAt(text, caret ?? text.length, taken);
+  try {
+    assert.deepEqual(got, want);
+  } catch {
+    mentionFailed++;
+    console.error(`FAIL mentionAt ${JSON.stringify(text)}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+  }
+}
+// "/" only at the very start of the box.
+assert.deepEqual(promptAt("/tri", 4), { start: 0, query: "tri" });
+assert.equal(promptAt("a /tri", 6), null);
+assert.equal(promptAt("/tri\nmore", 9), null);
+assert.equal(promptAt("https://x", 9), null);
+// Sharing a prompt as text (the same format as src/prompts.rs).
+const shared = promptToText("Triage inbox ✉", "Go through {when}\n- label");
+assert.equal(shared, "/prompt Triage inbox ✉\nGo through {when}\n- label");
+assert.deepEqual(promptFromText("```\r\n" + shared.replace(/\n/g, "\r\n") + "\r\n```"), { name: "Triage inbox ✉", text: "Go through {when}\n- label" });
+assert.equal(promptFromText("/prompt \ntext"), null);
+assert.equal(promptFromText("hello"), null);
+console.log(`${mentionCases.length - mentionFailed}/${mentionCases.length} mention cases passed`);
+process.exit(failed || mentionFailed ? 1 : 0);

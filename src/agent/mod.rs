@@ -22,12 +22,13 @@ pub mod policy;
 pub mod skills;
 pub mod reads;
 pub mod screen;
+pub mod quick;
 pub mod sse;
 pub mod trim;
 pub mod types;
 pub mod worker;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::{Value, json};
 
@@ -65,6 +66,17 @@ pub struct Settings {
     pub mcp_servers: Vec<mcp::ServerConfig>,
     /// Folders the user shared with the agent: it may read and upload files in them.
     pub shared_folders: Vec<String>,
+    /// Send recent history that matches each message (the composer's Recent history chip on
+    /// by default).
+    pub history_auto: bool,
+    /// The Recent history chip has explained itself.
+    pub history_told: bool,
+    /// The selection pill is off everywhere ("Don't show again").
+    pub pill_off: bool,
+    /// Sites (hosts) where the selection pill doesn't show ("Don't show on this site").
+    pub pill_sites: BTreeSet<String>,
+    /// Providers the user has been told receive the text a quick action works on.
+    pub quick_told: Vec<Provider>,
 }
 
 pub const EFFORTS: [&str; 3] = ["low", "medium", "high"];
@@ -86,6 +98,11 @@ impl Default for Settings {
             skills_off: Vec::new(),
             mcp_servers: vec![mcp::google_server()],
             shared_folders: Vec::new(),
+            history_auto: false,
+            history_told: false,
+            pill_off: false,
+            pill_sites: BTreeSet::new(),
+            quick_told: Vec::new(),
         }
     }
 }
@@ -114,6 +131,11 @@ impl Settings {
             skills_off: strings("skillsOff").collect(),
             mcp_servers: mcp::servers_from_json(&v["mcpServers"]),
             shared_folders: strings("sharedFolders").filter(|p| !p.is_empty()).collect(),
+            history_auto: v["historyAuto"].as_bool().unwrap_or(false),
+            history_told: v["historyTold"].as_bool().unwrap_or(false),
+            pill_off: v["pillOff"].as_bool().unwrap_or(false),
+            pill_sites: strings("pillSites").collect(),
+            quick_told: strings("quickTold").filter_map(|p| Provider::from_name(&p)).collect(),
         }
     }
 
@@ -134,6 +156,11 @@ impl Settings {
             "skillsOff": self.skills_off,
             "mcpServers": self.mcp_servers.iter().map(mcp::ServerConfig::to_json).collect::<Vec<_>>(),
             "sharedFolders": self.shared_folders,
+            "historyAuto": self.history_auto,
+            "historyTold": self.history_told,
+            "pillOff": self.pill_off,
+            "pillSites": self.pill_sites,
+            "quickTold": self.quick_told.iter().map(|p| p.name()).collect::<Vec<_>>(),
         })
         .to_string()
     }
@@ -475,6 +502,11 @@ mod tests {
         ]));
         assert_eq!(s.mcp_servers.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["google", "linear", "notes"]);
         s.shared_folders = vec![r"C:\Users\me\Docs".into(), "/Users/me/CVs".into()];
+        s.history_auto = true;
+        s.history_told = true;
+        s.pill_off = true;
+        s.pill_sites.insert("mail.example".into());
+        s.quick_told.push(Provider::OpenAi);
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(s.model_for(Provider::Anthropic), "claude-sonnet-5-5");
         assert_eq!(s.model_for(Provider::OpenAi), default_model(Provider::OpenAi));

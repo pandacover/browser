@@ -144,6 +144,12 @@ body.inactive #address-host { color: var(--text-soft); }
 #bookmark.on { color: var(--text); }
 #bookmark.on svg { fill: currentColor; }
 
+/* The page button (on pages a site skill knows). */
+#page-item[hidden] { display: none; }
+#page-item .word-label:empty { display: none; }
+#page-item.word { min-width: 0; max-width: 200px; }
+#page-item .word-label { overflow: hidden; text-overflow: ellipsis; }
+
 /* In split view: the Split button reads as on. */
 #split.on { background: var(--field); }
 
@@ -233,6 +239,8 @@ body.maximized #win-max .max-icon { display: none; }
 @media (max-width: 640px) {
   #split { width: 32px; padding: 0; justify-content: center; box-shadow: none; }
   #split .word-label { display: none; }
+  #page-item.word { width: 32px; padding: 0; justify-content: center; box-shadow: none; }
+  #page-item .word-label { display: none; }
 }
 @media (max-width: 480px) {
   #forward, #bookmark { display: none; }

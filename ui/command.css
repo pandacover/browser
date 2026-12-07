@@ -37,7 +37,8 @@ html, body {
   padding: 6px;
   border-top: 1px solid var(--line);
 }
-#results:empty { display: none; }
+#results:empty, #results[hidden] { display: none; }
+.cmenu.inline { border-top: 1px solid var(--line); box-shadow: none; padding: 6px; }
 
 .group {
   padding: 10px 12px 6px;

@@ -58,7 +58,7 @@ use wry::{
 };
 
 use crate::{
-    browser::{self, Command, Corner, Corners, Event, PageState, Rect, Surface, TabId, TimerId, USER_INPUT_MESSAGE, WindowAction},
+    browser::{self, Command, Corner, Corners, ENTRY_MESSAGE, Event, MAX_ENTRY_MESSAGE, PageState, Rect, Surface, TabId, TimerId, USER_INPUT_MESSAGE, WindowAction},
     theme::{Palette, Rgb},
 };
 
@@ -403,6 +403,7 @@ fn build_menu() -> muda::Result<Menu> {
             &item("toggleSidebar", "Show or Hide Sidebar", cmd, Code::KeyS),
             &item("toggleSplit", "Split View", cmd, Code::Backslash),
             &item("toggleAgent", "Show or Hide Agent", cmd, Code::KeyJ),
+            &item("askSelection", "Ask the Agent About the Selection", cmd | Modifiers::SHIFT, Code::KeyJ),
             &sep(),
             &item("reload", "Reload Page", cmd, Code::KeyR),
             &sep(),
@@ -472,6 +473,7 @@ fn menu_command(id: &str) -> Option<Command> {
         "toggleSidebar" => ToggleSidebar,
         "toggleSplit" => ToggleSplit,
         "toggleAgent" => ToggleAgent,
+        "askSelection" => AskSelection,
         "reload" => Reload,
         "toggleFullscreen" => ToggleFullscreen,
         "back" => Back,
@@ -812,12 +814,16 @@ impl Host {
             })
             .with_document_title_changed_handler(move |_| browser::post(Event::TabUpdated(id)))
             // Only the new tab page may talk to the browser (asking the agent, opening a tile);
-            // from other pages, only the agent page script's "the user clicked or typed here".
+            // from other pages, only the agent page script's "the user clicked or typed here" and
+            // the selection pill's page script, whose messages are untrusted (the page can post
+            // them too).
             .with_ipc_handler(move |request: Request<String>| {
                 if request.uri().to_string() == NEW_TAB_URL {
                     browser::post(Event::NewTabMessage(id, request.into_body()));
                 } else if request.body() == USER_INPUT_MESSAGE {
                     browser::post(Event::TabUserInput(id));
+                } else if let Some(rest) = request.body().strip_prefix(ENTRY_MESSAGE).filter(|r| r.len() <= MAX_ENTRY_MESSAGE) {
+                    browser::post(Event::PageEntry(id, rest.to_string()));
                 }
             })
             // Popups and target=_blank links open as tabs.
@@ -1284,6 +1290,7 @@ mod tests {
     fn menu_items_map_to_commands() {
         assert!(matches!(menu_command("newTab"), Some(Command::NewTab)));
         assert!(matches!(menu_command("toggleAgent"), Some(Command::ToggleAgent)));
+        assert!(matches!(menu_command("askSelection"), Some(Command::AskSelection)));
         assert!(matches!(menu_command("tab:0"), Some(Command::SelectTab(0))));
         assert!(matches!(menu_command("tab:last"), Some(Command::SelectTab(usize::MAX))));
         assert!(matches!(menu_command("space:8"), Some(Command::SelectSpace(8))));

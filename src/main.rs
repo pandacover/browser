@@ -10,6 +10,7 @@ mod actions;
 mod agent;
 mod browser;
 mod library;
+mod prompts;
 mod session;
 mod theme;
 
