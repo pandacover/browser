@@ -125,6 +125,19 @@ pub fn refuses_context_management(e: &ProviderError) -> bool {
     matches!(e, ProviderError::BadRequest(m) if ["context_management", "clear_tool_uses", "compact_2026", "context-management", "compact-2026"].iter().any(|k| m.contains(k)))
 }
 
+/// A one-off request with no tools (picking up memory after a task): one user message.
+pub fn plain_body(model: &str, effort: &str, system: &str, user: &str) -> Value {
+    json!({
+        "model": model,
+        "max_tokens": 4_000,
+        "stream": true,
+        "system": [{ "type": "text", "text": system }],
+        "thinking": { "type": "adaptive", "display": display(model) },
+        "output_config": { "effort": effort },
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": user }] }],
+    })
+}
+
 fn base(model: &str, effort: &str, system: &str, tools: &[Value], history: &[Item]) -> Value {
     let mut body = json!({
         "model": model,
@@ -575,6 +588,13 @@ data: {"type":"message_stop"}
         assert!(refuses_context_management(&ProviderError::BadRequest("context_management.edits.1: Extra inputs are not permitted".into())));
         assert!(!refuses_context_management(&ProviderError::BadRequest("messages: too long".into())));
         assert!(!refuses_context_management(&ProviderError::Busy("context_management".into())));
+    }
+
+    #[test]
+    fn a_plain_request_has_no_tools() {
+        let b = plain_body("claude-haiku-5-5", "low", "sys", "hi");
+        assert!(b.get("tools").is_none() && b.get("tool_choice").is_none() && b.get("context_management").is_none());
+        assert_eq!(b["messages"], json!([{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }]));
     }
 
     #[test]

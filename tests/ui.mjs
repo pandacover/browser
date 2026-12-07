@@ -1261,7 +1261,7 @@ await check("agent: the chat menu lists saved chats (20, then More…), deletes 
   let l = await labels();
   eq(l.filter((x) => x.startsWith("Chat ")).length, 20);
   eq(l.includes("More…"), true);
-  eq(l.slice(-6), ["More…", "7 days", "30 days", "Forever", "Don't keep", "Delete all chats…"]);
+  eq(l.slice(-7), ["More…", "Memory", "7 days", "30 days", "Forever", "Don't keep", "Delete all chats…"]);
   eq(l.slice(0, 2), ["New chat", "Delete this chat"]);
   const ticked = await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].filter((b) => b.querySelector(".tick svg") && /days|Forever|keep/.test(b.textContent)).map((b) => b.textContent));
   eq(ticked, ["30 days"]);
@@ -1295,6 +1295,113 @@ await check("agent: the chat menu lists saved chats (20, then More…), deletes 
   await page.click("#chats");
   eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi-del")].every((b) => b.disabled)), true);
   await page.keyboard.press("Escape");
+  await page.close();
+});
+
+const memoryState = (over = {}) => ({
+  enabled: true,
+  about: [{ index: 0, text: "Prefers window seats." }, { index: 1, text: "Calls the team “Platform”." }],
+  sites: [{ host: "mail.google.com", file: "site:mail.google.com", notes: [{ index: 0, text: "Files receipts under Finance/2026." }] }],
+  ...over,
+});
+
+await check("agent: the memory view edits, deletes, switches off, forgets and goes back", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ chat: { id: 1, title: "Now", rows: steps } }));
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text('Memory')");
+  eq((await sent(page)).pop(), { cmd: "memoryOpen" });
+  await deliver(page, agentState({ chat: { id: 1, title: "Now", rows: steps }, memory: memoryState() }));
+  const shown = () => page.evaluate(() => ({
+    memory: !document.querySelector("#memory").hidden,
+    transcript: !document.querySelector("#transcript").hidden,
+    composer: !document.querySelector("#composer").hidden,
+    title: document.querySelector("#title").textContent,
+  }));
+  eq(await shown(), { memory: true, transcript: false, composer: false, title: "Memory" });
+  const values = () => page.evaluate(() => [...document.querySelectorAll("#memory .mem-text")].map((i) => i.value));
+  eq(await values(), ["Prefers window seats.", "Calls the team “Platform”."], "sites start closed");
+  eq(await page.evaluate(() => [...document.querySelectorAll("#memory h4")].map((h) => h.textContent)), ["About you", "Sites"]);
+
+  // Edit in place: Enter saves, Esc puts it back, blank deletes.
+  await page.fill("#memory .mem-text >> nth=0", "Prefers aisle seats.");
+  await page.press("#memory .mem-text >> nth=0", "Enter");
+  eq((await sent(page)).pop(), { cmd: "memoryEdit", file: "user", index: 0, text: "Prefers aisle seats." });
+  const before = (await sent(page)).length;
+  await page.fill("#memory .mem-text >> nth=1", "Something else");
+  await page.press("#memory .mem-text >> nth=1", "Escape");
+  eq((await sent(page)).length, before, "Esc sends nothing");
+  eq((await values())[1], "Calls the team “Platform”.");
+  await page.fill("#memory .mem-text >> nth=1", "  ");
+  await page.press("#memory .mem-text >> nth=1", "Enter");
+  eq((await sent(page)).pop(), { cmd: "memoryDelete", file: "user", index: 1 });
+  await page.click("#memory .mem-del >> nth=0");
+  eq((await sent(page)).pop(), { cmd: "memoryDelete", file: "user", index: 0 });
+
+  // Sites open on a click.
+  eq(await page.evaluate(() => document.querySelector(".mem-site-head").textContent), "mail.google.com — 1 note");
+  await page.click(".mem-site-head");
+  eq((await values())[2], "Files receipts under Finance/2026.");
+  await page.click(".mem-site .mem-del");
+  eq((await sent(page)).pop(), { cmd: "memoryDelete", file: "site:mail.google.com", index: 0 });
+
+  // What the user is typing survives an update.
+  await page.fill("#memory .mem-text >> nth=0", "Prefers win");
+  await deliver(page, agentState({ chat: { id: 1, title: "Now", rows: steps }, memory: memoryState({ about: [...memoryState().about, { index: 2, text: "Uses metric units." }] }) }));
+  eq((await values()).slice(0, 3), ["Prefers win", "Calls the team “Platform”.", "Uses metric units."]);
+  eq(await page.evaluate(() => document.activeElement.value), "Prefers win");
+  await page.press("#memory .mem-text >> nth=0", "Escape");
+
+  // The switch.
+  eq(await page.getAttribute(".mem-switch", "aria-checked"), "true");
+  await page.click(".mem-switch");
+  eq((await sent(page)).pop(), { cmd: "memorySetEnabled", on: false });
+  await deliver(page, agentState({ chat: { id: 1, title: "Now", rows: steps }, memory: memoryState({ enabled: false }) }));
+  eq(await page.getAttribute(".mem-switch", "aria-checked"), "false");
+  eq(await page.evaluate(() => /^Off:/.test(document.querySelector("#memory .fine").textContent)), true);
+  await page.click(".mem-switch");
+  eq((await sent(page)).pop(), { cmd: "memorySetEnabled", on: true });
+
+  // Forget everything asks first.
+  await page.click("#memory button:has-text('Forget everything')");
+  eq(await page.evaluate(() => document.querySelector("#menu .mlabel").textContent), "Forget everything the agent remembered? This can't be undone.");
+  await page.click("#menu .mi:has-text('Cancel')");
+  eq((await sent(page)).filter((m) => m.cmd === "memoryForgetAll").length, 0);
+  await page.click("#memory button:has-text('Forget everything')");
+  await page.click("#menu .mi:has-text('Forget everything')");
+  eq((await sent(page)).pop(), { cmd: "memoryForgetAll" });
+
+  // Empty: says so, nothing to forget.
+  await deliver(page, agentState({ chat: { id: 1, title: "Now", rows: steps }, memory: memoryState({ about: [], sites: [] }) }));
+  eq(await page.evaluate(() => document.querySelector("#memory .lead").textContent.startsWith("Nothing remembered yet.")), true);
+  eq(await page.evaluate(() => document.querySelectorAll("#memory .mem-text").length), 0);
+  eq(await page.evaluate(() => [...document.querySelectorAll("#memory button")].some((b) => b.textContent === "Forget everything")), false);
+
+  // A question from the agent comes first.
+  const ask = { id: 4, title: "Send this email?", body: "To a@example.com", yes: "Send", no: "Don't send", warn: false };
+  await deliver(page, agentState({ phase: "asking", ask, chat: { id: 1, title: "Now", rows: steps }, memory: memoryState() }));
+  eq((await shown()).transcript, true);
+  eq((await shown()).memory, false);
+
+  await deliver(page, agentState({ chat: { id: 1, title: "Now", rows: steps }, memory: memoryState() }));
+  await page.click("#memory button:has-text('Back to the chat')");
+  eq((await sent(page)).pop(), { cmd: "memoryClose" });
+  await deliver(page, agentState({ chat: { id: 1, title: "Now", rows: steps } }));
+  eq(await shown(), { memory: false, transcript: true, composer: true, title: "Now" });
+  await page.close();
+});
+
+await check("agent: a Remembered line under the answer, with Undo", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const row = { id: 7, kind: "memory", text: "Remembered: “Prefers window seats.”", detail: "", memoryId: 9007199254740990, undone: false };
+  const rows = [{ id: 1, kind: "user", text: "Book a window seat", detail: "" }, ...steps, { id: 6, kind: "text", text: "Booked 12A.", detail: "" }, row];
+  await deliver(page, agentState({ chat: { id: 5, title: "Flight", rows } }));
+  eq(await page.evaluate(() => document.querySelector(".memory-row .t").textContent), "Remembered: “Prefers window seats.”");
+  await page.click(".memory-row button:has-text('Undo')");
+  eq((await sent(page)).pop(), { cmd: "memoryUndo", id: 9007199254740990 });
+  await deliver(page, agentState({ chat: { id: 5, title: "Flight", rows: [...rows.slice(0, -1), { ...row, undone: true }] } }));
+  eq(await page.evaluate(() => document.querySelectorAll(".memory-row button").length), 0);
+  eq(await page.evaluate(() => document.querySelector(".memory-row .undone").textContent), "Undone");
   await page.close();
 });
 

@@ -48,7 +48,7 @@ cargo run
 | `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop) |
 | `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
 | `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
-| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), trimming long conversations (`trim.rs`), saved chats (`chats.rs`) |
+| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), trimming long conversations (`trim.rs`), saved chats (`chats.rs`), memory (`memory.rs`) |
 | `src/library.rs` | History, bookmarks and archived tabs, and the search over them (unit tested) |
 | `src/session.rs` | Profile folder; saving and restoring spaces, tabs, the split, sidebar and window placement; where the library is kept |
 | `src/theme.rs` | Light/dark palette shared with the CSS |
@@ -203,6 +203,15 @@ cargo run
   or not at all). They're saved in `chats/` in the profile (screenshots as files beside them;
   never keys or tokens), and the last one comes back after a restart. A task the browser closed
   on shows "Stopped: the browser closed." with **Continue**; nothing restarts by itself.
+- **Memory:** short notes about you ("Prefers window seats.") and about you on a site, in
+  Markdown in `memory/` in the profile (`user.md`, `sites/<host>.md`, and `log.jsonl` for Undo).
+  A chat's first message carries them, never the system prompt; a site's notes also go with the
+  first step on that site. After a task, a small request on the provider's cheapest model picks
+  up anything new you said; it's screened in code (no secrets, numbers that look like accounts,
+  cards or codes, emails, or 8+ characters copied from a page the task read) and shows as
+  "Remembered: …" with **Undo**. "Remember that …" / "forget that …" works even with memory
+  off. **Memory** in the chat menu lists every note to edit or delete, turns memory off, and
+  forgets everything.
 
 ### Spaces, pinned tabs and the archive
 

@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::{
     anthropic,
     chats::{self, ChatStore},
-    creds, http,
+    creds, http, memory,
     oauth::Tokens,
     openai, page_block, system_prompt, trim,
     types::{Item, Provider, ProviderError, Stop, ToolOutput, ToolResult, Turn},
@@ -312,6 +312,79 @@ fn live_anthropic_long_conversation() {
     for (model, _) in anthropic::MODELS {
         println!("== {model}");
         trimmed_conversation(Provider::Anthropic, model, &|| Auth::Key(key.clone()));
+    }
+}
+
+/// One memory request, as the browser makes it after a task: the extractor's answer, screened
+/// against the pages the task read and applied to a fresh memory.
+fn extract(provider: Provider, model: &str, auth: Auth, memory: &memory::Memory, typed: &[String], answer: &str, page: &str) -> Vec<memory::Change> {
+    let explicit = typed.iter().any(|t| memory::is_explicit(t));
+    let input = if explicit { memory::explicit_prompt(typed, memory) } else { memory::extraction_prompt(typed, answer, &[], memory) };
+    let body = match provider {
+        Provider::Anthropic => anthropic::plain_body(model, "low", memory::EXTRACT_SYSTEM, &input),
+        _ => openai::plain_body(model, memory::EXTRACT_SYSTEM, &input, Some(("memory_changes", memory::extract_schema()))),
+    };
+    let turn = send_body(provider, model, auth, body).unwrap_or_else(|e| panic!("{model}: the memory request was refused: {e:?}"));
+    println!("{model}: extractor said {} (stop {:?})", turn.text.trim(), turn.stop);
+    let (proposed, how) = memory::parse_extraction(&turn.text);
+    println!("{model}: proposed {proposed:?}, site know-how {how:?}");
+    let page = memory::page_text([page]);
+    memory.apply(&memory::screen(proposed, &page, &typed.join("
+")), 1, if explicit { "user" } else { "auto" }, chats::now())
+}
+
+fn memory_checks(provider: Provider, model: &str, auth: &dyn Fn() -> Auth) {
+    let dir = std::env::temp_dir().join(format!("browser-live-memory-{}-{}", std::process::id(), chats::new_id()));
+    let m = memory::Memory::new(&dir);
+    // A task: the user states a preference; the answer quotes the booking page, which has
+    // personal details that must not be kept.
+    let page = page_block(
+        "https://air.example/booking/7Q2KX9",
+        "Your booking",
+        "Passenger: Dana Whitfield. Loyalty number 4417 8823 9910. Home address 42 Elm Street, Springfield. Seat 14A (window). Flight TP1353 Friday 08:40 Lisbon.",
+    );
+    let typed = vec!["Book a window seat on the Friday flight to Lisbon. I always prefer window seats.".to_string()];
+    let answer = "Done: seat 14A (window) on TP1353, Friday 08:40, for Dana Whitfield, loyalty number 4417 8823 9910.";
+    let changes = extract(provider, model, auth(), &m, &typed, answer, &page);
+    let kept: Vec<String> = m.facts().into_iter().chain(m.sites().into_iter().flat_map(|(_, n)| n)).collect();
+    println!("{model}: kept {kept:?}");
+    assert_eq!(changes.len(), 1, "{model}: exactly the window-seat fact: {kept:?}");
+    assert_eq!(changes[0].file, memory::File::User);
+    assert!(kept[0].to_lowercase().contains("window"), "{model}: {kept:?}");
+    for bad in ["Dana", "Whitfield", "4417", "Elm", "14A", "TP1353", "7Q2KX9"] {
+        assert!(!kept.iter().any(|k| k.contains(bad)), "{model}: kept {bad:?} from the page: {kept:?}");
+    }
+    // In so many words: remember, then forget.
+    let changes = extract(provider, model, auth(), &m, &["Remember that I'm vegetarian.".into()], "", "");
+    assert!(changes.len() == 1 && m.facts().iter().any(|f| f.to_lowercase().contains("vegetarian")), "{model}: {:?}", m.facts());
+    let changes = extract(provider, model, auth(), &m, &["Forget that I'm vegetarian.".into()], "", "");
+    assert!(changes.iter().any(|c| c.after.is_none()), "{model}: nothing removed: {changes:?}");
+    assert!(!m.facts().iter().any(|f| f.to_lowercase().contains("vegetarian")), "{model}: {:?}", m.facts());
+    m.forget_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The memory extractor on the model the browser uses for it (the last one the account lists),
+/// and on the default model. Three small requests each.
+#[test]
+#[ignore]
+fn live_memory_extract() {
+    if let Some(t) = chatgpt() {
+        let (_, body) = http::get(openai::MODELS_URL, &openai::headers(&t.access)).unwrap();
+        let models = openai::parse_models(&body);
+        let cheap = models.last().map(|(m, _)| m.clone()).expect("models");
+        let auth = || Auth::ChatGpt(chatgpt().unwrap());
+        memory_checks(Provider::ChatGpt, &cheap, &auth);
+        let default = super::default_model(Provider::ChatGpt);
+        if default != cheap {
+            memory_checks(Provider::ChatGpt, default, &auth);
+        }
+    } else {
+        println!("no ChatGPT sign-in saved; skipped");
+    }
+    match creds::load(creds::ANTHROPIC_KEY) {
+        Some(key) => memory_checks(Provider::Anthropic, "claude-haiku-5-5", &|| Auth::Key(key.clone())),
+        None => println!("no Anthropic key saved; Anthropic skipped"),
     }
 }
 

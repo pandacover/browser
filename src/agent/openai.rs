@@ -51,6 +51,24 @@ pub fn body(model: &str, system: &str, tools: &[Value], history: &[Item]) -> Val
     })
 }
 
+/// A one-off request with no tools (picking up memory after a task): one user message, and
+/// optionally a JSON schema (name, schema) the answer must follow (Structured Outputs).
+pub fn plain_body(model: &str, system: &str, user: &str, schema: Option<(&str, Value)>) -> Value {
+    let mut body = json!({
+        "model": model,
+        "instructions": system,
+        "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": user }] }],
+        "store": false,
+        "stream": true,
+        "include": ["reasoning.encrypted_content"],
+        "reasoning": { "summary": "auto" },
+    });
+    if let Some((name, schema)) = schema {
+        body["text"] = json!({ "format": { "type": "json_schema", "name": name, "strict": true, "schema": schema } });
+    }
+    body
+}
+
 fn input(history: &[Item]) -> Vec<Value> {
     let mut out = Vec::new();
     for item in history {
@@ -406,6 +424,19 @@ data: {"type":"response.failed","response":{"error":{"code":"subscription_sharin
             assert_eq!(r["encrypted_content"], format!("enc{i}"));
         }
         assert_eq!(input.iter().filter(|i| i["type"] == "function_call").count(), 12);
+    }
+
+    #[test]
+    fn a_plain_request_has_no_tools() {
+        let b = plain_body("m", "sys", "hi", None);
+        assert!(b.get("tools").is_none());
+        assert_eq!((b["store"].as_bool(), b["stream"].as_bool()), (Some(false), Some(true)));
+        assert_eq!(b["input"][0]["content"][0]["text"], "hi");
+        assert!(b.get("text").is_none());
+        // With a schema, the answer is held to it.
+        let schema = json!({ "type": "object", "properties": {}, "required": [], "additionalProperties": false });
+        let b = plain_body("m", "sys", "hi", Some(("changes", schema.clone())));
+        assert_eq!(b["text"]["format"], json!({ "type": "json_schema", "name": "changes", "strict": true, "schema": schema }));
     }
 
     #[test]

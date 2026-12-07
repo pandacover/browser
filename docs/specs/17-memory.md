@@ -1,15 +1,14 @@
 # 17. Memory
 
-Status: Proposed · Phase 4 · Size M · Depends on: 06
+Status: Built (see "As built" at the end) · Phase 4 · Size M · Depends on: 06
 
 ## Problem
 
 Every conversation starts from nothing. The agent doesn't know that the user prefers aisle
 seats, calls the "Work" space "the office", or that last week it learned how to file receipts
 in this user's Gmail. `Settings` in `src/agent/mod.rs` keeps only setup (provider, models,
-effort, allowed sites, host id); `AgentUi::past` in `src/browser/agent_run.rs` keeps up to 20
-past chats in memory only, and they are gone when the browser restarts (06 makes them persist,
-but a chat log is not memory: it is too long to send and mostly noise). The user repeats the
+effort, allowed sites, host id); 06 saves whole chats in `chats/`, but a chat log is not
+memory: it is too long to send and mostly noise. The user repeats the
 same preferences, and the agent repeats the same mistakes on the same sites.
 
 ## What others do
@@ -84,15 +83,17 @@ memory/
 - `log.jsonl` backs Undo and a "Recent changes" list; pruned to 90 days.
 - Writes go through `session::write_atomic`.
 
-New module `src/agent/memory.rs`: `Memory::load()`, `facts()`, `site_notes(host)`,
-`apply(changes) -> Vec<Change>`, `undo(change_id)`, `forget_all()`, plus parsing that tolerates
-hand edits (anything that isn't a bullet is kept as is and not sent).
+New module `src/agent/memory.rs`: `Memory::new(dir)`, `facts()`, `site_notes(host)`,
+`context(hosts)`, `site_context(host)`, `apply(changes, chat, by, now) -> Vec<Change>`,
+`edit` / `delete` (the panel), `undo(batch)`, `forget_all()`, plus parsing that tolerates hand
+edits (anything that isn't a bullet is kept as is and not sent).
 
 ### Getting it into context
 
 The system prompt (`agent::system_prompt`) must stay identical for a whole conversation, or the
 prompt cache and the model's saved reasoning break. So memory goes in the **first user
-message** of a chat, built in `agent_start` beside the existing tab context:
+message** of a chat, built in `agent_start_as` (`AgentUi::compose`) beside the existing tab
+context:
 
 ```
 <memory>
@@ -117,8 +118,8 @@ Notes for sites in this task:
 After a task ends (`finish_run`), if the task had at least one user message and memory is on,
 a second, small request extracts changes. It runs on the worker (`agent::worker`) with the same
 provider, the cheapest model available (Haiku 5.5, or the smallest listed ChatGPT model), and
-no tools. Input: the task's user messages, the agent's final answer, the names of tools that
-failed and their errors, and the current memory. Output, as JSON:
+no tools. Input: the task's user messages, the agent's final answer, the steps that failed and
+their errors, and the current memory. Output, as JSON:
 
 ```json
 {"add": [{"file": "user", "text": "Prefers window seats."},
@@ -141,13 +142,14 @@ Rules given to the extractor and enforced in code afterwards:
 Explicit "remember that …" / "forget that …" goes through the same path with the user's words
 as the only input, so it applies even when automatic memory is off.
 
-The panel gets the changes as a new row kind, `RowKind::Memory { changes }`, rendered as the
-"Remembered: …" line with Undo (Undo reverts through `log.jsonl`).
+The panel gets the changes as a new row kind, `RowKind::Memory { batch, undone }` (the changes
+are in `log.jsonl` under that batch), rendered as the "Remembered: …" line with Undo (Undo
+reverts through `log.jsonl`).
 
 ### Panel
 
 `ui/agent.js`: a `memory` view (like `setup`), entered from the chat menu. Messages to the host:
-`memoryOpen`, `memoryEdit {file, index, text}`, `memoryDelete {file, index}`,
+`memoryOpen`, `memoryClose`, `memoryEdit {file, index, text}`, `memoryDelete {file, index}`,
 `memorySetEnabled {on}`, `memoryForgetAll`, `memoryUndo {id}`. The host sends the memory in a
 `memory` field of the panel state only while that view is open.
 
@@ -177,6 +179,50 @@ Nothing platform specific.
 - Live (`live.rs`): `live_memory_extract` runs the extractor on a canned task ("book a window
   seat … I always prefer window seats") and expects exactly that fact, and nothing from a
   canned page block.
+
+## As built
+
+- **Files and caps** as above: 200 characters a line, 60 facts, 40 notes a site, 5 changes a
+  task, about 1,500 tokens (6,000 characters) of facts in a chat. Over a cap the oldest line
+  that no user confirmed goes first. `log.jsonl` keeps 90 days; a change older than that can't
+  be undone. The "Recent changes" list is not built: the log is there for it.
+- **Extraction** (`AgentUi::memory_request` / `memory_result`, sent from `finish_run`): only when
+  the chat's provider is still the one set up. The model is Haiku 5.5 on Anthropic, the last
+  model the account lists on ChatGPT (the smallest), the last key model on OpenAI. The request
+  is `anthropic::plain_body` / `openai::plain_body` (no tools, same `store: false` and encrypted
+  reasoning on OpenAI) through `worker::spawn_memory`, which answers with
+  `WorkerEvent::Memory { run, result }`; memory runs are numbered from 2^62 so they never meet
+  a conversation's runs. On OpenAI and ChatGPT the answer is held to a JSON schema
+  (`text.format`, `json_schema`, strict; `memory::extract_schema`): live runs showed the
+  smallest ChatGPT model sometimes answering with its reasoning as plain text and no JSON, and
+  with the schema it didn't, on both models tried. On Anthropic the prompt alone asks for JSON
+  (no key to check a schema there); an answer with no JSON changes nothing. The current notes
+  are listed in the same JSON form a removal uses, so the model can copy one exactly.
+- **Screening** (`memory::screen`, `rejected`): lines with secret words, things that look like
+  keys, card, account or phone numbers (7+ digits), IBANs, one-time codes, emails, or any 8+
+  characters found in a `<page>` block of the chat that the user didn't type themselves.
+  Addresses and other people's details are kept out by the extractor's rules and, when they
+  came from a page, by the overlap check; there's no address pattern in code. The user's own
+  edits in the panel are only held to one line of 200 characters.
+- **Explicit requests:** a message starting "remember that", "remember:", "remember I/my",
+  "forget that", "forget:", "forget my" or "forget about" (optionally after "please") sends only
+  the user's words, also with memory off. If it changes nothing (the request failed, or the
+  model found nothing), the chat says "Memory didn't change. You can change it yourself under
+  Memory." An automatic request that fails is only logged.
+- **Site know-how** (`site_how`) is logged, not stored: 05's site notes aren't on this branch.
+  Wire it to 05's learning flow when they meet.
+- **Site notes mid-task:** the first successful step on a host this chat hasn't had notes for
+  gets them appended to its result (`finish_call`); the tab's host and hosts the user named
+  count as had from the first message.
+- **The notice** ("The agent keeps short notes …") is shown once, the first time memory is put
+  into a message or something is remembered (`Settings::memory_told`).
+- **Panel:** the view gives way to a question the agent asks, and keeps what the user is typing
+  in a note when the state updates. A note saves on Enter or when it loses focus; Esc puts it
+  back; saving it blank deletes it. A Remembered line that was undone (or forgotten with
+  Forget everything) shows "Undone".
+- **Live:** `live_memory_extract` runs the canned task on the model the browser uses for memory
+  and on the default ChatGPT model, plus remember/forget in so many words. The Anthropic part
+  is skipped without a key, so Haiku 5.5 with `plain_body` is checked against the docs only.
 
 ## Open questions
 

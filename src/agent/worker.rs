@@ -27,6 +27,8 @@ pub enum WorkerEvent {
     SignIn(Result<Tokens, String>),
     /// The models this account may use.
     Models { provider: Provider, models: Vec<(String, String)> },
+    /// What a task left worth remembering (`spawn_memory`), for that request's number.
+    Memory { run: u64, result: Result<Turn, ProviderError> },
 }
 
 pub type Post = fn(WorkerEvent);
@@ -50,6 +52,15 @@ pub fn spawn(job: Job, post: Post) {
         let run = job.run;
         let result = request(job, post);
         post(WorkerEvent::Turn { run, result });
+    });
+}
+
+/// The request after a task that picks up what's worth remembering (spec 17).
+pub fn spawn_memory(job: Job, post: Post) {
+    std::thread::spawn(move || {
+        let run = job.run;
+        let result = request(job, post);
+        post(WorkerEvent::Memory { run, result });
     });
 }
 
