@@ -14,7 +14,7 @@ use std::sync::{
 use serde_json::Value;
 
 use super::{
-    anthropic, creds, http,
+    anthropic, creds, http, mcp,
     oauth::Tokens,
     openai, system_prompt,
     types::{Item, Provider, ProviderError, Stop, ToolOutput, ToolResult, Turn},
@@ -44,10 +44,23 @@ fn chatgpt() -> Option<Tokens> {
 }
 
 fn send(provider: Provider, model: &str, auth: Auth, history: &[Item]) -> Result<Turn, ProviderError> {
-    let system = system_prompt(provider.company());
+    send_with(provider, model, auth, history, &[])
+}
+
+/// As the browser sends it, with connected servers' tools (as `send_request` adds them).
+fn send_with(provider: Provider, model: &str, auth: Auth, history: &[Item], connected: &[mcp::ToolSpec]) -> Result<Turn, ProviderError> {
+    let system = system_prompt(provider.company(), !connected.is_empty());
     let body = match provider {
-        Provider::Anthropic => anthropic::body(model, "low", &system, &actions::anthropic_tools(), history),
-        _ => openai::body(model, &system, &actions::openai_tools(), history),
+        Provider::Anthropic => {
+            let mut tools = actions::anthropic_tools();
+            tools.extend(mcp::anthropic_tools(connected));
+            anthropic::body(model, "low", &system, &tools, history)
+        }
+        _ => {
+            let mut body = openai::body(model, &system, &actions::openai_tools(), history);
+            body["tools"].as_array_mut().unwrap().extend(mcp::openai_namespaces(connected));
+            body
+        }
     };
     let job = Job { run: 1, provider, model: model.into(), body: body.to_string(), auth, cancel: Arc::new(AtomicBool::new(false)) };
     worker::request(job, post)
@@ -213,7 +226,7 @@ fn live_tool_stats() {
     }).sum();
     let o = actions::openai_tools();
     let unions = o.iter().flat_map(|t| t["parameters"]["properties"].as_object().cloned().unwrap_or_default().into_values()).filter(|p| p["type"].is_array() || p.get("anyOf").is_some()).count();
-    let body = openai::body("m", &system_prompt("OpenAI"), &o, &[]).to_string();
+    let body = openai::body("m", &system_prompt("OpenAI", false), &o, &[]).to_string();
     println!("anthropic: {} strict tools, {opt} optional params; openai: {} tools, {unions} nullable params; body {} bytes", a.len(), o.len(), body.len());
     println!("{}", serde_json::to_string(&a.iter().find(|t| t["name"] == "open_tab")).unwrap());
 }
@@ -241,4 +254,74 @@ fn live_chatgpt_refresh() {
     println!("new token expires in {} s, email kept: {}", ra.expires_at as i64 - now(), !ra.email.is_empty());
     let (status, _) = http::get(openai::MODELS_URL, &openai::headers(&ra.access)).unwrap();
     assert_eq!(status, 200);
+}
+
+/// The fake MCP server's tools in a conversation, as a chat would carry them (each server its
+/// own `mcp_<id>` namespace on OpenAI, flat `mcp_<id>__<tool>` names on Anthropic): the
+/// provider accepts them, the model calls one, and its result (fenced) goes back.
+fn mcp_conversation(provider: Provider, model: &str, auth: impl Fn() -> Auth) {
+    use std::time::Duration;
+
+    use mcp::{
+        manager::tools_for,
+        rpc::{Client, Wait},
+        stdio::{Stdio, tests::fake_server},
+    };
+    let Some((node, script)) = fake_server() else { return println!("no node: skipped") };
+    let args = vec![script.to_string_lossy().into_owned(), "--modern".into()];
+    let cfg = mcp::ServerConfig {
+        id: "notes".into(),
+        name: "Notes".into(),
+        kind: mcp::Kind::Local { command: node.clone(), args: args.clone(), env: vec![] },
+        enabled: true,
+        disabled_tools: vec![],
+        ask_every: false,
+        timeout_secs: mcp::DEFAULT_TIMEOUT_SECS,
+    };
+    let wait = || Wait::new(Duration::from_secs(20), None);
+    let mut client = Client::connect(Box::new(Stdio::spawn(&node, &args, &[]).unwrap()), &wait()).unwrap();
+    let (tools, skipped) = tools_for(&cfg, &client.list_tools(&wait()).unwrap());
+    let reserved: Vec<&str> = actions::ACTIONS.iter().filter(|a| a.tool).map(|a| a.name).collect();
+    let (connected, _) = mcp::chat_tools(&[(cfg.clone(), tools)], &reserved);
+    println!("{} connected tools (skipped {skipped:?})", connected.len());
+    let mut history = vec![Item::User(
+        "This is a test of a connected tool. Use the Notes server's add_note tool to add a note with the text \"milk\". Call it now, with no other text first.".into(),
+    )];
+    let turn = send_with(provider, model, auth(), &history, &connected).unwrap_or_else(|e| panic!("first turn: {e:?}"));
+    for item in turn.raw.as_array().into_iter().flatten().filter(|i| i["type"] == "function_call" || i["type"] == "tool_use") {
+        println!("call item: {item}");
+    }
+    assert_eq!(turn.stop, Stop::ToolUse, "{turn:?}");
+    let call = &turn.calls[0];
+    let spec = mcp::find(&connected, &call.name).unwrap_or_else(|| panic!("the call names no connected tool: {:?}", call.name));
+    assert_eq!(spec.tool, "add_note");
+    let input = call.input.clone().unwrap();
+    mcp::check_input(&spec.schema, &input).unwrap();
+    let result = client.call_tool(&spec.tool, &input, &wait()).unwrap();
+    let (output, is_error) = mcp::call_output(&spec.server_name, &spec.title, &result);
+    println!("result: {output:?}");
+    history.push(Item::Assistant(turn.raw.clone()));
+    history.push(Item::ToolResults(
+        turn.calls.iter().enumerate().map(|(i, c)| if i == 0 { ToolResult { call_id: c.id.clone(), output: output.clone(), is_error } } else { ToolResult::error(&c.id, "Not run.") }).collect(),
+    ));
+    history.push(Item::User("What number did the new note get? Reply with just the number.".into()));
+    let turn = send_with(provider, model, auth(), &history, &connected).unwrap_or_else(|e| panic!("second turn: {e:?}"));
+    println!("answer: stop {:?}, text {:?}", turn.stop, turn.text);
+    assert!(turn.text.contains('1'), "{turn:?}");
+}
+
+#[test]
+#[ignore]
+fn live_chatgpt_mcp_tools() {
+    let Some(t) = chatgpt() else { return println!("no ChatGPT sign-in saved; skipped") };
+    let model = std::env::var("LIVE_MODEL").unwrap_or_else(|_| super::default_model(Provider::ChatGpt).into());
+    println!("model {model}, token expires in {} s", t.expires_at as i64 - now());
+    mcp_conversation(Provider::ChatGpt, &model, || Auth::ChatGpt(chatgpt().unwrap()));
+}
+
+#[test]
+#[ignore]
+fn live_anthropic_mcp_tools() {
+    let Some(key) = creds::load(creds::ANTHROPIC_KEY) else { return println!("no Anthropic key saved; skipped") };
+    mcp_conversation(Provider::Anthropic, anthropic::DEFAULT_MODEL, || Auth::Key(key.clone()));
 }

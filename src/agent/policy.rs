@@ -99,6 +99,8 @@ pub struct Grants {
     pub user_hosts: HashSet<String>,
     /// Hosts of the user's open tabs, refreshed before each navigation check.
     pub open_hosts: HashSet<String>,
+    /// Connected servers the user let make changes in this conversation ("Allow for this chat").
+    pub mcp_chat: BTreeSet<String>,
 }
 
 impl Grants {
@@ -145,6 +147,11 @@ pub enum Approval {
     Url { url: String },
     /// Can't be undone: "Delete the space “Work”".
     Consequential { what: String },
+    /// A connected server's tool that may change something. `every`: the answer only covers
+    /// this call (the user wants to be asked every time).
+    McpServer { server: String, name: String, what: String, every: bool },
+    /// A tool the server says can destroy something: asked every time.
+    McpDestructive { server: String, name: String, what: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -536,6 +543,24 @@ fn punycode(label: &str) -> Option<String> {
     Some(out)
 }
 
+/// A call to a connected server's tool. Annotations are the server's hints, read strictly
+/// (`mcp::hints`): only a tool marked read-only runs without asking, and only while the user
+/// trusts the server's hints (no "Ask before every tool"). A tool marked destructive asks every
+/// time; any other asks once per server per conversation.
+pub fn check_mcp(server: &str, name: &str, what: &str, read_only: bool, destructive: bool, ask_every: bool, g: &Grants) -> Decision {
+    let (server, name, what) = (server.to_string(), name.to_string(), what.to_string());
+    if destructive {
+        return Decision::Ask(Approval::McpDestructive { server, name, what });
+    }
+    if ask_every {
+        return Decision::Ask(Approval::McpServer { server, name, what, every: true });
+    }
+    if read_only || g.mcp_chat.contains(&server) {
+        return Decision::Run;
+    }
+    Decision::Ask(Approval::McpServer { server, name, what, every: false })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,5 +841,23 @@ mod tests {
         let mut s = Switches::default();
         assert!(s.set("navigate", false) && !s.navigate && s.history && s.act);
         assert!(!s.set("everything", false));
+    }
+
+    #[test]
+    fn connected_tools_follow_their_hints_and_the_user() {
+        let mut g = Grants::default();
+        let ask = |every| Decision::Ask(Approval::McpServer { server: "linear".into(), name: "Linear".into(), what: "Create issue".into(), every });
+        let check = |g: &Grants, read_only, destructive, ask_every| check_mcp("linear", "Linear", "Create issue", read_only, destructive, ask_every, g);
+        assert_eq!(check(&g, true, false, false), Decision::Run);
+        assert_eq!(check(&g, false, false, false), ask(false));
+        assert!(matches!(check(&g, false, true, false), Decision::Ask(Approval::McpDestructive { .. })));
+        // "Allow for this chat" covers its writes, never what's destructive.
+        g.mcp_chat.insert("linear".into());
+        assert_eq!(check(&g, false, false, false), Decision::Run);
+        assert!(matches!(check(&g, false, true, false), Decision::Ask(Approval::McpDestructive { .. })));
+        assert_eq!(check_mcp("jira", "Jira", "x", false, false, false, &g), Decision::Ask(Approval::McpServer { server: "jira".into(), name: "Jira".into(), what: "x".into(), every: false }));
+        // "Ask before every tool": its hints aren't trusted, and nothing is remembered.
+        assert_eq!(check(&g, true, false, true), ask(true));
+        assert_eq!(check(&g, false, false, true), ask(true));
     }
 }

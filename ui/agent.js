@@ -4,7 +4,10 @@
 // The host sends {type:"state", mode:"panel"|"dock", setup, provider, models, effort, efforts,
 // chat:{id, title, rows}, live:{text, note, tool}, phase:"idle"|"thinking"|"acting"|"asking",
 // step, ask, tab, current, here, lastRun, dockText, history, draft, draftSeq, focus, keys,
-// sites:[{site, level}], switches:{history, navigate, act}, siteError}.
+// sites:[{site, level}], switches:{history, navigate, act}, siteError,
+// mcp:{servers:[{id, name, kind:"remote"|"local", url|command, args, envNames, enabled, askEveryTime,
+// disabledTools, status:"idle"|"connecting"|"ready"|"signin"|"signingIn"|"failed"|"off", error,
+// toolCount, tools:[{name, title, on, readOnly, destructive}], skipped}], error, changed}}.
 // Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step", text, detail, state?, undo?, link?}.
 // A question: {id, title, body, buttons:[{answer, label}], no, more:{answer, label}|null, warn, url, tab}.
 //
@@ -12,7 +15,11 @@
 // undo {id} | setup {provider, key} | signIn | cancelSignIn | changeProvider | closeSetup |
 // useProvider {provider} | forget {provider} | chooseModel {model} | effort {effort} | newChat |
 // openChat {id} | close | open | showMe | openLink {url} | size {width, height} (dock) | focusPage |
-// setSite {site, level:"act"|"read"|"blocked"|null} | setSwitch {name, on}.
+// setSite {site, level:"act"|"read"|"blocked"|null} | setSwitch {name, on} | mcpRefresh |
+// mcpAdd {kind:"remote", url, name, token} | mcpAdd {kind:"local", command, args, env, name} |
+// mcpSet {id, enabled} | mcpSet {id, askEveryTime} | mcpTool {id, tool, on} | mcpRemove {id} |
+// mcpSignIn {id} | mcpSignOut {id}. Tokens and environment values go to the host once, which
+// keeps them in the credential store; they never come back.
 // Keys never come back from the host: setup only shows "…4f2a".
 
 const host = window.chrome.webview;
@@ -39,6 +46,8 @@ const I = {
   globe: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c-2.1 2.4-2.1 9.6 0 12M8 2c2.1 2.4 2.1 9.6 0 12"/></svg>',
   swap: '<svg viewBox="0 0 16 16"><path d="M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13"/></svg>',
   read: '<svg viewBox="0 0 16 16"><path d="M3.75 2.75h5.5l3 3v7.5h-8.5zM9.25 2.75v3h3M6 8.5h4M6 10.75h2.75"/></svg>',
+  plug: '<svg viewBox="0 0 16 16"><path d="M6 2.25v3M10 2.25v3M4.25 5.25h7.5v2.5a3.75 3.75 0 0 1-7.5 0zM8 11.5v2.25"/></svg>',
+  dots: '<svg viewBox="0 0 16 16"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.4"/></svg>',
 };
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -53,6 +62,10 @@ let folded = new Set(); // ...or closed
 let setupChoice = ""; // which key form is open
 let sitesView = false; // Site permissions is open
 let siteSent = false; // a typed site went to the host; its answer clears the field (or says why not)
+let toolsView = false; // Tools and connections is open
+let addKind = ""; // which add form is open: "remote" | "local" | ""
+let serverSent = false; // a new server went to the host; its answer closes the form (or says why not)
+let openServer = ""; // the server whose tools are listed
 let lastAsk = 0;
 
 // ------------------------------------------------------------------ helpers
@@ -306,23 +319,142 @@ function closeSites() {
   $("#input")?.focus();
 }
 
+// ------------------------------------------------------------------ tools and connections
+
+const STATUS = {
+  idle: "Not connected yet",
+  connecting: "Connecting…",
+  signin: "Needs sign-in",
+  signingIn: "Signing in…",
+  off: "Off",
+};
+
+function serverStatus(v) {
+  if (v.status === "ready") return `Connected · ${v.toolCount} ${v.toolCount === 1 ? "tool" : "tools"}`;
+  if (v.status === "failed") return `Failed: ${v.error}`;
+  return STATUS[v.status] || "";
+}
+
+function serverRow(v) {
+  const open = openServer === v.id;
+  const tools = open
+    ? `<div class="mcp-tools">${v.tools.map((t) => `<label class="switch"><input type="checkbox" data-mcp-tool="${esc(t.name)}"${t.on ? " checked" : ""}><span>${esc(t.title)}</span>${t.readOnly ? '<small>reads only</small>' : t.destructive ? '<small class="warn">can delete</small>' : ""}</label>`).join("") || '<p class="sites-empty">No tools listed yet.</p>'}
+        <label class="switch ask-every"><input type="checkbox" data-mcp-every${v.askEveryTime ? " checked" : ""}><span>Ask before every tool</span></label></div>`
+    : "";
+  const signIn = v.status === "signin" ? `<button type="button" class="btn-quiet solo small" data-mcp-signin="${esc(v.id)}">Sign in</button>` : "";
+  return `<div class="mcp-server" data-server="${esc(v.id)}">
+      <div class="site-row mcp-row"><span class="mcp-dot ${esc(v.status)}"></span><span class="mcp-text"><span class="site-name">${esc(v.name)}</span><small class="mcp-status">${esc(serverStatus(v))}</small></span>${signIn}
+        <label class="mcp-on" title="${v.enabled ? "Turn off" : "Turn on"}"><input type="checkbox" data-mcp-on${v.enabled ? " checked" : ""} aria-label="Use ${esc(v.name)}"></label>
+        <button type="button" class="remove" data-mcp-more="${esc(v.id)}" aria-label="More for ${esc(v.name)}" title="More">${I.dots}</button></div>${tools}</div>`;
+}
+
+function renderTools() {
+  const s = state;
+  const m = s.mcp || { servers: [], error: "", changed: false };
+  const box = $("#tools");
+  if (!box._built) {
+    box.innerHTML = `
+      <h4>Servers</h4>
+      <div id="mcp-list" class="site-list"></div>
+      <div id="mcp-note-box"></div>
+      <h4>Add a server</h4>
+      <div class="mcp-kinds">
+        <button type="button" class="btn-quiet solo" data-add-kind="remote">Remote server</button>
+        <button type="button" class="btn-quiet solo" data-add-kind="local">Local command</button>
+      </div>
+      <form id="mcp-remote" class="mcp-form" autocomplete="off" hidden>
+        <input name="url" placeholder="https://example.com/mcp" spellcheck="false" aria-label="Server address">
+        <input name="name" placeholder="Name (optional)" spellcheck="false" aria-label="Name">
+        <input name="token" type="password" placeholder="Token (optional)" aria-label="Token">
+        <button class="btn-primary solo">Connect</button>
+      </form>
+      <form id="mcp-local" class="mcp-form" autocomplete="off" hidden>
+        <input name="command" placeholder="Command, like npx" spellcheck="false" aria-label="Command">
+        <input name="args" placeholder="Arguments" spellcheck="false" aria-label="Arguments">
+        <textarea name="env" rows="2" placeholder="Environment values, one NAME=value per line" spellcheck="false" aria-label="Environment values"></textarea>
+        <input name="name" placeholder="Name (optional)" spellcheck="false" aria-label="Name">
+        <p class="mcp-warn">This program runs on your computer with your permissions. Only add commands you trust.</p>
+        <button class="btn-primary solo">Add</button>
+      </form>
+      <div id="mcp-error-box"></div>
+      <p class="sites-note">Tools that only read run on their own. Anything else asks first, once per chat; tools a server says can delete ask every time.</p>
+      <div class="back-row"><button type="button" class="btn-quiet solo" data-act="closeTools">Back to the chat</button></div>`;
+    box._built = true;
+  }
+  const rows = m.servers.length ? m.servers.map(serverRow).join("") : '<p class="sites-empty">No servers yet. Add one to give the agent its tools.</p>';
+  const list = $("#mcp-list");
+  if (list._html !== rows) {
+    list.innerHTML = rows;
+    list._html = rows;
+  }
+  const note = m.changed ? `<div class="notice mcp-changed">New tools apply to your next chat. <button type="button" class="link" data-act="newChat">New chat</button></div>` : "";
+  if ($("#mcp-note-box")._html !== note) {
+    $("#mcp-note-box").innerHTML = note;
+    $("#mcp-note-box")._html = note;
+  }
+  const err = m.error ? `<div class="setup-error site-error" role="alert">${esc(m.error)}</div>` : "";
+  if ($("#mcp-error-box")._html !== err) {
+    $("#mcp-error-box").innerHTML = err;
+    $("#mcp-error-box")._html = err;
+  }
+  if (serverSent && !m.error) {
+    for (const f of ["#mcp-remote", "#mcp-local"]) $(f).reset();
+    addKind = "";
+  }
+  serverSent = false;
+  $("#mcp-remote").hidden = addKind !== "remote";
+  $("#mcp-local").hidden = addKind !== "local";
+  box.querySelectorAll("[data-add-kind]").forEach((b) => b.classList.toggle("on", b.dataset.addKind === addKind));
+}
+
+function openTools() {
+  toolsView = true;
+  sitesView = false;
+  send("mcpRefresh");
+  render();
+}
+
+function closeTools() {
+  toolsView = false;
+  render();
+  $("#input")?.focus();
+}
+
+function serverMenu(id, anchor) {
+  const v = ((state.mcp && state.mcp.servers) || []).find((x) => x.id === id);
+  if (!v) return;
+  const items = [{ label: openServer === id ? "Hide tools" : "Tools", run: () => {
+    openServer = openServer === id ? "" : id;
+    render();
+  } }];
+  if (v.kind === "remote") {
+    items.push({ label: "Sign in", run: () => send("mcpSignIn", { id }) });
+    items.push({ label: "Sign out", run: () => send("mcpSignOut", { id }) });
+  }
+  items.push("-", { label: "Remove", run: () => send("mcpRemove", { id }) });
+  openMenu(anchor, items);
+}
+
 // ------------------------------------------------------------------ panel
 
 function renderPanel() {
   const s = state;
   const setup = !!s.setup;
   // A new question needs the transcript.
-  if (s.ask && s.ask.id !== lastAsk) sitesView = false;
+  if (s.ask && s.ask.id !== lastAsk) sitesView = toolsView = false;
   lastAsk = s.ask ? s.ask.id : 0;
   const sites = !setup && sitesView;
-  $("#title").textContent = setup ? "Agent" : sites ? "Site permissions" : s.chat.title || "Agent";
+  const tools = !setup && toolsView;
+  $("#title").textContent = setup ? "Agent" : sites ? "Site permissions" : tools ? "Tools and connections" : s.chat.title || "Agent";
   $("#new-chat").disabled = s.phase !== "idle" || !s.chat.rows.length;
   $("#setup").hidden = !setup;
   $("#sites").hidden = !sites;
-  $("#transcript").hidden = setup || sites;
-  $("#composer").hidden = setup || sites;
+  $("#tools").hidden = !tools;
+  $("#transcript").hidden = setup || sites || tools;
+  $("#composer").hidden = setup || sites || tools;
   if (setup) return renderSetup();
   if (sites) return renderSites();
+  if (tools) return renderTools();
   renderTranscript();
 
   const tab = s.current;
@@ -461,8 +593,10 @@ function modelMenu() {
   }
   items.push("-", { label: "Site permissions…", icon: I.shield, run: () => {
     sitesView = true;
+    toolsView = false;
     render();
   } });
+  items.push({ label: "Tools and connections…", icon: I.plug, run: openTools });
   items.push({ label: "Change what runs the agent", icon: I.swap, run: () => send("changeProvider") });
   openMenu($("#model"), items);
 }
@@ -524,6 +658,16 @@ document.addEventListener("click", (e) => {
   if (d.answer) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), answer: d.answer });
   else if (d.remove) send("setSite", { site: d.remove, level: null });
   else if (d.act === "closeSites") closeSites();
+  else if (d.act === "closeTools") closeTools();
+  else if (d.addKind) {
+    addKind = addKind === d.addKind ? "" : d.addKind;
+    render();
+    if (addKind) $(`#mcp-${addKind} input`).focus();
+  } else if (d.mcpSignin) send("mcpSignIn", { id: d.mcpSignin });
+  else if (d.mcpMore) {
+    e.stopPropagation();
+    serverMenu(d.mcpMore, el);
+  }
   else if (d.undo) send("undo", { id: Number(d.undo) });
   else if (d.fold) {
     const g = el.closest(".steps");
@@ -547,6 +691,14 @@ document.addEventListener("submit", (e) => {
   e.preventDefault();
   const form = e.target;
   if (form.id === "composer") return submit();
+  if (form.id === "mcp-remote" || form.id === "mcp-local") {
+    const f = Object.fromEntries(new FormData(form));
+    const kind = form.id === "mcp-remote" ? "remote" : "local";
+    if (kind === "remote" ? !f.url.trim() : !f.command.trim()) return;
+    serverSent = true;
+    send("mcpAdd", { kind, ...f });
+    return;
+  }
   if (form.id === "site-form") {
     const site = $("#site-input").value.trim();
     if (!site) return;
@@ -566,7 +718,11 @@ document.addEventListener("submit", (e) => {
 document.addEventListener("change", (e) => {
   const el = e.target;
   const row = el.closest(".site-row");
-  if (row && el.tagName === "SELECT") send("setSite", { site: row.dataset.site, level: el.value });
+  const server = el.closest(".mcp-server")?.dataset.server;
+  if (server && "mcpOn" in el.dataset) send("mcpSet", { id: server, enabled: el.checked });
+  else if (server && "mcpEvery" in el.dataset) send("mcpSet", { id: server, askEveryTime: el.checked });
+  else if (server && el.dataset.mcpTool) send("mcpTool", { id: server, tool: el.dataset.mcpTool, on: el.checked });
+  else if (row && el.tagName === "SELECT") send("setSite", { site: row.dataset.site, level: el.value });
   else if (el.closest(".switches") && el.type === "checkbox") send("setSwitch", { name: el.name, on: el.checked });
 });
 
@@ -610,6 +766,9 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "Escape" && sitesView && mode === "panel") {
     e.preventDefault();
     closeSites();
+  } else if (e.key === "Escape" && toolsView && mode === "panel") {
+    e.preventDefault();
+    closeTools();
   } else if (e.key === "Escape" && state && state.phase !== "idle") {
     e.preventDefault();
     send("stop");

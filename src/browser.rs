@@ -516,6 +516,7 @@ pub fn shutdown() {
             if let Some(mut browser) = guard.take() {
                 browser.save_session();
                 session::save_library(&mut browser.library);
+                browser.agent.shutdown();
                 browser.close_all();
             }
         }

@@ -183,6 +183,11 @@ pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String
         "wait_for" if input["text"].is_string() => pair(format!("Waiting for “{}”", s("text")), format!("Saw “{}”", s("text"))),
         "wait_for" => pair("Waiting".into(), "Waited".into()),
         other => {
+            // A connected server's tool: "Linear · Creating issue".
+            if let Some(t) = agent::mcp::find(b.agent.chat_tools(), other) {
+                let label = format!("{} · {}", t.server_name, t.title);
+                return (label.clone(), label);
+            }
             let label = actions::find(other).map_or(other, |a| a.label).to_string();
             (label.clone(), label)
         }
@@ -217,6 +222,10 @@ impl Browser {
             }
         };
         let Some(action) = actions::find(&call.name).filter(|a| a.tool) else {
+            // A connected server's tool?
+            if let Some(going) = self.start_mcp_call(&call, row, &input) {
+                return going;
+            }
             self.finish_call(&call.id, row, Outcome::Failed(format!("There's no tool called {}.", call.name)));
             return false;
         };
@@ -281,6 +290,9 @@ impl Browser {
     /// page may have changed while the question was up).
     pub(super) fn run_approved(&mut self, call: ToolCall, row: u64, approval: Approval) -> bool {
         let input = call.input.clone().unwrap_or_default();
+        if actions::find(&call.name).is_none() {
+            return self.run_mcp_call(call, row);
+        }
         if let Some(Risk::Page) = actions::find(&call.name).map(|a| a.risk) {
             let act = Act::Touch { name: call.name.clone(), input: input.clone(), approved: Some(approval), relocated: false };
             return self.begin_page(call, row, &input, act);

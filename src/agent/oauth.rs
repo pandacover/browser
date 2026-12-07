@@ -8,12 +8,16 @@
 //! 3. The code is exchanged for tokens, and they only count if `chatgpt.tokens.use.direct` was
 //!    granted.
 //! Refresh tokens rotate: each refresh replaces the whole set.
+//!
+//! The same loopback sign-in serves other authorization servers (`Client`: an MCP server's, or
+//! Google's), and `refresh_shared` keeps refreshes one at a time per account.
 
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -135,29 +139,96 @@ fn parse_tokens(body: &str, client_id: &str, old_refresh: Option<&str>) -> Resul
     })
 }
 
+/// An OAuth client other than ChatGPT's: an MCP server's authorization server, or Google's.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Client {
+    pub authorize_url: String,
+    pub token_url: String,
+    pub client_id: String,
+    /// Only for clients that were issued one (installed-app secrets aren't really secret, but
+    /// they're still kept in the credential store).
+    pub client_secret: Option<String>,
+    pub scopes: String,
+    /// RFC 8707: the resource the tokens are for (an MCP server's URL).
+    pub resource: Option<String>,
+    /// Extra sign-in page parameters (Google: `access_type=offline`).
+    pub extra: Vec<(String, String)>,
+    /// The authorization server's issuer, compared with `iss` on the reply (RFC 9207).
+    pub issuer: Option<String>,
+    /// The server says it always sends `iss`: a reply without it is refused.
+    pub iss_required: bool,
+}
+
+impl Client {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "authorizeUrl": self.authorize_url, "tokenUrl": self.token_url, "clientId": self.client_id,
+            "clientSecret": self.client_secret, "scopes": self.scopes, "resource": self.resource,
+            "extra": self.extra.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+            "issuer": self.issuer, "issRequired": self.iss_required,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Option<Client> {
+        let s = |k: &str| v[k].as_str().map(str::to_string);
+        Some(Client {
+            authorize_url: s("authorizeUrl")?,
+            token_url: s("tokenUrl")?,
+            client_id: s("clientId")?,
+            client_secret: s("clientSecret"),
+            scopes: s("scopes").unwrap_or_default(),
+            resource: s("resource"),
+            extra: v["extra"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string())))
+                .collect(),
+            issuer: s("issuer"),
+            iss_required: v["issRequired"] == true,
+        })
+    }
+}
+
+/// Whose sign-in it is.
+enum Kind {
+    /// ChatGPT, with the client ID OpenAI issued at an earlier sign-in, if any.
+    ChatGpt { client_id: Option<String> },
+    Other(Client),
+}
+
+/// A listener on 127.0.0.1 for a sign-in to come back to.
+pub struct Loopback {
+    listener: TcpListener,
+    pub redirect_uri: String,
+    path: String,
+}
+
+/// Listen on `port` if it's free (0: any), else on any port.
+pub fn listen(port: u16, path: &str) -> Result<Loopback, String> {
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
+        .map_err(|e| format!("Couldn't start the sign-in listener: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    Ok(Loopback { listener, redirect_uri: format!("http://127.0.0.1:{port}{path}"), path: path.into() })
+}
+
 /// A sign-in under way.
 pub struct SignIn {
     /// The page to open.
     pub url: String,
     listener: TcpListener,
+    path: String,
     redirect_uri: String,
     verifier: String,
     state: String,
-    /// The client ID from an earlier sign-in, if any.
-    client_id: Option<String>,
+    kind: Kind,
 }
 
 /// Start listening and make the sign-in URL. `client_id` is the issued one from an earlier
 /// sign-in (None registers this app).
 pub fn begin(client_id: Option<&str>, host_id: &str) -> Result<SignIn, String> {
-    let listener = TcpListener::bind(("127.0.0.1", PREFERRED_PORT))
-        .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
-        .map_err(|e| format!("Couldn't start the sign-in listener: {e}"))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let redirect_uri = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
-    let verifier = random_token(48);
-    let state = random_token(24);
-    let nonce = random_token(24);
+    let lb = listen(PREFERRED_PORT, CALLBACK_PATH)?;
     let mut params: Vec<(&str, String)> = vec![("client_id", client_id.unwrap_or(REGISTER_CLIENT).to_string())];
     if client_id.is_none() {
         params.push(("agent_name_hint", APP_NAME.into()));
@@ -165,23 +236,52 @@ pub fn begin(client_id: Option<&str>, host_id: &str) -> Result<SignIn, String> {
     params.extend([
         ("ext_agent_host_id", host_id.to_string()),
         ("response_type", "code".into()),
-        ("redirect_uri", redirect_uri.clone()),
+        ("redirect_uri", lb.redirect_uri.clone()),
         ("scope", SCOPES.into()),
         ("resource", RESOURCE.into()),
+    ]);
+    Ok(signin(AUTHORIZE_URL, params, lb, Kind::ChatGpt { client_id: client_id.map(str::to_string) }))
+}
+
+/// Start a sign-in with another authorization server, on a listener from `listen` (whose
+/// redirect URI the client may have been registered with).
+pub fn begin_with(client: Client, lb: Loopback) -> SignIn {
+    let mut params: Vec<(&str, String)> =
+        vec![("client_id", client.client_id.clone()), ("response_type", "code".into()), ("redirect_uri", lb.redirect_uri.clone())];
+    if !client.scopes.is_empty() {
+        params.push(("scope", client.scopes.clone()));
+    }
+    if let Some(r) = &client.resource {
+        params.push(("resource", r.clone()));
+    }
+    let extra: Vec<(String, String)> = client.extra.clone();
+    let mut s = signin(&client.authorize_url.clone(), params, lb, Kind::Other(client));
+    for (k, v) in extra {
+        s.url.push_str(&format!("&{}={}", http::encode(&k), http::encode(&v)));
+    }
+    s
+}
+
+fn signin(authorize_url: &str, mut params: Vec<(&str, String)>, lb: Loopback, kind: Kind) -> SignIn {
+    let verifier = random_token(48);
+    let state = random_token(24);
+    params.extend([
         ("state", state.clone()),
-        ("nonce", nonce),
+        ("nonce", random_token(24)),
         ("code_challenge_method", "S256".into()),
         ("code_challenge", challenge(&verifier)),
     ]);
     let query = params.iter().map(|(k, v)| format!("{k}={}", http::encode(v))).collect::<Vec<_>>().join("&");
-    Ok(SignIn {
-        url: format!("{AUTHORIZE_URL}?{query}"),
-        listener,
-        redirect_uri,
+    let sep = if authorize_url.contains('?') { '&' } else { '?' };
+    SignIn {
+        url: format!("{authorize_url}{sep}{query}"),
+        listener: lb.listener,
+        path: lb.path,
+        redirect_uri: lb.redirect_uri,
         verifier,
         state,
-        client_id: client_id.map(str::to_string),
-    })
+        kind,
+    }
 }
 
 const DONE_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Signed in</title>\
@@ -224,7 +324,7 @@ impl SignIn {
         let request = String::from_utf8_lossy(&buf[..n]);
         let target = request.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or_default();
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        if path != CALLBACK_PATH {
+        if path != self.path {
             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return None;
         }
@@ -247,9 +347,40 @@ impl SignIn {
             return Err(if e == "access_denied" { "Sign-in was cancelled.".into() } else { format!("Sign-in failed ({e}).") });
         }
         let code = get("code").ok_or("The sign-in reply had no code.")?;
-        let client_id = match (&self.client_id, get("client_id")) {
+        let client = match &self.kind {
+            Kind::Other(c) => c,
+            Kind::ChatGpt { client_id } => return self.chatgpt_code(client_id.as_deref(), get("client_id"), code),
+        };
+        // RFC 9207: a reply from another authorization server (a mix-up) is refused.
+        match (get("iss"), &client.issuer) {
+            (Some(iss), Some(issuer)) if iss != issuer => return Err("The sign-in came back from a different server.".into()),
+            (None, Some(_)) if client.iss_required => return Err("The sign-in reply didn't say which server sent it.".into()),
+            _ => {}
+        }
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("client_id", client.client_id.as_str()),
+            ("code", code),
+            ("code_verifier", &self.verifier),
+            ("redirect_uri", &self.redirect_uri),
+        ];
+        if let Some(secret) = &client.client_secret {
+            form.push(("client_secret", secret));
+        }
+        if let Some(r) = &client.resource {
+            form.push(("resource", r));
+        }
+        let (status, body) = http::post_form(&client.token_url, &form)?;
+        if status != 200 {
+            return Err(format!("The sign-in code wasn't accepted ({status})."));
+        }
+        parse_tokens(&body, &client.client_id, None)
+    }
+
+    fn chatgpt_code(&self, saved: Option<&str>, got: Option<&str>, code: &str) -> Result<Tokens, String> {
+        let client_id = match (saved, got) {
             (Some(saved), Some(got)) if saved != got => return Err("The sign-in came back for a different app.".into()),
-            (Some(saved), _) => saved.clone(),
+            (Some(saved), _) => saved.to_string(),
             (None, Some(issued)) if issued != REGISTER_CLIENT => issued.to_string(),
             (None, _) => return Err("Registering this app with OpenAI didn't finish.".into()),
         };
@@ -287,8 +418,28 @@ pub fn refresh(t: &Tokens) -> Result<Tokens, RefreshError> {
         ("resource", RESOURCE),
     ])
     .map_err(RefreshError::Failed)?;
+    refreshed(t, status, &body)
+}
+
+/// Refresh with another authorization server.
+pub fn refresh_with(client: &Client, t: &Tokens) -> Result<Tokens, RefreshError> {
+    if t.refresh.is_empty() {
+        return Err(RefreshError::SignedOut);
+    }
+    let mut form = vec![("grant_type", "refresh_token"), ("client_id", client.client_id.as_str()), ("refresh_token", t.refresh.as_str())];
+    if let Some(secret) = &client.client_secret {
+        form.push(("client_secret", secret));
+    }
+    if let Some(r) = &client.resource {
+        form.push(("resource", r));
+    }
+    let (status, body) = http::post_form(&client.token_url, &form).map_err(RefreshError::Failed)?;
+    refreshed(t, status, &body)
+}
+
+fn refreshed(t: &Tokens, status: u16, body: &str) -> Result<Tokens, RefreshError> {
     if status == 200 {
-        let mut new = parse_tokens(&body, &t.client_id, Some(&t.refresh)).map_err(RefreshError::Failed)?;
+        let mut new = parse_tokens(body, &t.client_id, Some(&t.refresh)).map_err(RefreshError::Failed)?;
         if new.email.is_empty() {
             new.email = t.email.clone();
         }
@@ -297,7 +448,37 @@ pub fn refresh(t: &Tokens) -> Result<Tokens, RefreshError> {
         }
         return Ok(new);
     }
-    Err(refresh_error(status, &body))
+    Err(refresh_error(status, body))
+}
+
+/// The lock refreshes of one account take turns on. Refresh tokens may work only once (a
+/// second refresh with the same one can end the sign-in), so two refreshes of one account
+/// never run together; different accounts don't wait for each other.
+pub fn refresh_lock(account: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    locks.entry(account.to_string()).or_default().clone()
+}
+
+/// Refresh `current` for `account`, one at a time: first look at the saved set (`load`), and
+/// if another request (or window) already refreshed, use that; otherwise refresh and `save`
+/// before anything else can refresh with the old one.
+pub fn refresh_shared(
+    account: &str,
+    current: &Tokens,
+    load: impl Fn() -> Option<Tokens>,
+    save: impl Fn(&Tokens),
+    refresh: impl FnOnce(&Tokens) -> Result<Tokens, RefreshError>,
+) -> Result<Tokens, RefreshError> {
+    let lock = refresh_lock(account);
+    let _turn = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let saved = load().filter(|s| s.refresh != current.refresh || s.access != current.access);
+    if let Some(s) = saved.as_ref().filter(|s| !s.needs_refresh()) {
+        return Ok(s.clone());
+    }
+    let new = refresh(saved.as_ref().unwrap_or(current))?;
+    save(&new);
+    Ok(new)
 }
 
 fn refresh_error(status: u16, body: &str) -> RefreshError {
@@ -352,5 +533,77 @@ mod tests {
         assert!(!no_plan.has_plan_scope());
         assert_eq!(refresh_error(400, r#"{"error":"refresh_token_reused"}"#), RefreshError::SignedOut);
         assert!(matches!(refresh_error(503, "x"), RefreshError::Failed(_)));
+    }
+
+    #[test]
+    fn other_servers_sign_in_with_their_own_client() {
+        let client = Client {
+            authorize_url: "https://as.example/authorize?tenant=a".into(),
+            token_url: "https://as.example/token".into(),
+            client_id: "c1".into(),
+            client_secret: None,
+            scopes: "notes".into(),
+            resource: Some("https://mcp.example/mcp".into()),
+            extra: vec![("access_type".into(), "offline".into())],
+            issuer: Some("https://as.example".into()),
+            iss_required: true,
+        };
+        assert_eq!(Client::from_json(&client.to_json()), Some(client.clone()));
+        let s = begin_with(client.clone(), listen(0, "/callback").unwrap());
+        assert!(s.url.starts_with("https://as.example/authorize?tenant=a&client_id=c1&"), "{}", s.url);
+        for part in ["scope=notes", "resource=https%3A%2F%2Fmcp.example%2Fmcp", "code_challenge_method=S256", "&access_type=offline", "redirect_uri=http%3A%2F%2F127.0.0.1%3A"] {
+            assert!(s.url.contains(part), "{part} in {}", s.url);
+        }
+        assert!(s.redirect_uri.ends_with("/callback"));
+        let pairs = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let st = s.state.clone();
+        // RFC 9207: another server's reply, or none named when the server always names itself.
+        assert!(s.on_callback(&pairs(&[("state", &st), ("code", "c"), ("iss", "https://evil.example")])).unwrap_err().contains("different server"));
+        assert!(s.on_callback(&pairs(&[("state", &st), ("code", "c")])).unwrap_err().contains("didn't say"));
+        assert!(s.on_callback(&pairs(&[("state", "x"), ("code", "c"), ("iss", "https://as.example")])).is_err());
+        // A server that doesn't promise iss may leave it out.
+        let lax = begin_with(Client { iss_required: false, ..client }, listen(0, "/callback").unwrap());
+        let st = lax.state.clone();
+        assert!(!lax.on_callback(&pairs(&[("state", &st), ("code", "c")])).unwrap_err().contains("didn't say"));
+    }
+
+    #[test]
+    fn refreshes_take_turns_per_account() {
+        use std::sync::atomic::AtomicUsize;
+        let old = Tokens { access: "A0".into(), refresh: "R0".into(), expires_at: 0, scope: String::new(), id_token: String::new(), client_id: "c".into(), email: String::new() };
+        // Two requests of one account find the tokens due at once: one refresh, both get its set.
+        let store: Arc<Mutex<Option<Tokens>>> = Arc::new(Mutex::new(Some(old.clone())));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let (store, calls, old) = (store.clone(), calls.clone(), old.clone());
+                std::thread::spawn(move || {
+                    refresh_shared("test-account-a", &old, || store.lock().unwrap().clone(), |t| *store.lock().unwrap() = Some(t.clone()), |t| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(100));
+                        Ok(Tokens { access: "A1".into(), refresh: format!("{}+", t.refresh), expires_at: now() + 3600, ..t.clone() })
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        let got: Vec<Tokens> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!((got[0].refresh.as_str(), got[1].refresh.as_str()), ("R0+", "R0+"));
+        // Another account doesn't wait for this one.
+        let held = refresh_lock("test-account-b");
+        let _hold = held.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let o = old.clone();
+        std::thread::spawn(move || {
+            let r = refresh_shared("test-account-c", &o, || None, |_| {}, |t| Ok(Tokens { expires_at: now() + 3600, ..t.clone() }));
+            tx.send(r.is_ok()).unwrap();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+        // A failed refresh saves nothing.
+        let saved = Mutex::new(false);
+        let r = refresh_shared("test-account-d", &old, || None, |_| *saved.lock().unwrap() = true, |_| Err(RefreshError::SignedOut));
+        assert_eq!(r, Err(RefreshError::SignedOut));
+        assert!(!*saved.lock().unwrap());
     }
 }

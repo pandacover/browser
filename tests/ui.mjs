@@ -1247,6 +1247,139 @@ await check("agent: Esc leaves Site permissions; setup takes over from it", asyn
   await page.close();
 });
 
+const linearTools = [
+  { name: "search_issues", title: "Searching issues", on: true, readOnly: true, destructive: false },
+  { name: "create_issue", title: "Creating an issue", on: true, readOnly: false, destructive: false },
+  { name: "delete_issue", title: "Deleting an issue", on: false, readOnly: false, destructive: true },
+];
+const server = (over) => ({ kind: "remote", url: "https://mcp.example/mcp", enabled: true, askEveryTime: false, disabledTools: [], status: "ready", error: "", toolCount: 0, tools: [], skipped: [], ...over });
+const mcpState = (over = {}) => agentState({
+  mcp: {
+    servers: [
+      server({ id: "linear", name: "Linear", toolCount: 2, tools: linearTools, disabledTools: ["delete_issue"] }),
+      server({ id: "notion", name: "Notion", status: "signin" }),
+      server({ id: "notes", name: "Notes", kind: "local", command: "npx", args: ["-y", "notes"], envNames: ["API_TOKEN"], status: "failed", error: "Couldn't find \"npx\" on this computer." }),
+      server({ id: "jira", name: "Jira", enabled: false, status: "off" }),
+    ],
+    error: "", changed: false,
+  },
+  ...over,
+});
+
+await check("agent: Tools and connections lists servers and their status, and changes them", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, mcpState());
+  await page.click("#model");
+  await page.click("#menu button:has-text('Tools and connections')");
+  eq((await sent(page)).pop(), { cmd: "mcpRefresh" }, "servers never tried get tried");
+  const view = () => page.evaluate(() => ["#tools", "#transcript", "#composer", "#sites"].map((s) => document.querySelector(s).hidden));
+  eq(await view(), [false, true, true, true]);
+  eq(await page.evaluate(() => document.querySelector("#title").textContent), "Tools and connections");
+  const rows = () => page.evaluate(() => [...document.querySelectorAll(".mcp-server")].map((r) => [r.querySelector(".site-name").textContent, r.querySelector(".mcp-status").textContent, r.querySelector("[data-mcp-on]").checked]));
+  eq(await rows(), [
+    ["Linear", "Connected · 2 tools", true],
+    ["Notion", "Needs sign-in", true],
+    ["Notes", "Failed: Couldn't find \"npx\" on this computer.", true],
+    ["Jira", "Off", false],
+  ]);
+  await page.click('.mcp-server[data-server="notion"] [data-mcp-signin]');
+  eq((await sent(page)).pop(), { cmd: "mcpSignIn", id: "notion" });
+  await page.click('.mcp-server[data-server="linear"] [data-mcp-on]');
+  eq((await sent(page)).pop(), { cmd: "mcpSet", id: "linear", enabled: false });
+  await page.click('.mcp-server[data-server="jira"] [data-mcp-on]');
+  eq((await sent(page)).pop(), { cmd: "mcpSet", id: "jira", enabled: true });
+  // ⋯ → Tools: each tool with its own switch, and "Ask before every tool".
+  await page.click('[data-mcp-more="linear"]');
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].map((b) => b.innerText.trim())), ["Tools", "Sign in", "Sign out", "Remove"]);
+  await page.click("#menu button:has-text('Tools')");
+  const tools = () => page.evaluate(() => [...document.querySelectorAll('.mcp-server[data-server="linear"] .mcp-tools .switch')].map((l) => [l.querySelector("span").textContent, l.querySelector("input").checked, l.querySelector("small")?.textContent ?? ""]));
+  eq(await tools(), [["Searching issues", true, "reads only"], ["Creating an issue", true, ""], ["Deleting an issue", false, "can delete"], ["Ask before every tool", false, ""]]);
+  await page.click('[data-mcp-tool="delete_issue"]');
+  eq((await sent(page)).pop(), { cmd: "mcpTool", id: "linear", tool: "delete_issue", on: true });
+  await page.click('.mcp-server[data-server="linear"] [data-mcp-every]');
+  eq((await sent(page)).pop(), { cmd: "mcpSet", id: "linear", askEveryTime: true });
+  // A local server has no sign-in.
+  await page.click('[data-mcp-more="notes"]');
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].map((b) => b.innerText.trim())), ["Tools", "Remove"]);
+  await page.click("#menu button:has-text('Remove')");
+  eq((await sent(page)).pop(), { cmd: "mcpRemove", id: "notes" });
+  // Changes in a chat under way: they apply to the next one.
+  await deliver(page, mcpState({ mcp: { ...mcpState().mcp, changed: true } }));
+  eq(await page.evaluate(() => document.querySelector(".mcp-changed").textContent.trim()), "New tools apply to your next chat. New chat");
+  await page.click(".mcp-changed button");
+  eq((await sent(page)).pop(), { cmd: "newChat" });
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press("Escape");
+  eq(await view(), [true, false, false, true]);
+  // No servers.
+  await deliver(page, mcpState({ mcp: { servers: [], error: "", changed: false } }));
+  await page.click("#model");
+  await page.click("#menu button:has-text('Tools and connections')");
+  eq(await page.evaluate(() => document.querySelector("#mcp-list").textContent.trim()), "No servers yet. Add one to give the agent its tools.");
+  await page.close();
+});
+
+await check("agent: adding a remote or local server sends it once, masks secrets, and keeps the form on an error", async () => {
+  const page = await newPage("agent.html", 380, 900);
+  await deliver(page, mcpState());
+  await page.click("#model");
+  await page.click("#menu button:has-text('Tools and connections')");
+  eq(await page.evaluate(() => [document.querySelector("#mcp-remote").hidden, document.querySelector("#mcp-local").hidden]), [true, true]);
+  await page.click('[data-add-kind="remote"]');
+  eq(await page.evaluate(() => [document.querySelector("#mcp-remote").hidden, document.activeElement.name, document.querySelector('#mcp-remote [name="token"]').type]), [false, "url", "password"]);
+  await page.fill('#mcp-remote [name="url"]', "https://mcp.linear.app/mcp");
+  await page.fill('#mcp-remote [name="token"]', "lin_secret");
+  await page.click("#mcp-remote button");
+  eq((await sent(page)).pop(), { cmd: "mcpAdd", kind: "remote", url: "https://mcp.linear.app/mcp", name: "", token: "lin_secret" });
+  // Refused: the form stays, with why.
+  await deliver(page, mcpState({ mcp: { ...mcpState().mcp, error: "Type the server's address, starting with https://." } }));
+  eq(await page.evaluate(() => [document.querySelector("#mcp-remote").hidden, document.querySelector('#mcp-remote [name="url"]').value, document.querySelector("#tools .site-error").textContent]),
+    [false, "https://mcp.linear.app/mcp", "Type the server's address, starting with https://."]);
+  // Accepted: the form closes, empty.
+  await page.click("#mcp-remote button");
+  await deliver(page, mcpState());
+  eq(await page.evaluate(() => [document.querySelector("#mcp-remote").hidden, document.querySelector('#mcp-remote [name="token"]').value]), [true, ""]);
+  // A local command, with the warning, and its environment values masked.
+  await page.click('[data-add-kind="local"]');
+  eq(await page.evaluate(() => document.querySelector("#mcp-local .mcp-warn").textContent), "This program runs on your computer with your permissions. Only add commands you trust.");
+  eq(await page.evaluate(() => getComputedStyle(document.querySelector('#mcp-local [name="env"]')).webkitTextSecurity), "disc");
+  await page.fill('#mcp-local [name="command"]', "npx");
+  await page.fill('#mcp-local [name="args"]', '-y "@scope/notes server"');
+  await page.fill('#mcp-local [name="env"]', "API_TOKEN=abc");
+  await page.click("#mcp-local button");
+  eq((await sent(page)).pop(), { cmd: "mcpAdd", kind: "local", command: "npx", args: '-y "@scope/notes server"', env: "API_TOKEN=abc", name: "" });
+  // An empty form sends nothing.
+  await deliver(page, mcpState());
+  const before = (await sent(page)).length;
+  await page.click('[data-add-kind="remote"]');
+  await page.click("#mcp-remote button");
+  eq((await sent(page)).length, before);
+  await page.close();
+});
+
+await check("agent: a connected tool asks Allow for this chat, Just this once, or No", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const ask = { id: 12, title: "Let Linear make changes?", body: "Creating an issue — title “Crash on save”", buttons: [{ answer: "task", label: "Allow for this chat" }, { answer: "once", label: "Just this once" }],
+    no: "No", more: null, warn: false, url: "", tab: null };
+  await deliver(page, mcpState({ phase: "asking", ask, chat: { id: 1, title: "", rows: steps } }));
+  const shown = () => page.evaluate(() => [...document.querySelectorAll(".ask button")].filter((b) => b.getClientRects().length).map((b) => b.firstChild.textContent));
+  eq(await shown(), ["Allow for this chat", "Just this once", "No"]);
+  eq(await page.evaluate(() => document.querySelector(".ask-head p").textContent), "Creating an issue — title “Crash on save”");
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 12, answer: "task" });
+  await page.click('[data-answer="once"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 12, answer: "once" });
+  await page.keyboard.press("Escape");
+  eq((await sent(page)).pop(), { cmd: "approve", id: 12, answer: "no" });
+  // A question closes the view to show itself.
+  await deliver(page, mcpState({ phase: "acting", chat: { id: 1, title: "", rows: steps } }));
+  await page.click("#model");
+  await page.click("#menu button:has-text('Tools and connections')");
+  await deliver(page, mcpState({ phase: "asking", ask: { ...ask, id: 13 }, chat: { id: 1, title: "", rows: steps } }));
+  eq(await page.evaluate(() => [document.querySelector("#tools").hidden, document.querySelector("#transcript").hidden]), [true, false]);
+  await page.close();
+});
+
 await check("agent: the model menu lists models and effort, and switches provider", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState());

@@ -3,7 +3,7 @@
 //! the browser ignores anything from a run it has moved on from.
 
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -27,6 +27,8 @@ pub enum WorkerEvent {
     SignIn(Result<Tokens, String>),
     /// The models this account may use.
     Models { provider: Provider, models: Vec<(String, String)> },
+    /// A connected server listed its tools, answered a call, or needs or finished a sign-in.
+    Mcp(super::mcp::manager::Event),
 }
 
 pub type Post = fn(WorkerEvent);
@@ -89,22 +91,18 @@ pub(super) fn request(job: Job, post: Post) -> Result<Turn, ProviderError> {
 }
 
 /// Refresh tokens work once: a second refresh with the same one is "refresh_token_reused",
-/// which ends the sign-in. So refreshes take turns, and each first looks at the saved set: if
-/// another request (or another window) already refreshed, that newer set is used instead.
-static REFRESHING: Mutex<()> = Mutex::new(());
-
+/// which ends the sign-in. So refreshes of the ChatGPT account take turns, and each first
+/// looks at the saved set: if another request (or another window) already refreshed, that
+/// newer set is used instead (`oauth::refresh_shared`).
 pub(super) fn refresh(t: &Tokens, post: Post) -> Result<Tokens, ProviderError> {
-    let _turn = REFRESHING.lock().unwrap_or_else(|e| e.into_inner());
-    let saved = creds::load(creds::CHATGPT).and_then(|s| Tokens::from_json(&s)).filter(|s| s.refresh != t.refresh);
-    if let Some(s) = saved.as_ref().filter(|s| !s.needs_refresh()) {
-        post(WorkerEvent::Tokens(s.clone()));
-        return Ok(s.clone());
-    }
-    match oauth::refresh(saved.as_ref().unwrap_or(t)) {
+    let load = || creds::load(creds::CHATGPT).and_then(|s| Tokens::from_json(&s));
+    // Saved here, before anything else can refresh with the old one (the browser saves it
+    // again on `Tokens`, and logs if that fails).
+    let save = |new: &Tokens| {
+        let _ = creds::save(creds::CHATGPT, &new.to_json());
+    };
+    match oauth::refresh_shared(creds::CHATGPT, t, load, save, oauth::refresh) {
         Ok(new) => {
-            // Saved here, before anything else can refresh with the old one (the browser saves
-            // it again on `Tokens`, and logs if that fails).
-            let _ = creds::save(creds::CHATGPT, &new.to_json());
             post(WorkerEvent::Tokens(new.clone()));
             Ok(new)
         }

@@ -7,6 +7,8 @@
 //! the page or on the user; once every call has its result the conversation goes out again.
 //! Each request has a run number, so anything from a run that was stopped is ignored.
 
+mod connections;
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -25,7 +27,7 @@ use super::{
 use crate::{
     actions,
     agent::{
-        self, Chat, EFFORTS, Row, RowKind, Settings, StepState, anthropic, creds,
+        self, Chat, EFFORTS, Row, RowKind, Settings, StepState, anthropic, creds, mcp,
         oauth::{self, Tokens},
         openai,
         policy::{self, Approval, Grants},
@@ -93,9 +95,18 @@ impl Answer {
 }
 
 pub(super) struct SignIn {
-    /// The tab the sign-in page opened in.
+    /// The tab the sign-in page opened in (None until its page is known).
     pub tab: Option<TabId>,
     cancel: Arc<AtomicBool>,
+    purpose: SignInFor,
+}
+
+/// Whose sign-in it is.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum SignInFor {
+    ChatGpt,
+    /// A connected server (its id).
+    Mcp(String),
 }
 
 /// A question to the user, and the call waiting on it.
@@ -171,6 +182,16 @@ pub(super) struct AgentUi {
     /// Something finished outside the event that started it (a tab loaded, a tab closed):
     /// carry on at the end of this batch of events.
     kick: bool,
+    /// Connected servers: their status, tools and connections.
+    mcp: mcp::manager::Manager,
+    /// A connected tool's call under way (its call id and row).
+    mcp_call: Option<(String, u64)>,
+    /// A chat's first request is waiting (until then) for its servers' listings.
+    tools_wait: Option<Instant>,
+    /// What went wrong in Tools and connections.
+    mcp_error: String,
+    /// The servers changed since this chat's tools were fixed.
+    mcp_changed: bool,
 }
 
 impl AgentUi {
@@ -227,6 +248,11 @@ impl AgentUi {
             focus_seq: 0,
             script_id: format!("_ag{}", oauth::random_token(12).replace('-', "_")),
             kick: false,
+            mcp: Default::default(),
+            mcp_call: None,
+            tools_wait: None,
+            mcp_error: String::new(),
+            mcp_changed: false,
             settings,
             grants,
         }
@@ -337,6 +363,11 @@ impl AgentUi {
         }
     }
 
+    /// The browser is quitting: connected local servers stop.
+    pub fn shutdown(&mut self) {
+        self.mcp.shutdown();
+    }
+
     /// A task (one message and everything it led to) ended: what was allowed for it ends too.
     fn end_task(&mut self) {
         self.grants.task_sites.clear();
@@ -352,6 +383,7 @@ impl AgentUi {
         }
         self.grants.seen.clear();
         self.grants.user_hosts.clear();
+        self.grants.mcp_chat.clear();
         self.end_task();
         self.last_run = None;
         self.dirty = true;
@@ -574,6 +606,28 @@ impl Browser {
                 url.clone(),
             ),
             Approval::Consequential { what } => (format!("{what}?"), "This can't be undone.".to_string(), "Go ahead".to_string(), true, String::new()),
+            Approval::McpServer { name, what, every: false, .. } => {
+                return json!({
+                    "id": ask.row,
+                    "title": format!("Let {name} make changes?"),
+                    "body": what,
+                    "buttons": [
+                        { "answer": "task", "label": "Allow for this chat" },
+                        { "answer": "once", "label": "Just this once" },
+                    ],
+                    "no": "No",
+                    "more": null,
+                    "warn": false,
+                    "url": "",
+                    "tab": null,
+                });
+            }
+            Approval::McpServer { name, what, every: true, .. } => {
+                (format!("Let {name} do this?"), what.clone(), "Allow".to_string(), false, String::new())
+            }
+            Approval::McpDestructive { name, what, .. } => {
+                (format!("Let {name} do this?"), format!("{what}. {name} says this can't be undone."), "Allow".to_string(), true, String::new())
+            }
         };
         json!({
             "id": ask.row,
@@ -637,6 +691,7 @@ impl Browser {
             "sites": a.grants.rules.iter().map(|r| json!({ "site": r.site, "level": r.level.name() })).collect::<Vec<_>>(),
             "switches": { "history": a.grants.switches.history, "navigate": a.grants.switches.navigate, "act": a.grants.switches.act },
             "siteError": a.site_error,
+            "mcp": a.mcp_json(),
         })
     }
 
@@ -679,15 +734,7 @@ impl Browser {
             }
             "setup" => self.setup_key(&text("provider"), &text("key")),
             "signIn" => self.start_sign_in(),
-            "cancelSignIn" => {
-                if let Some(s) = self.agent.signin.take() {
-                    s.cancel.store(true, Ordering::Relaxed);
-                    if let Some(tab) = s.tab {
-                        self.discard_tab(tab);
-                    }
-                }
-                self.agent.dirty = true;
-            }
+            "cancelSignIn" => self.cancel_sign_in(),
             "changeProvider" => {
                 self.agent.setup_open = true;
                 self.agent.setup_error.clear();
@@ -754,6 +801,7 @@ impl Browser {
                     }
                     self.agent.grants.seen.clear();
                     self.agent.grants.user_hosts.clear();
+                    self.agent.grants.mcp_chat.clear();
                     self.agent.last_run = None;
                     self.agent.dirty = true;
                 }
@@ -809,6 +857,7 @@ impl Browser {
                 self.agent.dirty = true;
             }
             "newChat" | "openChat" => {}
+            other if self.on_mcp_message(other, &msg) => {}
             other => log(&format!("unknown agent command: {other}")),
         }
     }
@@ -909,10 +958,11 @@ impl Browser {
     }
 
     fn start_sign_in(&mut self) {
-        if let Some(tab) = self.agent.signin.as_ref().and_then(|s| s.tab) {
+        if let Some(tab) = self.agent.signin.as_ref().filter(|s| s.purpose == SignInFor::ChatGpt).and_then(|s| s.tab) {
             self.activate(tab);
             return;
         }
+        self.cancel_sign_in();
         if self.agent.settings.host_id.is_empty() {
             self.agent.settings.host_id = oauth::new_host_id();
             self.agent.save_settings();
@@ -922,7 +972,7 @@ impl Browser {
         match worker::sign_in(client.as_deref(), &self.agent.settings.host_id, cancel.clone(), post_from_worker) {
             Ok(url) => {
                 let tab = self.open_tab(url, true, self.active);
-                self.agent.signin = Some(SignIn { tab: Some(tab), cancel });
+                self.agent.signin = Some(SignIn { tab: Some(tab), cancel, purpose: SignInFor::ChatGpt });
                 self.agent.setup_error.clear();
             }
             Err(e) => self.agent.setup_error = format!("Couldn't start signing in: {e}"),
@@ -931,6 +981,9 @@ impl Browser {
     }
 
     fn on_sign_in(&mut self, result: Result<Tokens, String>) {
+        if self.agent.signin.as_ref().is_none_or(|s| s.purpose != SignInFor::ChatGpt) {
+            return;
+        }
         let Some(s) = self.agent.signin.take() else { return };
         if let Some(tab) = s.tab {
             self.discard_tab(tab);
@@ -1056,11 +1109,26 @@ impl Browser {
             a.add_row(RowKind::Error { link: Some(("Set up".into(), "#setup".into())) }, "The agent isn't set up.", "");
             return self.finish_run();
         };
+        if !self.mcp_tools_ready() {
+            return;
+        }
+        let a = &mut self.agent;
         let model = a.chat.model.clone();
-        let system = agent::system_prompt(provider.company());
+        let connected = a.chat.mcp_tools();
+        let system = agent::system_prompt(provider.company(), !connected.is_empty());
         let body = match provider {
-            Provider::Anthropic => anthropic::body(&model, &a.settings.effort, &system, &actions::anthropic_tools(), &a.chat.history),
-            _ => openai::body(&model, &system, &actions::openai_tools(), &a.chat.history),
+            Provider::Anthropic => {
+                let mut tools = actions::anthropic_tools();
+                tools.extend(mcp::anthropic_tools(connected));
+                anthropic::body(&model, &a.settings.effort, &system, &tools, &a.chat.history)
+            }
+            _ => {
+                let mut body = openai::body(&model, &system, &actions::openai_tools(), &a.chat.history);
+                if let Some(list) = body["tools"].as_array_mut() {
+                    list.extend(mcp::openai_namespaces(connected));
+                }
+                body
+            }
         };
         a.run += 1;
         a.cancel = Arc::new(AtomicBool::new(false));
@@ -1081,7 +1149,8 @@ impl Browser {
                     Live::Text(t) => self.agent.live_text.push_str(&t),
                     Live::Note(n) => self.agent.live_note = n,
                     Live::Tool(name) => {
-                        let label = actions::find(&name).map_or(name.as_str(), |a| a.label).to_string();
+                        let connected = mcp::find(self.agent.chat.mcp_tools(), &name).map(|t| format!("{} · {}", t.server_name, t.title));
+                        let label = connected.unwrap_or_else(|| actions::find(&name).map_or(name.as_str(), |a| a.label).to_string());
                         self.agent.live_tool = label;
                         self.ui_dirty = true;
                     }
@@ -1104,6 +1173,7 @@ impl Browser {
                 self.agent.dirty = true;
             }
             WorkerEvent::SignIn(result) => self.on_sign_in(result),
+            WorkerEvent::Mcp(ev) => self.on_mcp(ev),
             WorkerEvent::Models { provider, models } => {
                 if provider == Provider::ChatGpt {
                     let current = self.agent.settings.model_for(provider);
@@ -1205,7 +1275,7 @@ impl Browser {
     /// Run the next tool call of the turn, or send the results back once all are in.
     pub(super) fn next_call(&mut self) {
         loop {
-            if self.agent.phase == Phase::Idle || self.agent.op.is_some() || self.agent.ask.is_some() {
+            if self.agent.phase == Phase::Idle || self.agent.op.is_some() || self.agent.ask.is_some() || self.agent.mcp_call.is_some() {
                 return;
             }
             let Some(call) = self.agent.queue.pop_front() else {
@@ -1288,6 +1358,10 @@ impl Browser {
                 declined
             }
             _ if !answer.yes() => Some(NO.to_string()),
+            Approval::McpServer { server, every: false, .. } if answer == Answer::Task => {
+                self.agent.grants.mcp_chat.insert(server.clone());
+                None
+            }
             Approval::Url { url } => {
                 self.agent.grants.seen.insert(policy::link_key(url).to_string());
                 None
@@ -1342,6 +1416,9 @@ impl Browser {
         if let Some(ask) = self.agent.ask.take() {
             self.finish_call(&ask.call.id, ask.row, Outcome::Declined("Stopped by the user.".into()));
         }
+        if let Some((id, row)) = self.agent.mcp_call.take() {
+            self.finish_call(&id, row, Outcome::Failed("Stopped by the user.".into()));
+        }
         self.agent.queue.clear();
         self.agent.chat.close_calls("The user stopped the agent before this ran.");
         self.push_pending();
@@ -1357,6 +1434,8 @@ impl Browser {
         a.queue.clear();
         a.op = None;
         a.ask = None;
+        a.mcp_call = None;
+        a.tools_wait = None;
         a.live_text.clear();
         a.live_note.clear();
         a.live_tool.clear();
@@ -1411,6 +1490,10 @@ impl Browser {
         if self.agent.op.is_some() {
             self.agent_continue();
         }
+        // A chat's first request gave up waiting for a server's listing.
+        if self.agent.tools_wait.is_some_and(|until| Instant::now() >= until) && self.agent.phase == Phase::Thinking {
+            self.send_request();
+        }
     }
 
     pub(super) fn on_tab_loaded_for_agent(&mut self, id: TabId) {
@@ -1428,10 +1511,11 @@ impl Browser {
     /// A tab closed or unloaded.
     pub(super) fn agent_tab_gone(&mut self, id: TabId) {
         if self.agent.is_signin_tab(id) {
-            if let Some(s) = self.agent.signin.take() {
-                s.cancel.store(true, Ordering::Relaxed);
+            if let Some(s) = self.agent.signin.as_mut() {
+                // The tab is going already.
+                s.tab = None;
             }
-            self.agent.dirty = true;
+            self.cancel_sign_in();
         }
         if self.agent.op.as_ref().is_some_and(|o| o.tab == id) {
             let op = self.agent.op.take().expect("checked above");
@@ -1461,10 +1545,11 @@ fn tab_context(id: TabId, url: &str, title: &str, blocked: bool) -> String {
 mod tests {
     use super::*;
 
-    fn agent() -> AgentUi {
+    pub(super) fn agent() -> AgentUi {
         let mut a = AgentUi::load();
-        // Not the profile's own rules.
+        // Not the profile's own rules or servers.
         a.grants = Grants::default();
+        a.settings.mcp_servers.clear();
         a
     }
 
