@@ -3,13 +3,16 @@
 //
 // The host sends {type:"state", mode:"panel"|"dock", setup, provider, models, effort, efforts,
 // chat:{id, title, rows}, live:{text, note, tool}, phase:"idle"|"thinking"|"acting"|"asking",
-// step, ask, tab, current, here, lastRun, dockText, history, draft, draftSeq, focus, keys}.
-// Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step", text, detail, state?, undo?, link?}.
+// step, ask, tab, current, here, lastRun, dockText, history, draft, draftSeq, focus, keys,
+// files:[{id, name, path, kind:"output"|"download", open}], folders:[{name, path}]}.
+// Rows: {id, kind:"user"|"text"|"note"|"notice"|"error"|"step"|"file", text, detail, state?, undo?,
+// link?, file?}. A file row (a file the agent saved or downloaded) is a chip with its steps.
 //
 // We send: ready | send {text} | stop | approve {id, yes} | undo {id} | setup {provider, key} |
 // signIn | cancelSignIn | changeProvider | closeSetup | useProvider {provider} | forget {provider} |
 // chooseModel {model} | effort {effort} | newChat | openChat {id} | close | open | showMe |
-// openLink {url} | size {width, height} (dock) | focusPage.
+// openLink {url} | size {width, height} (dock) | focusPage | openFile {id} | showFile {id} |
+// addFolder | removeFolder {path}.
 // Keys never come back from the host: setup only shows "…4f2a".
 
 const host = window.chrome.webview;
@@ -36,6 +39,8 @@ const I = {
   globe: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c-2.1 2.4-2.1 9.6 0 12M8 2c2.1 2.4 2.1 9.6 0 12"/></svg>',
   swap: '<svg viewBox="0 0 16 16"><path d="M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13"/></svg>',
   read: '<svg viewBox="0 0 16 16"><path d="M3.75 2.75h5.5l3 3v7.5h-8.5zM9.25 2.75v3h3M6 8.5h4M6 10.75h2.75"/></svg>',
+  file: '<svg viewBox="0 0 16 16"><path d="M3.75 2.75h5.5l3 3v7.5h-8.5zM9.25 2.75v3h3"/></svg>',
+  folder: '<svg viewBox="0 0 16 16"><path d="M2.25 4.25a1 1 0 0 1 1-1h3l1.5 1.5h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1z"/></svg>',
 };
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -48,6 +53,7 @@ let lastFocus = 0;
 let unfolded = new Set(); // step groups the user opened
 let folded = new Set(); // ...or closed
 let setupChoice = ""; // which key form is open
+let sheet = ""; // "folders": Files the agent can use, over the chat
 
 // ------------------------------------------------------------------ helpers
 
@@ -118,6 +124,12 @@ function stepHtml(r) {
   return `<div class="step ${esc(r.state)}"><span class="node">${STEP_ICON[r.state] || I.check}</span><span class="what"><span>${esc(r.text)}</span>${detail}</span>${undo}</div>`;
 }
 
+/** A file the agent saved or downloaded; a click offers Open and Show in folder. */
+function fileChipHtml(r) {
+  const known = (state.files || []).some((f) => f.id === r.file);
+  return `<button class="file-chip" data-file="${Number(r.file)}" ${known ? "" : "disabled"}><span class="fico">${I.file}</span><span class="ft"><span class="fname">${esc(r.text)}</span><small>${esc(r.detail)}</small></span></button>`;
+}
+
 function askHtml(a) {
   if (!a) return "";
   return `<div class="ask ${a.warn ? "warn" : ""}" data-ask="${a.id}">
@@ -135,9 +147,10 @@ function renderTranscript() {
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
     if (r.kind === "step") {
-      // A run of steps is one group, with a head that folds it.
+      // A run of steps is one group, with a head that folds it; the files they made go with
+      // them (and stay in sight while it's folded).
       const group = [];
-      while (i < rows.length && rows[i].kind === "step") group.push(rows[i++]);
+      while (i < rows.length && (rows[i].kind === "step" || rows[i].kind === "file")) group.push(rows[i++]);
       i--;
       const key = `g${group[0].id}`;
       const last = i === rows.length - 1;
@@ -146,12 +159,13 @@ function renderTranscript() {
       const lastGroup = !rows.slice(i + 1).some((r) => r.kind === "step" || r.kind === "user");
       const active = group.some((g) => g.state === "run") || (last && running);
       const isFolded = !active && (folded.has(key) || (!unfolded.has(key) && !(last && running)));
-      const n = group.length;
+      const n = group.filter((g) => g.kind === "step").length;
       const secs = lastGroup && !running && s.lastRun ? ` · ${s.lastRun.secs} s` : "";
       const head = active
         ? `<button class="steps-head" data-fold="${key}"><span class="spin">${I.spinner}</span>Working</button>`
         : `<button class="steps-head" data-fold="${key}">${I.check}<span class="num">${n} ${n === 1 ? "step" : "steps"}${secs}</span>${isFolded ? I.right : I.chev}</button>`;
-      blocks.push({ key, html: `<div class="steps ${isFolded ? "folded" : ""}">${head}${group.map(stepHtml).join("")}</div>` });
+      const body = group.map((g) => (g.kind === "file" ? fileChipHtml(g) : stepHtml(g))).join("");
+      blocks.push({ key, html: `<div class="steps ${isFolded ? "folded" : ""}">${head}${body}</div>` });
       continue;
     }
     const key = `r${r.id}`;
@@ -159,6 +173,7 @@ function renderTranscript() {
     else if (r.kind === "text") blocks.push({ key, html: `<div class="msg-agent">${rich(r.text)}</div>` });
     else if (r.kind === "note") blocks.push({ key, html: `<div class="divider-note">${esc(r.text)}</div>` });
     else if (r.kind === "notice") blocks.push({ key, html: `<div class="notice">${I.shield}<span>${esc(r.text)}</span></div>` });
+    else if (r.kind === "file") blocks.push({ key, html: `<div class="files-alone">${fileChipHtml(r)}</div>` });
     else if (r.kind === "error") {
       const link = r.link ? `<button class="link" data-link="${esc(r.link.url)}">${esc(r.link.label)}</button>` : "";
       blocks.push({ key, html: `<div class="msg-error">${I.warn}<div class="body">${esc(r.text)}${link ? `<br>${link}` : ""}</div></div>` });
@@ -236,18 +251,69 @@ function renderSetup() {
   }
 }
 
+// ------------------------------------------------------------------ files
+
+/** "Files the agent can use": the folders the user shared, and where outputs go. */
+function renderFolders() {
+  const folders = state.folders || [];
+  const list = folders.length
+    ? `<div class="folder-list">${folders
+        .map((f) => `<div class="folder"><span class="fico">${I.folder}</span><span class="ft"><b>${esc(f.name)}</b><small>${esc(f.path)}</small></span><button type="button" class="btn-quiet solo" data-remove-folder="${esc(f.path)}">Remove</button></div>`)
+        .join("")}</div>`
+    : `<div class="folder-empty">No folders yet. The agent can't read or upload your files until you share a folder.</div>`;
+  const html = `
+    <h1>Files the agent can use</h1>
+    <p class="lead">The agent can read the files in these folders and attach them to forms on pages, asking you first for each site. It never changes or deletes them.</p>
+    ${list}
+    <div class="folder-actions"><button type="button" class="btn-primary solo" data-act="addFolder">${I.plus}Add a folder…</button></div>
+    <div class="fine">${I.file}<span>What the agent saves (tables, notes) goes to Downloads/Agent, and its downloads to Downloads. It can use those too.</span></div>
+    <div class="back-row"><button type="button" class="btn-quiet solo" data-act="closeFolders">Back to the chat</button></div>`;
+  const box = $("#folders");
+  if (box._html !== html) {
+    box.innerHTML = html;
+    box._html = html;
+  }
+}
+
+/** The chat's files, above the composer: "2 files · listings.csv · summary.md". */
+function renderOutputs() {
+  const files = state.files || [];
+  const box = $("#outputs");
+  box.hidden = !files.length;
+  const count = `${files.length} ${files.length === 1 ? "file" : "files"}`;
+  const html = `<span class="count">${I.file}${count}</span>${files.map((f) => `<span class="sep">·</span><button type="button" class="out" data-file="${Number(f.id)}" title="${esc(f.path)}">${esc(f.name)}</button>`).join("")}`;
+  if (box._html !== html) {
+    box.innerHTML = html;
+    box._html = html;
+  }
+}
+
+function fileMenu(anchor, id) {
+  const f = (state.files || []).find((f) => f.id === id);
+  if (!f) return;
+  const items = [];
+  if (f.open) items.push({ label: "Open", icon: I.open, run: () => send("openFile", { id }) });
+  items.push({ label: "Show in folder", icon: I.folder, run: () => send("showFile", { id }) });
+  openMenu(anchor, items);
+}
+
 // ------------------------------------------------------------------ panel
 
 function renderPanel() {
   const s = state;
   const setup = !!s.setup;
+  const folders = !setup && sheet === "folders";
   $("#title").textContent = setup ? "Agent" : s.chat.title || "Agent";
   $("#new-chat").disabled = s.phase !== "idle" || !s.chat.rows.length;
   $("#setup").hidden = !setup;
-  $("#transcript").hidden = setup;
-  $("#composer").hidden = setup;
+  $("#folders").hidden = !folders;
+  $("#transcript").hidden = setup || folders;
+  $("#composer").hidden = setup || folders;
+  if (setup || folders) $("#outputs").hidden = true;
   if (setup) return renderSetup();
+  if (folders) return renderFolders();
   renderTranscript();
+  renderOutputs();
 
   const tab = s.current;
   const ctx = $("#ctx-row");
@@ -396,7 +462,14 @@ function chatsMenu() {
     items.push("-", { heading: "Earlier" });
     for (const c of s.history) items.push({ label: c.title || "Untitled", disabled: busy, run: () => send("openChat", { id: c.id }) });
   }
+  items.push("-", { label: "Files the agent can use", icon: I.folder, run: () => showSheet("folders") });
   openMenu($("#chats"), items);
+}
+
+function showSheet(name) {
+  sheet = name;
+  render();
+  if (!name) $("#input")?.focus();
 }
 
 // ------------------------------------------------------------------ events
@@ -455,7 +528,10 @@ document.addEventListener("click", (e) => {
   } else if (d.choice) {
     setupChoice = setupChoice === d.choice ? "" : d.choice;
     render();
-  } else if (d.use) send("useProvider", { provider: d.use });
+  } else if (d.file) fileMenu(el, Number(d.file));
+  else if (d.removeFolder) send("removeFolder", { path: d.removeFolder });
+  else if (d.act === "closeFolders") showSheet("");
+  else if (d.use) send("useProvider", { provider: d.use });
   else if (d.forget) send("forget", { provider: d.forget });
   else if (d.act === "useChatGPT") send("useProvider", { provider: "chatgpt" });
   else if (d.act) send(d.act);
@@ -501,6 +577,11 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#menu").hidden) {
     e.preventDefault();
     closeMenu();
+    return;
+  }
+  if (e.key === "Escape" && sheet) {
+    e.preventDefault();
+    showSheet("");
     return;
   }
   const ask = state && state.ask;

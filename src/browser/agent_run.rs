@@ -81,9 +81,9 @@ pub(super) struct AgentUi {
     pub pane: usize,
     sent: [String; 2],
     dirty: bool,
-    settings: Settings,
+    pub(super) settings: Settings,
     pub grants: Grants,
-    chat: Chat,
+    pub(super) chat: Chat,
     past: Vec<Chat>,
     next_chat: u64,
     run: u64,
@@ -131,7 +131,7 @@ pub(super) struct AgentUi {
     pub script_id: String,
     /// Something finished outside the event that started it (a tab loaded, a tab closed):
     /// carry on at the end of this batch of events.
-    kick: bool,
+    pub(super) kick: bool,
 }
 
 impl AgentUi {
@@ -217,11 +217,16 @@ impl AgentUi {
         }
     }
 
-    fn row_mut(&mut self, id: u64) -> Option<&mut Row> {
+    pub(super) fn row_mut(&mut self, id: u64) -> Option<&mut Row> {
         self.chat.rows.iter_mut().rev().find(|r| r.id == id)
     }
 
-    fn add_row(&mut self, kind: RowKind, text: impl Into<String>, detail: impl Into<String>) -> u64 {
+    /// What a running step's row says once it's done, if the call has more to say.
+    pub(super) fn done_text_set(&mut self, row: u64, text: String) {
+        self.done_text.insert(row, text);
+    }
+
+    pub(super) fn add_row(&mut self, kind: RowKind, text: impl Into<String>, detail: impl Into<String>) -> u64 {
         self.next_row += 1;
         let id = self.next_row;
         self.chat.rows.push(Row { id, kind, text: text.into(), detail: detail.into() });
@@ -255,7 +260,7 @@ impl AgentUi {
         self.setup_open || self.settings.provider.is_none_or(|p| !self.configured(p))
     }
 
-    fn save_settings(&mut self) {
+    pub(super) fn save_settings(&mut self) {
         self.settings.sites = self.grants.sites.clone();
         session::save_agent(&self.settings.to_json());
     }
@@ -284,6 +289,7 @@ impl AgentUi {
         }
         self.grants.seen.clear();
         self.grants.user_hosts.clear();
+        self.grants.uploads.clear();
         self.last_run = None;
         self.dirty = true;
     }
@@ -306,7 +312,7 @@ impl AgentUi {
 }
 
 impl Browser {
-    fn agent_changed(&mut self) {
+    pub(super) fn agent_changed(&mut self) {
         self.agent.dirty = true;
         self.ui_dirty = true;
     }
@@ -498,6 +504,20 @@ impl Browser {
                 url.clone(),
             ),
             Approval::Consequential { what } => (format!("{what}?"), "This can't be undone.".to_string(), "Go ahead".to_string(), true, String::new()),
+            Approval::Upload { origin, names } => {
+                let site = policy::site_name(origin);
+                let what = match names.as_slice() {
+                    [one] => policy::short(one, 60),
+                    many => format!("{} files", many.len()),
+                };
+                (
+                    format!("Upload {what} to {site}?"),
+                    format!("The site gets a copy of {}. The agent asks once in each chat for each site.", if names.len() == 1 { "it" } else { "them" }),
+                    "Upload".to_string(),
+                    false,
+                    if names.len() > 1 { names.join(", ") } else { String::new() },
+                )
+            }
         };
         json!({
             "id": ask.row,
@@ -528,6 +548,7 @@ impl Browser {
             })
         });
         let rows: Vec<Value> = a.chat.rows.iter().map(Row::to_json).collect();
+        let (files, folders) = self.files_json();
         json!({
             "type": "state",
             "mode": mode,
@@ -557,6 +578,8 @@ impl Browser {
             "draftSeq": a.draft_seq,
             "focus": a.focus_seq,
             "keys": { "toggle": actions::shortcut("Ctrl+J") },
+            "files": files,
+            "folders": folders,
         })
     }
 
@@ -674,10 +697,18 @@ impl Browser {
                     }
                     self.agent.grants.seen.clear();
                     self.agent.grants.user_hosts.clear();
+                    self.agent.grants.uploads.clear();
                     self.agent.last_run = None;
                     self.agent.dirty = true;
                 }
             }
+            "openFile" | "showFile" => {
+                if let Some(id) = msg["id"].as_u64() {
+                    self.open_file(id, msg["cmd"] == "showFile");
+                }
+            }
+            "addFolder" => self.add_shared_folder(),
+            "removeFolder" => self.remove_shared_folder(&text("path")),
             "close" => self.set_agent_open(false),
             "open" => self.set_agent_open(true),
             "toggle" => self.toggle_agent(),
@@ -1161,6 +1192,9 @@ impl Browser {
                 }
                 Approval::Url { url } => {
                     self.agent.grants.seen.insert(policy::link_key(url).to_string());
+                }
+                Approval::Upload { origin, .. } => {
+                    self.agent.grants.uploads.insert(origin.clone());
                 }
                 _ => {}
             }

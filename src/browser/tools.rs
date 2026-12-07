@@ -8,7 +8,10 @@
 //! a navigation a moment to start and finish. The browser keeps running meanwhile; script
 //! results arrive as `Event::Script`.
 
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
 
@@ -32,6 +35,8 @@ const SETTLE: Duration = Duration::from_millis(700);
 /// ...and to finish.
 const SETTLE_MAX: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(400);
+/// How long the page has to say whether a click tried to open a file picker.
+const PICKER_CHECK: Duration = Duration::from_millis(1500);
 const WAIT_MAX_MS: u64 = 10_000;
 pub(super) const TICK_MS: u32 = 150;
 const READ_CHARS: u32 = 12_000;
@@ -81,6 +86,8 @@ pub(super) enum Undo {
     Unsplit,
     Split(TabId, TabId),
     Mute(TabId),
+    /// A file save_file made (by its id in the chat's files).
+    Unsave(u64),
 }
 
 /// What a page call does.
@@ -93,6 +100,10 @@ pub(super) enum Act {
     Scroll(Value),
     Screenshot,
     Wait { text: Option<String>, until: Instant },
+    /// upload_file: the files (checked against the places the agent may use).
+    Upload { input: Value, files: Vec<PathBuf>, approved: Option<Approval> },
+    /// wait_for_download.
+    Download,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +120,23 @@ pub(super) enum Stage {
     Settle { since: Instant, summary: String, url: String },
     /// Waiting to look again.
     Sleep(Instant),
+    /// After a click or key: did it try to open a file picker (`pickerCheck`)?
+    Picker { summary: String, row: Option<String> },
+    /// Putting files into the input `fileTarget` described.
+    Upload(UploadStep, Value),
+    /// wait_for_download: until a download in the tab ends, or the deadline.
+    Download,
+}
+
+/// An upload's steps. Windows: the input's node through the DevTools protocol, then
+/// `DOM.setFileInputFiles`, then a check that the page has them. Elsewhere (or if that fails),
+/// the page script builds the files from their bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum UploadStep {
+    Node,
+    Set,
+    Verify,
+    Script,
 }
 
 /// A page call in progress.
@@ -182,6 +210,28 @@ pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String
         "screenshot" => pair("Taking a screenshot".into(), "Took a screenshot".into()),
         "wait_for" if input["text"].is_string() => pair(format!("Waiting for “{}”", s("text")), format!("Saw “{}”", s("text"))),
         "wait_for" => pair("Waiting".into(), "Waited".into()),
+        "save_file" => {
+            let name = agent::files::file_name(input["name"].as_str().unwrap_or_default(), input["format"].as_str().unwrap_or_default())
+                .unwrap_or_else(|_| "a file".into());
+            pair(format!("Saving {name}"), format!("Saved {name}"))
+        }
+        "list_files" => pair(format!("Listing {}", s("place")), format!("Listed {}", s("place"))),
+        "read_file" => pair(format!("Reading {}", s("path")), format!("Read {}", s("path"))),
+        "upload_file" => {
+            let names: Vec<String> = input["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str())
+                .map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string())
+                .collect();
+            let what = match names.as_slice() {
+                [one] => policy::short(one, 48),
+                many => format!("{} files", many.len()),
+            };
+            pair(format!("Attaching {what}"), format!("Attached {what}"))
+        }
+        "wait_for_download" => pair("Waiting for the download".into(), "Downloaded".into()),
         other => {
             let label = actions::find(other).map_or(other, |a| a.label).to_string();
             (label.clone(), label)
@@ -241,6 +291,11 @@ impl Browser {
         if let Some(act) = page_act {
             return self.begin_page(call, row, &input, act);
         }
+        match action.name {
+            "upload_file" => return self.begin_upload(call, row, &input, None),
+            "wait_for_download" => return self.begin_download_wait(call, row, &input),
+            _ => {}
+        }
         match action.risk {
             Risk::Navigate => {
                 let url = input["url"].as_str().unwrap_or_default();
@@ -268,6 +323,9 @@ impl Browser {
     /// page may have changed while the question was up).
     pub(super) fn run_approved(&mut self, call: ToolCall, row: u64, approval: Approval) -> bool {
         let input = call.input.clone().unwrap_or_default();
+        if call.name == "upload_file" {
+            return self.begin_upload(call, row, &input, Some(approval));
+        }
         if let Some(Risk::Page) = actions::find(&call.name).map(|a| a.risk) {
             let act = Act::Touch { name: call.name.clone(), input: input.clone(), approved: Some(approval), relocated: false };
             return self.begin_page(call, row, &input, act);
@@ -559,6 +617,7 @@ impl Browser {
                 self.run(Command::ToggleFullscreen);
                 ok_undo(if self.fullscreen { "Full screen." } else { "Left full screen." }, Undo::Fullscreen)
             }
+            "save_file" | "list_files" | "read_file" => self.file_tool(name, input),
             other => Outcome::Failed(format!("{other} can't be run here.")),
         }
     }
@@ -632,6 +691,7 @@ impl Browser {
                     v.toggle_mute();
                 }
             }
+            Undo::Unsave(id) => self.unsave(id),
         }
         self.ui_dirty = true;
     }
@@ -711,7 +771,7 @@ impl Browser {
     // ------------------------------------------------------------ page calls
 
     /// Start a page call on its tab (loading the tab first if it's asleep).
-    fn begin_page(&mut self, call: ToolCall, row: u64, input: &Value, act: Act) -> bool {
+    pub(super) fn begin_page(&mut self, call: ToolCall, row: u64, input: &Value, act: Act) -> bool {
         let tab = match self.call_tab(input) {
             Ok(t) => t,
             Err(e) => {
@@ -759,7 +819,11 @@ impl Browser {
                 }
                 self.start_act()
             }
-            Stage::Run | Stage::Locate | Stage::Touch(_) => now < deadline || self.op_fail("The page didn't respond in time."),
+            Stage::Run | Stage::Locate | Stage::Touch(_) | Stage::Upload(..) => now < deadline || self.op_fail("The page didn't respond in time."),
+            // The click or key happened; the check is only a note.
+            Stage::Picker { summary, row } if now >= deadline => self.settle(summary, row),
+            Stage::Picker { .. } => true,
+            Stage::Download => self.download_tick(),
             Stage::Settle { since, summary, url } => {
                 let loading = tab.loading;
                 if (loading && now < deadline) || now.duration_since(since) < SETTLE {
@@ -824,6 +888,8 @@ impl Browser {
                 }
                 true
             }
+            Act::Upload { input, .. } => self.op_script("fileTarget", json!({ "ref": input["ref"] }), Stage::Locate),
+            Act::Download => self.download_tick(),
             Act::Touch { name, input, .. } => {
                 if name == "press_key" {
                     self.op_script("focusEditable", json!({}), Stage::Locate)
@@ -836,12 +902,12 @@ impl Browser {
 
     /// The script for one agent-page call. Its result comes back as one JSON string (see
     /// `page_value`): WebKit can't hand back values JSON has no form for, like NaN.
-    fn page_call(&self, f: &str, args: &Value) -> String {
+    pub(super) fn page_call(&self, f: &str, args: &Value) -> String {
         let id = &self.agent.script_id;
         format!("{}\n;JSON.stringify(window.{id}.{f}({args}) ?? null)", PAGE_SCRIPT.replace("__AGENT__", id))
     }
 
-    fn op_script(&mut self, f: &str, args: Value, stage: Stage) -> bool {
+    pub(super) fn op_script(&mut self, f: &str, args: Value, stage: Stage) -> bool {
         let Some(view) = self.agent.op.as_ref().and_then(|op| self.tab(op.tab)).and_then(|t| t.view.clone()) else {
             return self.op_fail("The tab isn't loaded.");
         };
@@ -850,7 +916,7 @@ impl Browser {
         self.op_wait(req, stage)
     }
 
-    fn op_wait(&mut self, req: u64, stage: Stage) -> bool {
+    pub(super) fn op_wait(&mut self, req: u64, stage: Stage) -> bool {
         if let Some(op) = self.agent.op.as_mut() {
             op.req = req;
             op.stage = stage;
@@ -865,6 +931,12 @@ impl Browser {
         let Some(op) = self.agent.op.as_mut() else { return false };
         op.req = 0;
         let (stage, act, tab) = (op.stage.clone(), op.act.clone(), op.tab);
+        if let Stage::Upload(step, target) = &stage {
+            return self.upload_result(*step, target.clone(), result);
+        }
+        if let Stage::Picker { summary, row } = stage {
+            return self.picker_result(summary, row, result);
+        }
         let value: Value = match result {
             Ok(s) => page_value(&s),
             Err(e) => return self.op_fail(&format!("The page couldn't run that: {e}")),
@@ -916,6 +988,7 @@ impl Browser {
                     true
                 }
             }
+            (Stage::Locate, Act::Upload { files, approved, .. }) => self.upload_located(files, approved, value),
             (Stage::Locate, Act::Touch { name, input, approved, relocated }) => self.touch_located(&name, &input, approved, relocated, value),
             (Stage::Touch(loc), Act::Touch { name, input, .. }) => self.touch_done(&name, &input, &loc, &value),
             (stage, _) => {
@@ -942,6 +1015,11 @@ impl Browser {
         let Some(op) = &self.agent.op else { return false };
         let tab = op.tab;
         let url = self.tab(tab).map(|t| t.url.clone()).unwrap_or_default();
+        // Enter or Space on a file input opens its picker.
+        if name == "press_key" && loc["file"] == true && matches!(input["key"].as_str(), Some("Enter" | "Space" | " ")) {
+            let r = loc["ref"].as_str().unwrap_or_default();
+            return self.op_fail(&format!("That opens a file picker, which the agent can't use. Use upload_file with ref {r}."));
+        }
         if name == "click" {
             if let Some(over) = loc["obscured"].as_str() {
                 return self.op_fail(&format!("Something covers it (“{}”). Close or scroll past that first.", policy::short(over, 60)));
@@ -1019,27 +1097,17 @@ impl Browser {
         }
         let label = policy::short(loc["name"].as_str().unwrap_or_default(), 60);
         let what = if label.is_empty() { "it".to_string() } else { format!("“{label}”") };
-        let settle = |b: &mut Browser, summary: String, row: Option<String>| {
-            let url = b.agent.op.as_ref().and_then(|op| b.tab(op.tab)).map(|t| t.url.clone()).unwrap_or_default();
-            if let Some(op) = b.agent.op.as_mut() {
-                op.stage = Stage::Settle { since: Instant::now(), summary, url };
-                op.deadline = Instant::now() + SETTLE_MAX;
-            }
-            if let Some(text) = row {
-                b.agent.set_row_text(b.agent.op.as_ref().map_or(0, |o| o.row), text);
-            }
-            true
-        };
         match name {
-            "click" => settle(self, format!("Clicked {what}."), Some(format!("Clicked {what}"))),
+            // First: did it try to open a file picker (stopped by the page script)?
+            "click" => self.picker_check(Stage::Picker { summary: format!("Clicked {what}."), row: Some(format!("Clicked {what}")) }),
             "press_key" => {
                 let key = input["key"].as_str().unwrap_or_default();
-                settle(self, format!("Pressed {key}."), None)
+                self.picker_check(Stage::Picker { summary: format!("Pressed {key}."), row: None })
             }
             "type_text" => {
                 let into = format!("Typed into {what}.");
                 if value["submitted"] == true || value["mayNavigate"] == true {
-                    settle(self, format!("{into} It was submitted."), None)
+                    self.settle(format!("{into} It was submitted."), None)
                 } else {
                     let detail = if label.is_empty() { String::new() } else { format!("In {what}") };
                     let text = if value["sensitive"].is_string() { format!("{into} (The page hides this field's value.)") } else { into };
@@ -1053,7 +1121,42 @@ impl Browser {
         }
     }
 
-    fn op_done(&mut self, output: ToolOutput, detail: Option<String>) -> bool {
+    /// After a click, Enter or a submit: a navigation may start; wait for it to finish.
+    fn settle(&mut self, summary: String, row: Option<String>) -> bool {
+        let url = self.agent.op.as_ref().and_then(|op| self.tab(op.tab)).map(|t| t.url.clone()).unwrap_or_default();
+        if let Some(op) = self.agent.op.as_mut() {
+            op.stage = Stage::Settle { since: Instant::now(), summary, url };
+            op.deadline = Instant::now() + SETTLE_MAX;
+        }
+        if let Some(text) = row {
+            self.agent.set_row_text(self.agent.op.as_ref().map_or(0, |o| o.row), text);
+        }
+        true
+    }
+
+    /// Ask the page whether the click or key tried to open a file picker. Briefly: the page
+    /// may be navigating away, and then the answer doesn't matter.
+    fn picker_check(&mut self, stage: Stage) -> bool {
+        let going = self.op_script("pickerCheck", json!({}), stage);
+        if let Some(op) = self.agent.op.as_mut() {
+            op.deadline = Instant::now() + PICKER_CHECK;
+        }
+        going
+    }
+
+    /// `pickerCheck` after a click or key: a file picker it tried to open was stopped.
+    fn picker_result(&mut self, mut summary: String, row: Option<String>, result: Result<String, String>) -> bool {
+        let v = result.map(|s| page_value(&s)).unwrap_or(Value::Null);
+        if v["blocked"] == true {
+            let r = v["ref"].as_str().unwrap_or_default();
+            let name = policy::short(v["name"].as_str().unwrap_or_default(), 60);
+            let which = if name.is_empty() { format!("ref {r}") } else { format!("“{name}” (ref {r})") };
+            summary.push_str(&format!(" It tried to open a file picker, which was stopped: the agent can't use one. To attach a file, use upload_file with {which}."));
+        }
+        self.settle(summary, row)
+    }
+
+    pub(super) fn op_done(&mut self, output: ToolOutput, detail: Option<String>) -> bool {
         if let Some(op) = self.agent.op.take() {
             let done = Done { output, text: None, detail: detail.unwrap_or_default(), undo: None };
             self.finish_call(&op.call.id, op.row, Outcome::Ok(done));
@@ -1061,7 +1164,7 @@ impl Browser {
         false
     }
 
-    fn op_fail(&mut self, msg: &str) -> bool {
+    pub(super) fn op_fail(&mut self, msg: &str) -> bool {
         if let Some(op) = self.agent.op.take() {
             self.finish_call(&op.call.id, op.row, Outcome::Failed(msg.to_string()));
         }
@@ -1145,6 +1248,14 @@ impl Browser {
                 self.agent.grants.seen.insert(policy::link_key(href).to_string());
             }
         }
+        if e["type"] == "file" {
+            if !s("accept").is_empty() {
+                line.push_str(&format!(" accept=“{}”", policy::short(s("accept"), 80)));
+            }
+            if e["multiple"] == true {
+                line.push_str(" multiple");
+            }
+        }
         for flag in ["checked", "expanded", "disabled"] {
             if e[flag] == true {
                 line.push_str(&format!(" {flag}"));
@@ -1164,8 +1275,13 @@ impl Browser {
                 line.push_str(&format!(" (+{} more)", n as usize - labels.len()));
             }
         }
-        if e["inView"] == false {
+        if e["hidden"] == true {
+            line.push_str(" (hidden)");
+        } else if e["inView"] == false {
             line.push_str(" (off screen)");
+        }
+        if e["type"] == "file" {
+            line.push_str(" [attach files with upload_file, never click]");
         }
         if !s("sensitive").is_empty() {
             line.push_str(&format!(" [asks the user first: {}]", s("sensitive")));

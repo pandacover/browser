@@ -1,6 +1,6 @@
 # 14. Files and outputs
 
-Status: Proposed · Phase 3 · Size M · Depends on: —
+Status: Built (branch `agent/files-outputs`) · Phase 3 · Size M · Depends on: —
 
 ## Problem
 
@@ -47,8 +47,10 @@ The agent has no notion of files:
 - **Outputs.** A strip above the composer when a chat has files: "2 files · listings.csv ·
   summary.md". Each opens with the system's default app, or **Show in folder**. Files live in
   `Downloads/Agent/` (see Design).
-- **Shared folders.** Panel menu → **Files the agent can use** → **Add a folder…** (system
-  folder picker). Listed with **Remove**. Empty by default.
+- **Shared folders.** Chat menu (the panel's title) → **Files the agent can use** → **Add a
+  folder…** (system folder picker). Listed with **Remove**. Empty by default.
+- **Opening.** **Open** is offered only for documents, pictures and media (`opens_safely`): a
+  download could be a program. Anything can be shown in its folder.
 - **Upload.** A step reads "Attaching cv.pdf to “Upload résumé”", and asks first the first time
   in a chat: "**Upload cv.pdf to jobs.example.com?**" [Allow] [No].
 - **Download.** "Downloading report.pdf… → Saved to Downloads/report.pdf".
@@ -71,53 +73,80 @@ symlinks and `..` that lead out are refused. Kept in `Settings` (`agent.json`): 
 
 | Tool | Parameters | Returns | Rule |
 |---|---|---|---|
-| `save_file` | `name`, `format` (`csv`, `md`, `txt`, `html`, `json`), `content` (string; for `csv`, `rows: [[…]]` instead) | `{path: "Agent/listings.csv", bytes}` | Run (new file only; a name that exists gets " (2)") |
-| `list_files` | `place` (`outputs`, `downloads`, or a shared folder's name) | names, sizes, dates (max 200) | Read |
-| `read_file` | `path` | text for text formats; for PDF, extracted text (later); otherwise "binary, N bytes" | Read; content fenced like page text |
-| `upload_file` | `ref` (a file input from `read_page`), `paths` (1–10) | `{ok, names}` | Page rule (site permission) + ask once per chat per site |
-| `wait_for_download` | `ms` (≤ 60000) | `{path, name, bytes, state}` of the newest download in the agent's tab | Read |
+| `save_file` | `name`, `format` (`csv`, `md`, `txt`, `html`, `json`), `content` (string; for `csv`, `rows: [[…]]` instead) | `{path: "Agent/listings.csv", bytes}` | Runs (new file only; a name that exists gets " (2)"). Undo deletes it if it's unchanged |
+| `list_files` | `place` (`outputs`, `downloads`, or a shared folder's name, optionally with a folder inside it: `Docs/Jobs`) | names, sizes, dates (max 200, newest first) | Read |
+| `read_file` | `path` (`Agent/…`, `Downloads/…` for its downloads, `<shared name>/…`, or a bare name from its outputs or downloads) | text (UTF-8, UTF-16 with a BOM, else Windows-1252; first 20,000 characters); for PDF and binary files, a line saying so | Read; content fenced like page text |
+| `upload_file` | `ref` (a file input from `read_page`, or a label or drop zone holding one), `paths` (1–10), `tab_id` | `{ok, names}` | Page rule (site permission) + ask once per chat per site |
+| `wait_for_download` | `ms` (≤ 60000, default 30000) | `{path, name, bytes, state}` of the newest download in the agent's tab not yet reported | Read |
 
-`save_file` writes CSV with proper quoting and a UTF-8 BOM (so spreadsheet apps read accents
-right); `md` and `html` as given. Size cap 10 MB per file.
+`save_file` writes CSV with proper quoting (RFC 4180, CRLF) and a UTF-8 BOM (so spreadsheet
+apps read accents right), and puts `'` before cells a spreadsheet would run as a formula (`=`,
+`+`, `-`, `@`, tab, CR; plain numbers like `-5` stay numbers). `md`, `txt` and `html` as given;
+`json` must parse. Size cap 10 MB per file. The name is cleaned to one valid file name on both
+systems (no path, no `<>:"|?*` or control characters, no leading dots, no trailing dots or
+spaces, `CON`/`NUL`/`COM1`… get a `_`, at most 120 bytes before the extension).
 
 ### Upload
 
-Windows: the target element is located as for `click` (`Act::Touch`); then the DevTools call
-`DOM.setFileInputFiles` with the absolute paths, through the existing `View::cdp`
-(`CallDevToolsProtocolMethod` in `src/win/mod.rs`). It needs the input's node, so the page
-script marks it first: `DOM.getDocument` + `DOM.querySelector` on a temporary attribute set by
-a new page-script function `markFileInput(ref)` and removed right after (the page script
-otherwise writes no attributes). The page gets real `input` and `change` events.
+`read_page` lists file inputs with `accept`, `multiple` and `(hidden)`: most sites hide the
+input behind a styled button, so hidden file inputs are listed too (in document order).
 
-The page script also stops `click` from opening a picker: clicking an `input[type=file]` (or a
-label for one) fails with "That opens a file picker. Use upload_file with this ref." so the
-dialog never appears.
+The paths are checked first (`files::resolve`), then the page script's `fileTarget(ref)` finds
+the input (the ref itself, a label for one, or an element holding exactly one) and says whether
+it takes several files and which types; the files must fit (`files::accepts`). Then the rules:
+site permission, and "Upload cv.pdf to jobs.example.com?" once per chat per site
+(`policy::check_upload`, `Grants::uploads`).
 
-macOS: WebKit here has no DevTools protocol, and a page script can't set a file input's files
-(browsers forbid it). Fallback that works on some sites: build a `File` from bytes passed in
-and dispatch a `drop` event on the input's drop zone. Many sites won't accept it, so on macOS
-`upload_file` says "Uploading isn't available here yet. Ask the user to attach <name>." unless
-the drop works. *Later:* wry's file-dialog hook (`WKUIDelegate`
-`runOpenPanelWithParameters`) can answer the picker with our file instead of showing it; to
-verify in wry 0.57.
+Windows: `Runtime.evaluate` of `fileInputNode(ref)` (with `returnByValue: false`) gives the
+input as a remote object, and `DOM.setFileInputFiles` takes its `objectId` and the files'
+paths, through `View::cdp`; the object group is released after. The page gets real `input`
+and `change` events, and `fileState` checks it has the files. No attribute is written into the
+page (the proposal's `markFileInput` + `DOM.querySelector` isn't needed).
+
+macOS (and on Windows if the protocol route fails): the page script builds `File`s from the
+bytes (base64) and assigns them with a `DataTransfer` (`input.files = dt.files`), then fires
+`input` and `change`. WebKit and Chromium both allow this assignment (the proposal assumed
+browsers forbid it), so no drop events are needed. Up to 25 MB in all; above that, or if a page
+refuses, `upload_file` says "Ask the user to attach <name> themselves".
+
+The page script also stops pickers: a click on a file input (or a label for one) through
+`click` fails with "That opens a file picker, which the agent can't use. Use upload_file with
+ref eN.", and so does `type_text` into one or Enter/Space on a focused one. While the agent
+clicks or presses a key (from `locate`/`focusEditable` until `pickerCheck`, at most 4 s), a
+click that would open a picker some other way (a button calling `input.click()` or
+`showPicker()`, an invisible input laid over a drop zone) is stopped too, and the step's result
+says to use `upload_file` with that input's ref. This matters on macOS, where wry answers a
+picker with a modal open panel.
 
 ### Downloads
 
-Windows: register `add_DownloadStarting` (`ICoreWebView2_4`) per tab in `configure_tab`.
-Today we keep WebView2's default UI; the handler doesn't change that for the user's own
-downloads. For downloads in the agent's tab while it works it records `ResultFilePath`, follows
-the `DownloadOperation`'s `StateChanged` (`completed` / `interrupted`) and posts
-`Event::Download { tab, path, state, bytes }`. `wait_for_download` waits on that.
+Windows (`src/win/files.rs`): `add_DownloadStarting` (`ICoreWebView2_4`) per tab in
+`configure_tab`, keeping WebView2's own download UI. Every download posts
+`Event::Download { id, tab, path, state, bytes }` when it starts (`ResultFilePath`) and when its
+`DownloadOperation`'s `StateChanged` says completed or interrupted (with the reason in words).
 
-macOS: `with_download_started_handler` already sees the destination; add
-`with_download_completed_handler` to report completion (both exist in wry; to verify the
-completion signature in 0.57).
+macOS (`src/mac/files.rs`): wry 0.57's `with_download_started_handler(FnMut(String, &mut
+PathBuf) -> bool)` gives the destination (`~/Downloads`, " (n)" for a name in use);
+`with_download_completed_handler(Fn(String, Option<PathBuf>, bool))` gives no path on macOS,
+so downloads under way are matched by tab and address.
+
+The browser keeps only downloads in the tab the agent works in, started while it works
+(`Chat.files`); the user's own are ignored. The panel shows "Downloading report.pdf…", then
+"Saved to Downloads/report.pdf" and a file chip, or the failure. `wait_for_download` waits
+for the newest one not yet reported and says where it is; a finished download can then be
+read and uploaded (as `Downloads/<name>`). It can't be listed in the Downloads folder at large.
 
 ### Panel
 
-`Row` gains a kind `File { path, name }` shown as a file chip under the step that made it; the
-outputs strip lists a chat's files (`Chat.files`). Opening goes through the shell
-(`ShellExecuteW` "open" on Windows, `NSWorkspace openURL:` on macOS), never through a tab.
+`Row` gains a kind `File { file }` (an id into `Chat.files`, which holds the path and name;
+the row's text is the name, its detail where it is) shown as a file chip with the steps that
+made it (they stay in sight when the steps fold); the outputs strip lists a chat's files. The
+panel gets `files: [{id, name, path, kind, open}]` and `folders: [{name, path}]` and sends
+`openFile`/`showFile {id}`, `addFolder` and `removeFolder {path}`. Opening goes through the
+shell (`ShellExecuteW` "open", and `SHOpenFolderAndSelectItems` to show it, on Windows;
+`NSWorkspace openURL:` and `activateFileViewerSelectingURLs:` on macOS), never through a tab.
+The folder picker is `IFileOpenDialog` (`FOS_PICKFOLDERS`) or `NSOpenPanel`, run as a
+`WindowAction` outside the browser's borrow; `Event::FolderPicked` follows.
 
 ## Safety
 
@@ -133,17 +162,23 @@ outputs strip lists a chat's files (`Chat.files`). Opening goes through the shel
 
 ## Testing
 
-- Unit: path containment (`..`, symlinks, case and UNC paths on Windows), CSV quoting,
-  name de-duplication.
-- `tests/agent-page.mjs`: clicking a file input refuses with the upload hint; `markFileInput`
-  sets and clears its attribute.
-- Headless (Playwright Chromium, DevTools protocol): `DOM.setFileInputFiles` on a fixture form
-  fires `change` and the form sees the file.
-- Live window tests can't run here (no visible windows); the DownloadStarting path is covered
-  by a check in `tests/e2e.mjs` that the user runs.
+- Unit (`src/agent/files.rs`, temp folders only, never the real Downloads): path containment
+  (`..`, absolute, UNC, drive-relative `C:x`, `~`, symlinks and junctions that lead out, case),
+  file names (reserved Windows names, illegal characters, long and unicode names), " (2)"
+  de-duplication, CSV quoting and formula cells, size caps, text encodings vs binary, `accept`.
+  `policy.rs`: uploads need the site, then ask once per chat per site.
+- `tests/agent-page.mjs` (Chromium and WebKit) on `tests/fixtures/agent/upload.html`: hidden
+  file inputs are listed; clicking a file input or its label refuses with the upload hint; a
+  button that opens a hidden input's picker, and a real click on an invisible overlay input, are
+  stopped; `fileTarget`; `setFiles` fires `input`/`change` with the right names, sizes and
+  types; and in Chromium, `DOM.setFileInputFiles` on the object from `fileInputNode`.
+- `tests/ui.mjs`: file chips with their steps, the outputs strip, Files the agent can use.
+- Live window tests can't run here (no visible windows); the DownloadStarting path, the folder
+  picker and Open/Show in folder are only built (Windows) and type-checked (macOS).
 
 ## Open questions
 
-- PDF text extraction for `read_file`: a small Rust crate, or skip PDFs at first?
+- PDF text extraction for `read_file`: skipped at first (it says it's a PDF and can still be
+  uploaded); a small Rust crate later?
 - Should outputs live per chat (`Agent/<chat title>/`) to keep the folder tidy?
 - Allow the agent to write into a shared folder when the user ticks "Agent may save here"?

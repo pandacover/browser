@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Apply</title>
+<style>
+  body { margin: 0; font: 14px/1.4 sans-serif; }
+  .row { padding: 8px 16px; }
+  #dropzone { position: relative; display: inline-block; width: 180px; height: 40px; border: 1px dashed #888; }
+  #overlay { position: absolute; left: 0; top: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+</style>
+</head>
+<body>
+<h1>Apply for the job</h1>
+<form id="apply">
+  <div class="row"><label for="cv">Upload résumé</label> <input type="file" id="cv" name="cv" accept=".pdf,.docx"></div>
+  <div class="row"><label id="photos-label">Photos <input type="file" id="photos" name="photos" accept="image/*" multiple></label></div>
+  <!-- The usual pattern: a hidden input behind a styled button. -->
+  <div class="row"><input type="file" id="hidden" name="attachment" style="display:none"> <button type="button" id="attach">Attach a file</button></div>
+  <!-- An invisible input laid over a drop zone: a real click lands on the input. -->
+  <div class="row"><span id="dropzone"><span>Drop a file here</span><input type="file" id="overlay" name="overlay" aria-label="Drop zone"></span></div>
+  <div class="row"><input type="file" id="off" disabled aria-label="Closed upload"></div>
+  <div class="row"><label for="name">Your name</label> <input type="text" id="name"></div>
+</form>
+<script>
+  window.__changes = [];
+  for (const id of ["cv", "photos", "hidden", "overlay"]) {
+    const el = document.getElementById(id);
+    el.addEventListener("input", () => window.__changes.push({ id, type: "input" }));
+    el.addEventListener("change", () => window.__changes.push({
+      id, type: "change", names: [...el.files].map((f) => f.name), sizes: [...el.files].map((f) => f.size), types: [...el.files].map((f) => f.type),
+    }));
+  }
+  // Opens the hidden input's picker from a button, as many sites do.
+  document.getElementById("attach").addEventListener("click", () => document.getElementById("hidden").click());
+</script>
+</body>
+</html>

@@ -62,6 +62,10 @@ use crate::{
     theme::{Palette, Rgb},
 };
 
+mod files;
+
+pub use files::downloads_dir;
+
 type Res<T> = Result<T, String>;
 
 /// The UI is served from this scheme (`browser://ui/…`), straight from the `ui/` folder.
@@ -261,6 +265,9 @@ pub fn run_window_actions(actions: Vec<WindowAction>) {
             WindowAction::Restore => window.set_maximized(false),
             WindowAction::Close => request_quit(),
             WindowAction::Drag => drag_window(&ns_window_of(&window)),
+            WindowAction::PickFolder => files::pick_folder(),
+            WindowAction::OpenFile(path) => files::open(&path),
+            WindowAction::RevealFile(path) => files::reveal(&path),
         }
     }
 }
@@ -815,8 +822,10 @@ impl Host {
                 browser::post(Event::OpenInNewTab(url));
                 NewWindowResponse::Deny
             })
-            // Into ~/Downloads (without a handler WebKit downloads are cancelled).
-            .with_download_started_handler(|_, _| true)
+            // Into ~/Downloads (without a handler WebKit downloads are cancelled), reported to
+            // the browser (the agent waits on its own downloads).
+            .with_download_started_handler(move |url, path| files::download_started(id, url, path))
+            .with_download_completed_handler(move |url, path, ok| files::download_completed(id, url, path, ok))
             .with_devtools(true)
             .with_back_forward_navigation_gestures(true)
             .with_accept_first_mouse(true)

@@ -9,7 +9,10 @@
 //! WebView2 callbacks only queue a `browser::Event` and post `WM_APP_EVENT`; the window
 //! procedure drains the queue.
 
+mod files;
 mod frame;
+
+pub use files::downloads_dir;
 
 use std::{
     cell::Cell,
@@ -279,6 +282,9 @@ pub fn run_window_actions(actions: Vec<WindowAction>) {
                 let lparam = ((pt.y as u16 as isize) << 16) | (pt.x as u16 as isize);
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(lparam)));
             },
+            WindowAction::PickFolder => files::pick_folder(hwnd),
+            WindowAction::OpenFile(path) => files::open(hwnd, &path),
+            WindowAction::RevealFile(path) => files::reveal(&path),
         }
     }
 }
@@ -900,6 +906,7 @@ impl View {
                 let _ = s4.SetIsGeneralAutofillEnabled(true);
             }
             register_tab_events(id, view)?;
+            files::register_downloads(id, view)?;
             register_accelerators(controller)?;
             let mut token = 0i64;
             controller.add_GotFocus(

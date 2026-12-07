@@ -1142,6 +1142,90 @@ await check("agent: the model menu lists models and effort, and switches provide
   await page.close();
 });
 
+const fileRows = [
+  { id: 2, kind: "step", text: "Read Listings", detail: "", state: "done", undo: false },
+  { id: 3, kind: "step", text: "Saved listings.csv", detail: "4 KB", state: "done", undo: true },
+  { id: 4, kind: "file", file: 7, text: "listings.csv", detail: "Agent/listings.csv" },
+  { id: 5, kind: "step", text: "Saved to Downloads/report.pdf", detail: "", state: "done", undo: false },
+  { id: 6, kind: "file", file: 8, text: "report <b>.zip", detail: "Downloads/report <b>.zip" },
+  { id: 9, kind: "text", text: "Saved the table.", detail: "" },
+];
+const chatFiles = [
+  { id: 7, name: "listings.csv", path: "Agent/listings.csv", kind: "output", open: true },
+  { id: 8, name: "report <b>.zip", path: "Downloads/report <b>.zip", kind: "download", open: false },
+];
+
+await check("agent: file chips stay with their steps (even folded) and open from a menu; names are escaped", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await addShown(page);
+  await deliver(page, agentState({ chat: { id: 1, title: "Listings", rows: fileRows }, files: chatFiles, folders: [] }));
+  await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)));
+  // One group of steps, its count only the steps; the chips inside it, shown while folded.
+  eq(await page.evaluate(() => document.querySelectorAll("#transcript .steps").length), 1);
+  eq(await page.evaluate(() => document.querySelector(".steps-head").innerText.trim()), "3 steps");
+  eq(await page.evaluate(() => [...document.querySelectorAll(".steps .file-chip")].map((c) => window.__shown(c))), [true, true]);
+  eq(await page.evaluate(() => [...document.querySelectorAll(".file-chip .fname")].map((c) => c.textContent)), ["listings.csv", "report <b>.zip"]);
+  eq(await page.evaluate(() => document.querySelectorAll(".file-chip b").length), 0);
+  await page.click('.file-chip[data-file="7"]');
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].map((b) => b.innerText.trim())), ["Open", "Show in folder"]);
+  await page.click("#menu .mi:has-text('Open')");
+  eq((await sent(page)).pop(), { cmd: "openFile", id: 7 });
+  // A download that could be a program only shows in its folder.
+  await page.click('.file-chip[data-file="8"]');
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].map((b) => b.innerText.trim())), ["Show in folder"]);
+  await page.click("#menu .mi:has-text('Show in folder')");
+  eq((await sent(page)).pop(), { cmd: "showFile", id: 8 });
+  await page.close();
+});
+
+await check("agent: the outputs strip above the composer lists the chat's files", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ chat: { id: 1, title: "Listings", rows: fileRows }, files: [], folders: [] }));
+  eq(await page.evaluate(() => document.querySelector("#outputs").hidden), true);
+  await addShown(page);
+  await deliver(page, agentState({ chat: { id: 1, title: "Listings", rows: fileRows }, files: chatFiles, folders: [] }));
+  eq(await page.evaluate(() => window.__shown(document.querySelector("#outputs"))), true);
+  eq(await page.evaluate(() => document.querySelector("#outputs").innerText.replace(/\s+/g, " ").trim()), "2 files · listings.csv · report <b>.zip");
+  // It sits right above the composer.
+  const [strip, composer] = [await rect(page, "#outputs"), await rect(page, "#composer")];
+  if (!(strip.bottom <= composer.top + 0.5 && composer.top - strip.bottom < 16)) throw new Error(JSON.stringify([strip, composer]));
+  await page.click('#outputs [data-file="7"]');
+  await page.click("#menu .mi:has-text('Show in folder')");
+  eq((await sent(page)).pop(), { cmd: "showFile", id: 7 });
+  await deliver(page, agentState({ chat: { id: 1, title: "Listings", rows: fileRows }, files: chatFiles.slice(0, 1), folders: [] }));
+  eq(await page.evaluate(() => document.querySelector("#outputs").innerText.replace(/\s+/g, " ").trim()), "1 file · listings.csv");
+  await page.close();
+});
+
+await check("agent: Files the agent can use (chats menu) lists shared folders, adds and removes them", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ files: [], folders: [] }));
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text('Files the agent can use')");
+  eq(await page.evaluate(() => [document.querySelector("#folders").hidden, document.querySelector("#transcript").hidden, document.querySelector("#composer").hidden]), [false, true, true]);
+  eq(await page.evaluate(() => document.querySelector("#folders h1").textContent), "Files the agent can use");
+  // Empty by default; what it saves goes to Downloads/Agent.
+  eq(await page.evaluate(() => document.querySelectorAll("#folders .folder").length), 0);
+  const text = await page.evaluate(() => document.querySelector("#folders").innerText);
+  if (!text.includes("No folders yet") || !text.includes("Downloads/Agent")) throw new Error(text);
+  await page.click("#folders [data-act='addFolder']");
+  eq((await sent(page)).pop(), { cmd: "addFolder" });
+  const folders = [{ name: "Docs", path: "C:\\Users\\me\\Docs" }, { name: "Docs (2)", path: "D:\\Work\\<Docs>" }];
+  await deliver(page, agentState({ files: [], folders }));
+  eq(await page.evaluate(() => [...document.querySelectorAll("#folders .folder")].map((f) => [f.querySelector("b").textContent, f.querySelector("small").textContent])),
+    [["Docs", "C:\\Users\\me\\Docs"], ["Docs (2)", "D:\\Work\\<Docs>"]]);
+  await page.click("#folders .folder:nth-child(2) [data-remove-folder]");
+  eq((await sent(page)).pop(), { cmd: "removeFolder", path: "D:\\Work\\<Docs>" });
+  await page.click("#folders [data-act='closeFolders']");
+  eq(await page.evaluate(() => [document.querySelector("#folders").hidden, document.querySelector("#transcript").hidden]), [true, false]);
+  // Esc goes back too.
+  await page.click("#chats");
+  await page.click("#menu .mi:has-text('Files the agent can use')");
+  await page.keyboard.press("Escape");
+  eq(await page.evaluate(() => document.querySelector("#folders").hidden), true);
+  await page.close();
+});
+
 await check("agent dock: the busy bar stops, the done bar opens the chat, and it reports its size", async () => {
   // Laid out at its own size; the host then sizes the dock to what it reports.
   const page = await newPage("agent.html", 640, 240);
