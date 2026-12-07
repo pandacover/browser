@@ -143,6 +143,14 @@ body.mac #topbar { padding: 0 60px; }
 #tab-list:hover { scrollbar-width: thin; }
 #list-fill { flex: 1; min-height: 24px; }
 
+/* The Agent group (spec 08): tabs background tasks opened, below today's. */
+#agent-tabs { display: flex; flex-direction: column; gap: 2px; }
+#agent-group.folded #agent-tabs { display: none; }
+.agent-toggle { display: inline-flex; align-items: center; gap: 4px; margin-left: -4px; color: inherit; font: inherit; text-align: left; }
+.agent-toggle:hover { color: var(--text); }
+.agent-toggle svg { width: 12px; height: 12px; transition: transform 120ms; }
+#agent-group.folded .agent-toggle svg { transform: rotate(-90deg); }
+
 #tabs {
   display: flex;
   flex-direction: column;

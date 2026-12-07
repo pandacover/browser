@@ -69,7 +69,7 @@ fn names_line(names: &[String]) -> String {
 impl Browser {
     /// The places the agent may use now.
     pub(super) fn places(&self) -> Places {
-        let caused = self.agent.chat.files.iter().filter(|f| f.download.is_some() && f.ready()).map(|f| f.path.clone()).collect();
+        let caused = self.agent.t.chat.files.iter().filter(|f| f.download.is_some() && f.ready()).map(|f| f.path.clone()).collect();
         Places { downloads: downloads_dir(), shared: self.agent.settings.shared_folders.iter().map(PathBuf::from).collect(), caused }
     }
 
@@ -149,7 +149,7 @@ impl Browser {
     fn add_chat_file(&mut self, path: PathBuf, name: String, bytes: u64, download: Option<DownloadRec>) -> u64 {
         let id = next_file_id();
         let shown = files::shown(&self.places(), &path);
-        self.agent.chat.files.push(ChatFile { id, path, name: name.clone(), shown: shown.clone(), bytes, download });
+        self.agent.t.chat.files.push(ChatFile { id, path, name: name.clone(), shown: shown.clone(), bytes, download });
         self.agent.add_row(RowKind::File { file: id }, name, shown);
         self.agent_changed();
         id
@@ -157,12 +157,12 @@ impl Browser {
 
     /// Undo for save_file: the file goes, if it's still the one saved.
     pub(super) fn unsave(&mut self, id: u64) {
-        let Some(i) = self.agent.chat.files.iter().position(|f| f.id == id && f.download.is_none()) else { return };
-        let f = self.agent.chat.files.remove(i);
+        let Some(i) = self.agent.t.chat.files.iter().position(|f| f.id == id && f.download.is_none()) else { return };
+        let f = self.agent.t.chat.files.remove(i);
         if std::fs::metadata(&f.path).is_ok_and(|m| m.len() == f.bytes) {
             let _ = std::fs::remove_file(&f.path);
         }
-        self.agent.chat.rows.retain(|r| r.kind != RowKind::File { file: id });
+        self.agent.t.chat.rows.retain(|r| r.kind != RowKind::File { file: id });
         self.agent_changed();
     }
 
@@ -195,7 +195,7 @@ impl Browser {
 
     /// `fileTarget` described the input: check the files fit it, pass the rules, then attach.
     pub(super) fn upload_located(&mut self, files: Vec<PathBuf>, approved: Option<Approval>, target: Value) -> bool {
-        let Some(op) = &self.agent.op else { return false };
+        let Some(op) = &self.agent.t.op else { return false };
         let tab = op.tab;
         let names = names_of(&files);
         let label = policy::short(target["name"].as_str().unwrap_or_default(), 60);
@@ -216,12 +216,12 @@ impl Browser {
             Decision::Run => {}
             Decision::Deny(m) => return self.op_fail(&m),
             Decision::Ask(a) => {
-                let op = self.agent.op.take().expect("checked above");
+                let op = self.agent.t.op.take().expect("checked above");
                 return self.agent_ask(op.call, op.row, a, Some(tab));
             }
         }
         let what = if label.is_empty() { "the file input".to_string() } else { format!("“{label}”") };
-        self.agent.set_row_text(self.agent.op.as_ref().map_or(0, |o| o.row), format!("Attaching {} to {what}", names_line(&names)));
+        self.agent.set_row_text(self.agent.t.op.as_ref().map_or(0, |o| o.row), format!("Attaching {} to {what}", names_line(&names)));
         let Some(view) = self.tab(tab).and_then(|t| t.view.clone()) else { return self.op_fail("The tab isn't loaded.") };
         if let (Some(x), Some(y)) = (target["x"].as_f64(), target["y"].as_f64()) {
             view.eval(&self.page_call("pointer", &json!({ "x": x, "y": y, "click": false })));
@@ -258,7 +258,7 @@ impl Browser {
             Value::String(inner) => serde_json::from_str(&inner).unwrap_or(Value::Null),
             v => v,
         };
-        let view = self.agent.op.as_ref().and_then(|op| self.tab(op.tab)).and_then(|t| t.view.clone());
+        let view = self.agent.t.op.as_ref().and_then(|op| self.tab(op.tab)).and_then(|t| t.view.clone());
         match step {
             UploadStep::Node => {
                 let Some(object) = value["result"]["objectId"].as_str().filter(|_| value["result"]["subtype"] == "node") else {
@@ -329,7 +329,7 @@ impl Browser {
         let label = policy::short(target["name"].as_str().unwrap_or_default(), 60);
         let what = if label.is_empty() { "the file input".to_string() } else { format!("“{label}”") };
         let text = format!("Attached {} to {what}", names_line(&names));
-        if let Some(row) = self.agent.op.as_ref().map(|o| o.row) {
+        if let Some(row) = self.agent.t.op.as_ref().map(|o| o.row) {
             self.agent.done_text_set(row, text.clone());
         }
         let out = json!({ "ok": true, "names": value["names"] });
@@ -340,7 +340,7 @@ impl Browser {
 
     /// wait_for_download: wait for a download in the agent's tab to end.
     pub(super) fn begin_download_wait(&mut self, call: ToolCall, row: u64, input: &Value) -> bool {
-        let tab = match self.agent.tab.filter(|&t| self.tab(t).is_some()).or(self.active) {
+        let tab = match self.default_tab() {
             Some(t) => t,
             None => {
                 self.finish_call(&call.id, row, Outcome::Failed("There's no tab to wait in.".into()));
@@ -349,7 +349,7 @@ impl Browser {
         };
         let ms = input["ms"].as_u64().unwrap_or(DOWNLOAD_WAIT).min(DOWNLOAD_WAIT_MAX);
         let deadline = Instant::now() + Duration::from_millis(ms);
-        self.agent.op = Some(Op { call, row, tab, act: Act::Download, stage: Stage::Download, req: 0, deadline, text: None, undo: None });
+        self.agent.t.op = Some(Op { call, row, tab, act: Act::Download, stage: Stage::Download, req: 0, deadline, text: None, undo: None });
         self.host.set_timer(super::TIMER_AGENT, TICK_MS);
         self.agent_changed();
         self.download_tick()
@@ -357,17 +357,17 @@ impl Browser {
 
     /// The newest download in the tab the model hasn't been told about, if any.
     fn newest_download(&self, tab: TabId) -> Option<&ChatFile> {
-        self.agent.chat.files.iter().rev().find(|f| f.download.as_ref().is_some_and(|d| d.tab == tab && !d.reported))
+        self.agent.t.chat.files.iter().rev().find(|f| f.download.as_ref().is_some_and(|d| d.tab == tab && !d.reported))
     }
 
     /// wait_for_download, again: done once a download in its tab ended.
     pub(super) fn download_tick(&mut self) -> bool {
-        let Some(op) = &self.agent.op else { return false };
+        let Some(op) = &self.agent.t.op else { return false };
         let (tab, deadline) = (op.tab, op.deadline);
         let found = self.newest_download(tab).map(|f| (f.id, f.shown.clone(), f.name.clone(), f.bytes, f.download.clone().expect("a download")));
         match found {
             Some((id, shown, name, bytes, d)) if d.state != DownloadState::InProgress => {
-                if let Some(f) = self.agent.chat.files.iter_mut().find(|f| f.id == id) {
+                if let Some(f) = self.agent.t.chat.files.iter_mut().find(|f| f.id == id) {
                     if let Some(d) = f.download.as_mut() {
                         d.reported = true;
                     }
@@ -376,7 +376,7 @@ impl Browser {
                     DownloadState::Interrupted(why) => self.op_fail(&format!("The download of {name} failed ({why}).")),
                     _ => {
                         let out = json!({ "path": shown, "name": name, "bytes": bytes, "state": DownloadState::Completed.name() });
-                        if let Some(row) = self.agent.op.as_ref().map(|o| o.row) {
+                        if let Some(row) = self.agent.t.op.as_ref().map(|o| o.row) {
                             self.agent.done_text_set(row, format!("Saved to {shown}"));
                         }
                         self.op_done(ToolOutput::Text(format!("Downloaded. {out} It can be read with read_file or attached with upload_file.")), None)
@@ -396,14 +396,25 @@ impl Browser {
     /// A download in a tab started or ended. Only those in the tab the agent works in while
     /// it works are the agent's; the user's own aren't looked at.
     pub(super) fn on_download(&mut self, d: Download) {
+        // The task whose chat has it, or the busy one working in its tab.
+        let ours = |t: &super::agent_run::Task| t.chat.files.iter().any(|f| f.download.as_ref().is_some_and(|r| r.id == d.id));
+        let task = self.agent.tasks_iter().find(|t| ours(t)).or_else(|| self.agent.working_in(d.tab)).map(|t| t.id);
+        match task {
+            Some(id) if id != self.agent.t.id => {
+                self.with_task(id, |b| b.on_download(d));
+                return;
+            }
+            Some(_) => {}
+            None => return,
+        }
         let name = file_name_of(&d.path);
-        let known = self.agent.chat.files.iter().position(|f| f.download.as_ref().is_some_and(|r| r.id == d.id));
+        let known = self.agent.t.chat.files.iter().position(|f| f.download.as_ref().is_some_and(|r| r.id == d.id));
         let Some(i) = known else {
-            if !self.agent.busy() || self.agent.tab != Some(d.tab) {
+            if !self.agent.busy() || self.agent.t.tab != Some(d.tab) {
                 return;
             }
             // A wait_for_download running in this tab shows it on its own row.
-            let waiting = self.agent.op.as_ref().filter(|o| matches!(o.stage, Stage::Download) && o.tab == d.tab).map(|o| o.row);
+            let waiting = self.agent.t.op.as_ref().filter(|o| matches!(o.stage, Stage::Download) && o.tab == d.tab).map(|o| o.row);
             let row = match waiting {
                 Some(row) => {
                     self.agent.set_row_text(row, format!("Downloading {name}…"));
@@ -413,15 +424,15 @@ impl Browser {
             };
             let rec = DownloadRec { id: d.id, tab: d.tab, state: DownloadState::InProgress, row, reported: false };
             let file = ChatFile { id: next_file_id(), path: d.path.clone(), name, shown: String::new(), bytes: d.bytes, download: Some(rec) };
-            self.agent.chat.files.push(file);
+            self.agent.t.chat.files.push(file);
             if d.state != DownloadState::InProgress {
                 self.on_download(d);
             }
-            self.agent.kick = true;
+            self.agent.kick.insert(self.agent.t.id);
             self.agent_changed();
             return;
         };
-        let f = &mut self.agent.chat.files[i];
+        let f = &mut self.agent.t.chat.files[i];
         let Some(rec) = f.download.as_mut() else { return };
         if rec.state != DownloadState::InProgress {
             return;
@@ -433,12 +444,12 @@ impl Browser {
         f.bytes = d.bytes.max(std::fs::metadata(&f.path).map_or(0, |m| m.len()));
         rec.state = d.state.clone();
         let (row, id, path, fname) = (rec.row, f.id, f.path.clone(), f.name.clone());
-        let waiting = self.agent.op.as_ref().is_some_and(|o| o.row == row);
+        let waiting = self.agent.t.op.as_ref().is_some_and(|o| o.row == row);
         match &d.state {
             DownloadState::InProgress => {}
             DownloadState::Completed => {
                 let shown = files::shown(&self.places(), &path);
-                self.agent.chat.files[i].shown = shown.clone();
+                self.agent.t.chat.files[i].shown = shown.clone();
                 if !waiting {
                     if let Some(r) = self.agent.row_mut(row) {
                         r.kind = RowKind::Step { state: StepState::Done, undo: false };
@@ -457,7 +468,7 @@ impl Browser {
                 }
             }
         }
-        self.agent.kick = true;
+        self.agent.kick.insert(self.agent.t.id);
         self.agent_changed();
     }
 
@@ -467,6 +478,7 @@ impl Browser {
     pub(super) fn files_json(&self) -> (Value, Value) {
         let files: Vec<Value> = self
             .agent
+            .t
             .chat
             .files
             .iter()
@@ -488,7 +500,7 @@ impl Browser {
 
     /// The panel asked to open a file, or show it in its folder.
     pub(super) fn open_file(&mut self, id: u64, reveal: bool) {
-        let Some(f) = self.agent.chat.files.iter().find(|f| f.id == id && f.ready()) else { return };
+        let Some(f) = self.agent.t.chat.files.iter().find(|f| f.id == id && f.ready()) else { return };
         if !f.path.is_file() {
             return;
         }

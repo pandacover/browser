@@ -11,6 +11,7 @@
 
 mod files;
 mod frame;
+mod notify;
 
 pub use files::downloads_dir;
 
@@ -76,6 +77,8 @@ pub const TOP_RESIZE_DIP: i32 = 4;
 /// Before the sidebar hides, widen the page and wait until it has drawn at that size
 /// (`Browser::prerender_hide`); otherwise WebView2 flashes its background in the new strip.
 pub const PRERENDER_HIDE: bool = true;
+/// WebView2 can mute a page (agent tabs start muted).
+pub const CAN_MUTE: bool = true;
 /// A webview that is shown again has no picture until its page draws, and WebView2 fills it
 /// with its background color meanwhile. So when one tab replaces another, the outgoing tab
 /// stays on top until the incoming one (underneath it) says it has drawn
@@ -557,6 +560,30 @@ impl Host {
 
     pub fn is_maximized(&self) -> bool {
         unsafe { IsZoomed(self.hwnd).as_bool() }
+    }
+
+    /// The user is in this window (it's the foreground window, or owns it, like the command bar).
+    pub fn window_active(&self) -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            !fg.is_invalid() && GetAncestor(fg, GA_ROOTOWNER) == self.hwnd
+        }
+    }
+
+    /// A system notification for agent task `task` (a toast). True if its click will come back
+    /// (`WorkerEvent::NotificationClicked`); false if the taskbar button flashed instead.
+    pub fn notify(&self, title: &str, body: &str, task: u64) -> bool {
+        notify::notify(self.hwnd, title, body, task)
+    }
+
+    /// Bring the window forward (a notification was clicked).
+    pub fn bring_to_front(&self) {
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
     }
 
     /// The cursor, in client coordinates.

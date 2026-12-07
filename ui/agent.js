@@ -7,7 +7,12 @@
 // here, lastRun, dockText, history, keepChats, keepChoices, draft, draftSeq, focus, keys, memory,
 // notes, sites, switches, siteError, mcp, files, folders, prompts:[{id, name, text}],
 // attached:[{id, kind, label}], chips:{rowId: [{kind, label}]}, historyAuto, historyTold,
-// suggest:[prompt text] (the page button's suggested prompts)}.
+// suggest:[prompt text] (the page button's suggested prompts), task:{id, background, startedBg},
+// tasks:[{id, title, state:"run"|"needs"|"paused"|"done"|"stopped"|"failed"|"waiting", step,
+// tab:{title, favicon, host}|null, ended (seconds ago)|null, background, focused}], tasksSeq,
+// others (dock: how many other tasks run)}.
+// Every state is about one task (spec 08): the one the panel shows, or in the dock the most
+// urgent one. tasks lists every task of this run; history is saved chats that aren't in it.
 // history: saved chats, newest first; keepChoices: [{value, label}].
 // memory, only while the memory view is open: {enabled, about:[{index, text}],
 // sites:[{host, file, notes:[{index, text}]}]}.
@@ -27,7 +32,8 @@
 // The composer's / and @ menus are ui/composer.js; it asks composerItems {kind, query, seq} and
 // gets {type:"composerItems", seq, kind, items}.
 //
-// We send: ready | send {text, mentions?, history?} | sendNow {text, mentions?, history?} | takeOver | resume | stop |
+// We send: ready | send {text, mentions?, history?, background?} | sendNow {text, mentions?, history?} | takeOver | resume | stop |
+// newTask | focusTask {id} | stopTask {id} | stopAll | openTasks (dock) | panelFocus {on} |
 // approve {id, answer:"once"|"task"|"always"|"never"|"no"} | undo {id} | setup {provider, key} |
 // signIn | cancelSignIn | changeProvider | closeSetup | useProvider {provider} | forget {provider} |
 // chooseModel {model} | effort {effort} | newChat | openChat {id} | deleteChat {id} |
@@ -109,6 +115,7 @@ let openServer = ""; // the server whose tools are listed
 let googleSetup = false; // Google's client setup is open
 let googleSent = false; // a Google client went to the host; its answer closes the setup (or says why not)
 let lastAsk = 0;
+let lastTasksSeq = null; // the host asks to show the task list by bumping tasksSeq
 let foldersView = false; // Files the agent can use is open, over the chat
 let historyOn = null; // the Recent history chip for this message (null: the setting decides)
 let historyNote = false; // its one-line explanation is showing
@@ -779,7 +786,10 @@ function renderPanel() {
   const notes = !setup && !sites && !tools && !folders && !memory && !!s.notes && !s.ask;
   if (!notes) noteEdit = null;
   $("#title").textContent = setup ? "Agent" : sites ? "Site permissions" : tools ? "Tools and connections" : memory ? "Memory" : s.chat.title || "Agent";
-  $("#new-chat").disabled = s.phase !== "idle" || !s.chat.rows.length;
+  // Another task needs the user: a mark on the task switcher.
+  $("#chats").classList.toggle("attn", (s.tasks || []).some((t) => t.state === "needs" && !t.focused));
+  // A new task can start while this one runs (it carries on in the task list).
+  $("#new-chat").disabled = !s.chat.rows.length;
   $("#setup").hidden = !setup;
   $("#sites").hidden = !sites;
   $("#tools").hidden = !tools;
@@ -843,18 +853,20 @@ function fit() {
   sendButtons();
 }
 
-/** Send shows once there's something to send; while the agent works, with its menu (Send now). */
+/** Send shows once there's something to send, with its menu (Run in background; Send now while
+ *  the agent works). */
 function sendButtons() {
   if (!state) return;
   const text = $("#input").value.trim();
   const busy = state.phase !== "idle";
   $("#send").disabled = !text;
   $("#send").hidden = busy && !text;
-  $("#send-more").hidden = !busy || !text;
+  $("#send-more").hidden = !text;
 }
 
-/** Send: with the next request. Send now (while it works): changes course at once. */
-function submit(now = false) {
+/** Send: with the next request. Send now (while it works): changes course at once. Run in
+ *  background: a task of its own that never changes what's on screen. */
+function submit(now = false, background = false) {
   if (dictation.listening) return; // the words aren't all in yet
   const input = $("#input");
   const { text: raw, mentions } = composer.value();
@@ -863,7 +875,8 @@ function submit(now = false) {
   const extra = { text };
   if (mentions.length) extra.mentions = mentions;
   if (historyChipOn()) extra.history = true;
-  send(now && state && state.phase !== "idle" ? "sendNow" : "send", extra);
+  if (background) extra.background = true;
+  send(now && !background && state && state.phase !== "idle" ? "sendNow" : "send", extra);
   composer.clear();
   historyOn = null;
   historyNote = false;
@@ -1028,10 +1041,10 @@ function promptAction(act, el) {
 }
 
 function sendMenu() {
-  openMenu($("#send-more"), [
-    { label: "Send", keys: MAC ? "↵" : "Enter", run: () => submit() },
-    { label: "Send now", keys: MAC ? "⌘↵" : "Ctrl+Enter", run: () => submit(true) },
-  ]);
+  const items = [{ label: "Send", keys: MAC ? "↵" : "Enter", run: () => submit() }];
+  if (state && state.phase !== "idle") items.push({ label: "Send now", keys: MAC ? "⌘↵" : "Ctrl+Enter", run: () => submit(true) });
+  items.push({ label: "Run in background", keys: MAC ? "⌥↵" : "Alt+Enter", run: () => submit(false, true) });
+  openMenu($("#send-more"), items);
   // Back to the composer once one is chosen.
   $("#menu").querySelectorAll(".mi").forEach((el) => el.addEventListener("click", () => $("#input").focus()));
 }
@@ -1082,7 +1095,9 @@ function voiceEdit() {
 function renderDock() {
   const s = state;
   const tab = s.tab;
-  const openChat = `<button class="dock-link" data-act="open">Open chat</button>`;
+  // Other tasks running: a pill that opens the panel on the task list.
+  const others = s.others ? `<button class="dock-pill" data-act="openTasks" title="Show every task">+${s.others} running</button>` : "";
+  const openChat = `${others}<button class="dock-link" data-act="open">Open chat</button>`;
   const showMe = tab && !s.here ? `<button class="dock-link" data-act="showMe">Show me</button>` : "";
   const where = tab && !s.here ? `<span class="dock-where">${favicon(tab)}<span>${esc(tab.title)}</span></span>` : "";
   const stop = `<button class="stop" data-act="stop"><span class="sq"></span>Stop<kbd>Esc</kbd></button>`;
@@ -1095,6 +1110,9 @@ function renderDock() {
   } else if (s.phase !== "idle" && s.paused) {
     const resume = `<button class="dock-link primary" data-act="resume">${resumeLabel(s.paused)}</button>`;
     html = `<div class="dock paused"><div class="dock-bar"><span class="node">${I.pause}</span><span class="dock-what">${esc(pausedText(s.paused))}</span>${where}<span class="vr"></span>${resume}${stop}${openChat}</div></div>`;
+  } else if (s.phase !== "idle" && s.task && s.task.startedBg) {
+    const show = `<button class="dock-link" data-act="open">Show</button>`;
+    html = `<div class="dock"><div class="dock-bar"><span class="node busy">${I.spinner}</span><span class="dock-what">Started in the background</span><span class="vr"></span>${others}${show}</div></div>`;
   } else if (s.phase !== "idle") {
     const step = s.step ? s.step[0].toUpperCase() + s.step.slice(1) : "Working";
     const takeOver = `<button class="dock-link" data-act="takeOver" title="Pause the agent and use its tab yourself">Take over</button>`;
@@ -1139,7 +1157,11 @@ function openMenu(anchor, items) {
       if (it === "-") return '<div class="ms"></div>';
       if (it.heading) return `<div class="mlabel">${esc(it.heading)}</div>`;
       const keys = it.keys ? `<kbd>${esc(it.keys)}</kbd>` : "";
-      const mi = `<button class="mi" role="menuitem" ${it.disabled ? "disabled" : ""}><span class="tick">${it.on ? I.check : it.icon || ""}</span><span class="l">${esc(it.label)}</span>${keys}</button>`;
+      // A task: its state's icon, its title and a line under it; the one on show is marked.
+      const tick = it.sub ? it.icon : it.on ? I.check : it.icon || "";
+      const label = it.sub ? `<span class="l"><span class="t">${esc(it.label)}</span><small>${esc(it.sub)}</small></span>` : `<span class="l">${esc(it.label)}</span>`;
+      const mi = `<button class="mi ${it.cls || ""} ${it.sub ? "two" : ""} ${it.sub && it.on ? "on" : ""}" role="menuitem" ${it.disabled ? "disabled" : ""} ${it.sub && it.on ? 'aria-current="true"' : ""}><span class="tick">${tick}</span>${label}${keys}</button>`;
+      if (it.stop) return `<div class="mi-row">${mi}<button class="mi-stop" title="Stop" aria-label="Stop ${esc(it.label)}"><span class="sq"></span></button></div>`;
       if (!it.del) return mi;
       // A chat: open it, or delete it with the button at its end.
       return `<div class="mi-row">${mi}<button class="mi-del" data-del="${esc(it.delId)}" title="Delete" aria-label="Delete ${esc(it.label)}" ${it.disabled ? "disabled" : ""}>${I.x}</button></div>`;
@@ -1161,6 +1183,14 @@ function openMenu(anchor, items) {
       e.stopPropagation();
       closeMenu();
       dels[i].del();
+    }),
+  );
+  // A running task's Stop leaves the list open: the others are still there to see.
+  const stops = actions.filter((it) => it.stop);
+  menu.querySelectorAll(".mi-stop").forEach((el, i) =>
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      stops[i].stop();
     }),
   );
   menu.hidden = false;
@@ -1203,18 +1233,55 @@ function modelMenu() {
   openMenu($("#model"), items);
 }
 
+/** A task's line under its title in the task list. */
+function taskLine(t) {
+  const ago = (secs) => (secs < 60 ? "just now" : secs < 3600 ? `${Math.floor(secs / 60)} min ago` : `${Math.floor(secs / 3600)} h ago`);
+  const where = t.tab && t.tab.host ? ` · ${t.tab.host}` : "";
+  const step = t.step ? ` · ${t.step[0].toUpperCase()}${t.step.slice(1)}` : "";
+  switch (t.state) {
+    case "run": return `Working${step}${where}`;
+    case "needs": return "Needs your OK";
+    case "paused": return "Paused";
+    case "waiting": return "Waiting to start";
+    case "stopped": return "Stopped";
+    case "failed": return "Didn't finish";
+    default: return t.ended == null ? "Done" : `Done · ${ago(t.ended)}`;
+  }
+}
+
+const TASK_ICON = { run: I.spinner, needs: I.hand, paused: I.pause, waiting: I.history, done: I.check, stopped: I.skip, failed: I.warn };
+const running = (t) => ["run", "needs", "paused", "waiting"].includes(t.state);
+
+/** The title's menu: the tasks of this run (pick one to show it, Stop a running one), New
+ *  task, then saved chats from before. */
 function chatsMenu() {
   const s = state;
   if (s.setup) return;
   const busy = s.phase !== "idle";
-  const items = [{ label: "New chat", icon: I.plus, disabled: busy || !s.chat.rows.length, run: () => send("newChat") }];
+  const items = [{ label: "New task", icon: I.plus, disabled: !s.chat.rows.length, run: () => send("newTask") }];
   if (s.chat.rows.length) items.push({ label: "Delete this chat", icon: I.x, disabled: busy, run: () => send("deleteChat", { id: s.chat.id }) });
+  const tasks = s.tasks || [];
+  if (tasks.length) {
+    items.push("-", { heading: "Tasks" });
+    for (const t of tasks) {
+      items.push({
+        label: t.title,
+        sub: taskLine(t),
+        icon: TASK_ICON[t.state] || "",
+        cls: `task ${t.state}`,
+        on: t.focused,
+        run: () => send("focusTask", { id: t.id }),
+        stop: running(t) ? () => send("stopTask", { id: t.id }) : null,
+      });
+    }
+    if (tasks.filter(running).length >= 2) items.push({ label: "Stop all", icon: I.x, cls: "stop-all", run: () => send("stopAll") });
+  }
   const history = s.history || [];
   if (history.length) {
     items.push("-", { heading: "Earlier" });
     const shown = allChats ? history : history.slice(0, MENU_CHATS);
     for (const c of shown) {
-      items.push({ label: c.title || "Untitled", disabled: busy, run: () => send("openChat", { id: c.id }), delId: c.id, del: () => send("deleteChat", { id: c.id }) });
+      items.push({ label: c.title || "Untitled", run: () => send("openChat", { id: c.id }), delId: c.id, del: () => send("deleteChat", { id: c.id }) });
     }
     if (shown.length < history.length) {
       items.push({ label: "More…", run: () => {
@@ -1228,7 +1295,7 @@ function chatsMenu() {
   if (s.keepChoices && s.keepChoices.length) {
     items.push("-", { heading: "Keep chats" });
     for (const k of s.keepChoices) items.push({ label: k.label, on: k.value === s.keepChats, run: () => send("keepChats", { keep: k.value }) });
-    items.push({ label: "Delete all chats…", disabled: busy, run: confirmDeleteAll });
+    items.push({ label: "Delete all chats…", disabled: busy || tasks.some(running), run: confirmDeleteAll });
   }
   openMenu($("#chats"), items);
 }
@@ -1259,6 +1326,13 @@ function render() {
   }
   if (mode === "dock") return renderDock();
   renderPanel();
+  // The dock's "+N running" opened the panel: show the task list.
+  const tasksSeq = state.tasksSeq ?? 0;
+  if (lastTasksSeq !== null && tasksSeq !== lastTasksSeq && !state.setup) {
+    allChats = false;
+    chatsMenu();
+  }
+  lastTasksSeq = tasksSeq;
   if (state.focus !== lastFocus) {
     lastFocus = state.focus;
     const target = state.setup ? $('#setup input[name="key"]') || $("#setup .option") : state.memory ? null : $("#input");
@@ -1467,7 +1541,7 @@ holdToTalk($("#mic"), send);
 $("#input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    submit(MAC ? e.metaKey : e.ctrlKey);
+    submit(MAC ? e.metaKey : e.ctrlKey, e.altKey);
   }
 });
 $("#send-more").addEventListener("click", (e) => {
@@ -1488,7 +1562,11 @@ $("#chats").addEventListener("click", (e) => {
     chatsMenu();
   } else closeMenu();
 });
-$("#new-chat").addEventListener("click", () => send("newChat"));
+$("#new-chat").addEventListener("click", () => send("newTask"));
+// Esc stops the task the panel shows only while the panel has focus (the host's Esc otherwise
+// goes to the task in the active tab).
+window.addEventListener("focus", () => mode === "panel" && send("panelFocus", { on: true }));
+window.addEventListener("blur", () => mode === "panel" && send("panelFocus", { on: false }));
 $("#close").addEventListener("click", () => send("close"));
 $("#stop").addEventListener("click", () => send("stop"));
 
@@ -1545,7 +1623,8 @@ document.addEventListener("keydown", (e) => {
 });
 
 $("#new-chat").innerHTML = I.plus;
-$("#new-chat").title = "New chat";
+$("#new-chat").title = "New task";
+$("#new-chat").setAttribute("aria-label", "New task");
 $("#close").innerHTML = I.x;
 $("#close").title = `Close (${keyLabel("Ctrl+J")})`;
 $("#chats").insertAdjacentHTML("beforeend", I.chev);

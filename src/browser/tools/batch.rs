@@ -274,14 +274,14 @@ pub(in crate::browser) fn batch_done(steps: &[Value], results: &[StepResult], pl
 
 impl Browser {
     fn batch_set(&mut self, b: Batch) {
-        if let Some(op) = self.agent.op.as_mut() {
+        if let Some(op) = self.agent.t.op.as_mut() {
             op.act = Act::Batch(Box::new(b));
         }
     }
 
     fn batch_sleep(&mut self, b: Batch, d: Duration) -> bool {
         self.batch_set(b);
-        if let Some(op) = self.agent.op.as_mut() {
+        if let Some(op) = self.agent.t.op.as_mut() {
             op.stage = Stage::Sleep(Instant::now() + d);
         }
         true
@@ -289,7 +289,7 @@ impl Browser {
 
     /// Move a batch along: look at every target, settle after a step, run the next step, or end.
     pub(super) fn batch_go(&mut self, mut b: Batch) -> bool {
-        let Some(op) = &self.agent.op else { return false };
+        let Some(op) = &self.agent.t.op else { return false };
         let (tab, row) = (op.tab, op.row);
         if b.targets.is_empty() {
             let steps: Vec<Value> = b.steps.iter().map(|s| if s["do"] == "press" { json!({}) } else { ref_args(&s["ref"]) }).collect();
@@ -328,7 +328,7 @@ impl Browser {
             Stage::Touch(_) => self.batch_touched(b, &v),
             Stage::Run => self.batch_settled(b, v),
             stage => {
-                if let Some(op) = self.agent.op.as_mut() {
+                if let Some(op) = self.agent.t.op.as_mut() {
                     op.stage = stage;
                 }
                 true
@@ -341,7 +341,7 @@ impl Browser {
         if v["ok"] != true {
             return self.op_fail(&page_error(&v));
         }
-        let Some(op) = &self.agent.op else { return false };
+        let Some(op) = &self.agent.t.op else { return false };
         let tab = op.tab;
         let url = self.tab(tab).map(|t| t.url.clone()).unwrap_or_default();
         let origin = policy::origin_of(&url);
@@ -362,7 +362,7 @@ impl Browser {
             checks.push((verb, target, t["row"].as_str().unwrap_or_default().to_string()));
         }
         // Text read on another site is typed with type_text, which asks first (11).
-        if let Some((step, from)) = cross_site_step(&origin, &b.steps, &self.agent.watch.reads) {
+        if let Some((step, from)) = cross_site_step(&origin, &b.steps, &self.agent.t.watch.reads) {
             return self.op_fail(&format!(
                 "Nothing ran: step {} types text the agent read on {}. Type that with type_text instead, which asks the user first.",
                 step + 1,
@@ -383,7 +383,7 @@ impl Browser {
                 self.op_fail(&format!("Nothing ran: step {}{r} isn't allowed. {why}", step + 1))
             }
             BatchDecision::Ask(a) => {
-                let op = self.agent.op.take().expect("checked above");
+                let op = self.agent.t.op.take().expect("checked above");
                 self.agent_ask(op.call, op.row, a, Some(tab))
             }
         }
@@ -398,7 +398,7 @@ impl Browser {
             b.record(StepResult::Failed(page_error(&loc)));
             return self.batch_go(b);
         }
-        let Some(op) = &self.agent.op else { return false };
+        let Some(op) = &self.agent.t.op else { return false };
         let tab = op.tab;
         let url = self.tab(tab).map(|t| t.url.clone()).unwrap_or_default();
         let (verb, target) = page_target(tool_of(&what), &step, &loc);
@@ -470,7 +470,7 @@ impl Browser {
     /// The page after a step: quiet yet (or waited long enough)? Did the box change? Same page?
     fn batch_settled(&mut self, mut b: Batch, v: Value) -> bool {
         let Some((since, verify)) = b.settling else { return self.batch_go(b) };
-        let Some(op) = &self.agent.op else { return false };
+        let Some(op) = &self.agent.t.op else { return false };
         let url = self.tab(op.tab).map(|t| t.url.clone()).unwrap_or_default();
         let step_no = b.next;
         if v["fresh"] == true || v["ok"] != true || (url != b.url && !url.is_empty()) {
@@ -493,7 +493,7 @@ impl Browser {
 
     /// All steps done (or the batch stopped): the summary, and what changed on the page.
     fn batch_finish(&mut self, mut b: Batch, ask_page: bool) -> bool {
-        let Some(op) = &self.agent.op else { return false };
+        let Some(op) = &self.agent.t.op else { return false };
         let tab = op.tab;
         b.results.resize(b.steps.len(), StepResult::NotRun);
         let summary = batch_summary(&b.steps, &b.results, &b.url, b.ended.as_deref());
@@ -504,7 +504,7 @@ impl Browser {
         }
         let checks_only = b.steps.iter().all(|s| s["do"] == "check" || s["do"] == "uncheck");
         let undo = (checks_only && !b.undo.is_empty()).then(|| Undo::Checks(tab, std::mem::take(&mut b.undo)));
-        if let Some(op) = self.agent.op.as_mut() {
+        if let Some(op) = self.agent.t.op.as_mut() {
             op.text = Some(text);
             op.undo = undo;
         }

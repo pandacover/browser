@@ -31,6 +31,8 @@ pub enum WorkerEvent {
     Memory { run: u64, result: Result<Turn, ProviderError> },
     /// A connected server listed its tools, answered a call, or needs or finished a sign-in.
     Mcp(super::mcp::manager::Event),
+    /// The user clicked a task's system notification (spec 08), from the platform's thread.
+    NotificationClicked(u64),
 }
 
 pub type Post = fn(WorkerEvent);
