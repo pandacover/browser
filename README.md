@@ -2,11 +2,16 @@
 
 A lightweight browser for Windows and macOS: a small native Rust shell around the system's
 web engine, Microsoft Edge WebView2 on Windows and WebKit (Safari's engine) on macOS. Tabs live
-in a vertical sidebar written in HTML/CSS, and the page sits as a card beside it, in a
-window with no standard title bar. A toolbar across the top of the card holds the sidebar
+in a vertical sidebar written in HTML/CSS, and the page sits flush beside it, in a
+window with no standard title bar. A toolbar across the top of the page holds the sidebar
 button, back, forward, reload, the omnibox (the page's address, with copy link inside it), the
-bookmark star beside it, an extensions button (a placeholder for now) and the window buttons.
+bookmark star beside it, Split, the **Agent** button and the window buttons.
 The sidebar's title is the current space, a selector for switching spaces. (It has no product name yet; the UI deliberately shows none.)
+
+An **agent** is built in: ask it in the panel (Ctrl+J), from the command bar or on the new tab
+page, and it reads your tabs and acts in them (opens, reads, clicks, types, organizes tabs and
+spaces), asking first before anything risky. It runs on your own Anthropic or OpenAI key, or
+your ChatGPT plan. See [The agent](#the-agent).
 
 Arc-style tab handling: **spaces** (separate sets of tabs, each with a name and color),
 **pinned tabs** above a line and **today tabs** below it, today tabs left unseen for 12 hours
@@ -40,6 +45,10 @@ cargo run
 |---|---|
 | `src/main.rs` | Picks the platform and starts it |
 | `src/browser.rs` | The browser itself, the same on both systems: tabs, spaces, pinning, archiving, split view, layout and the sidebar slide, UI messaging, tab sleeping, fullscreen. Everything native goes through `platform::Host` (the window, its panes, timers) and `platform::View` (one webview) |
+| `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop) |
+| `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
+| `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
+| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`) |
 | `src/library.rs` | History, bookmarks and archived tabs, and the search over them (unit tested) |
 | `src/session.rs` | Profile folder; saving and restoring spaces, tabs, the split, sidebar and window placement; where the library is kept |
 | `src/theme.rs` | Light/dark palette shared with the CSS |
@@ -48,12 +57,16 @@ cargo run
 | `src/mac/mod.rs` | macOS: the window (tao), WebKit webviews (wry), pane views, the menu bar and its shortcuts (muda), timers |
 | `build.rs`, `app.manifest` | Embeds the Windows app manifest (OS compatibility, DPI awareness, modern dialogs) |
 | `ui/chrome.html` `.css` `.js` | Sidebar: the space selector (its title), pinned and today tabs with their hover buttons, tab and space menus, space dots, archive button (its own webview, at `https://browser.ui/` on Windows and `browser://ui/` on macOS) |
-| `ui/toolbar.html` `.css` `.js` | The toolbar across the top of a page card: the sidebar button (first card), back, forward, reload, the omnibox with copy link, the bookmark star, the extensions placeholder, the window buttons (last card). One webview per card (two in split view), each showing the tab in its card |
-| `ui/command.html` `.css` `.js` | Command bar (Ctrl+T / Ctrl+L): address or search, open tabs, bookmarks and history; also the archive search |
+| `ui/toolbar.html` `.css` `.js` | The toolbar across the top of a page card: the sidebar button (first card), back, forward, reload, the omnibox with copy link, the bookmark star, Split, the Agent button and the window buttons (last card). One webview per card (two in split view), each showing the tab in its card |
+| `ui/command.html` `.css` `.js` | Command bar (Ctrl+T / Ctrl+L): address or search, ask the agent, open tabs, actions, bookmarks and history; also the archive search |
 | `ui/address.js` | Turns typed text into a URL or search |
-| `ui/newtab.html` | New tab page (a quiet clock and date) |
+| `ui/newtab.html` | New tab page: "Where to next?", one box to ask the agent or go to a site, and a few recent sites |
+| `ui/agent.html` `.css` `.js` | The agent: the panel beside the page, and the dock over the page while it works with the panel closed (one page, two modes) |
+| `ui/agent-page.js` | Injected into web pages for the agent: reads the page, finds and locates elements, types, scrolls, and draws the agent's pointer |
+| `ui/tokens.css`, `ui/fonts/` | Shared colors, type and spacing for every UI page; Inter (OFL), bundled |
+| `ui/prototype/agent-native.html` | The design prototype the UI follows |
 | `ui/mac-host.js` | macOS: gives the UI pages the `chrome.webview` object they use on Windows, over wry's IPC |
-| `tests/` | `address.test.js` (unit), `ui.mjs` (sidebar, toolbar and command bar pages, headless, fake host), `e2e.mjs` (drives the real browser, Windows) |
+| `tests/` | `address.test.js` (unit), `ui.mjs` (sidebar, toolbar, command bar, new tab and agent pages, headless, fake host), `agent-page.mjs` (the page script against `tests/fixtures/agent/`, headless), `e2e.mjs` (drives the real browser, Windows) |
 
 ### How it fits together
 
@@ -70,20 +83,23 @@ cargo run
   `navigate, back, forward, reload, stop, newTab, closeTab, activate, moveTab {id, to, pinned?}, reopenTab, toggleMute, focusContent, reloadUi`,
   `pin, unpin, resetPin, setPinHere, clearToday, openArchive, toggleBookmark, splitWith {id}, separate, toggleSplit`,
   `switchSpace, newSpace, renameSpace, spaceColor, deleteSpace, moveToSpace {id, space}`,
-  plus `openCommandBar, toggleSidebar, sidebarWidth, minimize, maximize, close, dragWindow` for the window.
-  Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark` (plus
+  plus `openCommandBar, toggleSidebar, sidebarWidth, minimize, maximize, close, dragWindow` for the window,
+  and `search` (the search row) and `askAboutTab {id}` for the agent.
+  Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark, toggleSplit, toggleAgent` (plus
   `ready, toggleSidebar, minimize, maximize, close, dragWindow, reloadUi`), and gets
-  `{type: "state", tab, bookmarked, inactive, color, sidebarButton, windowButtons, sidebar, maximized}`
+  `{type: "state", tab, bookmarked, inactive, color, sidebarButton, windowButtons, sidebar, maximized, split, agent, running}`
   for the tab in its card. The first card's toolbar has the sidebar button and the last one's
   (the right card in split view) the window buttons. Its page commands act on that tab, which first becomes the active one (in
   split view, the other side may be active), so Ctrl+L from either card edits that card's address.
   The command bar sends `present {height}`, `height`, `query {text, seq}` (answered with
-  `{type: "suggestions", seq, items}`), `submit {url, newTab}`, `switchTab {id}`, `restore {url}` and `close`.
+  `{type: "suggestions", seq, items}`), `submit {url, newTab}`, `switchTab {id}`, `restore {url}`,
+  `ask {text}` (to the agent), `runAction {name}` (one of the `actions` it was opened with) and `close`.
+  The new tab page sends `{cmd: "ask" | "go", text}` and gets `{type: "ntp", tiles}`; no other web page can send messages.
 - **Split view:** a second card pane sits right beside the first, a 1 DIP hairline apart (the window's color, so two pages or toolbars of the same color don't merge). The right-hand tab's webview is moved
   into it (on Windows, its host window is reparented with `SetParent`), and back when the split ends. A split shows whenever one of its
   tabs is the active tab; a click into the other side makes that side active (`GotFocus`), and so
   does using its toolbar. Each card has its own toolbar; the inactive side's address is dimmed.
-- **Card toolbars:** each card pane holds a compact toolbar webview along its top (30 DIP) and the tab's
+- **Card toolbars:** each card pane holds a toolbar webview along its top (52 DIP) and the tab's
   page below it, so the two never overlap. The second card's toolbar exists from the start and
   follows the split's right-hand tab even while the split isn't on screen, so it's drawn when a
   split shows.
@@ -91,14 +107,12 @@ cargo run
   snapping, shadow and rounded corners. The sidebar's top row is the title bar (`app-region: drag`),
   and so is the empty space in each card's toolbar. The window buttons are drawn by the last
   card's toolbar, at its right end.
-  The page card is a child window; the 8 px margin around it belongs
-  to the main window, which uses it for resizing, dragging, and (left edge) revealing a hidden sidebar.
-- **Card corners:** a single card has all four corners rounded (8 DIP); in split view only the corners
-  away from the seam are, so the two cards meet square (`rounded_corners` in `src/browser.rs`).
-  On Windows a window region can't anti-alias (it showed jagged pixels), so each corner is a small
-  layered, click-through child window above the cards and below the sidebar, painted in the window's
-  color outside an anti-aliased arc. They're moved in the same batch as the cards. On macOS the
-  card's layer rounds itself (`cornerRadius` with `maskedCorners`). In full screen nothing is rounded.
+  The page card is a child window that sits flush against the sidebar and the window's edges
+  (`CARD_MARGIN_DIP` and `CARD_RADIUS_DIP` are 0). With the sidebar hidden, a 6 DIP strip along
+  the left edge stays the main window's, and touching it slides the sidebar out.
+- **Card corners:** the cards are square now. The code that rounds them is kept
+  (`rounded_corners` in `src/browser.rs`; small layered corner windows on Windows, the layer's
+  `cornerRadius` on macOS) and works again if `CARD_RADIUS_DIP` is raised.
 - **No flicker:**
   - The UI webviews never stop rendering. A hidden webview drops its picture and shows an empty
     frame when it comes back, so a hidden sidebar is just moved off the left edge, and in full
@@ -134,15 +148,51 @@ cargo run
 - **Sidebar toggle (Ctrl+S)** slides, paced by `DwmFlush` so it moves on every screen refresh.
   Hiding: the page grows underneath at once and the sidebar slides away over it. Showing: the page
   makes room and the sidebar slides in. The hover-to-peek slide uses the same animation.
-  The button lives in the first card's toolbar. A slid-out sidebar covers it, so the sidebar
-  draws the same button in the same spot (the host sends where the card starts, `cardLeft` and
-  `cardTop`), and it never leaves the screen.
+  The button sits at the left end of the sidebar's top row while the sidebar is shown, and at
+  the left end of the first card's toolbar while it's hidden: the same spot both times, so
+  pressing it twice needs no mouse move. A slid-out sidebar shows its own button there too.
 - **Command bar** is a top-level popup owned by the main window, so Windows gives it real rounded
   corners and a shadow. Losing activation (clicking the page, Alt+Tab) closes it. It only takes the
   foreground if the browser already has it.
 - **UI edits don't need a rebuild:** `ui/` is served from the source folder in development. Press
   **Ctrl+Shift+F5** in the browser to reload the UI.
-  - The colors in `theme.rs` must match `--strip` (chrome.css), `--bar` (toolbar.css), `--panel` (command.css) and `--bg` (newtab.html).
+  - The colors in `theme.rs` must match the tokens in `ui/tokens.css` (`--strip`, `--page`, `--panel`, `--bar`).
+
+### The agent
+
+- **Where:** the **Agent** button (Ctrl+J / ⌘J) opens the panel beside the page, in the last card,
+  under its toolbar. Ask it there, from the command bar (type anything that isn't an address
+  and pick "Ask the agent: …"), from the new tab page, or from a tab's right-click menu ("Ask the
+  agent"). With the panel closed, a small **dock** over the bottom of the page shows what it is
+  doing, its questions, and a Stop button; it goes away a few seconds after the task ends.
+- **What runs it:** the first time, the panel asks: your Anthropic key, your OpenAI key, or
+  **Continue with ChatGPT** (Sign in with ChatGPT opens a tab the agent can't see or touch, and
+  uses your Plus or Pro plan). Keys and sign-in tokens go only into Windows Credential Manager or
+  the macOS Keychain, never into the profile's files or a web page. The panel shows only the
+  last four characters. Settings (provider, model, effort, allowed sites) are in `agent.json` in
+  the profile. The model and effort are picked under the message box.
+- **What it can do:** see your tabs and spaces; open, switch, close, pin, mute and move tabs;
+  make, rename, recolor and delete spaces; split view; search history, bookmarks and the archive,
+  and reopen archived tabs; go to addresses, back and forward; read a page (its text plus
+  numbered elements), find on a page, click, type, choose options, press keys, scroll, wait, and
+  take a screenshot (Windows). Each step shows in the panel; steps that changed the
+  browser have **Undo**. Steps fold into "N steps · S s" when a task ends. At most 60 steps per
+  message. Stop (or Esc anywhere in the browser while it works) ends the task.
+- **How it acts on pages:** on Windows, clicks and key presses are real input (the DevTools
+  protocol's `Input.dispatch*`), aimed where `ui/agent-page.js` located the element; typing and
+  choosing options go through the page script. On macOS all of it goes through the page script.
+  A pointer drawn over the page shows where it acts. Pages the agent reads are fenced as
+  untrusted content in what the model sees.
+- **When it asks first** (`src/agent/policy.rs`):
+  - clicking or typing on a site the first time (once per site; "Allow on example.com" is remembered);
+  - every time for targets the page script marks as buying, paying, sending, deleting,
+    submitting or signing in;
+  - before going to an address it made up itself, unless it's a plain site address, a link it
+    read on a page, or a site you named or allowed (an address can carry data out);
+  - before anything that can't be undone (deleting a space).
+  It never touches password fields, the ChatGPT sign-in tab, or the browser's own pages. Enter
+  answers yes to a question, Esc no.
+- **Chats:** the chat menu (the panel's title) starts a new chat or reopens one of the last 20.
 
 ### Spaces, pinned tabs and the archive
 
@@ -207,9 +257,11 @@ The same sidebar, spaces, pinned and today tabs, archive, split view, command ba
 bookmarks and session. What's different:
 
 - **Window:** the native traffic lights sit at the top left of the sidebar (the card toolbar's
-  window buttons are hidden) and hide with it. The slid-out sidebar doesn't repeat the sidebar
-  button there, since the traffic lights are in that corner. Drag the sidebar's top row (or empty space in a
-  card's toolbar) to move the window.
+  window buttons are hidden) and hide with it; the sidebar's top row starts after them, so its
+  button sits to their right. Drag the sidebar's top row (or empty space in a card's toolbar)
+  to move the window.
+- **The agent** works the same, except that it clicks and types through the page script (WebKit
+  has no DevTools protocol here) and takes no screenshots. ⌘J opens it; keys go in the Keychain.
 - **Shortcuts are menu items** with ⌘ (see the table below), which also makes copy, paste,
   undo and select all work in pages. The sidebar's hints show ⌘ too.
 - **Full screen** (⌃⌘F) fills the screen in place. The green button still gives macOS's own
@@ -238,6 +290,8 @@ bookmarks and session. What's different:
 | F5, Ctrl+R | ⌘R | Reload |
 | Alt+Left / Alt+Right | ⌘[ / ⌘] | Back / forward |
 | Ctrl+S | ⌘S | Hide / show the sidebar |
+| Ctrl+J | ⌘J | Open / close the agent panel |
+| Esc | Esc | While the agent works: stop it (or answer "no" to its question) |
 | F11 | ⌃⌘F | Full screen |
 | Ctrl+F, Ctrl+P, Ctrl+plus/minus | | Find, print, zoom (built into WebView2; not on macOS yet) |
 |  | ⌘Q, ⌘M, ⌘H | Quit, minimize, hide (macOS menus) |
@@ -262,6 +316,11 @@ cargo test
 node tests/ui.mjs          # sidebar and command bar in a headless Chromium, with a fake host
 $env:BROWSER_ENGINE="webkit"; node tests/ui.mjs   # the same in WebKit, the macOS engine
                                                   # (npx playwright install webkit first)
+node tests/agent-page.mjs  # the agent's page script on test pages (BROWSER_ENGINE=webkit too)
+
+# the agent against the real services, with the key or ChatGPT sign-in the browser saved
+# (uses your key or plan; a provider with nothing saved is skipped)
+cargo test live_ -- --ignored --nocapture --test-threads=1
 
 # end-to-end (Windows): start the browser with a debug port and a throwaway profile, then run the suite
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9222"
@@ -286,7 +345,11 @@ fullscreen checks (they take focus and briefly cover the screen).
 
 ## Not built yet
 
-- Extensions: the toolbar's extensions button is a placeholder and does nothing yet.
+- Extensions.
+- The agent: MCP servers and other tools beyond the browser's own; screenshots on macOS (WebKit
+  has no DevTools protocol here). Sign in with ChatGPT has been tested live (`live_` tests:
+  every listed model, tool calls and screenshots, token refresh); the Anthropic API and an
+  OpenAI key haven't, and the tools haven't run in a live window yet.
 - Settings page, downloads panel (WebView2's built-in download popup works), a list for managing
   bookmarks (for now: search for one, open it, press Ctrl+D), importing from other browsers.
 - Arc extras not done: folders, favorites (tiles shared by all spaces), a separate profile

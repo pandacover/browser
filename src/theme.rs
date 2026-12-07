@@ -6,13 +6,13 @@ pub type Rgb = (u8, u8, u8);
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
-    /// Window and sidebar color. Must match `--strip` in ui/chrome.css.
+    /// Window and sidebar color. Must match `--strip` in ui/tokens.css.
     pub strip: Rgb,
-    /// New tab page background. Must match `--bg` in ui/newtab.html.
+    /// New tab page and agent panel background (`--page` in ui/tokens.css).
     pub page: Rgb,
-    /// Command bar background. Must match `--panel` in ui/command.css.
+    /// Command bar and agent dock background (`--raised` in ui/tokens.css).
     pub panel: Rgb,
-    /// The toolbar across the top of each page card. Must match `--bar` in ui/toolbar.css.
+    /// The toolbar across the top of each page card. `--bar` in ui/tokens.css.
     pub toolbar: Rgb,
 }
 
@@ -21,18 +21,18 @@ impl Palette {
         if dark {
             Palette {
                 dark,
-                strip: (0x18, 0x18, 0x1b),
-                page: (0x21, 0x21, 0x25),
-                panel: (0x26, 0x26, 0x2b),
-                toolbar: (0x22, 0x22, 0x26),
+                strip: (0x0f, 0x0f, 0x0f),
+                page: (0x0a, 0x0a, 0x0a),
+                panel: (0x17, 0x17, 0x17),
+                toolbar: (0x0a, 0x0a, 0x0a),
             }
         } else {
             Palette {
                 dark,
-                strip: (0xe8, 0xe8, 0xec),
-                page: (0xfa, 0xfa, 0xfb),
+                strip: (0xfa, 0xfa, 0xfa),
+                page: (0xff, 0xff, 0xff),
                 panel: (0xff, 0xff, 0xff),
-                toolbar: (0xf7, 0xf7, 0xf9),
+                toolbar: (0xff, 0xff, 0xff),
             }
         }
     }

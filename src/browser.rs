@@ -28,34 +28,48 @@
 //! drains the queue. This avoids re-entrancy problems when a webview call fires another
 //! event synchronously.
 
+mod agent_run;
+mod tools;
+
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     path::PathBuf,
+    sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
 
 use crate::{
+    actions::SPACE_COLORS,
+    agent::worker::WorkerEvent,
     library::{Library, Page},
-    platform::{self, COMMAND_URL, Host, NEW_TAB_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
+    platform::{self, AGENT_URL, COMMAND_URL, Host, NEW_TAB_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
     session,
     theme::{Palette, Rgb},
 };
 
-/// Gap around the page card, in device-independent pixels.
-pub const CARD_MARGIN_DIP: i32 = 8;
-/// Corner radius of the page card. In split view only the outer corners are rounded; the two
-/// cards meet square at the seam (`rounded_corners`).
-pub const CARD_RADIUS_DIP: i32 = 8;
+/// Gap around the page card, in device-independent pixels. None: the card sits flush against
+/// the sidebar and the window's edges.
+/// (Only the Windows frame reads it; on macOS the card has no margin to draw.)
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub const CARD_MARGIN_DIP: i32 = 0;
+/// Corner radius of the page card (none while it's flush). In split view only the outer
+/// corners would be rounded; the two cards meet square at the seam (`rounded_corners`).
+pub const CARD_RADIUS_DIP: i32 = 0;
+/// With the sidebar hidden, a strip this wide stays along the window's left edge: touching
+/// it slides the sidebar out.
+const RAIL_DIP: i32 = 6;
 /// Height of the toolbar across the top of each page card (`#toolbar` in ui/toolbar.css fills it).
-const TOOLBAR_HEIGHT_DIP: i32 = 30;
+const TOOLBAR_HEIGHT_DIP: i32 = 52;
+/// The agent panel, beside the page in the last card.
+const AGENT_PANEL_DIP: i32 = 372;
 /// The seam between the two cards of a split: the window's color shows through it as a
 /// hairline, so two pages (or toolbars) of the same color don't run into each other.
 const SPLIT_DIVIDER_DIP: i32 = 1;
 /// Sidebar width in device-independent pixels; the user can drag its edge.
-const SIDEBAR_DEFAULT_DIP: i32 = 252;
+const SIDEBAR_DEFAULT_DIP: i32 = 256;
 const SIDEBAR_MIN_DIP: i32 = 200;
 const SIDEBAR_MAX_DIP: i32 = 420;
 const TIMER_SUSPEND: TimerId = 1;
@@ -70,6 +84,8 @@ const HIDE_TIMEOUT_MS: u32 = 150;
 /// Hides the outgoing tab even if the incoming one never confirmed it had drawn.
 const TIMER_SWAP: TimerId = 6;
 const SWAP_TIMEOUT_MS: u32 = 200;
+/// Checks the agent's page calls for timeouts while any are waiting.
+const TIMER_AGENT: TimerId = 7;
 /// Prefix of the message a page sends (through a script we run) once it has drawn a frame.
 pub const FRAME_MESSAGE: &str = "__browser_frame_";
 const PEEK_TICK_MS: u32 = 10;
@@ -98,9 +114,9 @@ const LIBRARY_SAVE_EVERY: Duration = Duration::from_secs(10);
 /// that are already open as tabs).
 const COMMAND_SUGGESTIONS: usize = 10;
 const ARCHIVE_RESULTS: usize = 40;
-/// Space colors; the sidebar offers the same list (`SPACE_COLORS` in ui/chrome.js).
-const SPACE_COLORS: [&str; 8] = ["#5b6cf0", "#e5484d", "#30a46c", "#f08c2e", "#8e4ec6", "#0d9fb8", "#d6409f", "#71717a"];
 const MAX_SPACE_NAME: usize = 40;
+/// How long the Archive button says how many tabs it just took.
+const ARCHIVED_FLASH: Duration = Duration::from_secs(6);
 const WHITE: Rgb = (255, 255, 255);
 /// Reads the page's background color, so the frame or two before a resized page is drawn
 /// again is filled with a matching color instead of a contrasting strip.
@@ -211,6 +227,12 @@ pub enum Event {
     Command(Command),
     CommandBarDeactivated,
     Resize,
+    /// A script or DevTools call for the agent finished: its request number and result (JSON).
+    Script(u64, Result<String, String>),
+    /// The new tab page in this tab asked for something ("ask" the agent, "go" somewhere).
+    NewTabMessage(TabId, String),
+    /// From a worker thread (a model request, a sign-in).
+    Agent(WorkerEvent),
 }
 
 /// The browser's own HTML surfaces.
@@ -220,6 +242,10 @@ pub enum Surface {
     CommandBar,
     /// The toolbar of card pane 0 or 1 (the right side of a split).
     Toolbar(usize),
+    /// The agent panel, beside the page in the last card.
+    Agent,
+    /// The agent's dock: a small card over the page while it works with the panel closed.
+    AgentDock,
 }
 
 impl Surface {
@@ -228,6 +254,7 @@ impl Surface {
             Surface::Sidebar => UI_URL,
             Surface::CommandBar => COMMAND_URL,
             Surface::Toolbar(_) => TOOLBAR_URL,
+            Surface::Agent | Surface::AgentDock => AGENT_URL,
         }
     }
 }
@@ -254,6 +281,10 @@ pub enum Command {
     ToggleSplit,
     /// Alt+1…9: 0-based index into the spaces.
     SelectSpace(usize),
+    /// Open or close the agent panel.
+    ToggleAgent,
+    /// Esc while the agent works: say no to its question, or stop it.
+    StopAgent,
 }
 
 /// Window commands from the UI. They run after the current batch of events, once `Browser`
@@ -293,11 +324,23 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// How far along a tab last used at `last_used` is toward being archived, from 0 (just used)
+/// to 1, in steps of a tenth so the sidebar isn't sent a new state every second.
+fn aging(now: u64, last_used: u64, archive_after: u64) -> f64 {
+    let f = now.saturating_sub(last_used) as f64 / archive_after.max(1) as f64;
+    (f.min(1.0) * 10.0).floor() / 10.0
+}
+
 thread_local! {
     static QUEUE: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static BROWSER: RefCell<Option<Browser>> = const { RefCell::new(None) };
     static WINDOW_ACTIONS: RefCell<Vec<WindowAction>> = const { RefCell::new(Vec::new()) };
+    /// The agent is working (Esc stops it), readable without borrowing the browser.
+    static AGENT_BUSY: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Events from worker threads, moved into `QUEUE` when the UI thread drains it.
+static WORKER_QUEUE: Mutex<VecDeque<WorkerEvent>> = Mutex::new(VecDeque::new());
 
 /// Queue an event for the UI thread. Safe to call from any webview callback.
 pub fn post(event: Event) {
@@ -305,7 +348,23 @@ pub fn post(event: Event) {
     platform::wake();
 }
 
+/// Queue an event from a worker thread, and wake the UI thread.
+pub fn post_from_worker(event: WorkerEvent) {
+    if let Ok(mut q) = WORKER_QUEUE.lock() {
+        q.push_back(event);
+    }
+    platform::wake_any_thread();
+}
+
+pub fn agent_busy() -> bool {
+    AGENT_BUSY.get()
+}
+
 pub fn drain_events() {
+    let from_workers: Vec<WorkerEvent> = WORKER_QUEUE.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
+    if !from_workers.is_empty() {
+        QUEUE.with(|q| q.borrow_mut().extend(from_workers.into_iter().map(Event::Agent)));
+    }
     loop {
         let Some(event) = QUEUE.with(|q| q.borrow_mut().pop_front()) else {
             break;
@@ -408,6 +467,8 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         swap_pending: None,
         retiring_rects: [Rect::default(); 2],
         closing: Vec::new(),
+        agent: agent_run::AgentUi::load(),
+        archived_flash: None,
     };
 
     let mut maximized = false;
@@ -665,6 +726,10 @@ pub struct Browser {
     retiring_rects: [Rect; 2],
     /// On-screen views of tabs that were just closed, for the next `sync_views`.
     closing: Vec<Retiring>,
+    /// The agent, its panel and dock.
+    agent: agent_run::AgentUi,
+    /// How many tabs were just archived for being left alone, and when.
+    archived_flash: Option<(usize, Instant)>,
 }
 
 impl Browser {
@@ -679,6 +744,8 @@ impl Browser {
                 // size) by the time a split first shows.
                 self.create_ui_view(Surface::Toolbar(0));
                 self.create_ui_view(Surface::Toolbar(1));
+                self.create_ui_view(Surface::Agent);
+                self.create_ui_view(Surface::AgentDock);
                 let visible = self.visible_tabs();
                 let wanted: Vec<TabId> =
                     self.tabs.iter().filter(|t| !t.suspended || visible.contains(&t.id)).map(|t| t.id).collect();
@@ -707,6 +774,10 @@ impl Browser {
             Event::UiMessage(Surface::Sidebar, msg) => self.on_ui_message(&msg),
             Event::UiMessage(Surface::CommandBar, msg) => self.on_command_message(&msg),
             Event::UiMessage(Surface::Toolbar(pane), msg) => self.on_toolbar_message(pane, &msg),
+            Event::UiMessage(surface @ (Surface::Agent | Surface::AgentDock), msg) => self.on_agent_message(surface, &msg),
+            Event::Script(req, result) => self.on_script(req, result),
+            Event::NewTabMessage(id, msg) => self.on_new_tab_message(id, &msg),
+            Event::Agent(ev) => self.on_worker(ev),
             Event::TabUpdated(id) => self.refresh_tab(id),
             Event::TabNavigating(id, uri) => {
                 if let Some(tab) = self.tab_mut(id) {
@@ -723,6 +794,7 @@ impl Browser {
                 if let Some(tab) = self.tab_mut(id) {
                     tab.loading = false;
                 }
+                self.on_tab_loaded_for_agent(id);
                 self.read_tab_background(id);
                 // Engines without a favicon API (WebKit) ask the page for its icon instead.
                 if let (Some(script), Some(view)) = (platform::FAVICON_SCRIPT, self.tab(id).and_then(|t| t.view.clone())) {
@@ -797,6 +869,8 @@ impl Browser {
             Surface::Sidebar => self.palette.strip,
             Surface::CommandBar => self.palette.panel,
             Surface::Toolbar(_) => self.palette.toolbar,
+            Surface::Agent => self.palette.page,
+            Surface::AgentDock => self.palette.panel,
         }
     }
 
@@ -828,6 +902,12 @@ impl Browser {
                 self.toolbars[pane] = Some(view);
                 self.toolbar_bounds[pane] = Rect::default();
             }
+            Surface::Agent | Surface::AgentDock => {
+                let i = usize::from(surface == Surface::AgentDock);
+                self.agent.views[i] = Some(view);
+                self.agent.bounds[i] = Rect::default();
+                self.agent.pane = 0;
+            }
         }
         self.layout();
         Ok(())
@@ -845,6 +925,13 @@ impl Browser {
                 self.ui_dirty = true;
             }
             "openCommandBar" => self.run(Command::EditAddress),
+            // The sidebar's "Search tabs or ask" box.
+            "search" => self.run(Command::NewTab),
+            "askAboutTab" => {
+                if let Some(id) = id {
+                    self.ask_about_tab(id);
+                }
+            }
             "navigate" => {
                 if let Some(url) = msg["url"].as_str() {
                     self.navigate_active(url.to_string());
@@ -970,7 +1057,8 @@ impl Browser {
         self.ui_ready = false;
         self.command_ready = false;
         self.toolbar_ready = [false; 2];
-        for view in [&self.ui, &self.command].into_iter().chain(&self.toolbars).flatten() {
+        self.agent.ready = [false; 2];
+        for view in [&self.ui, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
             view.reload();
         }
     }
@@ -999,6 +1087,8 @@ impl Browser {
             "reloadUi" => return self.reload_ui(),
             // The first card's toolbar has the sidebar button; the last one, the window's.
             "toggleSidebar" => return self.run(Command::ToggleSidebar),
+            "toggleAgent" => return self.toggle_agent(),
+            "toggleSplit" => return self.run(Command::ToggleSplit),
             "minimize" => return self.window_action(WindowAction::Minimize),
             "close" => return self.window_action(WindowAction::Close),
             "back" => Command::Back,
@@ -1070,10 +1160,16 @@ impl Browser {
             // The other card of a split on screen.
             "inactive": self.split_shown().is_some() && tab.map(|t| t.id) != self.active,
             "color": self.current_space().map_or("", |s| s.color.as_str()),
-            // The sidebar button sits at the left end of the first card's toolbar, and the
-            // window buttons at the right end of the last card's (the second one in split view).
-            "sidebarButton": pane == 0,
+            // The sidebar button sits at the left end of the first card's toolbar while the
+            // sidebar is hidden (docked, it's in the sidebar's own top row, at the same spot);
+            // the agent and window buttons at the right end of the last card's.
+            "sidebarButton": pane == 0 && !self.sidebar_docked,
             "windowButtons": pane == 1 || self.split_shown().is_none(),
+            "agentButton": pane == self.last_pane(),
+            "agent": self.agent_button_state(),
+            // The agent is working in this card's tab.
+            "running": tab.is_some_and(|t| self.agent_busy_tab() == Some(t.id)),
+            "split": self.split_shown().is_some(),
             "sidebar": self.sidebar_mode(),
             "maximized": self.maximized,
         })
@@ -1145,6 +1241,16 @@ impl Browser {
                 }
                 self.focus_content();
             }
+            "ask" => {
+                let text = msg["text"].as_str().unwrap_or_default().to_string();
+                self.close_command_bar(false);
+                self.ask_from_command_bar(&text);
+            }
+            "runAction" => {
+                let name = msg["name"].as_str().unwrap_or_default().to_string();
+                self.close_command_bar(true);
+                self.run_palette_action(&name);
+            }
             "close" => self.close_command_bar(true),
             other => log(&format!("unknown command bar command: {other}")),
         }
@@ -1185,6 +1291,7 @@ impl Browser {
             "active": self.active,
             "tabs": tabs,
             "suggestions": self.suggestions(mode, if mode == CommandMode::Current { "" } else { &text }),
+            "actions": tools::palette(),
         });
         view.post_json(&message.to_string());
         self.command_open = true;
@@ -1232,14 +1339,20 @@ impl Browser {
     }
 
     fn suggestions(&self, mode: CommandMode, text: &str) -> Vec<Value> {
+        let item = |kind: &str, p: &Page, at: u64| json!({ "kind": kind, "url": p.url, "title": p.title, "favicon": p.favicon, "at": at });
+        if mode != CommandMode::Archive && text.trim().is_empty() {
+            // Nothing typed: a few bookmarks, then the pages visited last.
+            let mut recent: Vec<_> = self.library.history.iter().collect();
+            recent.sort_by(|a, b| b.last.cmp(&a.last));
+            let bookmarks = self.library.bookmarks.iter().take(COMMAND_SUGGESTIONS / 2).map(|p| item("bookmark", p, 0));
+            let visits = recent.into_iter().filter(|v| !self.library.is_bookmarked(&v.page.url)).take(COMMAND_SUGGESTIONS / 2);
+            return bookmarks.chain(visits.map(|v| item("history", &v.page, v.last))).collect();
+        }
         let found = match mode {
             CommandMode::Archive => self.library.search_archive(text, ARCHIVE_RESULTS),
             _ => self.library.search(text, now_secs(), COMMAND_SUGGESTIONS),
         };
-        found
-            .iter()
-            .map(|s| json!({ "kind": s.kind.name(), "url": s.page.url, "title": s.page.title, "favicon": s.page.favicon, "at": s.at }))
-            .collect()
+        found.iter().map(|s| item(s.kind.name(), &s.page, s.at)).collect()
     }
 
     /// Where the command bar goes: centered over the page card. While closed it waits out of
@@ -1264,6 +1377,7 @@ impl Browser {
     /// Send the whole tab list to the sidebar, and each card's toolbar its tab, at most once
     /// per batch of events. A page that isn't ready yet asks for the state when it is.
     fn flush_ui_state(&mut self) {
+        self.flush_agent();
         if !self.ui_dirty {
             return;
         }
@@ -1275,6 +1389,7 @@ impl Browser {
             return;
         }
         let Some(view) = &self.ui else { return };
+        let now = now_secs();
         // The current space only: pinned tabs, then today tabs.
         let tabs: Vec<Value> = self
             .space_order(self.space)
@@ -1300,6 +1415,10 @@ impl Browser {
                     // A pinned tab that has wandered off its own page.
                     "awayFromPin": t.pin.as_ref().is_some_and(|p| p.url != t.url),
                     "split": side,
+                    // The agent is working in it, or waiting for the user there.
+                    "agent": self.agent_tab_marker(t.id),
+                    // How close an unpinned tab is to being archived (0 to 1), so it can fade.
+                    "aging": if t.pin.is_some() { 0.0 } else { aging(now, t.last_used, self.archive_after) },
                 })
             })
             .collect();
@@ -1316,11 +1435,14 @@ impl Browser {
             "maximized": self.maximized,
             "commandBar": self.command_shown,
             "fullscreen": self.fullscreen,
+            "archiveCount": self.library.archive.len(),
+            // Tabs just archived for being left alone, said once on the Archive button.
+            "archivedFlash": self.archived_flash.map_or(0, |(n, _)| n),
             // Where the card's toolbar starts when the sidebar slides out over it, relative
             // to the sidebar (in DIPs, which are CSS pixels): the slid-out sidebar draws the
             // toolbar's sidebar button in the same spot, so it stays in view.
-            "cardLeft": CARD_MARGIN_DIP,
-            "cardTop": CARD_MARGIN_DIP - self.sidebar_top_dip(),
+            "cardLeft": 0,
+            "cardTop": 0,
         });
         view.post_json(&state.to_string());
     }
@@ -1708,6 +1830,7 @@ impl Browser {
         let order = self.space_order(self.tabs[index].space);
         let before = self.visible_tabs();
         let tab = self.tabs.remove(index);
+        self.agent_tab_gone(id);
         self.end_split_with(id);
         if by_hand && !tab.url.is_empty() && tab.url != NEW_TAB_URL {
             self.closed.push(tab.url.clone());
@@ -1740,6 +1863,8 @@ impl Browser {
         let Some(tab) = self.tab_mut(id) else { return };
         let Some(pin) = tab.pin.clone() else { return };
         let old = tab.view.take().map(|v| (v, tab.pane, tab.bounds));
+        self.agent_tab_gone(id);
+        let Some(tab) = self.tab_mut(id) else { return };
         tab.pending_url = Some(pin.url.clone());
         tab.url = pin.url;
         tab.title = pin.title;
@@ -1843,7 +1968,9 @@ impl Browser {
     fn archive_idle_tabs(&mut self) {
         let now = now_secs();
         let visible = self.visible_tabs();
-        let shown: Vec<TabId> = self.spaces.iter().filter_map(|s| s.active).collect();
+        let mut shown: Vec<TabId> = self.spaces.iter().filter_map(|s| s.active).collect();
+        // Nor is the tab the agent is working in.
+        shown.extend(self.agent_busy_tab());
         let idle: Vec<TabId> = self
             .tabs
             .iter()
@@ -1856,6 +1983,9 @@ impl Browser {
             })
             .map(|t| t.id)
             .collect();
+        if !idle.is_empty() {
+            self.archived_flash = Some((idle.len(), Instant::now()));
+        }
         for id in idle {
             self.remove_tab(id, false);
         }
@@ -2089,11 +2219,17 @@ impl Browser {
         }
         // A new address is a visit; otherwise the title or icon may have arrived since.
         let page = tab.page();
-        if tab.url != tab.recorded_url && !tab.crashed {
+        let new_visit = tab.url != tab.recorded_url && !tab.crashed;
+        if new_visit {
             tab.recorded_url = tab.url.clone();
-            self.library.record_visit(page, now_secs());
-        } else {
-            self.library.update_page(&page);
+        }
+        // The sign-in tab's addresses carry sign-in codes: never in history.
+        if !self.agent.is_signin_tab(id) {
+            if new_visit {
+                self.library.record_visit(page, now_secs());
+            } else {
+                self.library.update_page(&page);
+            }
         }
         if self.active == Some(id) {
             self.update_window_title();
@@ -2197,6 +2333,8 @@ impl Browser {
                 let on = !self.fullscreen;
                 self.set_fullscreen(on);
             }
+            Command::ToggleAgent => self.toggle_agent(),
+            Command::StopAgent => self.agent_escape(),
         }
     }
 
@@ -2237,9 +2375,10 @@ impl Browser {
         if self.fullscreen {
             return rc;
         }
-        let m = self.host.scale(CARD_MARGIN_DIP);
-        let left = if self.sidebar_docked { self.sidebar_width() } else { m };
-        Rect { left, top: m, right: rc.right - m, bottom: rc.bottom - m }
+        let left = if self.sidebar_docked { self.sidebar_width() } else { self.host.scale(RAIL_DIP) };
+        // Below the strip along the top that resizes the window.
+        let top = self.host.scale(self.sidebar_top_dip());
+        Rect { left, top, right: rc.right, bottom: rc.bottom }
     }
 
     /// The two card panes, in window client coordinates. The second is empty unless a split
@@ -2263,6 +2402,23 @@ impl Browser {
         ]
     }
 
+    /// The card the agent panel and the window buttons are in: the split's second card when one
+    /// shows, otherwise the only one.
+    fn last_pane(&self) -> usize {
+        usize::from(self.split_shown().is_some() && !self.fullscreen)
+    }
+
+    /// How much of the last card the agent panel takes (none while closed or in full screen).
+    fn agent_panel_width(&self) -> i32 {
+        if self.agent.open && !self.fullscreen {
+            let pane = self.pane_rects()[self.last_pane()];
+            // Leaves the page at least a little room in a narrow window.
+            self.host.scale(AGENT_PANEL_DIP).min((pane.width() - self.host.scale(200)).max(0))
+        } else {
+            0
+        }
+    }
+
     /// Height of the toolbar at the top of each card; none in full screen.
     fn toolbar_height(&self) -> i32 {
         if self.fullscreen { 0 } else { self.host.scale(TOOLBAR_HEIGHT_DIP) }
@@ -2272,11 +2428,16 @@ impl Browser {
     /// sidebar is about to hide, the page already has the wider size (the card clips it until
     /// then).
     fn tab_bounds(&self, id: TabId) -> Rect {
-        let r = self.pane_rects()[self.pane_index(id)];
+        let pane = self.pane_index(id);
+        let r = self.pane_rects()[pane];
         let top = self.toolbar_height().min(r.height().max(0));
         let mut b = Rect { left: 0, top, right: r.right - r.left, bottom: r.bottom - r.top };
+        // The agent panel takes the right side of the last card.
+        if pane == self.last_pane() {
+            b.right -= self.agent_panel_width();
+        }
         if self.hide_pending.is_some() && self.sidebar_docked && !self.fullscreen && self.split_shown().is_none() {
-            b.right += self.sidebar_width() - self.host.scale(CARD_MARGIN_DIP);
+            b.right += self.sidebar_width() - self.host.scale(RAIL_DIP);
         }
         b
     }
@@ -2428,6 +2589,7 @@ impl Browser {
             }
         }
         self.host.move_panes(rects, split_pane_change, sidebar);
+        self.place_agent();
         let size = (sidebar.width(), sidebar.height());
         if size != self.sidebar_size {
             if let Some(ui) = &self.ui {
@@ -2489,7 +2651,7 @@ impl Browser {
     /// left edge while the sidebar is hidden slides it out.
     pub fn on_mouse_move(&mut self, x: i32) {
         let hidden = !self.sidebar_docked && !self.peek && !self.fullscreen;
-        if hidden && self.peek_armed && x < self.host.scale(CARD_MARGIN_DIP) {
+        if hidden && self.peek_armed && x < self.host.scale(RAIL_DIP) {
             self.set_peek(true);
             self.flush_ui_state();
         }
@@ -2522,7 +2684,7 @@ impl Browser {
             }
         } else if !self.peek_armed {
             // Re-arm once the cursor is away from the left edge.
-            let near_edge = x < 2 * self.host.scale(CARD_MARGIN_DIP) && y >= 0 && y < rc.bottom && x >= 0;
+            let near_edge = x < 2 * self.host.scale(RAIL_DIP) && y >= 0 && y < rc.bottom && x >= 0;
             self.peek_armed = !near_edge;
         }
 
@@ -2537,7 +2699,7 @@ impl Browser {
 
     pub fn on_move(&mut self) {
         // Keeps dropdowns, tooltips and IME windows positioned correctly.
-        for v in [&self.ui, &self.command].into_iter().chain(&self.toolbars).flatten() {
+        for v in [&self.ui, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
             v.notify_parent_moved();
         }
         for id in self.visible_tabs() {
@@ -2548,6 +2710,7 @@ impl Browser {
         if self.command_shown {
             self.place_command_bar();
         }
+        self.place_agent();
     }
 
     fn update_window_title(&self) {
@@ -2605,6 +2768,10 @@ impl Browser {
             }
             TIMER_PEEK => self.peek_tick(),
             TIMER_SESSION => {
+                if self.archived_flash.is_some_and(|(_, at)| at.elapsed() >= ARCHIVED_FLASH) {
+                    self.archived_flash = None;
+                    self.ui_dirty = true;
+                }
                 self.save_session();
                 if self.library.dirty && self.library_saved_at.elapsed() >= LIBRARY_SAVE_EVERY {
                     session::save_library(&mut self.library);
@@ -2624,6 +2791,7 @@ impl Browser {
                 log("tab swap: the incoming tab never said it had drawn; taking the outgoing one away");
                 self.finish_swap();
             }
+            TIMER_AGENT => self.agent_tick(),
             _ => {}
         }
         // Called straight from the timer, outside the event queue.
@@ -2634,6 +2802,7 @@ impl Browser {
         let now = Instant::now();
         let mut visible = self.visible_tabs();
         visible.extend(self.retiring.iter().map(|r| r.id));
+        visible.extend(self.agent_busy_tab());
         let suspend_after = self.suspend_after;
         for tab in &mut self.tabs {
             let idle = now.duration_since(tab.last_active) >= suspend_after;
@@ -2706,7 +2875,7 @@ impl Browser {
                 v.close();
             }
         }
-        for v in [&self.ui, &self.command].into_iter().chain(&self.toolbars).flatten() {
+        for v in [&self.ui, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
             v.close();
         }
     }

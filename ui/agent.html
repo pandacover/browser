@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Agent</title>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="agent.css">
+</head>
+<body>
+  <!-- One page, two places: the panel beside the page in the last card, and the dock, a small
+       card over the page while the agent works with the panel closed. The host says which in
+       every state message ({type:"state", mode:"panel"|"dock", ...}); see agent.js. -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <linearGradient id="agent-grad" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#c9a6f5"/><stop offset=".45" stop-color="#9ca9f2"/><stop offset="1" stop-color="#74c4f3"/>
+      </linearGradient>
+    </defs>
+  </svg>
+
+  <section id="panel" hidden>
+    <header class="agent-head">
+      <button id="chats" class="chat-title" title="Your chats" aria-haspopup="menu"><span id="title">Agent</span></button>
+      <span class="grow"></span>
+      <button id="new-chat" class="tb" title="New chat" aria-label="New chat"></button>
+      <button id="close" class="tb" aria-label="Close the agent"></button>
+    </header>
+    <div id="setup" class="setup" hidden></div>
+    <div id="transcript" class="transcript" role="log" aria-live="polite" hidden></div>
+    <form id="composer" class="composer" autocomplete="off" hidden>
+      <div id="ctx-row" class="ctx-row" hidden><span class="ctx" id="ctx"></span></div>
+      <textarea id="input" rows="2" spellcheck="true" aria-label="Message the agent"></textarea>
+      <div class="row">
+        <button id="model" type="button" class="model" aria-haspopup="menu"></button>
+        <span class="grow"></span>
+        <button id="stop" type="button" class="stop" hidden><span class="sq"></span>Stop<kbd>Esc</kbd></button>
+        <button id="send" type="submit" class="send" aria-label="Send" disabled></button>
+      </div>
+    </form>
+    <div id="menu" class="menu" role="menu" hidden></div>
+  </section>
+
+  <section id="dock" class="dock" hidden></section>
+
+  <script src="agent.js"></script>
+</body>
+</html>

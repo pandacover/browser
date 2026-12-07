@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::{NonNull, null_mut},
     rc::Rc,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -71,6 +71,7 @@ pub const UI_URL: &str = "browser://ui/chrome.html";
 pub const COMMAND_URL: &str = "browser://ui/command.html";
 pub const TOOLBAR_URL: &str = "browser://ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "browser://ui/newtab.html";
+pub const AGENT_URL: &str = "browser://ui/agent.html";
 /// macOS resizes the window from its edges itself, over the webviews.
 pub const TOP_RESIZE_DIP: i32 = 0;
 /// Not used here: it waits for a message from the page, and tab pages get no message channel
@@ -93,9 +94,10 @@ pub type Env = ();
 
 const MIN_WIDTH: f64 = 480.0;
 const MIN_HEIGHT: f64 = 320.0;
-/// The traffic lights sit in the sidebar's top row (42 points tall, see `#topbar` in
-/// ui/chrome.css), which leaves room for them on macOS.
-const TRAFFIC_LIGHTS: (f64, f64) = (14.0, 21.0);
+/// The traffic lights sit in the sidebar's top row (52 points tall, see `#topbar` in
+/// ui/chrome.css), which leaves room for them on macOS. (21 centered them in the earlier 42
+/// point row; 5 more keeps them centered. Not yet looked at on a Mac.)
+const TRAFFIC_LIGHTS: (f64, f64) = (14.0, 26.0);
 /// The sidebar must be out at least this far for the traffic lights to show over it.
 const TRAFFIC_LIGHTS_WIDTH: i32 = 80;
 const COMMAND_RADIUS: f64 = 12.0;
@@ -124,6 +126,9 @@ struct Timer {
     next: Instant,
 }
 
+/// For waking the loop from the agent's worker threads (`wake_any_thread`).
+static ANY_THREAD_PROXY: OnceLock<Mutex<EventLoopProxy<UserEvent>>> = OnceLock::new();
+
 thread_local! {
     static PROXY: RefCell<Option<EventLoopProxy<UserEvent>>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<Rc<Window>>> = const { RefCell::new(None) };
@@ -141,6 +146,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     event_loop.set_activation_policy(ActivationPolicy::Regular);
     let proxy = event_loop.create_proxy();
     PROXY.with(|p| *p.borrow_mut() = Some(proxy.clone()));
+    let _ = ANY_THREAD_PROXY.set(Mutex::new(proxy.clone()));
 
     let menu = build_menu()?;
     menu.init_for_nsapp();
@@ -231,6 +237,14 @@ pub fn wake() {
             let _ = p.send_event(UserEvent::Wake);
         }
     });
+}
+
+/// Wake the event loop from another thread (`browser::post_from_worker`). Always sends: the
+/// main thread's `WAKE_PENDING` can't be read from here.
+pub fn wake_any_thread() {
+    if let Some(Ok(p)) = ANY_THREAD_PROXY.get().map(|p| p.lock()) {
+        let _ = p.send_event(UserEvent::Wake);
+    }
 }
 
 fn request_quit() {
@@ -381,6 +395,7 @@ fn build_menu() -> muda::Result<Menu> {
         &[
             &item("toggleSidebar", "Show or Hide Sidebar", cmd, Code::KeyS),
             &item("toggleSplit", "Split View", cmd, Code::Backslash),
+            &item("toggleAgent", "Show or Hide Agent", cmd, Code::KeyJ),
             &sep(),
             &item("reload", "Reload Page", cmd, Code::KeyR),
             &sep(),
@@ -449,6 +464,7 @@ fn menu_command(id: &str) -> Option<Command> {
         "closeTab" => CloseTab,
         "toggleSidebar" => ToggleSidebar,
         "toggleSplit" => ToggleSplit,
+        "toggleAgent" => ToggleAgent,
         "reload" => Reload,
         "toggleFullscreen" => ToggleFullscreen,
         "back" => Back,
@@ -623,7 +639,25 @@ fn install_click_monitor() {
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &block) };
     // Watches for as long as the app runs.
     std::mem::forget(monitor);
+
+    // Esc stops the agent while it works, wherever focus is (like the accelerator on
+    // Windows). A menu item can't do it: it would take Esc from pages all the time.
+    let keys = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+        let e = unsafe { event.as_ref() };
+        // Caps Lock and Fn don't count.
+        let held = NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option | NSEventModifierFlags::Shift;
+        let plain = (e.modifierFlags() & held).is_empty();
+        if e.keyCode() == ESCAPE_KEY_CODE && plain && browser::agent_busy() {
+            browser::post(Event::Command(Command::StopAgent));
+            return null_mut();
+        }
+        event.as_ptr()
+    });
+    let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &keys) };
+    std::mem::forget(monitor);
 }
+
+const ESCAPE_KEY_CODE: u16 = 53;
 
 fn tab_under(event: &NSEvent) -> Option<TabId> {
     let mtm = MainThreadMarker::new()?;
@@ -653,6 +687,8 @@ pub struct Host {
     /// Draws the command bar's shadow, around `command`, which clips it to rounded corners.
     command_frame: Retained<PaneView>,
     command: Retained<PaneView>,
+    /// The agent's dock, over the page while it works with the panel closed.
+    dock: Retained<PaneView>,
     /// The window's place before full screen.
     normal_placement: Cell<Option<(Rect, bool)>>,
     traffic_lights_shown: Cell<bool>,
@@ -672,6 +708,9 @@ impl Host {
         let panes = [PaneView::new(mtm, &root, true), PaneView::new(mtm, &root, true)];
         panes[1].setHidden(true);
         let sidebar = PaneView::new(mtm, &root, true);
+        let dock = PaneView::new(mtm, &root, true);
+        dock.set_radius(COMMAND_RADIUS);
+        dock.set_color(palette.panel);
         let command_frame = PaneView::new(mtm, &root, false);
         if let Some(layer) = command_frame.layer() {
             layer.setShadowOpacity(if palette.dark { 0.5 } else { 0.22 });
@@ -691,10 +730,12 @@ impl Host {
             sidebar,
             command_frame,
             command,
+            dock,
             normal_placement: Cell::new(None),
             traffic_lights_shown: Cell::new(true),
         };
         host.place_command_bar(Rect { left: 0, top: 0, right: 680, bottom: 58 }, false);
+        host.place_dock(Rect { left: 0, top: 0, right: 380, bottom: 52 }, false);
         Ok(host)
     }
 
@@ -706,6 +747,9 @@ impl Host {
             Surface::CommandBar => (&self.command, format!("{HOST_SHIM}\n{COMMAND_BLUR}")),
             // Along the top of its card, above the tab webviews there.
             Surface::Toolbar(pane) => (&self.panes[pane], HOST_SHIM.to_string()),
+            // Beside the page in the last card; the browser moves it with `move_to_pane`.
+            Surface::Agent => (&self.panes[0], HOST_SHIM.to_string()),
+            Surface::AgentDock => (&self.dock, HOST_SHIM.to_string()),
         };
         let dir = ui_dir.to_string();
         let (r, g, b) = background;
@@ -760,6 +804,12 @@ impl Host {
                 PageLoadEvent::Finished => browser::post(Event::TabLoaded(id)),
             })
             .with_document_title_changed_handler(move |_| browser::post(Event::TabUpdated(id)))
+            // Only the new tab page may talk to the browser (asking the agent, opening a tile).
+            .with_ipc_handler(move |request: Request<String>| {
+                if request.uri().to_string() == NEW_TAB_URL {
+                    browser::post(Event::NewTabMessage(id, request.into_body()));
+                }
+            })
             // Popups and target=_blank links open as tabs.
             .with_new_window_req_handler(|url, _| {
                 browser::post(Event::OpenInNewTab(url));
@@ -934,6 +984,15 @@ impl Host {
         self.command_frame.setFrame(ns_rect(at));
         self.command.setFrame(ns_rect(Rect { left: 0, top: 0, right: r.width(), bottom: r.height() }));
     }
+
+    /// Put the agent's dock at `r`, or out of sight (still rendering).
+    pub fn place_dock(&self, r: Rect, shown: bool) {
+        let at = if shown { r } else { Rect { left: -20000, top: -20000, right: -20000 + r.width(), bottom: -20000 + r.height() } };
+        self.dock.setFrame(ns_rect(at));
+    }
+
+    /// The dock is a view in the same window, so a click in it takes nothing from the page.
+    pub fn dock_used(&self) {}
 
     pub fn show_command_window(&self) {}
 
@@ -1154,6 +1213,22 @@ impl View {
         let _ = self.0.webview.evaluate_script_with_callback(js, move |result| browser::post(event(id, result)));
     }
 
+    /// Run a script and post `Event::Script(req, result)`, the result as JSON.
+    pub fn eval_request(&self, js: &str, req: u64) {
+        let posted = self.0.webview.evaluate_script_with_callback(js, move |result| browser::post(Event::Script(req, Ok(result))));
+        if let Err(e) = posted {
+            browser::post(Event::Script(req, Err(e.to_string())));
+        }
+    }
+
+    /// WebKit has no DevTools protocol to call; the agent clicks and types from the page script.
+    pub fn cdp(&self, _method: &str, _params: &str, _req: u64) -> bool {
+        false
+    }
+
+    /// Nothing to resume: pages are never frozen here (`try_suspend`).
+    pub fn resume(&self) {}
+
     pub fn state(&self) -> PageState {
         let wk = &self.0.wk;
         unsafe {
@@ -1196,6 +1271,7 @@ mod tests {
     #[test]
     fn menu_items_map_to_commands() {
         assert!(matches!(menu_command("newTab"), Some(Command::NewTab)));
+        assert!(matches!(menu_command("toggleAgent"), Some(Command::ToggleAgent)));
         assert!(matches!(menu_command("tab:0"), Some(Command::SelectTab(0))));
         assert!(matches!(menu_command("tab:last"), Some(Command::SelectTab(usize::MAX))));
         assert!(matches!(menu_command("space:8"), Some(Command::SelectSpace(8))));

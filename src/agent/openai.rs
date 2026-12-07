@@ -1,0 +1,390 @@
+//! The OpenAI Responses API, streamed, for both an OpenAI key and Sign in with ChatGPT (only
+//! the bearer token differs). The ChatGPT plan's rules apply to both, so there's one code path:
+//! - always `stream: true` and `store: false`, and no `previous_response_id`: the whole
+//!   conversation goes every time, its output items replayed in order (encrypted reasoning too);
+//! - the tools are grouped in a namespace;
+//! - no `max_output_tokens`, `temperature`, `metadata` or other fields the plan refuses.
+//! A response only counts once `response.completed` arrives.
+
+use serde_json::{Value, json};
+
+use super::{
+    sse::SseEvent,
+    types::{Item, Live, ProviderError, Stop, ToolCall, ToolOutput, Turn, parse_input},
+};
+
+pub const URL: &str = "https://api.openai.com/v1/responses";
+pub const MODELS_URL: &str = "https://api.openai.com/v1/models";
+/// Where the panel sends someone whose ChatGPT plan limit is reached.
+pub const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
+const NAMESPACE: &str = "web_browser";
+
+pub fn headers(token: &str) -> Vec<(String, String)> {
+    vec![("authorization".into(), format!("Bearer {token}")), ("content-type".into(), "application/json".into())]
+}
+
+/// A function tool, from its name, description and (OpenAI-style, all-required) schema.
+pub fn tool(name: &str, description: &str, schema: Value) -> Value {
+    json!({ "type": "function", "name": name, "description": description, "parameters": schema, "strict": true })
+}
+
+pub fn body(model: &str, system: &str, tools: &[Value], history: &[Item]) -> Value {
+    json!({
+        "model": model,
+        "instructions": system,
+        "input": input(history),
+        "tools": [{
+            "type": "namespace",
+            "name": NAMESPACE,
+            "description": "Act on the user's web browser: its tabs, spaces and the pages in them.",
+            "tools": tools,
+        }],
+        "store": false,
+        "stream": true,
+        // Nothing is stored, so the reasoning comes back encrypted to be replayed next turn.
+        "include": ["reasoning.encrypted_content"],
+        // Short summaries of the reasoning are the progress notes in the panel.
+        "reasoning": { "summary": "auto" },
+    })
+}
+
+fn input(history: &[Item]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for item in history {
+        match item {
+            Item::User(text) => out.push(json!({
+                "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }],
+            })),
+            Item::Assistant(raw) => {
+                for it in raw.as_array().into_iter().flatten() {
+                    let mut it = it.clone();
+                    // Nothing is stored with `store: false`, so ids would point at nothing.
+                    if let Some(o) = it.as_object_mut() {
+                        o.remove("id");
+                    }
+                    out.push(it);
+                }
+            }
+            Item::ToolResults(results) => {
+                for r in results {
+                    let output = match &r.output {
+                        ToolOutput::Text(t) if r.is_error => json!(format!("Error: {t}")),
+                        ToolOutput::Text(t) => json!(t),
+                        ToolOutput::Image { base64, media_type, note } => json!([
+                            { "type": "input_image", "image_url": format!("data:{media_type};base64,{base64}") },
+                            { "type": "input_text", "text": note },
+                        ]),
+                    };
+                    out.push(json!({ "type": "function_call_output", "call_id": r.call_id, "output": output }));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+pub struct Assembler {
+    /// Output items by `output_index`.
+    items: Vec<Value>,
+    /// Function call arguments so far, by `output_index`.
+    args: Vec<String>,
+    completed: bool,
+    incomplete: Option<String>,
+    model: String,
+    error: Option<ProviderError>,
+}
+
+impl Assembler {
+    fn slot(&mut self, i: usize) {
+        while self.items.len() <= i {
+            self.items.push(Value::Null);
+            self.args.push(String::new());
+        }
+    }
+
+    pub fn event(&mut self, ev: &SseEvent) -> Vec<Live> {
+        let Ok(data) = serde_json::from_str::<Value>(&ev.data) else { return Vec::new() };
+        let kind = data["type"].as_str().unwrap_or(ev.event.as_str()).to_string();
+        let index = data["output_index"].as_u64().map(|i| i as usize);
+        let mut live = Vec::new();
+        match kind.as_str() {
+            "response.created" | "response.in_progress" => {
+                if let Some(m) = data["response"]["model"].as_str() {
+                    self.model = m.into();
+                }
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                let i = index.unwrap_or(self.items.len());
+                self.slot(i);
+                let item = data["item"].clone();
+                if kind.ends_with("added") && item["type"] == "function_call" {
+                    live.push(Live::Tool(item["name"].as_str().unwrap_or_default().into()));
+                }
+                self.items[i] = item;
+            }
+            "response.output_text.delta" => {
+                if let Some(t) = data["delta"].as_str() {
+                    live.push(Live::Text(t.into()));
+                }
+            }
+            "response.reasoning_summary_text.delta" => {
+                if let Some(t) = data["delta"].as_str().filter(|t| !t.is_empty()) {
+                    live.push(Live::Note(t.into()));
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                if let Some(i) = index {
+                    self.slot(i);
+                    self.args[i].push_str(data["delta"].as_str().unwrap_or_default());
+                }
+            }
+            "response.function_call_arguments.done" => {
+                if let (Some(i), Some(a)) = (index, data["arguments"].as_str()) {
+                    self.slot(i);
+                    self.args[i] = a.into();
+                }
+            }
+            "response.completed" => {
+                self.completed = true;
+                self.take_response(&data["response"]);
+            }
+            "response.incomplete" => {
+                let reason = data["response"]["incomplete_details"]["reason"].as_str().unwrap_or("incomplete");
+                self.incomplete = Some(reason.into());
+                self.take_response(&data["response"]);
+            }
+            "response.failed" => {
+                let e = &data["response"]["error"];
+                self.error = Some(error_for(e["code"].as_str().unwrap_or_default(), 0, e["message"].as_str().unwrap_or("failed")));
+            }
+            "error" => {
+                let code = data["code"].as_str().or(data["error"]["code"].as_str()).unwrap_or_default();
+                let msg = data["message"].as_str().or(data["error"]["message"].as_str()).unwrap_or("error");
+                self.error = Some(error_for(code, 0, msg));
+            }
+            _ => {}
+        }
+        live
+    }
+
+    /// The final response's own output list is the authority when it has one.
+    fn take_response(&mut self, response: &Value) {
+        if let Some(m) = response["model"].as_str() {
+            self.model = m.into();
+        }
+        if let Some(output) = response["output"].as_array().filter(|o| !o.is_empty()) {
+            self.items = output.clone();
+            self.args = output.iter().map(|o| o["arguments"].as_str().unwrap_or_default().to_string()).collect();
+        }
+    }
+
+    pub fn finish(self) -> Result<Turn, ProviderError> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        if !self.completed && self.incomplete.is_none() {
+            return Err(ProviderError::Network("The answer was cut off.".into()));
+        }
+        let mut items: Vec<Value> = Vec::new();
+        let mut calls = Vec::new();
+        let mut text = String::new();
+        let mut refused = false;
+        for (mut item, args) in self.items.into_iter().zip(self.args) {
+            if item.is_null() {
+                continue;
+            }
+            match item["type"].as_str().unwrap_or_default() {
+                "function_call" => {
+                    let raw = item["arguments"].as_str().map(str::to_string).filter(|a| !a.is_empty()).unwrap_or(args);
+                    item["arguments"] = Value::String(raw.clone());
+                    calls.push(ToolCall {
+                        id: item["call_id"].as_str().unwrap_or_default().into(),
+                        name: item["name"].as_str().unwrap_or_default().into(),
+                        input: parse_input(&raw).and_then(|v| if v.is_object() { Ok(v) } else { Err(raw.clone()) }),
+                    });
+                }
+                "message" => {
+                    for c in item["content"].as_array().into_iter().flatten() {
+                        match c["type"].as_str() {
+                            Some("output_text") => text.push_str(c["text"].as_str().unwrap_or_default()),
+                            Some("refusal") => refused = true,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            items.push(item);
+        }
+        let stop = match self.incomplete.as_deref() {
+            Some("max_output_tokens") => Stop::MaxTokens,
+            Some("content_filter") => Stop::Refusal(Some("content_filter".into())),
+            Some(other) => Stop::Other(other.into()),
+            None if refused => Stop::Refusal(None),
+            None if !calls.is_empty() => Stop::ToolUse,
+            None => Stop::Done,
+        };
+        Ok(Turn { raw: Value::Array(items), text, calls, stop, model: self.model })
+    }
+}
+
+/// An error, from its code (OpenAI's `error.code`) and HTTP status.
+fn error_for(code: &str, status: u16, msg: &str) -> ProviderError {
+    let msg = msg.to_string();
+    match code {
+        "subscription_sharing_usage_limit_exceeded" => ProviderError::UsageLimit,
+        "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => ProviderError::Busy(msg),
+        "subscription_sharing_user_not_eligible" | "subscription_sharing_route_not_supported" => ProviderError::NotAllowed(msg),
+        "subscription_sharing_invalid_user" | "invalid_api_key" => ProviderError::Auth(msg),
+        "chatpass_v2_scope_not_authorized" | "chatpass_v2_invalid_authorization_context" => ProviderError::NotAllowed(msg),
+        "subscription_sharing_unsupported_capability" => ProviderError::BadRequest(msg),
+        "rate_limit_exceeded" | "server_error" => ProviderError::Busy(msg),
+        _ => match status {
+            401 => ProviderError::Auth(msg),
+            403 => ProviderError::NotAllowed(msg),
+            429 | 500..=599 => ProviderError::Busy(msg),
+            0 => ProviderError::Network(msg),
+            _ => ProviderError::BadRequest(msg),
+        },
+    }
+}
+
+/// An error response (before any stream). The body may be `{"detail": ...}` instead of an
+/// `error` object.
+pub fn http_error(status: u16, body: &str) -> ProviderError {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let code = v["error"]["code"].as_str().unwrap_or_default();
+    let msg = v["error"]["message"]
+        .as_str()
+        .or(v["detail"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| body.chars().take(300).collect());
+    let mut e = error_for(code, status, &msg);
+    if let (ProviderError::BadRequest(m), Some(param)) = (&mut e, v["error"]["param"].as_str()) {
+        m.push_str(&format!(" ({param})"));
+    }
+    e
+}
+
+/// The models a ChatGPT account may use, in the server's order: (slug, display name).
+pub fn parse_models(body: &str) -> Vec<(String, String)> {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let list = v["models"].as_array().or(v["data"].as_array()).cloned().unwrap_or_default();
+    list.iter()
+        .filter(|m| m.get("visibility").is_none() || m["visibility"] == "list")
+        .filter_map(|m| {
+            let slug = m["slug"].as_str().or(m["id"].as_str())?.to_string();
+            let name = m["display_name"].as_str().unwrap_or(&slug).to_string();
+            Some((slug, name))
+        })
+        .collect()
+}
+
+/// Models offered with an OpenAI key, when the account's list can't be read.
+pub const KEY_MODELS: [(&str, &str); 2] = [("gpt-6.2-sol", "GPT-6.2"), ("gpt-6.1-sol", "GPT-6.1")];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{sse::parse_all, types::ToolResult};
+
+    fn run(stream: &str) -> Result<Turn, ProviderError> {
+        let mut a = Assembler::default();
+        for ev in parse_all(stream) {
+            a.event(&ev);
+        }
+        a.finish()
+    }
+
+    #[test]
+    fn function_call_stream() {
+        let stream = r#"event: response.created
+data: {"type":"response.created","response":{"model":"gpt-6.2-sol"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"enc"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"open_tab","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\"url\":"}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"\"https://a.com\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"open_tab","arguments":"{\"url\":\"https://a.com\"}"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"model":"gpt-6.2-sol","output":[]}}
+"#;
+        let turn = run(stream).unwrap();
+        assert_eq!(turn.stop, Stop::ToolUse);
+        assert_eq!(turn.calls[0].id, "call_1");
+        assert_eq!(turn.calls[0].input, Ok(json!({ "url": "https://a.com" })));
+        assert_eq!(turn.raw[0]["encrypted_content"], "enc");
+        // Replayed without ids, in order, followed by the result.
+        let history = vec![
+            Item::User("go".into()),
+            Item::Assistant(turn.raw.clone()),
+            Item::ToolResults(vec![ToolResult::text("call_1", "opened")]),
+        ];
+        let body = body("gpt-6.2-sol", "sys", &[], &history);
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert!(input[1].get("id").is_none());
+        assert_eq!(input[1]["encrypted_content"], "enc");
+        assert_eq!(input[3], json!({ "type": "function_call_output", "call_id": "call_1", "output": "opened" }));
+        assert_eq!(body["store"], false);
+        assert_eq!(body["tools"][0]["type"], "namespace");
+        assert!(body.get("previous_response_id").is_none());
+    }
+
+    #[test]
+    fn tools_go_in_an_allowed_namespace() {
+        // "browser" is reserved on the ChatGPT plan: "Function 'browser.get_browser_state' is not
+        // allowed in reserved namespace 'browser'".
+        assert_ne!(NAMESPACE, "browser");
+        let b = body("m", "s", &[tool("t", "d", json!({}))], &[]);
+        assert_eq!(b["tools"][0]["name"], NAMESPACE);
+        assert_eq!(b["include"], json!(["reasoning.encrypted_content"]));
+    }
+
+    #[test]
+    fn usage_limit_midstream_and_before() {
+        let stream = r#"data: {"type":"response.created","response":{"model":"m"}}
+
+data: {"type":"response.output_text.delta","output_index":0,"delta":"Hel"}
+
+data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"limit"}}}
+"#;
+        assert_eq!(run(stream), Err(ProviderError::UsageLimit));
+        let e = http_error(429, r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"x"}}"#);
+        assert_eq!(e, ProviderError::UsageLimit);
+        assert!(matches!(http_error(401, r#"{"detail":"no"}"#), ProviderError::Auth(m) if m == "no"));
+        assert!(matches!(http_error(503, r#"{"detail":"later"}"#), ProviderError::Busy(_)));
+        assert!(
+            matches!(http_error(400, r#"{"error":{"code":"subscription_sharing_unsupported_capability","message":"no","param":"tools"}}"#), ProviderError::BadRequest(m) if m.contains("tools"))
+        );
+    }
+
+    #[test]
+    fn text_answer_and_cut_off() {
+        let done = r#"data: {"type":"response.completed","response":{"model":"m","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi."}]}]}}
+"#;
+        let turn = run(done).unwrap();
+        assert_eq!((turn.text.as_str(), turn.stop), ("Hi.", Stop::Done));
+        assert!(matches!(run("data: {\"type\":\"response.created\",\"response\":{}}\n"), Err(ProviderError::Network(_))));
+        let long = r#"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[]}}
+"#;
+        assert_eq!(run(long).unwrap().stop, Stop::MaxTokens);
+    }
+
+    #[test]
+    fn models_listed_for_the_account() {
+        let body = r#"{"models":[{"slug":"a","display_name":"A","visibility":"list"},{"slug":"b","display_name":"B","visibility":"hide"},{"slug":"c","display_name":"C","visibility":"list"}]}"#;
+        assert_eq!(parse_models(body), vec![("a".to_string(), "A".to_string()), ("c".to_string(), "C".to_string())]);
+    }
+}

@@ -1,8 +1,9 @@
-// Toolbar across the top of a page card: the sidebar button (first card only), back, forward,
-// reload, the omnibox (with copy link inside it), the bookmark star beside it, the extensions
-// button (a placeholder for now) and the window buttons (last card only).
+// Toolbar across the top of a page card: the sidebar button (while the sidebar is hidden),
+// back, forward, reload, the omnibox (with copy link inside it), the bookmark star, Split,
+// the Agent button (last card only) and the window buttons (last card only).
 // Each card has its own; the Rust host sends each one {type:"state"} for the tab in its card,
 // and every command it sends back acts on that tab (making it the active one first).
+// Nothing here re-lays out for nothing: every render only writes what changed.
 
 const host = window.chrome.webview;
 const send = (cmd, extra = {}) => host.postMessage(JSON.stringify({ cmd, ...extra }));
@@ -13,10 +14,15 @@ const forwardBtn = $("#forward");
 const reloadBtn = $("#reload");
 const address = $("#address");
 const addressText = $("#address-text");
+const addressHost = $("#address-host");
+const addressPath = $("#address-path");
 const siteIcon = $("#site-icon");
 const copyBtn = $("#copy-link");
 const bookmarkBtn = $("#bookmark");
+const splitBtn = $("#split");
 const toggleBtn = $("#toggle-sidebar");
+const agentBtn = $("#agent-button");
+const agentLabel = $("#agent-label");
 
 // On macOS the shortcuts use ⌘. Hints are written the Windows way and translated here
 // (the same table as ui/chrome.js).
@@ -26,11 +32,15 @@ const keys = (hint) => (MAC ? MAC_KEYS.reduce((text, [from, to]) => text.replace
 
 /**
  * tab: {url, loading, canBack, canForward, newTab} or null; inactive: the other card of a split;
- * sidebarButton / windowButtons: whether this toolbar has them; sidebar: docked, hidden or peek.
+ * sidebarButton: show the sidebar button (the sidebar is hidden or slid out);
+ * windowButtons / agentButton: whether this toolbar has them (the last card);
+ * agent: "off" | "open" | "busy" | "attn"; running: the agent is working in this card's tab;
+ * split: optional, the tab is in split view; sidebar: docked, hidden or peek.
  */
 let state = {
   tab: null, bookmarked: false, inactive: false, color: "",
-  sidebarButton: false, windowButtons: false, sidebar: "docked", maximized: false,
+  sidebarButton: false, windowButtons: false, agentButton: false, agent: "off", running: false,
+  sidebar: "docked", maximized: false,
 };
 
 const ICONS = {
@@ -38,6 +48,8 @@ const ICONS = {
   info: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7.5v3.5M8 5h0"/></svg>',
   search: '<svg viewBox="0 0 16 16"><circle cx="7.25" cy="7.25" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>',
 };
+const AGENT_LABELS = { off: "Agent", open: "Agent", busy: "Agent", attn: "Needs you" };
+const AGENT_TITLES = { off: "Open the agent (Ctrl+J)", open: "Close the agent (Ctrl+J)", busy: "The agent is working (Ctrl+J)", attn: "The agent needs you (Ctrl+J)" };
 
 host.addEventListener("message", (event) => {
   const msg = event.data;
@@ -47,40 +59,61 @@ host.addEventListener("message", (event) => {
   }
 });
 
-/** The omnibox shows just the site, like "example.com"; the command bar edits the full URL. */
-function displayUrl(url) {
+/** The omnibox shows the site, like "example.com", then the path, muted. */
+function splitUrl(url) {
   try {
     const u = new URL(url);
-    if (u.protocol === "https:" || u.protocol === "http:") return u.host.replace(/^www\./, "");
-    if (u.protocol === "file:") return decodeURIComponent(u.pathname.split("/").pop() || url);
+    if (u.protocol === "https:" || u.protocol === "http:") {
+      const path = u.pathname + u.search;
+      return [u.host.replace(/^www\./, ""), path === "/" ? "" : path];
+    }
+    if (u.protocol === "file:") return [decodeURIComponent(u.pathname.split("/").pop() || url), ""];
   } catch {}
-  return url;
+  return [url, ""];
 }
+
+const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+const setAttr = (el, name, value) => { if (el.getAttribute(name) !== value) el.setAttribute(name, value); };
+const setTitle = (el, title) => { if (el.title !== title) el.title = title; };
+const setDisabled = (el, disabled) => { if (el.disabled !== disabled) el.disabled = disabled; };
 
 function render() {
   const tab = state.tab;
-  document.body.classList.toggle("inactive", !!state.inactive);
-  document.documentElement.style.setProperty("--space", state.color || "");
-  document.body.classList.toggle("sidebar-button", !!state.sidebarButton);
-  document.body.classList.toggle("window-buttons", !!state.windowButtons);
-  document.body.classList.toggle("maximized", !!state.maximized);
-  toggleBtn.title = keys(state.sidebar === "docked" ? "Hide sidebar (Ctrl+S)" : "Show sidebar (Ctrl+S)");
-  $("#win-max").title = state.maximized ? "Restore" : "Maximize";
+  const body = document.body.classList;
+  body.toggle("inactive", !!state.inactive);
+  body.toggle("sidebar-button", !!state.sidebarButton);
+  body.toggle("window-buttons", !!state.windowButtons);
+  body.toggle("agent-button", !!state.agentButton);
+  body.toggle("running", !!state.running);
+  body.toggle("maximized", !!state.maximized);
+  const space = state.color || "";
+  if (document.documentElement.style.getPropertyValue("--space") !== space) document.documentElement.style.setProperty("--space", space);
+  setTitle(toggleBtn, keys(state.sidebar === "peek" ? "Keep sidebar open (Ctrl+S)" : state.sidebar === "docked" ? "Hide sidebar (Ctrl+S)" : "Show sidebar (Ctrl+S)"));
+  setTitle($("#win-max"), state.maximized ? "Restore" : "Maximize");
 
-  backBtn.disabled = !tab?.canBack;
-  forwardBtn.disabled = !tab?.canForward;
+  setDisabled(backBtn, !tab?.canBack);
+  setDisabled(forwardBtn, !tab?.canForward);
   const loading = !!tab?.loading && !tab?.newTab;
   reloadBtn.classList.toggle("loading", loading);
-  reloadBtn.title = loading ? "Stop" : keys("Reload (F5)");
+  setTitle(reloadBtn, loading ? "Stop" : keys("Reload (F5)"));
 
   const url = tab?.url || "";
-  const text = url ? displayUrl(url) : "";
-  if (addressText.textContent !== text) addressText.textContent = text;
-  address.title = `${url || "Search or enter address"} (${keys("Ctrl+L")})`;
-  copyBtn.disabled = !url;
-  bookmarkBtn.disabled = !url;
+  const [hostText, pathText] = url ? splitUrl(url) : ["", ""];
+  setText(addressHost, hostText);
+  setText(addressPath, pathText);
+  addressText.classList.toggle("empty", !hostText);
+  setTitle(address, `${url || "Search or enter address"} (${keys("Ctrl+L")})`);
+  setDisabled(copyBtn, !url);
+  setDisabled(bookmarkBtn, !url);
   bookmarkBtn.classList.toggle("on", !!state.bookmarked);
-  bookmarkBtn.title = keys(state.bookmarked ? "Remove bookmark (Ctrl+D)" : "Bookmark this page (Ctrl+D)");
+  setTitle(bookmarkBtn, keys(state.bookmarked ? "Remove bookmark (Ctrl+D)" : "Bookmark this page (Ctrl+D)"));
+  splitBtn.classList.toggle("on", !!state.split);
+
+  const agent = AGENT_LABELS[state.agent] ? state.agent : "off";
+  setAttr(agentBtn, "data-agent", agent);
+  setText(agentLabel, AGENT_LABELS[agent]);
+  setTitle(agentBtn, keys(AGENT_TITLES[agent]));
+  setAttr(agentBtn, "aria-pressed", String(agent === "open"));
 
   let icon = "search";
   let cls = "";
@@ -95,7 +128,7 @@ function render() {
     siteIcon.className = cls;
     siteIcon.innerHTML = ICONS[icon];
   }
-  siteIcon.title = icon === "lock" ? "Connection is secure" : url.startsWith("http:") ? "Not secure" : "";
+  setTitle(siteIcon, icon === "lock" ? "Connection is secure" : url.startsWith("http:") ? "Not secure" : "");
 }
 
 // ------------------------------------------------------------------ buttons
@@ -109,7 +142,8 @@ forwardBtn.addEventListener("click", () => send("forward"));
 reloadBtn.addEventListener("click", () => send(reloadBtn.classList.contains("loading") ? "stop" : "reload"));
 address.addEventListener("click", () => send("openCommandBar"));
 bookmarkBtn.addEventListener("click", () => send("toggleBookmark"));
-// The extensions button is a placeholder: it sends nothing.
+splitBtn.addEventListener("click", () => send("toggleSplit"));
+agentBtn.addEventListener("click", () => send("toggleAgent"));
 
 copyBtn.addEventListener("click", async () => {
   const url = state.tab?.url;
@@ -131,7 +165,7 @@ copyBtn.addEventListener("click", async () => {
 // Empty space in the toolbar moves the window. WebView2 normally handles `app-region: drag`
 // itself and this page never sees the click; if it does (and always on macOS), ask the host.
 $("#toolbar").addEventListener("mousedown", (e) => {
-  if (e.button !== 0 || e.target.closest("button, #omnibox, #extensions")) return;
+  if (e.button !== 0 || e.target.closest("button, #omnibox")) return;
   send(e.detail === 2 ? "maximize" : "dragWindow");
 });
 

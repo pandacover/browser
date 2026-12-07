@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Checkout - Test Shop</title>
+<style>
+  body { font: 14px/1.4 sans-serif; margin: 20px; }
+  form { margin: 12px 0; padding: 8px; border: 1px solid #ccc; }
+  label { display: block; margin: 4px 0; }
+</style>
+</head>
+<body>
+<header><nav><a href="#cart">Cart (2)</a> <a href="#account">Your account</a></nav></header>
+<main>
+  <h1>Checkout</h1>
+  <section>
+    <h2>Order summary</h2>
+    <ul><li>Blue mug x 2: $24.00</li><li>Shipping: $5.00</li></ul>
+    <p>Total: $29.00</p>
+  </section>
+
+  <form id="pay">
+    <h2>Payment</h2>
+    <label for="cc">Card number</label> <input id="cc" name="cardnumber" autocomplete="cc-number" value="4111111111111111">
+    <label>Name on card <input id="ccname" autocomplete="cc-name" value="Ada Lovelace"></label>
+    <label for="exp">Expiry (MM/YY)</label> <input id="exp" name="exp-date" value="12/29">
+    <input id="cvc" name="cvc" placeholder="CVC" value="4729">
+    <label for="iban">IBAN</label> <input id="iban" name="acct" value="DE89370400440532013000">
+    <label for="expm">Expiry month</label>
+    <select id="expm" name="cc-exp-month"><option>01</option><option>02</option><option>03</option><option selected>07</option></select>
+    <input type="hidden" name="csrf" value="CSRF-TOKEN-ZZ">
+    <button type="submit" id="place">Place order</button>
+  </form>
+
+  <form id="signin">
+    <h2>Sign in</h2>
+    <label>Email <input id="email" type="email" autocomplete="username" value="ada@example.com"></label>
+    <label>Password <input id="pw" type="password" value="hunter2-SECRET"></label>
+    <label>Show-password field <input id="showpw" type="password" value="toggle-SECRET"></label>
+    <button id="login">Log in</button>
+  </form>
+
+  <form id="news">
+    <label>Newsletter email <input id="nl" type="email"></label>
+    <button id="go">Continue</button>
+  </form>
+
+  <label>New password <input id="newpw" autocomplete="new-password" value="tempPASS-9"></label>
+  <p>
+    <button type="button" id="send">Send message</button>
+    <button type="button" id="del">Delete saved card</button>
+    <a href="#buy" id="buy">Buy now</a>
+    <button type="button" id="plain">Show details</button>
+  </p>
+</main>
+<script>
+  window.__paySubmits = 0;
+  document.getElementById("pay").addEventListener("submit", (e) => { e.preventDefault(); window.__paySubmits++; });
+  document.getElementById("signin").addEventListener("submit", (e) => e.preventDefault());
+  document.getElementById("news").addEventListener("submit", (e) => e.preventDefault());
+</script>
+</body>
+</html>

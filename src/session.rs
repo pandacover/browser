@@ -155,6 +155,15 @@ pub fn save(json: &str) {
     write_atomic(&session_path(), json);
 }
 
+/// The agent's settings (no secrets: those are in the system's credential store).
+pub fn load_agent() -> Option<String> {
+    std::fs::read_to_string(user_data_dir().join("agent.json")).ok()
+}
+
+pub fn save_agent(json: &str) {
+    write_atomic(&user_data_dir().join("agent.json"), json);
+}
+
 pub fn load_library() -> Library {
     std::fs::read_to_string(library_path()).map(|t| Library::from_json(&t)).unwrap_or_default()
 }

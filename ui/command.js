@@ -1,11 +1,13 @@
 // Command bar: type an address or a search, jump to an open tab, a bookmark or a page from
-// history, or (in archive mode) reopen an archived tab.
-// The host sends {type:"open", mode, text, tabs, active, suggestions} and later {type:"closed"}.
+// history, run an action, ask the agent, or (in archive mode) reopen an archived tab.
+// The host sends {type:"open", mode, text, tabs, active, suggestions, actions} and later {type:"closed"}.
+// `actions`: [{name, label, detail?, keys?: ["Ctrl","J"]}]. With nothing typed the bar lists
+// groups: Open tabs, Bookmarks and Recent (from `suggestions`), Actions.
 // While you type we ask it for matching bookmarks and history ({cmd:"query", text, seq}) and it
 // answers {type:"suggestions", seq, items}.
 // We answer "present" once the opened state is on screen (the host reveals the window then),
-// and submit {url, newTab} | switchTab {id} | restore {url} | close. "height" keeps the window
-// fitted to us.
+// and submit {url, newTab} | switchTab {id} | restore {url} | ask {text} | runAction {name} |
+// close. "height" keeps the window fitted to us.
 
 const host = window.chrome.webview;
 const send = (cmd, extra = {}) => host.postMessage(JSON.stringify({ cmd, ...extra }));
@@ -18,13 +20,31 @@ const results = $("#results");
 const MAX_ITEMS = 10; // what fits in the bar's tallest window
 const MAX_TAB_RESULTS = 7;
 const MAX_TAB_RESULTS_WITH_PAGES = 4;
+const MAX_ACTIONS = 3;
+// With nothing typed: how many of each group.
+const EMPTY_LIMITS = { tabs: 2, bookmarks: 2, recent: 1, actions: 3 };
+// The window's tallest (COMMAND_MAX_HEIGHT_DIP in src/browser.rs), and what goes in it:
+// the box (58 + 1 + 12), a row 38, a group heading 33. Rows past it are left out.
+const MAX_HEIGHT = 520;
+const fitsHeight = (list) => 71 + 38 * list.length + 33 * new Set(list.map((i) => i.group).filter(Boolean)).size <= MAX_HEIGHT;
 const ICONS = {
   search: '<svg viewBox="0 0 16 16"><circle cx="7.25" cy="7.25" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>',
   globe: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2"/><path d="M1.8 8h12.4M8 1.8c-2.2 2.5-2.2 9.9 0 12.4M8 1.8c2.2 2.5 2.2 9.9 0 12.4"/></svg>',
   tab: '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2.25"/><path d="M2 6.25h12"/></svg>',
   archive: '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="3.25" rx="1"/><path d="M3 6.25v5.5a1.25 1.25 0 0 0 1.25 1.25h7.5A1.25 1.25 0 0 0 13 11.75v-5.5M6.5 8.75h3"/></svg>',
+  agent: '<svg viewBox="0 0 16 16"><path d="M2.75 4.75a2 2 0 0 1 2-2h6.5a2 2 0 0 1 2 2v4.5a2 2 0 0 1-2 2H7.5L4.5 13.5v-2.25a2 2 0 0 1-1.75-2z"/><path d="M5.75 7h.01M8 7h.01M10.25 7h.01" stroke-width="1.9"/></svg>',
+  split: '<svg viewBox="0 0 16 16"><rect x="1.75" y="3" width="12.5" height="10" rx="2"/><path d="M8 3v10"/></svg>',
+  action: '<svg viewBox="0 0 16 16"><path d="M2.75 8h10.5M9.75 4.5L13.25 8l-3.5 3.5"/></svg>',
+  star: '<svg viewBox="0 0 16 16"><path d="M8 2.25l1.7 3.6 3.9.5-2.9 2.7.75 3.9L8 11.05 4.55 12.95l.75-3.9-2.9-2.7 3.9-.5z"/></svg>',
+  history: '<svg viewBox="0 0 16 16"><path d="M2.75 8a5.25 5.25 0 1 0 1.54-3.71M2.75 2.75V5.5H5.5M8 5.25V8l2 1.5"/></svg>',
 };
 const PLACEHOLDERS = { archive: "Search archived tabs" };
+const PLACEHOLDER = "Search, go to a site, ask the agent, or run an action";
+
+// On macOS the shortcuts use ⌘ (⌃ for Alt); key chips are written the Windows way.
+const MAC = /^Mac/.test(navigator.platform);
+const MAC_CHIPS = { Ctrl: "⌘", Alt: "⌃", Shift: "⇧" };
+const chip = (key) => (MAC && MAC_CHIPS[key]) || key;
 
 let open = false;
 let mode = "current"; // "newTab": results open in a new tab; "current": in the active tab; "archive"
@@ -32,8 +52,10 @@ let tabs = [];
 let activeId = null;
 let initialText = "";
 let suggestions = []; // from the host: bookmarks and history, or archived tabs
+let actions = []; // from the host: what can be run from here
 let seq = 0; // the latest query sent; older answers are ignored
-let items = [];
+let items = []; // the rows that can be chosen, in order
+let rowEls = []; // their elements (group headings sit between them)
 let selected = 0;
 
 host.addEventListener("message", (event) => {
@@ -45,9 +67,10 @@ host.addEventListener("message", (event) => {
     activeId = msg.active;
     initialText = msg.text || "";
     suggestions = msg.suggestions || [];
+    actions = Array.isArray(msg.actions) ? msg.actions : [];
     seq++;
     query.value = initialText;
-    query.placeholder = PLACEHOLDERS[mode] || "Search or enter address";
+    query.placeholder = PLACEHOLDERS[mode] || PLACEHOLDER;
     update(true); // the host sent the suggestions for this text along with it
     query.focus();
     query.select();
@@ -67,6 +90,7 @@ host.addEventListener("message", (event) => {
     query.value = "";
     items = [];
     suggestions = [];
+    actions = [];
     render();
   }
 });
@@ -95,6 +119,44 @@ function matches(words, ...fields) {
   return words.every((w) => hay.includes(w));
 }
 
+const tabItem = (t, group) => ({
+  kind: "tab",
+  key: `t:${t.id}`,
+  id: t.id,
+  group,
+  label: t.title || host_(t.url),
+  detail: t.space ? `${host_(t.url)} · ${t.space}` : host_(t.url),
+  hint: "",
+  keys: t.keys,
+  verb: "Switch to tab",
+  favicon: t.favicon,
+  icon: ICONS.tab,
+});
+const pageItem = (s, group) => ({
+  kind: s.kind,
+  key: `p:${s.url}`,
+  url: s.url,
+  group,
+  label: s.title || host_(s.url),
+  detail: host_(s.url),
+  hint: s.kind === "bookmark" ? "Bookmark" : ago(s.at),
+  verb: "Open",
+  favicon: s.favicon,
+  icon: s.kind === "bookmark" ? ICONS.star : ICONS.history,
+});
+const actionItem = (a, group) => ({
+  kind: "action",
+  key: `x:${a.name}`,
+  name: a.name,
+  group,
+  label: a.label,
+  detail: a.detail || "",
+  keys: a.keys,
+  verb: "Run",
+  // `icon` (agent, split, archive, …) if the host names one; else guessed from the label.
+  icon: ICONS[a.icon] || ICONS[(/\b(agent|split|archive)\b/i.exec(a.label)?.[1] || "action").toLowerCase()],
+});
+
 /** `fromHost`: new suggestions arrived; keep the selected row if it's still there. */
 function update(fromHost = false) {
   const text = query.value.trim();
@@ -111,60 +173,62 @@ function update(fromHost = false) {
         label: s.title || host_(s.url),
         detail: host_(s.url),
         hint: `Archived ${ago(s.at)}`,
+        verb: "Restore",
         favicon: s.favicon,
         icon: ICONS.archive,
       });
     }
+  } else if (!text) {
+    // Nothing typed: what you might want, in groups.
+    const others = tabs.filter((t) => t.id !== activeId);
+    items.push(...others.slice(0, EMPTY_LIMITS.tabs).map((t) => tabItem(t, "Open tabs")));
+    const openUrls = new Set(tabs.map((t) => t.url));
+    const fresh = suggestions.filter((s) => !openUrls.has(s.url));
+    items.push(...fresh.filter((s) => s.kind === "bookmark").slice(0, EMPTY_LIMITS.bookmarks).map((s) => pageItem(s, "Bookmarks")));
+    items.push(...fresh.filter((s) => s.kind === "history").slice(0, EMPTY_LIMITS.recent).map((s) => pageItem(s, "Recent")));
+    items.push(...actions.slice(0, EMPTY_LIMITS.actions).map((a) => actionItem(a, "Actions")));
   } else {
-    let goUrl = null;
-    if (text) {
-      goUrl = addressToUrl(text);
-      const isSearch = goUrl.startsWith(SEARCH_URL);
-      items.push({
-        kind: "go",
-        key: "go",
-        url: goUrl,
-        label: isSearch ? text : goUrl,
-        detail: isSearch ? "Google Search" : "",
-        hint: isSearch ? "Search" : mode === "newTab" ? "Open in new tab" : "Open",
-        icon: isSearch ? ICONS.search : ICONS.globe,
-      });
-    }
+    const goUrl = addressToUrl(text);
+    const isSearch = goUrl.startsWith(SEARCH_URL);
+    items.push({
+      kind: "go",
+      key: "go",
+      url: goUrl,
+      label: isSearch ? text : goUrl,
+      detail: isSearch ? "Google Search" : "",
+      hint: "",
+      verb: isSearch ? "Search" : mode === "newTab" ? "Open in new tab" : "Open",
+      icon: isSearch ? ICONS.search : ICONS.globe,
+    });
     // Skip the lists while the box still holds the current page's address, since
     // everything would "match" it.
-    if (text !== initialText.trim() || !text) {
+    if (text !== initialText.trim()) {
+      // Words, not an address: the agent can take them as a request.
+      if (isSearch) {
+        items.push({
+          kind: "ask",
+          key: "ask",
+          text,
+          label: `Ask the agent: “${text}”`,
+          detail: "",
+          hint: "",
+          verb: "Ask",
+          icon: ICONS.agent,
+        });
+      }
       const openUrls = new Set(tabs.map((t) => t.url));
       // Answers to an older query still match as long as every word does.
-      const pages = text
-        ? suggestions.filter((s) => !openUrls.has(s.url) && s.url !== goUrl && matches(words, s.title, s.url))
-        : [];
-      const tabLimit = pages.length ? MAX_TAB_RESULTS_WITH_PAGES : MAX_TAB_RESULTS;
+      const pages = suggestions.filter((s) => !openUrls.has(s.url) && s.url !== goUrl && matches(words, s.title, s.url));
+      const found = actions.filter((a) => matches(words, a.label, a.detail || "")).slice(0, MAX_ACTIONS);
+      const tabLimit = pages.length || found.length ? MAX_TAB_RESULTS_WITH_PAGES : MAX_TAB_RESULTS;
       const tabMatches = tabs.filter((t) => t.id !== activeId && matches(words, t.title, t.url));
-      for (const t of tabMatches.slice(0, tabLimit)) {
-        items.push({
-          kind: "tab",
-          key: `t:${t.id}`,
-          id: t.id,
-          label: t.title || host_(t.url),
-          detail: t.space ? `${host_(t.url)} · ${t.space}` : host_(t.url),
-          hint: "Switch to tab",
-          favicon: t.favicon,
-        });
-      }
-      for (const s of pages.slice(0, MAX_ITEMS - items.length)) {
-        items.push({
-          kind: s.kind,
-          key: `p:${s.url}`,
-          url: s.url,
-          label: s.title || host_(s.url),
-          detail: host_(s.url),
-          hint: s.kind === "bookmark" ? "Bookmark" : ago(s.at),
-          favicon: s.favicon,
-          icon: ICONS.globe,
-        });
-      }
+      items.push(...tabMatches.slice(0, tabLimit).map((t) => tabItem(t, "Open tabs")));
+      const room = MAX_ITEMS - items.length - found.length;
+      items.push(...pages.slice(0, Math.max(0, room)).map((s) => pageItem(s, "Bookmarks and history")));
+      items.push(...found.slice(0, MAX_ITEMS - items.length).map((a) => actionItem(a, "Actions")));
     }
   }
+  while (items.length && !fitsHeight(items)) items.pop();
   // Ask the host for what matches (in the archive, an empty box lists the newest).
   if (!fromHost && open && (text || mode === "archive")) {
     seq++;
@@ -175,49 +239,74 @@ function update(fromHost = false) {
   render();
 }
 
+function keyChips(keys) {
+  const span = document.createElement("span");
+  span.className = "keys";
+  for (const k of keys) {
+    const kbd = document.createElement("kbd");
+    kbd.textContent = chip(k);
+    span.append(kbd);
+  }
+  return span;
+}
+
 function render() {
-  results.replaceChildren(
-    ...items.map((item, i) => {
-      const li = document.createElement("li");
-      li.className = "result" + (i === selected ? " selected" : "");
-      li.setAttribute("role", "option");
-      const icon = document.createElement("span");
-      icon.className = "icon";
-      if (item.favicon) {
-        const img = document.createElement("img");
-        img.src = item.favicon;
-        img.onerror = () => (icon.innerHTML = item.icon || ICONS.tab);
-        icon.append(img);
-      } else {
-        icon.innerHTML = item.icon || ICONS.tab;
-      }
-      const text = document.createElement("span");
-      text.className = "text";
-      const label = document.createElement("span");
-      label.className = "label";
-      label.textContent = item.label;
-      text.append(label);
-      if (item.detail && item.detail !== item.label) {
-        const detail = document.createElement("span");
-        detail.className = "detail";
-        detail.textContent = item.detail;
-        text.append(detail);
-      }
+  const nodes = [];
+  rowEls = [];
+  let group = null;
+  items.forEach((item, i) => {
+    if (item.group && item.group !== group) {
+      const heading = document.createElement("li");
+      heading.className = "group";
+      heading.setAttribute("role", "presentation");
+      heading.textContent = item.group;
+      nodes.push(heading);
+    }
+    group = item.group || null;
+    const li = document.createElement("li");
+    li.className = "result" + (i === selected ? " selected" : "");
+    li.setAttribute("role", "option");
+    const icon = document.createElement("span");
+    icon.className = "icon";
+    if (item.favicon) {
+      const img = document.createElement("img");
+      img.src = item.favicon;
+      img.onerror = () => (icon.innerHTML = item.icon || ICONS.tab);
+      icon.append(img);
+    } else {
+      icon.innerHTML = item.icon || ICONS.tab;
+    }
+    const label = document.createElement("span");
+    label.className = "label";
+    label.textContent = item.label;
+    const detail = document.createElement("span");
+    detail.className = "detail";
+    if (item.detail && item.detail !== item.label) detail.textContent = item.detail;
+    li.append(icon, label, detail);
+    // Not selected: its keys, or a word about it. Selected: what Enter does.
+    if (item.keys?.length) li.append(keyChips(item.keys));
+    else if (item.hint) {
       const hint = document.createElement("span");
       hint.className = "hint";
       hint.textContent = item.hint;
-      const kbd = document.createElement("kbd");
-      kbd.textContent = "↵";
-      hint.append(kbd);
-      li.append(icon, text, hint);
-      li.addEventListener("mousemove", () => select(i));
-      li.addEventListener("mousedown", (e) => {
-        e.preventDefault(); // keep focus in the input
-        choose(item);
-      });
-      return li;
-    }),
-  );
+      li.append(hint);
+    }
+    const enter = document.createElement("span");
+    enter.className = "enter-hint";
+    enter.textContent = item.verb;
+    const kbd = document.createElement("kbd");
+    kbd.textContent = "Enter";
+    enter.append(kbd);
+    li.append(enter);
+    li.addEventListener("mousemove", () => select(i));
+    li.addEventListener("mousedown", (e) => {
+      e.preventDefault(); // keep focus in the input
+      choose(item);
+    });
+    rowEls.push(li);
+    nodes.push(li);
+  });
+  results.replaceChildren(...nodes);
   if (open && mode === "archive" && !items.length) {
     const li = document.createElement("li");
     li.className = "empty";
@@ -229,10 +318,10 @@ function render() {
 
 function select(i) {
   if (i === selected || !items[i]) return;
-  results.children[selected]?.classList.remove("selected");
+  rowEls[selected]?.classList.remove("selected");
   selected = i;
-  results.children[selected].classList.add("selected");
-  results.children[selected].scrollIntoView({ block: "nearest" });
+  rowEls[selected].classList.add("selected");
+  rowEls[selected].scrollIntoView({ block: "nearest" });
 }
 
 let lastHeight = 0;
@@ -251,6 +340,8 @@ function choose(item) {
   open = false;
   if (item.kind === "tab") send("switchTab", { id: item.id });
   else if (item.kind === "archived") send("restore", { url: item.url });
+  else if (item.kind === "ask") send("ask", { text: item.text });
+  else if (item.kind === "action") send("runAction", { name: item.name });
   else send("submit", { url: item.url, newTab: mode === "newTab" });
 }
 

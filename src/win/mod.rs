@@ -11,7 +11,11 @@
 
 mod frame;
 
-use std::{cell::Cell, time::Duration};
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicIsize, Ordering},
+    time::Duration,
+};
 
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
@@ -59,6 +63,7 @@ pub const UI_URL: &str = "https://browser.ui/chrome.html";
 pub const COMMAND_URL: &str = "https://browser.ui/command.html";
 pub const TOOLBAR_URL: &str = "https://browser.ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "https://browser.ui/newtab.html";
+pub const AGENT_URL: &str = "https://browser.ui/agent.html";
 /// Strip along the top edge that resizes the window. Webviews start below it, because
 /// the window only sees the mouse where no webview covers it.
 pub const TOP_RESIZE_DIP: i32 = 4;
@@ -79,6 +84,10 @@ pub type Env = ICoreWebView2Environment;
 thread_local! {
     static MAIN_HWND: Cell<HWND> = Cell::new(HWND::default());
 }
+
+/// The main window again, for waking it from worker threads (posting to a window is safe from
+/// any thread; the `HWND` type itself isn't `Send`).
+static MAIN_HWND_ANY: AtomicIsize = AtomicIsize::new(0);
 
 pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     unsafe {
@@ -120,6 +129,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             None,
         )?;
         MAIN_HWND.with(|h| h.set(hwnd));
+        MAIN_HWND_ANY.store(hwnd.0 as isize, Ordering::Release);
 
         // Size the window for the monitor's DPI (CW_USEDEFAULT ignores scaling).
         let dpi = GetDpiForWindow(hwnd) as i32;
@@ -236,6 +246,16 @@ pub fn wake() {
     let hwnd = MAIN_HWND.with(|h| h.get());
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Wake the window procedure from another thread (`browser::post_from_worker`).
+pub fn wake_any_thread() {
+    let raw = MAIN_HWND_ANY.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -378,6 +398,9 @@ pub struct Host {
     /// The window's color, which the corners are drawn in.
     corner_color: Rgb,
     command_popup: HWND,
+    /// The agent's dock: a small card over the page while the agent works with its panel
+    /// closed. A popup like the command bar, for the same rounded corners and shadow.
+    dock_popup: HWND,
     /// Set while in full screen: how to put the window back.
     fullscreen: Option<FullscreenRestore>,
 }
@@ -396,6 +419,7 @@ impl Host {
         let corners = [[corner()?, corner()?, corner()?, corner()?], [corner()?, corner()?, corner()?, corner()?]];
         let sidebar_pane = frame::create_pane(hwnd)?;
         let command_popup = frame::create_popup(hwnd, palette.dark)?;
+        let dock_popup = frame::create_popup(hwnd, palette.dark)?;
         Ok(Host {
             hwnd,
             env: None,
@@ -406,6 +430,7 @@ impl Host {
             corner_size: 0,
             corner_color: palette.strip,
             command_popup,
+            dock_popup,
             fullscreen: None,
         })
     }
@@ -448,6 +473,9 @@ impl Host {
             Surface::CommandBar => self.command_popup,
             // Along the top of its card, beside (never over) the tab host windows.
             Surface::Toolbar(pane) => self.panes[pane],
+            // Beside the page in the last card (moved to the split's second card with it).
+            Surface::Agent => self.panes[0],
+            Surface::AgentDock => self.dock_popup,
         };
         self.create_view(parent, false, move |view| Event::UiViewReady(surface, view))
     }
@@ -718,6 +746,39 @@ impl Host {
     pub fn command_bar_active(&self) -> bool {
         unsafe { GetActiveWindow() == self.command_popup }
     }
+
+    /// Put the agent's dock at `r` (client coordinates), or out of sight (cloaked, still
+    /// rendering).
+    pub fn place_dock(&self, r: Rect, shown: bool) {
+        let mut origin = POINT { x: r.left, y: r.top };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut origin);
+        }
+        if !shown {
+            origin = POINT { x: -20000, y: -20000 };
+        }
+        frame::set_cloaked(self.dock_popup, !shown);
+        unsafe {
+            let _ = SetWindowPos(
+                self.dock_popup,
+                None,
+                origin.x,
+                origin.y,
+                r.width(),
+                r.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
+    /// A click in the dock activated it: give activation back to the browser window.
+    pub fn dock_used(&self) {
+        unsafe {
+            if GetForegroundWindow() == self.dock_popup {
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ webviews
@@ -958,6 +1019,39 @@ impl View {
         let _ = unsafe { self.view.ExecuteScript(&HSTRING::from(js), &handler) };
     }
 
+    /// Run a script for the agent; `Event::Script(req, …)` follows with its result as JSON, or
+    /// an error. (WebView2 doesn't wait for promises; the scripts return plain values.)
+    pub fn eval_request(&self, js: &str, req: u64) {
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, result| {
+            browser::post(Event::Script(req, hr.map(|_| result).map_err(|e| e.message())));
+            Ok(())
+        }));
+        if let Err(e) = unsafe { self.view.ExecuteScript(&HSTRING::from(js), &handler) } {
+            browser::post(Event::Script(req, Err(e.message())));
+        }
+    }
+
+    /// Call a DevTools protocol method (real, trusted input: `Input.dispatchMouseEvent`,
+    /// `Input.insertText`; screenshots: `Page.captureScreenshot`). `Event::Script(req, …)`
+    /// follows. Returns false if this engine can't (macOS).
+    pub fn cdp(&self, method: &str, params: &str, req: u64) -> bool {
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, result| {
+            browser::post(Event::Script(req, hr.map(|_| result).map_err(|e| e.message())));
+            Ok(())
+        }));
+        if let Err(e) = unsafe { self.view.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &handler) } {
+            browser::post(Event::Script(req, Err(e.message())));
+        }
+        true
+    }
+
+    /// Unfreeze a suspended page without showing it.
+    pub fn resume(&self) {
+        if let Ok(v3) = self.view.cast::<ICoreWebView2_3>() {
+            let _ = unsafe { v3.Resume() };
+        }
+    }
+
     pub fn state(&self) -> PageState {
         let view = &self.view;
         let mut state = PageState::default();
@@ -1113,16 +1207,29 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
             })),
             &mut token,
         )?;
-        // Only our own frame signal is used; anything else a page posts is ignored.
+        // Our own frame signal, and the new tab page's "ask" and "go"; anything else a page
+        // posts is ignored.
         view.add_WebMessageReceived(
-            &WebMessageReceivedEventHandler::create(Box::new(|_, args| {
+            &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut msg = PWSTR::null();
-                    if args.TryGetWebMessageAsString(&mut msg).is_ok() {
-                        let msg = take_pwstr(msg);
-                        if msg.starts_with(FRAME_MESSAGE) && msg.len() < 40 {
-                            browser::post(Event::TabFramed(msg));
-                        }
+                    let text = args.TryGetWebMessageAsString(&mut msg).is_ok().then(|| take_pwstr(msg));
+                    if let Some(m) = text.as_ref().filter(|m| m.starts_with(FRAME_MESSAGE) && m.len() < 40) {
+                        browser::post(Event::TabFramed(m.clone()));
+                        return Ok(());
+                    }
+                    let mut source = PWSTR::null();
+                    args.Source(&mut source)?;
+                    if take_pwstr(source) == NEW_TAB_URL {
+                        let msg = match text {
+                            Some(t) => t,
+                            None => {
+                                let mut json = PWSTR::null();
+                                args.WebMessageAsJson(&mut json)?;
+                                take_pwstr(json)
+                            }
+                        };
+                        browser::post(Event::NewTabMessage(id, msg));
                     }
                 }
                 Ok(())
@@ -1222,6 +1329,9 @@ fn command_for_key(vk: VIRTUAL_KEY) -> Option<Command> {
         (false, false, true, VK_LEFT) => Back,
         (false, false, true, VK_RIGHT) => Forward,
         (true, false, false, VK_S) => ToggleSidebar,
+        (true, false, false, VK_J) => ToggleAgent,
+        // Esc stops the agent only while it's working; otherwise it's the page's.
+        (false, false, false, VK_ESCAPE) if browser::agent_busy() => StopAgent,
         (false, false, false, VK_F11) => ToggleFullscreen,
         (true, false, false, VK_D) => ToggleBookmark,
         // The key left of Enter on US keyboards (backslash).

@@ -3,23 +3,26 @@
 <head>
   <meta charset="utf-8">
   <title>Toolbar</title>
+  <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="toolbar.css">
 </head>
 <body>
-  <!-- One per page card, across its top. Empty space in it moves the window (app-region: drag). -->
+  <!-- One per page card, across its top (52 px). Empty space in it moves the window (app-region: drag).
+       The last card's toolbar also spans the agent panel, so the Agent button never moves. -->
   <header id="toolbar">
-    <!-- Only in the first card's toolbar. When the sidebar slides out over it, the sidebar
-         draws the same button in the same spot (#peek-toggle in chrome.html). -->
-    <button id="toggle-sidebar" class="icon-button" title="Hide sidebar (Ctrl+S)" aria-label="Toggle sidebar">
+    <!-- Only while the sidebar is hidden or slid out. It sits 10 px in, centred in the 52 px row:
+         the exact spot of the sidebar's own toggle (#sidebar-toggle in chrome.html), so showing
+         and hiding the sidebar never moves the pointer off it. -->
+    <button id="toggle-sidebar" class="tb" title="Show sidebar (Ctrl+S)" aria-label="Show sidebar">
       <svg viewBox="0 0 16 16"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.25"/><path d="M6 2.75v10.5"/></svg>
     </button>
-    <button id="back" class="icon-button" title="Back (Alt+Left)" aria-label="Back" disabled>
+    <button id="back" class="tb" title="Back (Alt+Left)" aria-label="Back" disabled>
       <svg viewBox="0 0 16 16"><path d="M9.75 3.5L5.25 8l4.5 4.5"/></svg>
     </button>
-    <button id="forward" class="icon-button" title="Forward (Alt+Right)" aria-label="Forward" disabled>
+    <button id="forward" class="tb" title="Forward (Alt+Right)" aria-label="Forward" disabled>
       <svg viewBox="0 0 16 16"><path d="M6.25 3.5L10.75 8l-4.5 4.5"/></svg>
     </button>
-    <button id="reload" class="icon-button" title="Reload (F5)" aria-label="Reload">
+    <button id="reload" class="tb" title="Reload (F5)" aria-label="Reload">
       <svg class="reload-icon" viewBox="0 0 16 16"><path d="M13.25 8a5.25 5.25 0 1 1-1.54-3.71M12.25 1.75v2.75H9.5"/></svg>
       <svg class="stop-icon" viewBox="0 0 16 16"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>
     </button>
@@ -28,37 +31,46 @@
     <div id="omnibox">
       <button id="address" title="Search or enter address (Ctrl+L)">
         <span id="site-icon" aria-hidden="true"></span>
-        <span id="address-text"></span>
+        <span id="address-text"><span id="address-host"></span><span id="address-path"></span></span>
       </button>
-      <button id="copy-link" class="icon-button" title="Copy link" aria-label="Copy link" tabindex="-1">
+      <button id="copy-link" class="tb" title="Copy link" aria-label="Copy link" tabindex="-1">
         <svg class="copy-icon" viewBox="0 0 16 16"><path d="M6.75 9.25l2.5-2.5M5.5 7.25L4.25 8.5a2.47 2.47 0 0 0 3.5 3.5L9 10.75M7 5.25L8.25 4a2.47 2.47 0 0 1 3.5 3.5L10.5 8.75"/></svg>
         <svg class="done-icon" viewBox="0 0 16 16"><path d="M3.75 8.25l2.75 2.75 5.75-6"/></svg>
       </button>
     </div>
-    <button id="bookmark" class="icon-button" title="Bookmark this page (Ctrl+D)" aria-label="Bookmark">
+    <button id="bookmark" class="tb" title="Bookmark this page (Ctrl+D)" aria-label="Bookmark">
       <svg viewBox="0 0 16 16"><path d="M8 2.25l1.7 3.6 3.9.5-2.9 2.7.75 3.9L8 11.05 4.55 12.95l.75-3.9-2.9-2.7 3.9-.5z"/></svg>
     </button>
+    <button id="split" class="tb word" title="Split view (Ctrl+\)" aria-label="Split view">
+      <svg viewBox="0 0 16 16"><rect x="1.75" y="3" width="12.5" height="10" rx="2"/><path d="M8 3v10"/></svg>
+      <span class="word-label">Split</span>
+    </button>
 
-    <!-- Placeholder: extensions aren't supported yet, so this does nothing. -->
-    <div id="extensions">
-      <button id="extensions-button" class="icon-button" title="Extensions (not available yet)" aria-label="Extensions" aria-disabled="true">
-        <svg viewBox="0 0 16 16"><path d="M2.75 5.25h2.8a1.5 1.5 0 1 1 2.4 0h2.8v2.8a1.5 1.5 0 1 1 0 2.4v2.8h-8z"/></svg>
-      </button>
-    </div>
+    <!-- Only in the last card's toolbar. One width for "Agent", "Agent" with its dot and
+         "Needs you", so nothing in the toolbar shifts as the agent's state changes. -->
+    <span id="agent-sep" class="sep"></span>
+    <button id="agent-button" class="tb word" data-agent="off" title="Agent (Ctrl+J)" aria-label="Agent">
+      <svg viewBox="0 0 16 16"><path d="M2.75 4.75a2 2 0 0 1 2-2h6.5a2 2 0 0 1 2 2v4.5a2 2 0 0 1-2 2H7.5L4.5 13.5v-2.25a2 2 0 0 1-1.75-2z"/><path d="M5.75 7h.01M8 7h.01M10.25 7h.01" stroke-width="1.9"/></svg>
+      <span id="agent-label" class="word-label">Agent</span>
+      <span class="pulse" aria-hidden="true"></span>
+    </button>
 
     <!-- Only in the last card's toolbar (macOS has its own traffic lights instead). -->
     <div id="window-controls">
-      <button id="win-min" class="icon-button" title="Minimize" aria-label="Minimize">
+      <button id="win-min" class="tb" title="Minimize" aria-label="Minimize">
         <svg viewBox="0 0 16 16"><path d="M3.5 8h9"/></svg>
       </button>
-      <button id="win-max" class="icon-button" title="Maximize" aria-label="Maximize">
+      <button id="win-max" class="tb" title="Maximize" aria-label="Maximize">
         <svg class="max-icon" viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9" rx="1.75"/></svg>
         <svg class="restore-icon" viewBox="0 0 16 16"><rect x="3.25" y="5.25" width="7.5" height="7.5" rx="1.5"/><path d="M5.75 3.25h5.5a1.5 1.5 0 0 1 1.5 1.5v5.5"/></svg>
       </button>
-      <button id="win-close" class="icon-button" title="Close" aria-label="Close">
+      <button id="win-close" class="tb" title="Close" aria-label="Close">
         <svg viewBox="0 0 16 16"><path d="M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5"/></svg>
       </button>
     </div>
+
+    <!-- The agent is working in this card's tab: a thin gradient line runs along the bottom edge. -->
+    <div id="progress" aria-hidden="true"></div>
   </header>
 
   <script src="toolbar.js"></script>

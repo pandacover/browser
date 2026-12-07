@@ -3,73 +3,265 @@
 <head>
   <meta charset="utf-8">
   <title>New Tab</title>
+  <link rel="stylesheet" href="tokens.css">
   <style>
-    /* --bg must match Palette::page in src/theme.rs. */
-    :root {
-      --bg: #fafafb;
-      --text: #1d1d22;
-      --muted: #8a8a94;
-      --glow: rgba(90, 100, 160, 0.06);
-      color-scheme: light;
-    }
-    @media (prefers-color-scheme: dark) {
-      :root { --bg: #212125; --text: #ececef; --muted: #85858f; --glow: rgba(160, 170, 255, 0.045); color-scheme: dark; }
-    }
+    /* --page (tokens.css) must match Palette::page in src/theme.rs. */
     html, body {
-      margin: 0;
       height: 100%;
       overflow: hidden;
-      background: var(--bg);
-      color: var(--text);
-      font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
-      -webkit-font-smoothing: antialiased;
-      user-select: none;
+      background: var(--page);
     }
-    body {
-      background-image: radial-gradient(120% 70% at 0% 100%, var(--glow), transparent 60%);
-    }
-    /* Bottom left, like a lock screen: out of the way of the command bar. */
     main {
-      position: fixed;
-      left: 56px;
-      bottom: 48px;
-      opacity: 0;
-      animation: in 400ms 60ms ease-out forwards;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 112px 32px 0;
+      animation: in 320ms 40ms var(--ease) both;
     }
-    @keyframes in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-    #time {
-      font-size: 76px;
-      font-weight: 300;
-      letter-spacing: -0.03em;
-      line-height: 1;
-      font-variant-numeric: tabular-nums;
+    @keyframes in { from { opacity: 0; transform: translateY(6px); } }
+    h1 {
+      margin: 0 0 24px;
+      font: 500 28px/1.2 var(--display);
+      letter-spacing: -0.025em;
+      color: var(--text);
     }
-    #date {
-      margin-top: 10px;
-      font-size: 16px;
+
+    /* The composer. */
+    #ask-box {
+      width: min(720px, 100%);
+      display: flex;
+      flex-direction: column;
+      padding: 16px 12px 12px 18px;
+      border-radius: var(--r-xl);
+      background: var(--raised);
+      box-shadow: 0 0 0 1px var(--line), var(--shadow-md);
+      transition: box-shadow 160ms;
+    }
+    #ask-box:focus-within { box-shadow: 0 0 0 1px var(--line-strong), var(--shadow-md); }
+    #text {
+      min-height: 52px;
+      max-height: 200px;
+      border: 0;
+      outline: 0;
+      background: none;
+      resize: none;
+      padding: 0;
+      color: var(--text);
+      line-height: 1.45;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    #text::placeholder { color: var(--muted); }
+    .row { display: flex; align-items: center; gap: 6px; }
+    .grow { flex: 1; }
+
+    /* Ask | Go */
+    .seg { display: flex; padding: 3px; gap: 2px; border-radius: 999px; background: var(--field); }
+    .seg button {
+      height: 26px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 11px 0 9px;
+      border-radius: 999px;
       color: var(--muted);
-      letter-spacing: 0.005em;
+      font-size: var(--t-s);
+      font-weight: 500;
+      transition: background-color 120ms, color 120ms, box-shadow 120ms;
     }
+    .seg button:hover { color: var(--text); }
+    .seg button[aria-checked="true"] { background: var(--raised); color: var(--text); box-shadow: 0 0 0 1px var(--line), var(--shadow-sm); }
+    .seg svg { width: 14px; height: 14px; }
+    #send {
+      width: 32px;
+      height: 32px;
+      flex: none;
+      display: grid;
+      place-items: center;
+      border-radius: 50%;
+      background: var(--ink);
+      color: var(--on-ink);
+      transition: background-color 120ms, opacity 120ms;
+    }
+    #send:hover:not(:disabled) { opacity: 0.85; }
+    #send:disabled { background: var(--send-off); color: #fff; }
+    #send svg { width: 15px; height: 15px; stroke-width: 2; }
+
+    /* Places you go: pill chips. */
+    #chips {
+      max-width: min(720px, 100%);
+      margin-top: 16px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+    }
+    #chips:empty { display: none; }
+    .chip {
+      max-width: 220px;
+      height: 34px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 14px;
+      border-radius: 999px;
+      background: var(--raised);
+      box-shadow: inset 0 0 0 1px var(--line);
+      color: var(--text-soft);
+      transition: background-color 120ms;
+    }
+    .chip:hover { background: var(--field); }
+    .chip span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .chip img, .chip svg { width: 14px; height: 14px; flex: none; border-radius: 4px; }
+    .chip svg { color: var(--muted); }
   </style>
 </head>
 <body>
   <main>
-    <div id="time"></div>
-    <div id="date"></div>
+    <h1>Where to next?</h1>
+    <form id="ask-box" autocomplete="off">
+      <textarea id="text" rows="2" spellcheck="false" placeholder="Ask the agent, or go to a site" aria-label="Ask the agent, or go to a site" autofocus></textarea>
+      <div class="row">
+        <span class="grow"></span>
+        <div class="seg" role="radiogroup" aria-label="Ask the agent or go to a site">
+          <button type="button" id="mode-ask" role="radio" aria-checked="true" title="Ask the agent (Tab to switch)">
+            <svg viewBox="0 0 16 16"><path d="M2.75 4.75a2 2 0 0 1 2-2h6.5a2 2 0 0 1 2 2v4.5a2 2 0 0 1-2 2H7.5L4.5 13.5v-2.25a2 2 0 0 1-1.75-2z"/><path d="M5.75 7h.01M8 7h.01M10.25 7h.01" stroke-width="1.9"/></svg>Ask
+          </button>
+          <button type="button" id="mode-go" role="radio" aria-checked="false" title="Go to a site or search (Tab to switch)">
+            <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c-2.1 2.4-2.1 9.6 0 12M8 2c2.1 2.4 2.1 9.6 0 12"/></svg>Go
+          </button>
+        </div>
+        <button type="submit" id="send" aria-label="Send" disabled>
+          <svg viewBox="0 0 16 16"><path d="M8 12.75V3.5M4.25 7.25L8 3.5l3.75 3.75"/></svg>
+        </button>
+      </div>
+    </form>
+    <div id="chips"></div>
   </main>
+
+  <script src="address.js"></script>
   <script>
-    const time = document.getElementById("time");
-    const date = document.getElementById("date");
-    const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-    const dateFmt = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" });
-    function tick() {
-      const now = new Date();
-      // Drop the AM/PM marker for a cleaner clock; it's obvious from context.
-      time.textContent = timeFmt.format(now).replace(/\s?[AP]\.?M\.?$/i, "");
-      date.textContent = dateFmt.format(now);
-      setTimeout(tick, 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 20);
+    // The new tab page. Enter (or send) asks the agent ({cmd:"ask", text}) or goes to a site or
+    // a search ({cmd:"go", text}); Tab or the Ask/Go switch picks which, and text that looks
+    // like an address picks Go until you choose. The host sends {type:"ntp", tiles:[{title,
+    // url, favicon}]} for the chips; clicking one posts {cmd:"go", text: url}.
+    const text = document.getElementById("text");
+    const send = document.getElementById("send");
+    const chips = document.getElementById("chips");
+    const buttons = { ask: document.getElementById("mode-ask"), go: document.getElementById("mode-go") };
+    let mode = "ask";
+    let chosen = false; // the user picked a mode: stop picking it from the text
+
+    function post(msg) {
+      const json = JSON.stringify(msg);
+      if (window.chrome?.webview?.postMessage) window.chrome.webview.postMessage(json);
+      else window.ipc?.postMessage(json);
     }
-    tick();
+
+    function looksLikeAddress(value) {
+      const t = value.trim();
+      if (!t || typeof addressToUrl !== "function") return false;
+      const url = addressToUrl(t);
+      return !!url && !url.startsWith(SEARCH_URL);
+    }
+
+    function setMode(next) {
+      mode = next;
+      for (const [name, button] of Object.entries(buttons)) button.setAttribute("aria-checked", String(name === mode));
+    }
+
+    function refresh() {
+      if (!chosen) setMode(looksLikeAddress(text.value) ? "go" : "ask");
+      send.disabled = !text.value.trim();
+      // Grow with what's typed, up to max-height.
+      text.style.height = "auto";
+      text.style.height = `${text.scrollHeight}px`;
+    }
+
+    function submit() {
+      const value = text.value.trim();
+      if (!value) return;
+      post({ cmd: mode === "go" ? "go" : "ask", text: value });
+    }
+
+    text.addEventListener("input", refresh);
+    text.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        submit();
+      } else if (e.key === "Tab" && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        chosen = true;
+        setMode(mode === "ask" ? "go" : "ask");
+      }
+    });
+    for (const [name, button] of Object.entries(buttons)) {
+      button.addEventListener("click", () => {
+        chosen = true;
+        setMode(name);
+        text.focus();
+      });
+    }
+    document.getElementById("ask-box").addEventListener("submit", (e) => {
+      e.preventDefault();
+      submit();
+    });
+
+    const GLOBE = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c-2.1 2.4-2.1 9.6 0 12M8 2c2.1 2.4 2.1 9.6 0 12"/></svg>';
+
+    /** "Lisbon, Fri 18 Dec · Northwind Rail" → "Lisbon, Fri 18 Dec"; else the site's name. */
+    function shortTitle(tile) {
+      let title = (tile.title || "").split(/\s+[·|–—-]\s+/)[0].trim();
+      if (!title) {
+        try {
+          title = new URL(tile.url).host.replace(/^www\./, "");
+        } catch {
+          title = tile.url || "";
+        }
+      }
+      return title.length > 28 ? `${title.slice(0, 27).trimEnd()}…` : title;
+    }
+
+    function renderTiles(tiles) {
+      chips.replaceChildren(...(Array.isArray(tiles) ? tiles : []).filter((t) => t && t.url).slice(0, 6).map((tile) => {
+        const button = document.createElement("button");
+        button.className = "chip";
+        button.title = tile.url;
+        if (tile.favicon) {
+          const img = document.createElement("img");
+          img.alt = "";
+          img.src = tile.favicon;
+          img.addEventListener("error", () => img.replaceWith(document.createRange().createContextualFragment(GLOBE)));
+          button.append(img);
+        } else {
+          button.insertAdjacentHTML("beforeend", GLOBE);
+        }
+        const label = document.createElement("span");
+        label.textContent = shortTitle(tile);
+        button.append(label);
+        button.addEventListener("click", () => post({ cmd: "go", text: tile.url }));
+        return button;
+      }));
+    }
+
+    function receive(event) {
+      let msg = event.data;
+      if (typeof msg === "string") {
+        try {
+          msg = JSON.parse(msg);
+        } catch {
+          return;
+        }
+      }
+      if (msg && msg.type === "ntp") renderTiles(msg.tiles);
+    }
+    window.chrome?.webview?.addEventListener?.("message", receive);
+    // macOS: window.ipc only posts; the host calls `__browserReceive(data)` (View::post_json).
+    window.__browserReceive = (data) => receive({ data });
+
+    refresh();
+    text.focus();
   </script>
 </body>
 </html>

@@ -1,0 +1,1266 @@
+<!doctype html>
+<!--
+  PROTOTYPE, throwaway. Not loaded by the browser.
+  Question: what should the agent-native browser look like (agent panel, setup, approvals,
+  the self-explaining sidebar and toolbar, the command bar's empty state)?
+  One design, six scenes. Switch with the bar at the bottom or the arrow keys
+  (?scene=setup|working|background|sidebar|command|limit, ?theme=light|dark). R replays the agent run.
+  For screenshots, ?still freezes motion and also takes phase=1..7, panel=0|1, view=rail|stay,
+  approval=yes|no and side=0|1.
+  The chrome follows a quiet, neutral look: Inter, white surfaces, 1px borders, 10-16px radii,
+  black primary buttons. The agent's only colour is a lavender-to-sky gradient. The three
+  websites (Northwind Rail, Alfama Stays, Lisbon Walks) are made up and styled as other sites.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Browser Prototype</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+/* ================================================================ tokens */
+/* Neutral greys, white surfaces, 1px borders, Inter. Radii: 6 small, 10 controls, 12 cards,
+   16 big containers, full for chips. The agent's one colour is a lavender-to-sky gradient,
+   used only where the agent is acting: its tab's ring, the progress line, "Needs you". */
+:root {
+  --strip: #fafafa;
+  --page: #ffffff;
+  --bar: #ffffff;
+  --raised: #ffffff;
+  --text: #0a0a0a;
+  --text-soft: #404040;
+  --muted: #737373;
+  --faint: #a3a3a3;
+  --hover: rgba(0, 0, 0, .04);
+  --pressed: rgba(0, 0, 0, .065);
+  --field: #f5f5f5;
+  --field-hover: #efefef;
+  --line: #e5e5e5;
+  --line-soft: #ececec;
+  --tab-active: #efefef;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .05);
+  --shadow-md: 0 4px 14px -2px rgba(0, 0, 0, .07), 0 1px 2px rgba(0, 0, 0, .04);
+  --float-shadow: 0 0 0 1px var(--line), 0 16px 40px -10px rgba(0, 0, 0, .16), 0 2px 6px rgba(0, 0, 0, .04);
+  --accent: #2563eb;
+  --close-hover: #c42b1c;
+  --ink: #000000;
+  --on-ink: #ffffff;
+  --send-off: #a3a3a3;
+  --warn: #b45309;
+  --warn-tint: #fef3e2;
+  --agent: #0a0a0a;
+  --on-agent: #ffffff;
+  --grad: linear-gradient(120deg, #c9a6f5 0%, #9ca9f2 45%, #74c4f3 100%);
+  --grad-a: #c9a6f5;
+  --grad-b: #74c4f3;
+  --space: #0f766e;
+  --proto-bg: #f0f0f0;
+  --r-s: 6px;
+  --r: 10px;
+  --r-l: 12px;
+  --r-xl: 16px;
+  --t-xs: 12px;
+  --t-s: 13px;
+  --t: 14px;
+  --t-l: 22px;
+  --ui: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --display: "Inter", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  --strip: #0f0f0f;
+  --page: #0a0a0a;
+  --bar: #0a0a0a;
+  --raised: #171717;
+  --text: #fafafa;
+  --text-soft: #d4d4d4;
+  --muted: #a3a3a3;
+  --faint: #6b6b6b;
+  --hover: rgba(255, 255, 255, .05);
+  --pressed: rgba(255, 255, 255, .085);
+  --field: #1a1a1a;
+  --field-hover: #212121;
+  --line: #262626;
+  --line-soft: #1f1f1f;
+  --tab-active: #1f1f1f;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .5);
+  --shadow-md: 0 6px 18px -4px rgba(0, 0, 0, .6);
+  --float-shadow: 0 0 0 1px var(--line), 0 18px 44px -10px rgba(0, 0, 0, .8);
+  --accent: #60a5fa;
+  --ink: #fafafa;
+  --on-ink: #0a0a0a;
+  --send-off: #404040;
+  --warn: #f5a35c;
+  --warn-tint: rgba(245, 163, 92, .12);
+  --agent: #fafafa;
+  --on-agent: #0a0a0a;
+  --space: #5eb8ad;
+  --proto-bg: #050505;
+  color-scheme: dark;
+}
+
+/* ================================================================ base */
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; height: 100%; overflow: hidden;
+  background: var(--strip); color: var(--text);
+  font: var(--t)/1.4 var(--ui);
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "cv11", "ss03";
+  user-select: none;
+}
+button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: default; }
+input, textarea { font: inherit; color: inherit; }
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r); }
+input:focus-visible, textarea:focus-visible { outline: none; }
+svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.num { font-variant-numeric: tabular-nums; }
+kbd {
+  flex: none; display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px;
+  border-radius: var(--r-s); background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); color: var(--muted);
+  font: 500 11px/1 var(--ui);
+}
+
+/* The browser window. The strip below it holds the prototype's own controls. */
+#app { height: calc(100% - 34px); display: flex; animation: scene-in 220ms var(--ease); }
+@keyframes scene-in { from { opacity: 0; } }
+
+/* ================================================================ sidebar */
+#sidebar { position: relative; width: 256px; flex: none; display: flex; flex-direction: column; padding: 0 12px 12px; background: var(--strip); box-shadow: inset -1px 0 0 var(--line); }
+/* The toggle sits exactly where the toolbar's toggle appears once the sidebar is hidden
+   (10px in, centred in a 52px row), so hiding and showing it never moves the pointer. */
+.topbar { height: 52px; flex: none; display: grid; grid-template-columns: 32px 1fr 32px; align-items: center; margin: 0 -2px; }
+.topbar .space-selector { justify-self: center; }
+.space-selector { height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 6px; border-radius: var(--r); color: var(--text); font: 600 17px/1 var(--display); letter-spacing: -.02em; transition: background-color 120ms; }
+.space-selector:hover { background: var(--hover); }
+.space-dot { width: 18px; height: 18px; display: grid; place-items: center; border-radius: 5px; background: var(--space); color: #fff; font: 700 10px/1 var(--ui); letter-spacing: 0; }
+.space-selector .chev { width: 14px; height: 14px; color: var(--faint); }
+.side-search { width: 100%; height: 34px; flex: none; display: flex; align-items: center; gap: 8px; margin: 2px 0 10px; padding: 0 6px 0 10px; border-radius: var(--r); background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); color: var(--muted); text-align: left; transition: box-shadow 120ms; }
+.side-search:hover { box-shadow: inset 0 0 0 1px #d4d4d4; }
+:root[data-theme="dark"] .side-search:hover { box-shadow: inset 0 0 0 1px #333; }
+.side-search > span { flex: 1; }
+.side-search svg { width: 15px; height: 15px; }
+.side-search kbd { min-width: 20px; }
+
+.tab-list { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; gap: 2px; }
+.section { flex: none; height: 30px; display: flex; align-items: flex-end; padding: 0 2px 6px 10px; color: var(--muted); font-size: var(--t-xs); font-weight: 500; }
+.section:first-child { height: 24px; }
+.section .grow { flex: 1; }
+.section-action { height: 22px; display: inline-flex; align-items: center; gap: 5px; margin-bottom: -3px; padding: 0 7px; border-radius: var(--r-s); color: var(--muted); font-weight: 500; transition: background-color 120ms, color 120ms; }
+.section-action svg { width: 13px; height: 13px; }
+.section-action:hover { background: var(--hover); color: var(--text); }
+
+.tab { position: relative; height: 36px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 6px 0 10px; border-radius: var(--r); color: var(--text-soft); font-weight: 500; transition: background-color 120ms; }
+.tab:hover:not(.active) { background: var(--hover); }
+.tab.active { background: var(--tab-active); color: var(--text); }
+/* The tab the agent works in: a second line says what it's doing, and a gradient ring turns
+   around the site's icon. When it needs you, the row becomes a small raised card. */
+.tab.agent { height: 50px; margin: 2px 0; }
+.tab .tt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.tab .tt .title { flex: none; line-height: 18px; }
+.tab .sub { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--muted); font-size: var(--t-xs); font-weight: 400; line-height: 15px; white-space: nowrap; }
+.tab .sub span { overflow: hidden; text-overflow: ellipsis; }
+.tab .sub i { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--grad); }
+.tab.needs:not(.active) { background: var(--raised); box-shadow: 0 0 0 1px var(--line), var(--shadow-sm); }
+.tab.needs { color: var(--text); }
+.tab.needs .sub { color: var(--text); font-weight: 500; }
+.fav-ring { position: relative; width: 16px; height: 16px; flex: none; display: grid; }
+.fav-ring .arc { position: absolute; left: -4px; top: -4px; width: 24px; height: 24px; fill: none; stroke-width: 1.75; overflow: visible; }
+.fav-ring .arc .track { stroke: var(--line); }
+.fav-ring .arc .run { stroke: url(#agent-grad); stroke-linecap: round; stroke-dasharray: 30 70; animation: trace 1.6s linear infinite; }
+@keyframes trace { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
+.tab.needs .fav-ring .arc .track { stroke: url(#agent-grad); }
+.tab.needs .fav-ring .arc .run { display: none; }
+.tab.grow-in { animation: row-open 280ms var(--ease) both; }
+.tab.grow-in .sub { animation: rise 280ms 60ms var(--ease) both; }
+@keyframes row-open { from { height: 36px; margin: 0; } }
+.tab .title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent); }
+.tab.asleep, .tab.aging { color: var(--muted); }
+.tab.asleep .fav { opacity: .55; }
+.tab .state { flex: none; margin-right: 6px; color: var(--faint); font-size: var(--t-xs); font-weight: 400; }
+.tab .btn { width: 26px; height: 26px; flex: none; display: none; place-items: center; border-radius: var(--r-s); color: var(--muted); transition: background-color 120ms, color 120ms; }
+.tab .btn svg { width: 14px; height: 14px; }
+.tab .btn:hover, .tab .btn.open { background: var(--pressed); color: var(--text); }
+.tab:hover .btn.always, .tab .btn.open, .tab.active .btn.close { display: grid; }
+.tab:hover:not(.agent) .btn.on-hover { display: grid; }
+.tab:hover .state, .tab.active .state { display: none; }
+.tab.new { color: var(--muted); }
+.tab.new:hover { color: var(--text); }
+.tab.new .plus { width: 16px; height: 16px; display: grid; place-items: center; }
+.tab.new kbd { margin-right: 2px; background: none; box-shadow: none; color: var(--faint); font-weight: 400; }
+
+.pulse { width: 6px; height: 6px; border-radius: 50%; background: var(--grad); animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .4; transform: scale(.8); } }
+.back-pill { flex: none; height: 22px; display: inline-flex; align-items: center; gap: 4px; padding: 0 7px 0 6px; border-radius: var(--r-s); color: var(--faint); font-size: var(--t-xs); font-weight: 400; transition: background-color 120ms, color 120ms; }
+.back-pill:hover { background: var(--hover); color: var(--text); }
+.back-pill svg { width: 12px; height: 12px; }
+
+/* favicons: drawn glyphs, the way real sites' icons differ */
+.fav { position: relative; width: 16px; height: 16px; flex: none; display: inline-grid; place-items: center; border-radius: 4px; background: var(--c); color: #fff; }
+.fav svg { width: 11px; height: 11px; stroke-width: 1.6; }
+.fav.sm { width: 14px; height: 14px; border-radius: 4px; }
+.fav.sm svg { width: 9.5px; height: 9.5px; }
+.fav.blank { background: none; box-shadow: inset 0 0 0 1px var(--line); color: var(--faint); }
+
+.footer { flex: none; display: flex; align-items: center; gap: 4px; margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
+.archive-btn { height: 32px; display: inline-flex; align-items: center; gap: 9px; padding: 0 8px; border-radius: var(--r); color: var(--muted); font-weight: 500; transition: background-color 120ms, color 120ms; }
+.archive-btn svg { width: 16px; height: 16px; }
+.archive-btn:hover { background: var(--hover); color: var(--text); }
+.archive-btn .count { color: var(--faint); font-weight: 400; }
+.archive-btn.flash, .archive-btn.flash .count { color: var(--text); }
+.spaces { flex: 1; display: flex; justify-content: flex-end; align-items: center; gap: 2px; }
+.space-btn { width: 28px; height: 28px; border-radius: var(--r); display: grid; place-items: center; font: 600 12px/1 var(--ui); color: var(--muted); transition: background-color 120ms, color 120ms; }
+.space-btn:hover { background: var(--hover); color: var(--text); }
+.space-btn.current { background: var(--raised); color: var(--text); box-shadow: inset 0 0 0 1px var(--line), var(--shadow-sm); }
+.space-btn.add { opacity: 1; background: none; color: var(--muted); }
+.space-btn.add:hover { background: var(--hover); color: var(--text); }
+.space-btn.add svg { width: 15px; height: 15px; }
+
+/* ================================================================ page + toolbar */
+/* The toolbar runs across the page and the agent panel, the way a browser's side panel opens
+   under its toolbar. So the Agent button never moves when the panel opens or closes. */
+#main { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--page); }
+.body { flex: 1; min-height: 0; display: flex; }
+.card { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--page); }
+.toolbar { position: relative; height: 52px; flex: none; display: flex; align-items: center; gap: 4px; padding: 0 10px; background: var(--bar); box-shadow: inset 0 -1px 0 var(--line-soft); }
+.tb { flex: none; height: 32px; min-width: 32px; display: grid; place-items: center; border-radius: var(--r); color: var(--text-soft); transition: background-color 120ms, color 120ms, box-shadow 120ms; }
+.tb svg { width: 16px; height: 16px; }
+.tb:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.tb:disabled { color: var(--faint); }
+/* Labelled buttons are outlined, like ElevenLabs' header buttons */
+.tb.word { display: flex; align-items: center; gap: 7px; padding: 0 12px 0 10px; box-shadow: inset 0 0 0 1px var(--line); color: var(--text); font-weight: 500; }
+.tb.word:hover:not(:disabled) { background: var(--field); }
+.tb.on, .tb.on:hover { background: var(--field) !important; }
+.tb .pulse { width: 6px; height: 6px; margin-left: 1px; }
+/* One width for "Agent", "Agent" with its dot, and "Needs you", so nothing in the toolbar shifts */
+.tb.agent-toggle { width: 118px; justify-content: center; padding: 0 10px; }
+/* The agent needs you: the gradient border, ElevenLabs' "What's new" treatment */
+.tb.attn { box-shadow: none; border: 1px solid transparent; background: linear-gradient(var(--page), var(--page)) padding-box, var(--grad) border-box; }
+.tb.star-on { color: var(--text); }
+.tb.star-on svg { fill: currentColor; }
+.omnibox { flex: 1; min-width: 60px; height: 34px; margin: 0 6px; display: flex; align-items: center; gap: 8px; padding: 0 12px; border-radius: var(--r); background: var(--field); color: var(--text-soft); transition: background-color 120ms; white-space: nowrap; overflow: hidden; }
+.omnibox:hover { background: var(--field-hover); }
+.omnibox svg { width: 13px; height: 13px; color: var(--muted); stroke-width: 1.7; }
+.omnibox .host { color: var(--text); }
+.omnibox .path, .omnibox .empty { color: var(--muted); }
+.sep { flex: none; width: 1px; height: 18px; margin: 0 4px; background: var(--line); }
+.win { display: flex; gap: 2px; }
+.win .tb { min-width: 34px; color: var(--muted); }
+.win .close:hover { background: var(--close-hover) !important; color: #fff !important; }
+/* The agent is working in this page: a thin gradient line runs under the toolbar. */
+.progress { position: absolute; z-index: 5; left: 0; right: 0; top: 0; height: 2px; overflow: hidden; }
+.progress::after { content: ""; position: absolute; top: 0; bottom: 0; width: 35%; background: var(--grad); border-radius: 2px; animation: run 1.4s var(--ease) infinite; }
+@keyframes run { from { left: -35%; } to { left: 100%; } }
+.page { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+
+/* ================================================================ agent panel */
+#agent { width: 372px; flex: none; display: flex; flex-direction: column; padding: 0 14px 14px; background: var(--page); box-shadow: inset 1px 0 0 var(--line); }
+.agent-head { height: 48px; flex: none; display: flex; align-items: center; gap: 4px; margin: 0 -14px 0 -14px; padding: 0 10px 0 12px; box-shadow: inset 0 -1px 0 var(--line-soft); }
+.chat-title { min-width: 0; height: 32px; display: flex; align-items: center; gap: 6px; padding: 0 8px; border-radius: var(--r); color: var(--text); font-weight: 600; transition: background-color 120ms; }
+.chat-title:hover { background: var(--hover); }
+.chat-title span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-title svg { width: 14px; height: 14px; color: var(--faint); }
+.agent-head .grow { flex: 1; }
+.agent-head .tb.word { box-shadow: none; color: var(--text-soft); padding: 0 10px 0 8px; }
+.agent-head .tb.word:hover { background: var(--hover); }
+
+.transcript { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; padding: 16px 2px 18px; scrollbar-width: none; }
+.transcript > :first-child { margin-top: auto; }
+.msg-user { align-self: flex-end; max-width: 88%; padding: 10px 14px; border-radius: var(--r-xl); background: var(--field); color: var(--text); line-height: 1.5; user-select: text; }
+.msg-agent { padding: 0 2px; color: var(--text); line-height: 1.6; user-select: text; }
+.msg-agent b { font-weight: 600; }
+.msg-agent.partial { mask-image: linear-gradient(to bottom, #000 40%, transparent); }
+.enter { animation: rise 320ms var(--ease) both; }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+
+/* steps: a timeline, one sentence per action */
+.steps { display: flex; flex-direction: column; padding: 0 2px; }
+.steps-head { height: 28px; align-self: flex-start; display: inline-flex; align-items: center; gap: 7px; padding: 0 10px 0 8px; margin: 0 0 8px -2px; border-radius: 999px; box-shadow: inset 0 0 0 1px var(--line); color: var(--text-soft); font-size: var(--t-s); font-weight: 500; transition: background-color 120ms; }
+.steps-head:hover { background: var(--field); }
+.steps-head svg { width: 14px; height: 14px; }
+.steps-head:last-child { margin-bottom: 0; }
+.steps-head .running { display: grid; color: var(--text); }
+.step { position: relative; display: flex; gap: 12px; padding: 0 0 12px; }
+.step::before { content: ""; position: absolute; left: 11.5px; top: 27px; bottom: 3px; width: 1px; background: var(--line); }
+.step:last-child { padding-bottom: 0; }
+.step:last-child::before { display: none; }
+.step .node { width: 24px; height: 24px; flex: none; display: grid; place-items: center; border-radius: var(--r-s); background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); color: var(--muted); }
+.step .node svg { width: 13px; height: 13px; }
+.step.running .node { color: var(--text); }
+.step.running .node svg { animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.step .what { flex: 1; min-width: 0; padding-top: 3px; color: var(--text-soft); font-size: var(--t-s); line-height: 1.45; }
+.step .what b { color: var(--text); font-weight: 500; }
+.step .what small { display: block; margin-top: 2px; color: var(--muted); font-size: var(--t-xs); }
+.step.running .what { background: linear-gradient(90deg, var(--text-soft) 30%, var(--faint) 50%, var(--text-soft) 70%) 0 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 1.6s linear infinite; }
+.step.running .what b, .step.running .what small { color: inherit; }
+@keyframes shimmer { from { background-position: 100% 0; } to { background-position: -50% 0; } }
+.undo { flex: none; align-self: flex-start; height: 24px; padding: 0 9px; border-radius: 999px; box-shadow: inset 0 0 0 1px var(--line); color: var(--text-soft); font-size: var(--t-xs); font-weight: 500; transition: background-color 120ms; }
+.undo:hover { background: var(--field); }
+
+/* a question from the agent */
+.ask { display: flex; flex-direction: column; gap: 14px; padding: 16px; border-radius: var(--r-xl); background: var(--raised); box-shadow: 0 0 0 1px var(--line), var(--shadow-md); }
+.ask-head { display: flex; gap: 12px; align-items: flex-start; }
+.ask-head .ico { width: 32px; height: 32px; flex: none; display: grid; place-items: center; border-radius: 50%; background: var(--field); color: var(--text-soft); }
+.ask-head .ico svg { width: 15px; height: 15px; }
+.ask-head h3 { margin: 0; font: 600 var(--t)/1.35 var(--ui); color: var(--text); }
+.ask-head p { margin: 3px 0 0; color: var(--muted); font-size: var(--t-s); line-height: 1.5; }
+.ask.warn .ask-head .ico { background: var(--warn-tint); color: var(--warn); }
+.preview { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: var(--r-l); background: var(--field); }
+.preview .what { flex: 1; min-width: 0; color: var(--muted); font-size: var(--t-xs); line-height: 1.4; }
+.preview .what b { display: block; color: var(--text); font-weight: 600; font-size: var(--t-s); }
+/* the site's own button, outlined in the agent's gradient: this is what it will click */
+.preview .site-btn { flex: none; height: 28px; display: inline-flex; align-items: center; padding: 0 11px; border-radius: 6px; background: #e85d26; color: #fff; font: 600 11.5px/1 "Bahnschrift", var(--ui); letter-spacing: .02em; box-shadow: 0 0 0 2px var(--field), 0 0 0 3.5px var(--grad-b); }
+.actions { display: flex; gap: 8px; }
+.btn-primary, .btn-quiet { white-space: nowrap; height: 34px; display: inline-flex; align-items: center; gap: 9px; padding: 0 7px 0 14px; border-radius: var(--r); font-weight: 500; transition: background-color 120ms, opacity 120ms, transform 80ms; }
+.btn-primary { background: var(--ink); color: var(--on-ink); }
+.btn-primary:hover { opacity: .85; }
+.btn-primary:active, .btn-quiet:active { transform: scale(.98); }
+.btn-primary kbd { background: color-mix(in srgb, var(--on-ink) 16%, transparent); box-shadow: none; color: var(--on-ink); }
+.btn-quiet { background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); color: var(--text); }
+.btn-quiet:hover { background: var(--field); }
+.btn-primary.solo, .btn-quiet.solo { padding: 0 14px; }
+
+.divider-note { display: flex; align-items: center; gap: 10px; color: var(--faint); font-size: var(--t-xs); }
+.divider-note::before, .divider-note::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+
+/* composer: ElevenLabs' prompt box */
+.composer { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 12px 10px 10px 12px; border-radius: var(--r-xl); background: var(--raised); box-shadow: 0 0 0 1px var(--line), var(--shadow-md); transition: box-shadow 160ms; }
+.composer:focus-within { box-shadow: 0 0 0 1px #d4d4d4, var(--shadow-md); }
+.ctx-row { display: flex; gap: 6px; }
+.ctx { height: 26px; max-width: 100%; display: inline-flex; align-items: center; gap: 7px; padding: 0 4px 0 7px; border-radius: var(--r-s); background: var(--field); color: var(--text-soft); font-size: var(--t-s); font-weight: 500; }
+.ctx span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ctx .x { width: 18px; height: 18px; display: grid; place-items: center; border-radius: 4px; color: var(--faint); }
+.ctx .x:hover { background: var(--pressed); color: var(--text); }
+.ctx .x svg { width: 10px; height: 10px; stroke-width: 1.8; }
+.composer textarea { height: 44px; border: 0; outline: 0; background: none; resize: none; padding: 4px 2px 0; line-height: 1.45; user-select: text; }
+.composer textarea::placeholder { color: var(--muted); }
+.composer textarea:disabled::placeholder { color: var(--faint); }
+.composer .row { display: flex; align-items: center; gap: 4px; }
+.composer .grow { flex: 1; }
+.model { min-width: 0; height: 28px; white-space: nowrap; display: inline-flex; align-items: center; gap: 7px; padding: 0 8px 0 6px; border-radius: var(--r); color: var(--muted); font-size: var(--t-s); transition: background-color 120ms, color 120ms; }
+.model:hover { background: var(--hover); color: var(--text); }
+.model b { color: var(--text-soft); font-weight: 500; }
+.model .chev { width: 12px; height: 12px; }
+.model .alert { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); }
+.mark { width: 16px; height: 16px; flex: none; display: grid; place-items: center; border-radius: 4px; color: #fff; font: 700 9px/1 var(--ui); }
+.mark.anthropic { background: #c96442; }
+.mark.openai { background: #10a37f; }
+.mark.chatgpt { background: #0d0d0d; }
+:root[data-theme="dark"] .mark.chatgpt { background: #f2f2f2; color: #0d0d0d; }
+.send { width: 32px; height: 32px; flex: none; border-radius: 50%; display: grid; place-items: center; background: var(--ink); color: var(--on-ink); transition: background-color 120ms; }
+.send:disabled { background: var(--send-off); color: #fff; }
+.send svg { width: 15px; height: 15px; stroke-width: 2; }
+.stop { height: 32px; display: inline-flex; align-items: center; gap: 8px; padding: 0 6px 0 12px; border-radius: 999px; background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); color: var(--text); font-weight: 500; font-size: var(--t-s); transition: background-color 120ms; }
+.stop:hover { background: var(--field); }
+.stop .sq { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
+
+/* ================================================================ the agent bar (panel closed) */
+/* While a task runs with the panel closed, a small bar floats at the bottom of the page.
+   It grows into the question when the agent needs you, and names the tab if it isn't this one. */
+.dock { position: absolute; z-index: 25; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: calc(100% - 40px); border-radius: var(--r-xl); background: var(--raised); box-shadow: var(--float-shadow); animation: dock-in 320ms var(--ease) both; }
+@keyframes dock-in { from { opacity: 0; transform: translate(-50%, 10px) scale(.98); } }
+.dock-bar { height: 52px; display: flex; align-items: center; gap: 10px; padding: 0 10px 0 14px; white-space: nowrap; }
+.dock .node { width: 18px; height: 18px; flex: none; display: grid; place-items: center; color: var(--text); }
+.dock .node svg { width: 16px; height: 16px; }
+.dock .node.busy svg { stroke: url(#agent-grad); stroke-width: 2; animation: spin .9s linear infinite; }
+.dock .node.ok { color: var(--muted); }
+.dock-what { color: var(--text); font-weight: 500; }
+.dock-where { display: inline-flex; align-items: center; gap: 6px; padding-left: 10px; border-left: 1px solid var(--line); color: var(--muted); font-size: var(--t-s); }
+.dock .vr { width: 1px; height: 18px; background: var(--line); margin: 0 2px; }
+.dock-link { height: 32px; flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--line); color: var(--text); font-weight: 500; font-size: var(--t-s); transition: background-color 120ms; }
+.dock-link:hover { background: var(--field); }
+.dock.asking { width: 460px; }
+.dock .eyebrow { display: flex; align-items: center; gap: 8px; padding: 12px 12px 0 16px; color: var(--muted); font-size: var(--t-s); }
+.dock .eyebrow .grow { flex: 1; }
+.dock .eyebrow > span:not(.grow):not(.fav) { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dock .ask { background: none; box-shadow: none; padding: 12px 16px 16px; }
+.shim { background: linear-gradient(90deg, var(--text) 30%, var(--faint) 50%, var(--text) 70%) 0 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 1.6s linear infinite; }
+
+/* ================================================================ setup */
+.setup { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 26px 2px 0; overflow-y: auto; scrollbar-width: none; }
+.setup h1 { margin: 0; font: 500 var(--t-l)/1.2 var(--display); letter-spacing: -.025em; color: var(--text); }
+.setup .lead { margin: 8px 0 22px; color: var(--muted); line-height: 1.55; }
+.options { display: flex; flex-direction: column; border-radius: var(--r-l); background: var(--raised); box-shadow: 0 0 0 1px var(--line), var(--shadow-sm); overflow: hidden; }
+.option { display: flex; align-items: center; gap: 12px; padding: 13px 14px; text-align: left; transition: background-color 120ms; }
+.option + .option, .option + .keyform, .keyform + .option { border-top: 1px solid var(--line); }
+.option:hover, .option.open { background: var(--strip); }
+.option .mark { width: 32px; height: 32px; border-radius: var(--r-s); font-size: var(--t-s); }
+.option .t { flex: 1; min-width: 0; }
+.option .t b { display: block; font-weight: 500; color: var(--text); }
+.option .t span { display: block; margin-top: 2px; color: var(--muted); font-size: var(--t-s); }
+.option .chev { width: 15px; height: 15px; color: var(--faint); transition: transform 200ms var(--ease); }
+.option.open .chev { transform: rotate(90deg); }
+.keyform { display: flex; flex-direction: column; gap: 10px; padding: 4px 14px 14px; background: var(--strip); animation: rise 240ms var(--ease) both; }
+.keyfield { display: flex; gap: 8px; }
+.keyfield input { flex: 1; min-width: 0; height: 34px; padding: 0 12px; border: 0; border-radius: var(--r); background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); font: var(--t-s)/1 var(--mono); user-select: text; transition: box-shadow 120ms; }
+.keyfield input::placeholder { color: var(--faint); }
+.keyfield input:focus { box-shadow: inset 0 0 0 1px var(--text); }
+.keyform .fine { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: var(--t-xs); line-height: 1.4; }
+.keyform .fine svg { width: 14px; height: 14px; }
+.keyform .fine a { color: var(--text); text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 2px; }
+.or { margin: 16px 0; display: flex; align-items: center; gap: 12px; color: var(--faint); font-size: var(--t-xs); }
+.or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.chatgpt-btn { height: 40px; border-radius: var(--r); background: var(--ink); color: var(--on-ink); font-weight: 500; display: flex; align-items: center; justify-content: center; gap: 9px; transition: opacity 120ms, transform 80ms; }
+.chatgpt-btn:hover { opacity: .85; }
+.chatgpt-btn:active { transform: scale(.99); }
+.chatgpt-btn svg { width: 17px; height: 17px; }
+.under { margin-top: 10px; text-align: center; color: var(--muted); font-size: var(--t-s); }
+.waiting { margin-top: 14px; display: flex; align-items: center; gap: 12px; padding: 14px; border-radius: var(--r-l); box-shadow: 0 0 0 1px var(--line); color: var(--text-soft); font-size: var(--t-s); line-height: 1.45; animation: rise 240ms var(--ease) both; }
+.waiting .spin { width: 16px; height: 16px; flex: none; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--text); animation: spin .8s linear infinite; }
+.sent { margin: 26px 0 0; padding: 0; }
+.sent h4 { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; font: 400 var(--t)/1 var(--ui); color: var(--muted); }
+.sent ul { margin: 0; padding: 14px; list-style: none; display: flex; flex-direction: column; gap: 10px; border-radius: var(--r-l); background: var(--strip); box-shadow: inset 0 0 0 1px var(--line-soft); }
+.sent li { display: flex; gap: 10px; align-items: flex-start; color: var(--text-soft); font-size: var(--t-s); line-height: 1.45; }
+.sent li svg { width: 15px; height: 15px; color: var(--muted); }
+.sent li.never { color: var(--muted); }
+
+/* ================================================================ menus, command bar */
+.menu { position: absolute; z-index: 20; padding: 6px; border-radius: var(--r-l); background: var(--raised); box-shadow: var(--float-shadow); transform-origin: top right; animation: pop 120ms var(--ease); }
+@keyframes pop { from { opacity: 0; transform: scale(.97) translateY(-2px); } }
+.mi { width: 100%; height: 34px; display: flex; align-items: center; gap: 10px; padding: 0 8px 0 10px; border-radius: var(--r-s); text-align: left; color: var(--text); transition: background-color 80ms; }
+.mi:hover { background: var(--field); }
+.mi svg { width: 15px; height: 15px; color: var(--muted); }
+.mi .l { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mi .sc { flex: none; color: var(--faint); font-size: var(--t-xs); word-spacing: 2px; }
+.mi .dot { width: 15px; display: grid; place-items: center; }
+.mi .dot i { width: 10px; height: 10px; border-radius: 3px; background: var(--c); }
+.mi.danger:hover { background: var(--close-hover); color: #fff; }
+.mi.danger:hover svg, .mi.danger:hover .sc { color: #fff; }
+.ms { height: 1px; margin: 6px 4px; background: var(--line); }
+.mlabel { padding: 6px 10px 4px; color: var(--muted); font-size: var(--t-xs); font-weight: 500; }
+
+.scrim { position: absolute; inset: 0; z-index: 30; background: rgba(10, 10, 10, .12); display: flex; justify-content: center; align-items: flex-start; padding-top: 88px; animation: scene-in 160ms; }
+:root[data-theme="dark"] .scrim { background: rgba(0, 0, 0, .55); }
+.cmd { width: min(660px, 92%); border-radius: var(--r-xl); background: var(--raised); box-shadow: var(--float-shadow), 0 40px 80px -30px rgba(0, 0, 0, .25); overflow: hidden; animation: pop 160ms var(--ease); }
+.cmd-form { height: 58px; display: flex; align-items: center; gap: 12px; padding: 0 18px; }
+.cmd-form svg { width: 18px; height: 18px; color: var(--muted); }
+.cmd-form input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font: 16px var(--ui); caret-color: var(--text); user-select: text; }
+.cmd-form input::placeholder { color: var(--faint); }
+.results { border-top: 1px solid var(--line); padding: 6px; }
+.grp { padding: 10px 12px 6px; color: var(--muted); font-size: var(--t-xs); font-weight: 500; }
+.r { height: 38px; display: flex; align-items: center; gap: 12px; padding: 0 8px 0 12px; border-radius: var(--r); transition: background-color 80ms; }
+.r:hover, .r.sel { background: var(--field); }
+.r .ic { width: 16px; height: 16px; display: grid; place-items: center; color: var(--muted); }
+.r .ic svg { width: 16px; height: 16px; }
+.r .l { flex: none; max-width: 58%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 500; }
+.r .d { flex: 1; min-width: 0; color: var(--muted); font-size: var(--t-s); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.r .k { flex: none; display: flex; gap: 4px; }
+.r .enter-hint { display: none; align-items: center; gap: 8px; color: var(--muted); font-size: var(--t-s); }
+.r.sel .enter-hint { display: inline-flex; }
+.r.sel .k { display: none; }
+
+/* ================================================================ the agent's pointer (the signature) */
+/* A multiplayer-style pointer: the arrow and its name label are one object in the agent's
+   gradient, the label tucked against the arrow's tail. The arrow's tip is the element's origin. */
+#cursor { position: fixed; z-index: 40; left: 0; top: 0; width: 0; height: 0; pointer-events: none; opacity: 0; transition: transform 700ms var(--ease), opacity 250ms; }
+#cursor.on { opacity: 1; }
+#cursor svg.arrow { position: absolute; z-index: 1; left: -2.2px; top: -2.2px; width: 22px; height: 22px; overflow: visible; fill: url(#agent-grad-deep); stroke: #fff; stroke-width: 1.5; stroke-linejoin: round; filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, .28)) drop-shadow(0 3px 6px rgba(40, 40, 90, .18)); transform-origin: 2.2px 2.2px; }
+#cursor .tag { position: absolute; left: 11px; top: 14px; height: 22px; display: inline-flex; align-items: center; padding: 0 9px; border-radius: 4px 11px 11px 11px; background: linear-gradient(120deg, #d9c0fa, #b4bdf6 50%, #a3d8f8); color: #0a0a0a; font: 600 var(--t-xs)/1 var(--ui); letter-spacing: -.005em; white-space: nowrap; box-shadow: 0 0 0 1.5px #fff, 0 2px 4px rgba(0, 0, 0, .12), 0 6px 14px -4px rgba(40, 40, 90, .22); }
+#cursor.flip .tag { left: auto; right: -6px; top: 20px; border-radius: 11px 4px 11px 11px; }
+#cursor.click svg.arrow { animation: tap 300ms var(--ease); }
+@keyframes tap { 50% { transform: scale(.82); } }
+
+/* ================================================================ new tab page */
+.ntp { height: 100%; display: flex; flex-direction: column; align-items: center; padding: 112px 32px 0; }
+.ntp h2 { margin: 0 0 24px; font: 500 28px/1.2 var(--display); letter-spacing: -.025em; color: var(--text); }
+.ask-box { width: min(720px, 100%); display: flex; flex-direction: column; padding: 16px 12px 12px 18px; border-radius: var(--r-xl); background: var(--raised); box-shadow: 0 0 0 1px var(--line), var(--shadow-md); color: var(--muted); }
+.ask-box .ph { min-height: 52px; }
+.ask-box .row { display: flex; align-items: center; gap: 4px; }
+.ask-box .row .grow { flex: 1; }
+.ask-box .opt { height: 30px; display: inline-flex; align-items: center; gap: 7px; padding: 0 8px; border-radius: var(--r); color: var(--muted); font-size: var(--t-s); }
+.ask-box .opt svg { width: 15px; height: 15px; }
+.seg { display: flex; padding: 3px; gap: 2px; border-radius: 999px; background: var(--field); }
+.seg span { height: 26px; display: inline-flex; align-items: center; gap: 6px; padding: 0 11px 0 9px; border-radius: 999px; color: var(--muted); font-size: var(--t-s); font-weight: 500; }
+.seg span.on { background: var(--raised); color: var(--text); box-shadow: 0 0 0 1px var(--line), var(--shadow-sm); }
+.seg svg { width: 14px; height: 14px; }
+.chips { margin-top: 16px; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.chip { height: 34px; display: inline-flex; align-items: center; gap: 8px; padding: 0 14px; border-radius: 999px; background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-soft); transition: background-color 120ms; }
+.chip:hover { background: var(--field); }
+.chip .fav { width: 14px; height: 14px; }
+.chip .fav svg { width: 9.5px; height: 9.5px; }
+
+/* ================================================================ site: Northwind Rail */
+.rail { height: 100%; background: #f4f6f9; color: #12263a; font: 14px/1.4 "Bahnschrift", "DIN Alternate", "Segoe UI", sans-serif; overflow: hidden; user-select: text; }
+.rail header { height: 58px; display: flex; align-items: center; gap: 34px; padding: 0 36px; background: #0e2f4f; color: #fff; }
+.rail .logo { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 600; letter-spacing: .02em; }
+.rail .logo i { width: 26px; height: 26px; border-radius: 7px; background: #e85d26; display: grid; place-items: center; }
+.rail .logo svg { width: 15px; height: 15px; stroke: #fff; stroke-width: 1.8; }
+.rail nav { display: flex; gap: 24px; font-size: 13.5px; color: rgba(255,255,255,.75); }
+.rail nav b { color: #fff; font-weight: 500; box-shadow: inset 0 -2px 0 #e85d26; padding-bottom: 4px; }
+.rail .wrap { padding: 22px clamp(20px, 2vw, 36px); }
+.rail .search { display: grid; grid-template-columns: 1.1fr 1.4fr 1fr .8fr; gap: 8px; padding: 10px; border-radius: 12px; background: #fff; box-shadow: 0 1px 2px rgba(14,47,79,.08), 0 0 0 1px #e1e7ee; }
+.rail .f { min-width: 0; padding: 7px 11px 8px; border-radius: 8px; background: #f4f6f9; transition: box-shadow 300ms, background-color 300ms; }
+.rail .f small { display: block; color: #6a7c8f; font-size: 11px; letter-spacing: .04em; text-transform: uppercase; }
+.rail .f span { display: block; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rail .f .ph { color: #a7b4c2; }
+.rail .f.typed { background: #fff; box-shadow: 0 0 0 1px #cfd8e2; }
+.rail h2 { margin: 24px 0 12px; display: flex; align-items: baseline; gap: 12px; font-size: 17px; font-weight: 600; }
+.rail h2 small { color: #6a7c8f; font-size: 13px; font-weight: 400; }
+.rail .empty { margin-top: 40px; text-align: center; color: #8697a8; font-size: 14px; }
+.train { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; gap: clamp(14px, 2vw, 24px); margin-bottom: 8px; padding: 14px 18px; border-radius: 12px; background: #fff; box-shadow: 0 0 0 1px #e1e7ee; transition: box-shadow 300ms; }
+.train.pick { box-shadow: 0 0 0 1.5px #0e2f4f, 0 4px 12px -4px rgba(14,47,79,.18); }
+.trip { display: flex; align-items: center; gap: 12px; }
+.trip .t { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.trip .line { flex: 1; position: relative; height: 1px; background: #c6d1dc; }
+.trip .line::before, .trip .line::after { content: ""; position: absolute; top: -3px; width: 7px; height: 7px; border-radius: 50%; background: #fff; box-shadow: inset 0 0 0 1.5px #8697a8; }
+.trip .line::before { left: -2px; } .trip .line::after { right: -2px; }
+.trip .line em { position: absolute; left: 50%; top: -18px; transform: translateX(-50%); font-style: normal; color: #6a7c8f; font-size: 11.5px; white-space: nowrap; }
+.train .info { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; color: #4b5d70; font-size: 13px; white-space: nowrap; }
+.train .info b { font-weight: 500; color: #12263a; }
+.badge { display: inline-flex; height: 19px; align-items: center; padding: 0 7px; border-radius: 5px; background: #e6f4ec; color: #1d7a4a; font-size: 11px; font-weight: 600; letter-spacing: .02em; }
+.badge.fast { background: #e8eef8; color: #2a5aa8; }
+.train .price { text-align: right; white-space: nowrap; font-size: 20px; font-weight: 600; color: #0e2f4f; font-variant-numeric: tabular-nums; }
+.train .price small { display: block; font-size: 11px; font-weight: 400; color: #6a7c8f; text-align: right; }
+.rail .cta { height: 38px; padding: 0 16px; white-space: nowrap; border-radius: 9px; background: #e85d26; color: #fff; font: 600 13.5px/1 inherit; letter-spacing: .02em; transition: box-shadow 300ms; }
+.rail .cta.alt { background: #eef2f6; color: #0e2f4f; }
+.train .cta { justify-self: end; }
+/* One grid for all trains, so times, prices and buttons line up from row to row */
+.rail .trains { display: grid; grid-template-columns: minmax(150px, 290px) 1fr auto auto; column-gap: clamp(14px, 2vw, 24px); }
+.rail .cta.target { box-shadow: 0 0 0 2px #fff, 0 0 0 3.5px var(--agent); }
+
+/* Northwind Rail checkout: where the agent stops and hands over to you */
+.pay { max-width: 1000px; display: grid; grid-template-columns: 1fr 300px; gap: 20px; align-items: start; }
+.steps-bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; color: #6a7c8f; font-size: 13px; }
+.steps-bar span { display: inline-flex; align-items: center; gap: 7px; }
+.steps-bar i { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; background: #e1e7ee; color: #4b5d70; font: 600 11px/1 inherit; font-style: normal; }
+.steps-bar .done i { background: #1d7a4a; color: #fff; }
+.steps-bar .now { color: #12263a; font-weight: 600; }
+.steps-bar .now i { background: #0e2f4f; color: #fff; }
+.steps-bar hr { width: 28px; height: 1px; margin: 0; border: 0; background: #c6d1dc; }
+.pay-card { padding: 20px 22px 22px; border-radius: 12px; background: #fff; box-shadow: 0 0 0 1px #e1e7ee; }
+.pay-card h3 { margin: 0 0 4px; font-size: 17px; font-weight: 600; }
+.pay-card > p { margin: 0 0 18px; color: #6a7c8f; font-size: 13px; }
+.pay-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.pay-grid .wide { grid-column: 1 / -1; }
+.inp small { display: block; margin-bottom: 5px; color: #4b5d70; font-size: 12px; }
+.inp div { height: 40px; display: flex; align-items: center; padding: 0 12px; border-radius: 8px; box-shadow: inset 0 0 0 1px #c6d1dc; color: #a7b4c2; font-size: 14px; letter-spacing: .02em; }
+.inp.focus div { box-shadow: inset 0 0 0 2px #2a5aa8; color: #12263a; }
+.inp.focus div::before { content: ""; width: 1.5px; height: 18px; margin-right: 1px; background: #12263a; animation: caret 1.1s steps(1) infinite; }
+@keyframes caret { 50% { opacity: 0; } }
+.pay-btn { width: 100%; height: 44px; margin-top: 18px; border-radius: 9px; background: #e85d26; color: #fff; font: 600 14.5px/1 inherit; letter-spacing: .02em; opacity: .45; }
+.summary { padding: 18px 18px 16px; border-radius: 12px; background: #fff; box-shadow: 0 0 0 1px #e1e7ee; font-size: 13px; color: #4b5d70; }
+.summary .trip { margin: 4px 0 14px; }
+.summary .row { display: flex; justify-content: space-between; padding: 7px 0; border-top: 1px solid #eef2f6; }
+.summary .row b { color: #12263a; font-weight: 500; }
+.summary .total { font-size: 15px; }
+.summary .total b { font-size: 18px; font-weight: 600; color: #0e2f4f; font-variant-numeric: tabular-nums; }
+.hold { margin-top: 10px; display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 10px; background: #fff6ec; color: #8a4a12; font-size: 12.5px; }
+.hold svg { width: 15px; height: 15px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.6; }
+.hold b { font-variant-numeric: tabular-nums; }
+
+/* ================================================================ site: Alfama Stays */
+.stay { height: 100%; display: flex; flex-direction: column; background: #fff; color: #1b2a22; font: 14px/1.45 "Segoe UI", system-ui, sans-serif; overflow: hidden; user-select: text; container-type: inline-size; }
+.stay header { height: 56px; flex: none; display: flex; align-items: center; justify-content: space-between; padding: 0 28px; border-bottom: 1px solid #e9ece8; }
+.stay .brand { font: italic 600 20px/1 "Sitka Heading", "Sitka Text", Georgia, serif; color: #1d4d3a; letter-spacing: -.01em; }
+.stay .pill { height: 32px; display: flex; align-items: center; gap: 14px; padding: 0 14px; border-radius: 16px; box-shadow: 0 0 0 1px #e1e5e0; font-size: 13px; color: #3f4f46; }
+.stay .pill i { width: 1px; height: 14px; background: #e1e5e0; }
+.stay .split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .8fr); }
+.stay .list { padding: 22px 28px; overflow: hidden; }
+.stay h1 { margin: 0; font: 600 24px/1.15 "Sitka Heading", "Sitka Text", Georgia, serif; letter-spacing: -.01em; }
+.stay .sub { margin: 4px 0 16px; color: #6b7a71; font-size: 13px; }
+.st { display: grid; grid-template-columns: 72px minmax(0, 1fr) auto; gap: 14px; align-items: start; padding: 14px 0; border-top: 1px solid #edf0ec; }
+.st .ph { width: 72px; height: 72px; border-radius: 6px; background: var(--g); }
+.st h3 { margin: 1px 0 2px; font-size: 15px; font-weight: 600; }
+.st p { margin: 0; color: #6b7a71; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.st .rate { margin-top: 6px; color: #3f4f46; font-size: 12.5px; }
+.st .p { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.st .p b { display: block; font-size: 15px; font-weight: 600; }
+.st .p span { color: #6b7a71; font-size: 12px; }
+.stay .map { position: relative; border-left: 1px solid #e9ece8; background: #eef0eb; overflow: hidden; }
+.stay .map svg { display: block; width: 100%; height: 100%; stroke: none; }
+@container (max-width: 760px) { .stay .split { grid-template-columns: 1fr; } .stay .map { display: none; } }
+
+/* ================================================================ site: Lisbon Walks */
+.walk { height: 100%; background: #fff; color: #22252b; overflow: hidden; user-select: text; }
+.walk header { height: 52px; display: flex; align-items: center; gap: 26px; padding: 0 32px; border-bottom: 1px solid #e8e9ec; color: #5b606b; font: 13px/1 "Segoe UI", sans-serif; }
+.walk .wm { margin-right: auto; color: #1f3f80; font: 600 18px/1 "Sitka Heading", "Sitka Text", Georgia, serif; }
+.walk article { max-width: 640px; margin: 0 auto; padding: 44px 32px; font: 16px/1.7 "Sitka Text", Georgia, serif; }
+.walk .kicker { color: #1f3f80; font: 600 12.5px/1 "Segoe UI", sans-serif; }
+.walk h1 { margin: 12px 0 10px; font: 600 36px/1.1 "Sitka Heading", "Sitka Text", Georgia, serif; letter-spacing: -.015em; }
+.walk .by { margin-bottom: 22px; color: #707681; font: 13px/1 "Segoe UI", sans-serif; }
+.walk .route { display: flex; gap: 28px; margin: 0 0 26px; padding: 14px 0; border-top: 1px solid #e8e9ec; border-bottom: 1px solid #e8e9ec; font: 13px/1.4 "Segoe UI", sans-serif; color: #5b606b; }
+.walk .route b { display: block; color: #22252b; font-weight: 600; }
+.walk p { margin: 0 0 14px; color: #3b3f47; }
+
+/* ================================================================ prototype switcher (not part of the design) */
+/* It sits in a strip under the browser window, so it never covers the design. */
+#proto { position: fixed; z-index: 100; left: 0; right: 0; bottom: 0; height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 14px; background: var(--proto-bg); border-top: 1px solid var(--line); color: var(--muted); font: var(--t-s)/1 var(--ui); white-space: nowrap; user-select: none; }
+#proto .tag { color: var(--faint); font-weight: 600; margin-right: 4px; }
+#proto button { height: 24px; min-width: 24px; display: inline-grid; place-items: center; padding: 0 8px; border-radius: var(--r); color: var(--text-soft); }
+#proto button svg { width: 14px; height: 14px; }
+#proto button:hover { background: var(--hover); color: var(--text); }
+#proto .dots { display: flex; gap: 5px; padding: 0 2px; }
+#proto .dots button { width: 6px; min-width: 0; height: 6px; padding: 0; border-radius: 50%; background: var(--faint); }
+#proto .dots button.on { background: var(--text); }
+#proto .lbl { margin-left: 6px; color: var(--text); font-weight: 600; }
+#proto .hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#proto .grow { flex: 1; }
+
+/* Looping animations share one clock. Every draw() rebuilds the DOM, and without this each
+   spinner and ring would restart from zero at every step of the run. */
+.fav-ring .arc .run, .pulse, .progress::after, .step.running .node svg, .step.running .what, .steps-head .running svg,
+.dock .node.busy svg, .shim, .waiting .spin { animation-delay: var(--clock, 0ms) !important; }
+.still *, .still *::before, .still *::after { animation: none !important; transition: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><linearGradient id="agent-grad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c9a6f5"/><stop offset=".45" stop-color="#9ca9f2"/><stop offset="1" stop-color="#74c4f3"/></linearGradient><linearGradient id="agent-grad-deep" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9a7ef0"/><stop offset="1" stop-color="#4c9ff0"/></linearGradient></defs></svg>
+<div id="app"></div>
+<div id="cursor"><svg class="arrow" viewBox="0 0 20 20"><path d="M2 2 L17.2 8.3 L10.6 10.6 L8.3 17.2 Z"/></svg><span class="tag">Agent</span></div>
+<div id="proto"></div>
+
+<script>
+// ================================================================ icons (browser ones from ui/*.html)
+const I = {
+  sidebar: '<svg viewBox="0 0 16 16"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.25"/><path d="M6 2.75v10.5"/></svg>',
+  back: '<svg viewBox="0 0 16 16"><path d="M9.75 3.5L5.25 8l4.5 4.5"/></svg>',
+  fwd: '<svg viewBox="0 0 16 16"><path d="M6.25 3.5L10.75 8l-4.5 4.5"/></svg>',
+  reload: '<svg viewBox="0 0 16 16"><path d="M13.25 8a5.25 5.25 0 1 1-1.54-3.71M12.25 1.75v2.75H9.5"/></svg>',
+  lock: '<svg viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1.75"/><path d="M5.5 7V5.25a2.5 2.5 0 0 1 5 0V7"/></svg>',
+  star: '<svg viewBox="0 0 16 16"><path d="M8 2.25l1.7 3.6 3.9.5-2.9 2.7.75 3.9L8 11.05 4.55 12.95l.75-3.9-2.9-2.7 3.9-.5z"/></svg>',
+  split: '<svg viewBox="0 0 16 16"><rect x="1.75" y="3" width="12.5" height="10" rx="2"/><path d="M8 3v10"/></svg>',
+  agent: '<svg viewBox="0 0 16 16"><path d="M2.75 4.75a2 2 0 0 1 2-2h6.5a2 2 0 0 1 2 2v4.5a2 2 0 0 1-2 2H7.5L4.5 13.5v-2.25a2 2 0 0 1-1.75-2z"/><path d="M5.75 7h.01M8 7h.01M10.25 7h.01" stroke-width="1.9"/></svg>',
+  min: '<svg viewBox="0 0 16 16"><path d="M3.5 8h9"/></svg>',
+  max: '<svg viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9" rx="1.75"/></svg>',
+  x: '<svg viewBox="0 0 16 16"><path d="M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5"/></svg>',
+  plus: '<svg viewBox="0 0 16 16"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>',
+  more: '<svg viewBox="0 0 16 16"><path d="M3.75 8h.01M8 8h.01M12.25 8h.01" stroke-width="2.3"/></svg>',
+  pin: '<svg viewBox="0 0 24 24" style="stroke-width:2.3"><path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>',
+  home: '<svg viewBox="0 0 16 16"><path d="M6.25 4.25L3 7.5l3.25 3.25M3.5 7.5h6a3 3 0 0 1 0 6H8"/></svg>',
+  archive: '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="3.25" rx="1"/><path d="M3 6.25v5.5a1.25 1.25 0 0 0 1.25 1.25h7.5A1.25 1.25 0 0 0 13 11.75v-5.5M6.5 8.75h3"/></svg>',
+  moon: '<svg viewBox="0 0 16 16"><path d="M12.75 9.6A5 5 0 0 1 6.4 3.25a5 5 0 1 0 6.35 6.35z"/></svg>',
+  chev: '<svg viewBox="0 0 16 16"><path d="M5.25 6.75L8 9.5l2.75-2.75"/></svg>',
+  right: '<svg viewBox="0 0 16 16"><path d="M6.25 3.5L10.75 8l-4.5 4.5"/></svg>',
+  search: '<svg viewBox="0 0 16 16"><circle cx="7.25" cy="7.25" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>',
+  open: '<svg viewBox="0 0 16 16"><path d="M9 2.75h4.25V7M13.25 2.75L7.5 8.5M11.75 9.5v2.75a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1H6.5"/></svg>',
+  type: '<svg viewBox="0 0 16 16"><rect x="1.75" y="4" width="12.5" height="8" rx="1.75"/><path d="M4.5 6.75h.01M7 6.75h.01M9.5 6.75h.01M11.5 6.75h.01M5 9.25h6"/></svg>',
+  read: '<svg viewBox="0 0 16 16"><path d="M3.75 2.75h5.5l3 3v7.5h-8.5zM9.25 2.75v3h3M6 8.5h4M6 10.75h2.75"/></svg>',
+  click: '<svg viewBox="0 0 16 16"><path d="M6 2.25v2M2.25 6h2M3.25 3.25l1.4 1.4M7.25 7.25l6.25 2.25-2.6 1.15-1.15 2.6z"/></svg>',
+  hand: '<svg viewBox="0 0 16 16"><path d="M8 2l5 2v3.75c0 3-2.1 5.15-5 6.25-2.9-1.1-5-3.25-5-6.25V4z"/></svg>',
+  check: '<svg viewBox="0 0 16 16"><path d="M3.75 8.25l2.75 2.75 5.75-6"/></svg>',
+  up: '<svg viewBox="0 0 16 16"><path d="M8 12.75V3.5M4.25 7.25L8 3.5l3.75 3.75"/></svg>',
+  spinner: '<svg viewBox="0 0 16 16"><path d="M8 2.25a5.75 5.75 0 1 0 5.75 5.75"/></svg>',
+  warn: '<svg viewBox="0 0 16 16"><path d="M7.13 2.75a1 1 0 0 1 1.74 0l5.2 9.25a1 1 0 0 1-.87 1.5H2.8a1 1 0 0 1-.87-1.5z"/><path d="M8 6.5v2.75M8 11.25h.01"/></svg>',
+  copy: '<svg viewBox="0 0 16 16"><path d="M6.75 9.25l2.5-2.5M5.5 7.25L4.25 8.5a2.47 2.47 0 0 0 3.5 3.5L9 10.75M7 5.25L8.25 4a2.47 2.47 0 0 1 3.5 3.5L10.5 8.75"/></svg>',
+  move: '<svg viewBox="0 0 16 16"><path d="M2.75 8h10.5M9.75 4.5L13.25 8l-3.5 3.5"/></svg>',
+  history: '<svg viewBox="0 0 16 16"><path d="M2.75 8a5.25 5.25 0 1 0 1.54-3.71M2.75 2.75V5.5H5.5M8 5.25V8l2 1.5"/></svg>',
+  key: '<svg viewBox="0 0 16 16"><circle cx="5.25" cy="10.75" r="2.75"/><path d="M7.25 8.75l6-6M11 5l1.75 1.75"/></svg>',
+  eye: '<svg viewBox="0 0 16 16"><path d="M1.75 8S4 3.75 8 3.75 14.25 8 14.25 8 12 12.25 8 12.25 1.75 8 1.75 8z"/><circle cx="8" cy="8" r="2"/></svg>',
+  globe: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c-2.1 2.4-2.1 9.6 0 12M8 2c2.1 2.4 2.1 9.6 0 12"/></svg>',
+  shield: '<svg viewBox="0 0 16 16"><path d="M8 2l5 2v3.75c0 3-2.1 5.15-5 6.25-2.9-1.1-5-3.25-5-6.25V4z"/><path d="M6 8l1.5 1.5L10.25 6.5"/></svg>',
+  bubble: '<svg viewBox="0 0 16 16"><path d="M8 2.5c3.2 0 5.5 2.1 5.5 4.75S11.2 12 8 12c-.6 0-1.2-.07-1.75-.2L3 13.25l.75-2.6C2.97 9.8 2.5 8.6 2.5 7.25 2.5 4.6 4.8 2.5 8 2.5z"/></svg>',
+  stop: '<span class="sq"></span>',
+};
+const G = {
+  mail: '<path d="M3 4.5h10v7H3zM3 4.75l5 3.75 5-3.75"/>',
+  cal: '<rect x="3" y="3.75" width="10" height="9" rx="1.5"/><path d="M3 6.75h10M6 2.5v2.5M10 2.5v2.5"/>',
+  list: '<path d="M7 5h5.5M7 8h5.5M7 11h5.5M3.75 5h.01M3.75 8h.01M3.75 11h.01" stroke-width="1.9"/>',
+  train: '<rect x="4.25" y="2.5" width="7.5" height="9" rx="2"/><path d="M4.25 7.5h7.5M6 13.5l.9-2M10 13.5l-.9-2M6.6 9.5h.01M9.4 9.5h.01"/>',
+  bed: '<path d="M2.5 12.5v-8M2.5 10h11v2.5M13.5 10V8.75A1.75 1.75 0 0 0 11.75 7H7v3M4.75 8.25h.01" stroke-width="1.7"/>',
+  book: '<path d="M8 4.5C6.6 3.6 4.6 3.3 3 3.6v8.6c1.6-.3 3.6 0 5 .9 1.4-.9 3.4-1.2 5-.9V3.6c-1.6-.3-3.6 0-5 .9zM8 4.5v8.6"/>',
+  sun: '<circle cx="8" cy="8" r="2.5"/><path d="M8 2.5v1.25M8 12.25v1.25M2.5 8h1.25M12.25 8h1.25M4.1 4.1l.9.9M11 11l.9.9M4.1 11.9l.9-.9M11 5l.9-.9"/>',
+  tile: '<rect x="3" y="3" width="10" height="10" rx="1.25"/><circle cx="8" cy="8" r="2"/><path d="M3 3l2.5 2.5M13 3l-2.5 2.5M3 13l2.5-2.5M13 13l-2.5-2.5"/>',
+  talk: '<path d="M3 4h10v6.5H7.5L4.75 12.5v-2H3z"/><path d="M6 7.25h4"/>',
+};
+const fav = (c, g, sm = false) => `<span class="fav${sm ? " sm" : ""}" style="--c:${c}"><svg viewBox="0 0 16 16">${G[g]}</svg></span>`;
+
+// ================================================================ data
+const SPACES = [
+  { name: "Travel", color: "var(--space)", key: "T", alt: 1 },
+  { name: "Work", color: "#4b5bd6", key: "W", alt: 2 },
+  { name: "Home", color: "#c2783a", key: "H", alt: 3 },
+];
+const PINNED = [
+  { id: "mail", title: "Inbox", c: "#3a72d8", g: "mail", asleep: true },
+  { id: "cal", title: "Calendar — December", c: "#2f9e6e", g: "cal" },
+  { id: "notes", title: "Packing list", c: "#8a5cd6", g: "list", away: true },
+];
+const TODAY = [
+  { id: "rail", title: "Lisbon, Fri 18 Dec · Northwind Rail", c: "#0e2f4f", g: "train" },
+  { id: "stay", title: "Stays in Alfama · Alfama Stays", c: "#1d4d3a", g: "bed" },
+  { id: "walk", title: "48 hours in Lisbon, on foot", c: "#2050a2", g: "book", aging: true },
+  { id: "sky", title: "Lisbon 10-day forecast", c: "#0284c7", g: "sun", aging: true },
+  { id: "tile", title: "Museu Nacional do Azulejo · tickets", c: "#9a3f8c", g: "tile", asleep: true },
+  { id: "talk", title: "Portuguese for travellers", c: "#5b6472", g: "talk", asleep: true },
+];
+const byId = (id) => [...PINNED, ...TODAY].find((t) => t.id === id);
+
+// ================================================================ scenes and state
+const SCENES = [
+  { key: "setup", name: "First run · choose what powers the agent" },
+  { key: "working", name: "Agent at work, panel open", hint: "Click Agent in the toolbar to close the panel mid-run." },
+  { key: "background", name: "Panel closed, agent in another tab", hint: "Wait for it to ask, then use Show me, or click the Northwind Rail tab." },
+  { key: "sidebar", name: "Sidebar and tab menu, self-explaining" },
+  { key: "command", name: "Command bar, nothing typed yet" },
+  { key: "limit", name: "ChatGPT plan limit reached" },
+];
+const params = new URLSearchParams(location.search);
+let scene = Math.max(0, SCENES.findIndex((s) => s.key === params.get("scene")));
+let theme = params.get("theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const still = params.has("still"); // skip the run and all motion (for screenshots)
+if (still) document.documentElement.classList.add("still");
+
+const st = {};
+let timers = [];
+function reset() {
+  agentRowShown = false;
+  timers.forEach(clearTimeout);
+  timers = [];
+  Object.assign(st, { choice: null, phase: 0, approval: null, menu: true, flash: false, unfold: false, panel: true, view: "rail" });
+}
+const at = (ms, fn) => timers.push(setTimeout(fn, ms));
+
+// ================================================================ browser pieces
+let sideOpen = true; // kept across scenes, like the real browser
+let agentRowShown = false; // the agent's row opens up once per run, then stays put
+function tabRow(t, o = {}) {
+  const grow = o.agent && !agentRowShown;
+  if (o.agent) agentRowShown = true;
+  const cls = ["tab", o.active && "active", o.agent && "agent", o.agent === "needs" && "needs", grow && "grow-in", t.asleep && !o.active && "asleep", t.aging && !o.active && "aging"].filter(Boolean).join(" ");
+  let tail = "";
+  if (t.away && !o.agent) tail += `<button class="back-pill">${I.home}Back</button>`;
+  else if (t.asleep && !o.active && !o.agent) tail += `<span class="state">Asleep</span>`;
+  if (!o.pinned) tail += `<button class="btn on-hover" aria-label="Pin tab">${I.pin}</button>`;
+  tail += `<button class="btn always ${o.menuOpen ? "open" : ""}" data-act="menu" aria-label="Tab menu">${I.more}</button>`;
+  if (!o.pinned && !o.agent) tail += `<button class="btn always close" aria-label="Close tab">${I.x}</button>`;
+  const icon = t.blank ? `<span class="fav blank">${I.globe.replace("viewBox", 'style="width:10px;height:10px" viewBox')}</span>` : fav(t.c, t.g);
+  if (o.agent) {
+    const sub = o.agent === "needs" ? "Agent needs your OK" : `Agent · ${o.step || "working"}`;
+    return `<div class="${cls}" data-tab="${t.id}"><span class="fav-ring">${icon}<svg class="arc" viewBox="0 0 24 24"><rect class="track" x=".75" y=".75" width="22.5" height="22.5" rx="7.25"/><rect class="run" x=".75" y=".75" width="22.5" height="22.5" rx="7.25" pathLength="100"/></svg></span><span class="tt"><span class="title">${t.title}</span><span class="sub"><span>${sub}</span></span></span>${tail}</div>`;
+  }
+  return `<div class="${cls}" data-tab="${t.id || ""}">${icon}<span class="title">${t.title}</span>${tail}</div>`;
+}
+
+function sidebar({ active, agentTab = null, agentNeeds = false, agentStep = "", menu = false }) {
+  if (!sideOpen) return "";
+  const blank = active === "new" ? tabRow({ blank: true, title: "New tab" }, { active: true }) : "";
+  return `
+  <aside id="sidebar">
+    <div class="topbar"><button class="tb" data-act="side" aria-label="Hide sidebar">${I.sidebar}</button><button class="space-selector"><span class="space-dot">T</span>Travel${I.chev.replace("<svg", '<svg class="chev"')}</button><span></span></div>
+    <button class="side-search">${I.search}<span>Search tabs or ask</span><kbd>Ctrl</kbd><kbd>K</kbd></button>
+    <div class="tab-list">
+      <div class="section">Pinned</div>
+      ${PINNED.map((t) => tabRow(t, { pinned: true, active: t.id === active })).join("")}
+      <div class="section"><span class="grow">Today</span><button class="section-action" data-act="archive">${I.archive}Archive 6</button></div>
+      <div class="tab new"><span class="plus">${I.plus}</span><span class="title">New tab</span><kbd>Ctrl T</kbd></div>
+      ${blank}
+      ${TODAY.map((t) => tabRow(t, { active: t.id === active, agent: t.id === agentTab && (agentNeeds ? "needs" : "run"), step: agentStep, menuOpen: menu && t.id === active })).join("")}
+    </div>
+    <div class="footer">
+      <button class="archive-btn ${st.flash ? "flash" : ""}">${I.archive}<span>${st.flash ? "Archived" : "Archive"}</span><span class="count num">${st.flash ? 20 : 14}</span></button>
+      <div class="spaces">
+        ${SPACES.map((s, i) => `<button class="space-btn ${i === 0 ? "current" : ""}" style="--color:${s.color}" aria-label="${s.name}, Alt ${s.alt}">${s.key}</button>`).join("")}
+        <button class="space-btn add" aria-label="New space">${I.plus}</button>
+      </div>
+    </div>
+    ${menu ? tabMenu() : ""}
+  </aside>`;
+}
+
+function tabMenu() {
+  // Opened from the ⋯ on the active tab (right-click opens the same one). It stays inside the
+  // sidebar's own webview, so it can't spill over the page.
+  const k = (...keys) => `<span class="sc">${keys.join(" ")}</span>`;
+  return `<div class="menu" style="left:10px; right:10px">
+    <button class="mi">${I.split}<span class="l">Split view</span>${k("Ctrl", "\\")}</button>
+    <button class="mi">${I.pin}<span class="l">Pin tab</span></button>
+    <button class="mi">${I.copy}<span class="l">Copy link</span>${k("Ctrl", "Shift", "C")}</button>
+    <button class="mi">${I.agent}<span class="l">Ask the agent</span>${k("Ctrl", "J")}</button>
+    <div class="ms"></div>
+    <div class="mlabel">Move to space</div>
+    <button class="mi"><span class="dot"><i style="--c:#4b5bd6"></i></span><span class="l">Work</span>${k("Alt", "2")}</button>
+    <button class="mi"><span class="dot"><i style="--c:#c2783a"></i></span><span class="l">Home</span>${k("Alt", "3")}</button>
+    <div class="ms"></div>
+    <button class="mi danger">${I.x}<span class="l">Close tab</span>${k("Ctrl", "W")}</button>
+  </div>`;
+}
+
+const WIN = `<div class="win"><button class="tb" aria-label="Minimize">${I.min}</button><button class="tb" aria-label="Maximize">${I.max}</button><button class="tb close" aria-label="Close">${I.x}</button></div>`;
+
+function toolbar({ host, path, agent = "off", star = false }) {
+  const agentCls = { open: "on", attn: "attn" }[agent] || "";
+  return `<div class="toolbar">
+    ${sideOpen ? "" : `<button class="tb" data-act="side" aria-label="Show sidebar">${I.sidebar}</button>`}
+    <button class="tb" aria-label="Back">${I.back}</button>
+    <button class="tb" aria-label="Forward" disabled>${I.fwd}</button>
+    <button class="tb" aria-label="Reload">${I.reload}</button>
+    <div class="omnibox">${host ? `${I.lock}<span><span class="host">${host}</span><span class="path">${path || ""}</span></span>` : `${I.search}<span class="empty">Search or enter address</span>`}</div>
+    <button class="tb ${star ? "star-on" : ""}" aria-label="Bookmark">${I.star}</button>
+    <button class="tb word">${I.split}Split</button>
+    <span class="sep"></span>
+    <button class="tb word agent-toggle ${agentCls}" data-act="panel">${I.agent}${agent === "attn" ? "Needs you" : "Agent"}${agent === "busy" ? '<span class="pulse"></span>' : ""}</button>
+    <span class="sep"></span>${WIN}
+  </div>`;
+}
+
+// The toolbar spans the page and the panel. `over` covers both (the command bar's scrim).
+const frame = ({ page, agentOn = false, extra = "", panel = "", over = "", ...tb }) =>
+  `<div id="main">${toolbar(tb)}<div class="body"><div class="card">${agentOn ? '<div class="progress"></div>' : ""}<div class="page">${page}</div>${extra}</div>${panel}</div>${over}</div>`;
+
+function agentHead(title) {
+  return `<div class="agent-head">
+    <button class="chat-title"><span>${title}</span>${I.chev}</button>
+    <span class="grow"></span>
+    <button class="tb" aria-label="New chat">${I.plus}</button><button class="tb" aria-label="Chat history">${I.history}</button>
+  </div>`;
+}
+
+const MODELS = {
+  anthropic: `<span class="mark anthropic">A</span><b>Claude Opus 5.5</b>· your key`,
+  chatgpt: `<span class="mark chatgpt">${I.bubble.replace("<svg", '<svg style="width:10px;height:10px;stroke-width:2"')}</span><b>GPT</b>· ChatGPT Plus`,
+};
+
+function composer({ working = false, tab, placeholder, model = "anthropic", disabled = false, alert = false }) {
+  return `<div class="composer">
+    ${tab ? `<div class="ctx-row"><span class="ctx">${fav(tab.c, tab.g, true)}<span>${tab.title}</span><button class="x" aria-label="Don't include this tab">${I.x}</button></span></div>` : ""}
+    <textarea placeholder="${placeholder}" ${disabled ? "disabled" : ""}></textarea>
+    <div class="row">
+      <button class="model">${MODELS[model]}${alert ? '<span class="alert"></span>' : ""}${I.chev.replace("<svg", '<svg class="chev"')}</button>
+      <span class="grow"></span>
+      ${working ? `<button class="stop" data-act="stop">${I.stop}Stop<kbd>Esc</kbd></button>` : `<button class="send" aria-label="Send" ${disabled ? "disabled" : ""}>${I.up}</button>`}
+    </div>
+  </div>`;
+}
+
+function step(icon, html, { running = false, undo = false, enter = false } = {}) {
+  return `<div class="step ${running ? "running" : ""} ${enter ? "enter" : ""}"><span class="node">${running ? I.spinner : icon}</span><span class="what">${html}</span>${undo && !running ? '<button class="undo">Undo</button>' : ""}</div>`;
+}
+
+// ================================================================ the websites
+function ntp() {
+  const chip = (t, name) => `<button class="chip">${fav(t.c, t.g)}<span>${name}</span></button>`;
+  return `<div class="ntp">
+    <h2>Where to next?</h2>
+    <div class="ask-box">
+      <div class="ph">Ask the agent, or go to a site</div>
+      <div class="row"><span class="opt">${I.plus}</span><span class="opt">${I.globe}Search the web</span><span class="grow"></span><span class="seg"><span class="on">${I.agent}Ask</span><span>${I.globe}Go</span></span><button class="send" aria-label="Send" disabled style="margin-left:6px">${I.up}</button></div>
+    </div>
+    <div class="chips">${chip(PINNED[0], "Inbox")}${chip(PINNED[1], "Calendar")}${chip(TODAY[0], "Northwind Rail")}${chip(TODAY[1], "Alfama Stays")}</div>
+  </div>`;
+}
+
+function railCheckout() {
+  return `<div class="rail">
+    <header><div class="logo"><i><svg viewBox="0 0 16 16">${G.train}</svg></i>Northwind Rail</div><nav><b>Tickets</b><span>Rail passes</span><span>My journeys</span><span>Help</span></nav></header>
+    <div class="wrap pay">
+      <div class="steps-bar"><span class="done"><i>✓</i>Journey</span><hr><span class="done"><i>✓</i>Passenger</span><hr><span class="now"><i>3</i>Payment</span></div>
+      <div class="pay-card">
+        <h3>Pay by card</h3>
+        <p>Your ticket arrives by email as soon as payment goes through.</p>
+        <div class="pay-grid">
+          <label class="inp wide focus"><small>Card number</small><div></div></label>
+          <label class="inp"><small>Expiry</small><div>MM / YY</div></label>
+          <label class="inp"><small>Security code</small><div>3 digits</div></label>
+          <label class="inp wide"><small>Name on card</small><div>As it appears on the card</div></label>
+        </div>
+        <button class="pay-btn">Pay €94</button>
+      </div>
+      <div>
+        <div class="summary">
+          <div class="trip"><span class="t">07:42</span><span class="line"><em>2h 51m</em></span><span class="t">10:33</span></div>
+          <div class="row"><span>Porto Campanhã → Lisboa S. Apolónia</span></div>
+          <div class="row"><span>Friday 18 December</span><b>Alfa Pendular</b></div>
+          <div class="row"><span>1 adult · 2nd class</span><b>Seat 42 · Coach 5</b></div>
+          <div class="row total"><span>Total</span><b>€94.00</b></div>
+        </div>
+        <div class="hold"><svg viewBox="0 0 16 16"><circle cx="8" cy="8.5" r="5.5"/><path d="M8 5.75V8.5l1.75 1.25M6.5 1.75h3"/></svg><span>Seat held for <b>14:58</b></span></div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function railPage(p) {
+  const typed = p >= 3, results = p >= 4, pick = p >= 5, target = p >= 6;
+  const field = (label, value, cls, agentFills = true) => {
+    const filled = typed && agentFills, shown = filled || !agentFills;
+    return `<div class="f ${filled ? "typed" : ""} ${cls || ""}"><small>${label}</small><span class="${shown ? "" : "ph"}">${shown ? value : label === "Date" ? "Any day" : "Station"}</span></div>`;
+  };
+  const train = (dep, arr, dur, info, price, badges, cls, cta) => `
+    <div class="train ${cls}">
+      <div class="trip"><span class="t">${dep}</span><span class="line"><em>${dur}</em></span><span class="t">${arr}</span></div>
+      <div class="info"><span>${info}</span>${badges}</div>
+      <div class="price">${price}<small>2nd class</small></div>
+      ${cta}
+    </div>`;
+  return `<div class="rail">
+    <header><div class="logo"><i><svg viewBox="0 0 16 16">${G.train}</svg></i>Northwind Rail</div><nav><b>Tickets</b><span>Rail passes</span><span>My journeys</span><span>Help</span></nav></header>
+    <div class="wrap">
+      <div class="search">${field("From", "Porto Campanhã", "f-from")}${field("To", "Lisboa Santa Apolónia", "f-to")}${field("Date", "Friday 18 Dec", "f-date")}${field("Travellers", "1 adult", "", false)}</div>
+      ${results ? `
+      <h2 class="r-head">Friday 18 December <small>12 trains · 3 shown before noon</small></h2>
+      <div class="trains">
+      ${train("07:42", "10:33", "2h 51m", "<b>Alfa Pendular</b> · direct", "€94", '<span class="badge">Cheapest</span>', pick ? "pick" : "", `<button class="cta ${target ? "target" : ""}">Continue to payment</button>`)}
+      ${train("09:15", "11:53", "2h 38m", "<b>Intercidades</b> · 1 change", "€108", '<span class="badge fast">Fastest</span>', "", '<button class="cta alt">Select</button>')}
+      ${train("11:42", "14:33", "2h 51m", "<b>Alfa Pendular</b> · direct", "€131", "", "", '<button class="cta alt">Select</button>')}
+      </div>`
+      : `<div class="empty">Choose your stations and date to see trains.</div>`}
+    </div>
+  </div>`;
+}
+
+// Alfama Stays: a list beside a map of the neighbourhood, with each stay's price pinned on it.
+function stayMap() {
+  const pin = (x, y, price) => `<g transform="translate(${x} ${y})"><path d="M-5 11 L0 17 L5 11z" fill="#fff"/><rect x="-25" y="-12" width="50" height="24" rx="12" fill="#fff" stroke="rgba(27,42,34,.16)"/><text y="4.5" text-anchor="middle" font-size="12" font-weight="600" fill="#1b2a22">${price}</text></g>`;
+  return `<svg viewBox="0 0 360 520" preserveAspectRatio="xMidYMid slice" aria-label="Map of Alfama">
+    <rect width="360" height="520" fill="#eef0eb"/>
+    <path d="M20 40 C70 20 140 40 150 95 C155 130 95 150 55 130 C20 112 0 70 20 40z" fill="#dfe7d6"/>
+    <path d="M0 418 C90 396 200 440 360 404 V520 H0z" fill="#cfdee5"/>
+    <g fill="none" stroke="#fff" stroke-linecap="round">
+      <g stroke-width="5"><path d="M-10 160 C80 168 160 140 370 176"/><path d="M-10 286 C100 276 200 312 370 292"/><path d="M60 -10 C84 130 118 262 104 420"/><path d="M228 -10 C214 130 254 268 244 420"/><path d="M310 -10 C328 150 296 300 334 420"/></g>
+      <g stroke-width="2.5"><path d="M0 220 L360 230"/><path d="M152 -10 L172 420"/><path d="M0 352 C120 340 240 362 360 344"/><path d="M180 96 L360 80"/></g>
+    </g>
+    <path d="M-10 196 C70 214 128 176 190 224 S300 252 370 238" fill="none" stroke="#c8962e" stroke-width="2.5"/>
+    <g transform="translate(26 199)"><rect x="-1" y="-9" width="20" height="16" rx="3" fill="#c8962e"/><text x="9" y="3" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">28</text></g>
+    <text x="58" y="88" font-size="10" fill="#8a9a84">Castelo</text>
+    <text x="196" y="128" font-size="11" letter-spacing="3" fill="#9aa197">ALFAMA</text>
+    <text x="36" y="474" font-size="12" font-style="italic" fill="#7f9aa6">Rio Tejo</text>
+    ${pin(262, 318, "€138")}${pin(178, 200, "€112")}${pin(92, 330, "€96")}
+  </svg>`;
+}
+
+function stayPage() {
+  // Thumbnails are soft colour fields, the way a listing photo looks while it loads
+  const G = {
+    a: "radial-gradient(110% 80% at 70% 15%, #f3dcc0, transparent 60%), linear-gradient(160deg, #d6a47c, #a5664c 65%, #6d4a3c)",
+    b: "radial-gradient(100% 70% at 30% 10%, #e8eef2, transparent 60%), linear-gradient(170deg, #a3bfcd, #5f8aa2 55%, #c6b494)",
+    c: "radial-gradient(90% 70% at 60% 20%, #efe5cf, transparent 60%), linear-gradient(165deg, #b8b48c, #7e895f 60%, #d6c19f)",
+  };
+  const s = (g, name, area, rating, reviews, price) => `<div class="st"><div class="ph" style="--g:${G[g]}"></div><div><h3>${name}</h3><p>${area}</p><div class="rate">★ ${rating} · ${reviews} reviews</div></div><div class="p"><b>€${price}</b><span>night · €${price * 2} total</span></div></div>`;
+  return `<div class="stay">
+    <header><span class="brand">Alfama Stays</span><div class="pill"><span>Lisbon</span><i></i><span>Fri 18 – Sun 20 Dec</span><i></i><span>1 guest</span></div></header>
+    <div class="split">
+      <div class="list">
+        <h1>Stays in Alfama</h1>
+        <div class="sub">38 places · sorted by guest rating</div>
+        ${s("a", "Casa do Largo", "Largo do Chafariz de Dentro · 3 min to tram 28", "4.9", 212, 138)}
+        ${s("b", "Miradouro Rooms", "Rua de São Tomé · on the tram 28 line", "4.8", 96, 112)}
+        ${s("c", "Pátio das Laranjas", "Beco do Mexias · 6 min to tram 28", "4.7", 153, 96)}
+      </div>
+      <div class="map">${stayMap()}</div>
+    </div>
+  </div>`;
+}
+
+function walkPage() {
+  return `<div class="walk">
+    <header><span class="wm">Lisbon Walks</span><span>Itineraries</span><span>Neighbourhoods</span><span>Maps</span></header>
+    <article>
+      <div class="kicker">Itineraries · Lisbon</div>
+      <h1>48 hours in Lisbon, on foot</h1>
+      <div class="by">By Inês Carvalho · Updated November 2026 · 12 min read</div>
+      <div class="route"><span><b>Day 1</b>Alfama → Baixa</span><span><b>Day 2</b>Bairro Alto → Príncipe Real</span><span><b>Distance</b>14.2 km</span></div>
+      <p>Start early in Alfama, before the tram 28 fills up. The lanes below the castle are steep and quiet at this hour, and the viewpoint at Santa Luzia catches the first light over the river.</p>
+      <p>By mid-morning, walk down to Baixa for coffee at a standing counter, then cross the Praça do Comércio toward the water. Keep the afternoon for the tile museum, a short ride east.</p>
+      <p>The second day belongs to Bairro Alto and Príncipe Real: bookshops, gardens, and a long lunch.</p>
+    </article>
+  </div>`;
+}
+
+// ================================================================ the agent's task (scenes 2 and 3)
+// The same steps, short enough for the second line of the agent's tab in the sidebar
+const RUN_SHORT = ["searching history", "opening the site", "filling in the form", "reading the results", "selecting the 07:42", "comparing trains"];
+const RUN = ["Searching your history", "Opening northwind-rail.example", "Filling in the search form", "Reading the results", "Selecting the 07:42", "Comparing the two trains"];
+
+function askCard() {
+  return `<div class="ask enter">
+    <div class="ask-head"><span class="ico">${I.hand}</span><div><h3>Click “Continue to payment”?</h3><p>This starts a purchase on <span style="white-space:nowrap">northwind-rail.example</span>, so the agent always asks first.</p></div></div>
+    <div class="preview"><span class="site-btn">Continue to payment</span><span class="what"><b class="num">07:42 · €94</b>Porto → Lisboa</span></div>
+    <div class="actions"><button class="btn-primary" data-approve="yes">Click it<kbd>Enter</kbd></button><button class="btn-quiet" data-approve="no">Not now<kbd>Esc</kbd></button></div>
+  </div>`;
+}
+
+// The bar at the bottom of the page card while the panel is closed.
+function dock(onRail) {
+  const p = st.phase, a = st.approval, rail = byId("rail");
+  if (p === 0) return "";
+  const openChat = `<button class="dock-link" data-act="panel">Open chat</button>`;
+  const showMe = onRail ? "" : `<button class="dock-link" data-act="show">Show me</button>`;
+  const where = !onRail && p >= 2 ? `<span class="dock-where">${fav(rail.c, rail.g, true)}Northwind Rail</span>` : "";
+  if (a === "yes") return `<div class="dock"><div class="dock-bar"><span class="node ok">${I.check}</span><span class="dock-what">On the payment page. Enter your card there.</span>${where}<span class="vr"></span>${showMe}${openChat}</div></div>`;
+  if (a === "no") return `<div class="dock"><div class="dock-bar"><span class="node ok">${I.check}</span><span class="dock-what">Stopped. Nothing was bought.</span><span class="vr"></span>${openChat}</div></div>`;
+  if (p >= 7) return `<div class="dock asking">
+      <div class="eyebrow">${fav(rail.c, rail.g, true)}<span>${onRail ? "The agent is waiting for you" : "Waiting on the Northwind Rail tab"}</span><span class="grow"></span>${showMe}${openChat}</div>
+      ${askCard()}
+    </div>`;
+  return `<div class="dock"><div class="dock-bar">
+      <span class="node busy">${I.spinner}</span><span class="dock-what shim">${RUN[p - 1]}</span>${where}
+      <span class="vr"></span><button class="stop" data-act="stop"><span class="sq"></span>Stop<kbd>Esc</kbd></button>${openChat}
+    </div></div>`;
+}
+
+function agentScene() {
+  const p = st.phase, a = st.approval, done = a != null, working = !done, rail = byId("rail");
+  const panel = st.panel;
+  const onRail = st.view === "rail" && p >= 2;
+  const needs = p >= 7 && !done;
+  const agentHere = working && p >= 2;
+  const agentState = panel ? "open" : needs ? "attn" : working && p >= 1 ? "busy" : "off";
+
+  const S = [
+    [I.history, 'Searched your history for <b>"lisbon train"</b><small>3 pages, all on northwind-rail.example</small>', {}],
+    [I.open, 'Opened <b>northwind-rail.example</b><small>In a new tab, next to this one</small>', { undo: true }],
+    [I.type, 'Filled in <b>Porto → Lisboa, Friday 18 Dec</b><small>You let the agent click and type on this site</small>', {}],
+    [I.read, 'Read the results<small>12 trains, 2 before noon under €120</small>', {}],
+    [I.click, 'Selected the <b>07:42 for €94</b>', {}],
+  ];
+  let steps = "";
+  const folded = (p >= 6 || done) && !st.unfold;
+  for (let i = 0; i < S.length && !folded; i++) {
+    if (p < i + 1) break;
+    const running = p === i + 1 && !done;
+    steps += step(S[i][0], running ? `<b>${RUN[i]}</b>` : S[i][1], { ...S[i][2], running, enter: running });
+  }
+  const busy = p <= 5 && !done;
+  const head = busy
+    ? `<button class="steps-head"><span class="running">${I.spinner.replace("<svg", '<svg style="animation:spin .9s linear infinite"')}</span>Working${I.chev}</button>`
+    : `<button class="steps-head" data-act="unfold">${I.check}<span class="num">${Math.min(p, 5)} steps · 24 s</span>${folded ? I.right : I.chev}</button>`;
+  let tail = "";
+  if (p >= 6) tail += `<div class="msg-agent enter">Two trains fit before noon: the <b>07:42 direct for €94</b>, and the 09:15 for €108 with a change. I picked the 07:42. It's cheaper and has no change.</div>`;
+  if (needs) tail += askCard();
+  if (a === "yes") tail += `<div class="steps">${step(I.click, "Clicked <b>Continue to payment</b>", { enter: true })}</div>
+    <div class="msg-agent enter">You're on the payment page for the <b>07:42, €94</b>. Enter your card details there yourself. Northwind Rail holds the seat for 15 minutes.</div>`;
+  if (a === "no") tail += `<div class="divider-note enter">Stopped. Nothing was bought</div><div class="msg-agent enter">The 07:42 for <b>€94</b> stays selected on the Northwind Rail tab, so you can pick it up there.</div>`;
+
+  const page = onRail
+    ? a === "yes"
+      ? { page: railCheckout(), host: "northwind-rail.example", path: "/checkout/payment" }
+      : { page: railPage(p), host: "northwind-rail.example", path: p >= 4 ? "/journeys?from=porto&to=lisboa&date=2026-12-18" : "/" }
+    : { page: stayPage(), host: "alfama-stays.example", path: "/lisbon/alfama" };
+  return `${sidebar({ active: onRail ? "rail" : "stay", agentTab: agentHere ? "rail" : null, agentNeeds: needs, agentStep: RUN_SHORT[p - 1] })}
+  ${frame({ ...page, agentOn: agentHere && onRail, agent: agentState, extra: panel ? "" : dock(onRail), panel: panel ? `<section id="agent">
+    ${agentHead("Train to Lisbon")}
+    <div class="transcript">
+      <div class="msg-user">Find me a train from Porto to Lisbon next Friday morning, under €120. Book the cheaper one, 2nd class.</div>
+      <div class="msg-agent">You booked with Northwind Rail in October, so I'll start there.</div>
+      ${p >= 1 ? `<div class="steps">${head}${steps}</div>` : ""}
+      ${tail}
+    </div>
+    ${composer({ working, tab: rail, placeholder: working ? "Add to the task while it works" : "Ask a follow-up" })}
+  </section>` : "" })}`;
+}
+
+// ================================================================ scenes
+const render = {
+  setup() {
+    const c = st.choice;
+    const keyform = (name, ph, where) => `<div class="keyform">
+      <div class="keyfield"><input placeholder="${ph}" spellcheck="false" autofocus><button class="btn-primary solo">Connect</button></div>
+      <div class="fine">${I.key}<span>Saved in Windows Credential Manager. Web pages and this panel never see it.</span></div>
+      <div class="fine">${I.open}<span>No key yet? <a>Create one at ${where}</a></span></div>
+    </div>`;
+    const option = (k, mark, title, sub) => `<button class="option ${c === k ? "open" : ""}" data-choice="${k}">${mark}<span class="t"><b>${title}</b><span>${sub}</span></span>${I.right.replace("<svg", '<svg class="chev"')}</button>`;
+    return `${sidebar({ active: "new" })}
+    ${frame({ page: ntp(), agent: "open", panel: `<section id="agent">
+      ${agentHead("Agent")}
+      <div class="setup">
+        <h1>Choose what runs the agent</h1>
+        <p class="lead">The agent reads and acts in your tabs. It runs on the account you pick here, and you can change it any time.</p>
+        <div class="options">
+          ${option("anthropic", '<span class="mark anthropic">A</span>', "Use my Anthropic key", "Claude · pay Anthropic per use")}
+          ${c === "anthropic" ? keyform("Anthropic", "sk-ant-…", "console.anthropic.com") : ""}
+          ${option("openai", '<span class="mark openai">O</span>', "Use my OpenAI key", "GPT · pay OpenAI per use")}
+          ${c === "openai" ? keyform("OpenAI", "sk-proj-…", "platform.openai.com") : ""}
+        </div>
+        <div class="or">or</div>
+        <button class="chatgpt-btn" data-choice="chatgpt">${I.bubble}Continue with ChatGPT</button>
+        ${c === "chatgpt"
+          ? `<div class="waiting"><span class="spin"></span><span>Finish signing in on the <b>ChatGPT</b> tab that just opened. The agent can't see that tab.</span></div>`
+          : `<div class="under">Uses your Plus or Pro plan, no key needed</div>`}
+        <div class="sent">
+          <h4>What the agent sends to the provider you choose</h4>
+          <ul>
+            <li>${I.eye}<span>The pages you ask about, and your tabs and spaces</span></li>
+            <li>${I.history}<span>Your history and bookmarks, when a task needs them</span></li>
+            <li class="never">${I.shield}<span>Never your passwords, cookies or card details</span></li>
+          </ul>
+        </div>
+      </div>
+    </section>` })}`;
+  },
+
+  working() { return agentScene(); },
+  background() { return agentScene(); },
+
+  sidebar() {
+    return `${sidebar({ active: "stay", menu: st.menu })}
+    ${frame({ page: stayPage(), host: "alfama-stays.example", path: "/lisbon/alfama", star: true })}`;
+  },
+
+  command() {
+    const k = (keys) => `<span class="k">${keys.map((x) => `<kbd>${x}</kbd>`).join("")}</span>`;
+    const r = (icon, label, detail, keys, sel) =>
+      `<div class="r ${sel ? "sel" : ""}">${icon}<span class="l">${label}</span><span class="d">${detail}</span>${keys ? k(keys) : ""}<span class="enter-hint">${sel ? "Switch to tab" : "Open"}<kbd>Enter</kbd></span></div>`;
+    const ic = (svg) => `<span class="ic">${svg}</span>`;
+    const rail = byId("rail"), stay = byId("stay"), cal = byId("cal");
+    return `${sidebar({ active: "walk" })}
+    ${frame({ page: walkPage(), host: "lisbonwalks.example", path: "/48-hours", over: `<div class="scrim"><div class="cmd">
+        <div class="cmd-form">${I.search}<input placeholder="Search, go to a site, ask the agent, or run an action" autofocus></div>
+        <div class="results">
+          <div class="grp">Open tabs</div>
+          ${r(fav(rail.c, rail.g), rail.title, "northwind-rail.example", ["Ctrl", "4"], true)}
+          ${r(fav(stay.c, stay.g), stay.title, "alfama-stays.example", ["Ctrl", "5"])}
+          <div class="grp">Bookmarks</div>
+          ${r(fav(cal.c, cal.g), "Calendar — December", "calendar.example")}
+          <div class="grp">Actions</div>
+          ${r(ic(I.agent), "Ask the agent about this page", "", ["Ctrl", "J"])}
+          ${r(ic(I.split), "Split with Northwind Rail", "the tab you used last", ["Ctrl", "\\"])}
+          ${r(ic(I.archive), "Archive today's 6 tabs", "you can still search them in Archive")}
+          ${r(ic(I.move), "Switch to the Work space", "", ["Alt", "2"])}
+        </div>
+      </div></div>` })}`;
+  },
+
+  limit() {
+    const stay = byId("stay");
+    return `${sidebar({ active: "stay" })}
+    ${frame({ page: stayPage(), host: "alfama-stays.example", path: "/lisbon/alfama", agent: "open", panel: `<section id="agent">
+      ${agentHead("Alfama stays")}
+      <div class="transcript">
+        <div class="msg-user">Compare the three stays on this page by price per night and how close they are to the tram 28 line.</div>
+        <div class="steps">
+          <button class="steps-head">${I.check}<span class="num">2 steps · 9 s</span>${I.chev}</button>
+          ${step(I.read, "Read <b>Stays in Alfama</b><small>3 stays, prices for 2 nights</small>")}
+          ${step(I.read, "Read the listing for <b>Casa do Largo</b>")}
+        </div>
+        <div class="msg-agent partial"><b>Miradouro Rooms</b> is the closest, right on the tram 28 line, at €112 a night. <b>Casa do Largo</b> is the best rated but the most expensive, at €138, about three minutes from a stop. Pátio das Laranjas is</div>
+        <div class="ask warn enter">
+          <div class="ask-head"><span class="ico">${I.warn}</span><div><h3>Your ChatGPT plan limit is reached</h3><p>The answer stopped partway through. Your ChatGPT usage page shows when the plan has room again.</p></div></div>
+          <div class="actions"><button class="btn-primary solo">See plan usage</button><button class="btn-quiet solo">Use an API key</button></div>
+        </div>
+      </div>
+      ${composer({ tab: stay, placeholder: "Waiting for your ChatGPT plan to have room again", model: "chatgpt", disabled: true, alert: true })}
+    </section>` })}`;
+  },
+};
+
+// ================================================================ the agent's cursor
+const cursor = document.getElementById("cursor");
+let cursorTarget = null;
+function placeCursor() {
+  const [sel, fx, fy] = cursorTarget || [];
+  const el = sel && document.querySelector(sel);
+  if (!el) { cursor.classList.remove("on"); return; }
+  const r = el.getBoundingClientRect();
+  const x = r.left + r.width * fx, edge = el.closest(".card")?.getBoundingClientRect().right ?? innerWidth;
+  cursor.classList.toggle("flip", x + 11 + cursor.querySelector(".tag").offsetWidth > edge - 8); // keep the name tag inside the page
+  cursor.style.transform = `translate(${x}px, ${r.top + r.height * fy}px)`;
+  cursor.classList.add("on");
+}
+addEventListener("resize", placeCursor);
+
+// ================================================================ the agent's run (scenes 2 and 3)
+// Where the agent's pointer rests at each phase: [target, x and y as a fraction of its box].
+// The tip sits just below the text, so the pointer and its tag never cover what it points at.
+const CURSOR_AT = { 3: [".f-to", 0.5, 0.94], 4: [".r-head", 0.2, 1.05], 5: [".train.pick .price", 0.6, 1.0], 6: [".cta.target", 0.7, 0.8], 7: [".cta.target", 0.7, 0.8] };
+function runAgent() {
+  if (reduced || still) { st.phase = 7; return; }
+  const T = [350, 1150, 1950, 3050, 3850, 4650, 5300];
+  T.forEach((ms, i) => at(ms, () => { st.phase = i + 1; draw(); }));
+}
+
+// ================================================================ wiring
+function draw() {
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.setProperty("--clock", `${-Math.round(performance.now())}ms`);
+  const s = SCENES[scene];
+  const app = document.getElementById("app");
+  app.innerHTML = render[s.key]();
+  const tr = app.querySelector(".transcript");
+  if (tr) tr.scrollTop = tr.scrollHeight;
+  const agentScene = s.key === "working" || s.key === "background";
+  cursorTarget = agentScene && st.approval == null && st.view === "rail" && st.phase >= 2 ? CURSOR_AT[st.phase] : null;
+  requestAnimationFrame(placeCursor);
+  const menu = app.querySelector("#sidebar .menu"), owner = app.querySelector(".tab.active");
+  if (menu && owner) menu.style.top = owner.offsetTop + owner.offsetHeight + 4 + "px";
+  document.getElementById("proto").innerHTML = `
+    <span class="tag">Prototype</span>
+    <button data-nav="-1" aria-label="Previous scene">${I.back}</button>
+    <span class="dots">${SCENES.map((x, i) => `<button class="${i === scene ? "on" : ""}" data-go="${i}" aria-label="${x.name}"></button>`).join("")}</span>
+    <button data-nav="1" aria-label="Next scene">${I.fwd}</button>
+    <span class="lbl">${s.name}</span>${s.hint ? `<span class="hint">· ${s.hint}</span>` : ""}
+    <span class="grow"></span>
+    ${agentScene ? "<button data-replay>Replay</button>" : ""}<button data-theme>${theme === "dark" ? "Light" : "Dark"}</button>`;
+  try { history.replaceState(null, "", "?" + new URLSearchParams({ scene: s.key, theme })); } catch {} // not allowed when embedded
+}
+
+let first = true;
+function enter(i) {
+  scene = (i + SCENES.length) % SCENES.length;
+  reset();
+  const app = document.getElementById("app");
+  app.style.animation = "none"; void app.offsetWidth; app.style.animation = "";
+  const key = SCENES[scene].key;
+  if (key === "background") Object.assign(st, { panel: false, view: "stay" });
+  if (key === "working" || key === "background") runAgent();
+  // For screenshots: ?still&phase=4&panel=0&view=rail&approval=yes
+  if (still && first) {
+    if (params.has("phase")) st.phase = +params.get("phase");
+    if (params.has("panel")) st.panel = params.get("panel") === "1";
+    if (params.has("view")) st.view = params.get("view");
+    if (params.has("approval")) st.approval = params.get("approval");
+    if (params.has("side")) sideOpen = params.get("side") === "1";
+    first = false;
+  }
+  draw();
+}
+
+function approve(answer) {
+  if (st.approval != null || (answer === "yes" && st.phase < 7)) return;
+  if (answer === "yes" && !reduced && cursor.classList.contains("on")) {
+    cursor.classList.add("click");
+    at(320, () => { cursor.classList.remove("click"); st.approval = "yes"; draw(); });
+  } else {
+    timers.forEach(clearTimeout); timers = [];
+    st.approval = "no"; st.phase = Math.max(st.phase, 6); draw();
+  }
+}
+
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-nav],[data-go],[data-theme],[data-replay],[data-choice],[data-approve],[data-act],[data-tab]");
+  if (!t) {
+    if (SCENES[scene].key === "sidebar" && st.menu && !e.target.closest(".menu")) { st.menu = false; draw(); }
+    return;
+  }
+  if (t.dataset.nav) return enter(scene + +t.dataset.nav);
+  if (t.dataset.go) return enter(+t.dataset.go);
+  if (t.hasAttribute("data-theme")) { theme = theme === "dark" ? "light" : "dark"; return draw(); }
+  if (t.hasAttribute("data-replay")) return enter(scene);
+  if (t.dataset.choice) { st.choice = st.choice === t.dataset.choice ? null : t.dataset.choice; return draw(); }
+  if (t.dataset.approve) return approve(t.dataset.approve);
+  if (t.dataset.act === "stop") return approve("no");
+  const inTask = ["working", "background"].includes(SCENES[scene].key);
+  if (t.dataset.act === "panel") { if (inTask) { st.panel = !st.panel; draw(); } return; }
+  if (t.dataset.act === "side") { sideOpen = !sideOpen; return draw(); }
+  if (t.dataset.act === "show") { st.view = "rail"; return draw(); }
+  if (t.dataset.tab && inTask && ["rail", "stay"].includes(t.dataset.tab)) { st.view = t.dataset.tab; return draw(); }
+  if (t.dataset.act === "menu") { st.menu = !st.menu; return draw(); }
+  if (t.dataset.act === "unfold") { st.unfold = !st.unfold; return draw(); }
+  if (t.dataset.act === "archive") { st.flash = true; draw(); at(1800, () => { st.flash = false; draw(); }); }
+});
+document.addEventListener("keydown", (e) => {
+  const typing = e.target.closest("input, textarea, [contenteditable]");
+  const inTask = ["working", "background"].includes(SCENES[scene].key);
+  if (inTask && st.phase >= 7 && st.approval == null) {
+    if (e.key === "Enter") return approve("yes");
+    if (e.key === "Escape") return approve("no");
+  }
+  if (inTask && e.key === "Escape" && st.approval == null && st.phase >= 1) return approve("no");
+  if (typing) return;
+  if (e.key === "ArrowLeft") enter(scene - 1);
+  if (e.key === "ArrowRight") enter(scene + 1);
+  if (e.key === "r" || e.key === "R") enter(scene);
+});
+enter(scene);
+</script>
+</body>
+</html>

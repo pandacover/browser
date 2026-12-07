@@ -6,6 +6,8 @@
 //! and WebKit on macOS (`src/mac`). Both offer the same `Host` (the window, its panes, timers)
 //! and `View` (one webview).
 
+mod actions;
+mod agent;
 mod browser;
 mod library;
 mod session;
