@@ -1443,6 +1443,124 @@ await check("agent: Esc leaves Site permissions; setup takes over from it", asyn
   await page.close();
 });
 
+// Other apps using the browser (21).
+const outsideSetup = {
+  claude: 'claude mcp add browser -- "C:\\Apps\\B\\browser.exe" --mcp',
+  codex: "[mcp_servers.browser]\ncommand = 'C:\\Apps\\B\\browser.exe'\nargs = [\"--mcp\"]",
+  cursor: '{\n  "mcpServers": {\n    "browser": { "command": "C:\\\\Apps\\\\B\\\\browser.exe", "args": ["--mcp"] }\n  }\n}',
+};
+const outsideState = (over = {}) => agentState({ outside: { on: false, apps: [], asks: [], setup: outsideSetup, listening: true, ...over } });
+const nowSecs = () => Math.floor(Date.now() / 1000);
+const openOutside = async (page) => {
+  await page.click("#model");
+  await page.click("#menu button:has-text('Let other apps use the browser')");
+};
+
+await check("agent: Let other apps use the browser: off by default, the switch, Connected apps with Remove, setup to copy", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, outsideState());
+  await openOutside(page);
+  const view = () => page.evaluate(() => ["#outside", "#transcript", "#composer"].map((s) => document.querySelector(s).hidden));
+  eq(await view(), [false, true, true]);
+  eq(await page.evaluate(() => document.querySelector("#title").textContent), "Other apps");
+  // Off: says so; no list.
+  eq(await page.evaluate(() => [document.querySelector("#outside-on").checked, document.querySelector("#outside-on").closest("label").textContent.trim()]), [false, "Let other apps use the browser"]);
+  eq(await page.evaluate(() => document.querySelector("#outside-note").textContent), "Off. Apps on this computer can't use your browser.");
+  eq(await page.evaluate(() => document.querySelector("#outside-apps-box").hidden), true);
+  await page.click("#outside-on");
+  eq((await sent(page)).pop(), { cmd: "outsideOn", on: true });
+  // On, with two apps: one using it now, one turned down.
+  await deliver(page, outsideState({ on: true, apps: [
+    { id: "c1", name: "Claude Code", exe: "claude.exe", lastUsed: nowSecs() - 30, allowed: true, connected: true },
+    { id: "c2", name: "Helper", exe: "helper.exe", lastUsed: nowSecs() - 7300, allowed: true, connected: false },
+    { id: "c3", name: "Spammy", exe: "spammy.exe", lastUsed: nowSecs() - 90000, allowed: false, connected: false },
+  ] }));
+  eq(await page.evaluate(() => document.querySelector("#outside-note").textContent),
+    "Apps on this computer can ask to use your browser. You approve each app once, and you see everything they do.");
+  const rows = () => page.evaluate(() => [...document.querySelectorAll(".outside-app")].map((r) => [r.querySelector(".site-name").textContent, r.querySelector("small").textContent]));
+  eq(await rows(), [
+    ["Claude Code", "Using the browser now · claude.exe"],
+    ["Helper", "Last used 2 h ago · helper.exe"],
+    ["Spammy", "Not allowed · spammy.exe"],
+  ]);
+  await page.click('.outside-app[data-app="c1"] .remove');
+  eq((await sent(page)).pop(), { cmd: "outsideRemove", id: "c1" });
+  await deliver(page, outsideState({ on: true, apps: [] }));
+  eq(await page.evaluate(() => document.querySelector("#outside-apps .sites-empty").textContent), "No apps yet. An app asks here the first time it wants to use the browser.");
+  // Setup: Claude Code's command, Codex's and Cursor's config, each to copy as it is.
+  eq(await page.evaluate(() => [...document.querySelectorAll(".outside-setup")].map((b) => [b.querySelector("b").textContent, b.querySelector("pre").textContent])),
+    [["Claude Code", outsideSetup.claude], ["Codex", outsideSetup.codex], ["Cursor", outsideSetup.cursor]]);
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (t) => { window.__copied = t; } } }));
+  await page.click('.outside-setup[data-setup="codex"] button');
+  eq(await page.evaluate(() => [window.__copied, document.querySelector('.outside-setup[data-setup="codex"] button').textContent]), [outsideSetup.codex, "Copied"]);
+  // Turning it off from here.
+  await page.click("#outside-on");
+  eq((await sent(page)).pop(), { cmd: "outsideOn", on: false });
+  // Back, and Esc.
+  await page.click('#outside [data-act="closeOutside"]');
+  eq(await view(), [true, false, false]);
+  await openOutside(page);
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press("Escape");
+  eq(await view(), [true, false, false]);
+  // Another browser already listens for this profile: this one says why apps can't reach it.
+  await deliver(page, outsideState({ on: true, listening: false }));
+  await openOutside(page);
+  eq(await page.evaluate(() => document.querySelector("#outside-note").textContent), "Another window of this browser is taking apps' requests. Close it, then open this one again.");
+  await page.close();
+});
+
+await check("agent: an app's card asks for each app, over any view, with Allow, Allow once and Don't allow; keys don't answer it", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const ask = (id, name, path) => ({ id, name, version: "1.0", exe: path.split("\\").pop(), path });
+  await deliver(page, outsideState({ on: true, asks: [ask(4, "Claude Code", "C:\\Tools\\claude.exe")] }));
+  const cards = () => page.evaluate(() => [...document.querySelectorAll(".outside-ask")].map((c) => [
+    c.dataset.conn, c.querySelector("h3").textContent, c.querySelector(".ask-head p").textContent, c.querySelector(".unverified").textContent,
+    [...c.querySelectorAll("button")].map((b) => b.textContent),
+  ]));
+  eq(await cards(), [["4", "Claude Code wants to use your browser",
+    "It will see your open tabs and can read pages, and click and type with your approval, like the agent.",
+    "Unverified name · C:\\Tools\\claude.exe", ["Allow", "Allow once", "Don't allow"]]]);
+  eq(await page.evaluate(() => document.querySelector(".outside-ask").getAttribute("role")), "alertdialog");
+  // Enter and Esc never answer it: only a click does.
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Escape");
+  eq(await lastSent(page, "outsideAnswer"), undefined);
+  await page.click('.outside-ask[data-conn="4"] button:has-text("Allow once")');
+  eq((await sent(page)).pop(), { cmd: "outsideAnswer", id: 4, answer: "once" });
+  // Two apps: two cards. They show over Site permissions too.
+  await deliver(page, outsideState({ on: true, asks: [ask(4, "Claude Code", "C:\\Tools\\claude.exe"), ask(5, "Cursor", "C:\\Cursor\\cursor.exe")] }));
+  await page.click("#model");
+  await page.click("#menu button:has-text('Site permissions')");
+  eq(await page.evaluate(() => [document.querySelector("#sites").hidden, [...document.querySelectorAll(".outside-ask")].filter((c) => c.offsetParent !== null).length]), [false, 2]);
+  await page.click('.outside-ask[data-conn="5"] button:has-text("Don\'t allow")');
+  eq((await sent(page)).pop(), { cmd: "outsideAnswer", id: 5, answer: "deny" });
+  await page.click('.outside-ask[data-conn="4"] button:has-text("Allow")');
+  eq((await sent(page)).pop(), { cmd: "outsideAnswer", id: 4, answer: "allow" });
+  // Answered: gone.
+  await deliver(page, outsideState({ on: true, asks: [] }));
+  eq(await page.evaluate(() => document.querySelectorAll(".outside-ask").length), 0);
+  await page.close();
+});
+
+await check("agent: the task list says which app asked for a task", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const tasks = [
+    { id: 4, title: "Find the latest invoice", app: "Claude Code", state: "run", step: "reading “Billing”", tab: null, ended: null, background: true, focused: false },
+    { id: 5, title: "Claude Code", app: "Claude Code", state: "run", step: "waiting for Claude Code", tab: null, ended: null, background: true, focused: false },
+    { id: 1, title: "Compare these three laptops", state: "done", step: "", tab: null, ended: 120, background: false, focused: true },
+  ];
+  await deliver(page, agentState({ chat: { id: 1, title: "Compare these three laptops", rows: steps }, tasks, tasksSeq: 0 }));
+  await page.click("#chats");
+  eq(await page.evaluate(() => [...document.querySelectorAll("#menu .mi.task")].map((b) => [b.querySelector(".t").textContent, b.querySelector("small").textContent])), [
+    ["Find the latest invoice", "From Claude Code · Working · Reading “Billing”"],
+    ["Claude Code", "Working · Waiting for Claude Code"],
+    ["Compare these three laptops", "Done · 2 min ago"],
+  ]);
+  await page.close();
+});
+
 const linearTools = [
   { name: "search_issues", title: "Searching issues", on: true, readOnly: true, destructive: false },
   { name: "create_issue", title: "Creating an issue", on: true, readOnly: false, destructive: false },

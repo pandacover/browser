@@ -60,17 +60,38 @@ pub(in crate::browser) const NO_TAB_YET: &str = "Open a tab with open_tab first.
 pub(in crate::browser) const TOO_MANY_TABS: &str = "Too many agent tabs are open. Close one you're done with (close_tab) first.";
 pub(in crate::browser) const WAITING_NOTE: &str = "Waiting to start: other tasks are running.";
 
-/// Who started a task. Routines (19) and outside agents (21) add theirs.
+/// Who started a task. Routines (19) add theirs.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::browser) enum Origin {
     /// The user: the panel, the command bar, the new tab page, a page.
     User,
+    /// An app on this computer (21), by the name it gave (unverified). `direct`: it calls the
+    /// tools itself over MCP, on connection `conn` (the task is its session); otherwise it
+    /// handed a whole task to the agent (`run_task`, `browser --task`).
+    App { name: String, conn: u64, direct: bool },
 }
 
 impl Origin {
     pub fn name(&self) -> &'static str {
         match self {
             Origin::User => "user",
+            Origin::App { .. } => "app",
+        }
+    }
+
+    /// The app that started it, if one did.
+    pub fn app(&self) -> Option<&str> {
+        match self {
+            Origin::App { name, .. } => Some(name),
+            Origin::User => None,
+        }
+    }
+
+    /// An app calling the tools itself: its connection and name.
+    pub fn direct_app(&self) -> Option<(u64, &str)> {
+        match self {
+            Origin::App { name, conn, direct: true } => Some((*conn, name)),
+            _ => None,
         }
     }
 }
@@ -654,6 +675,7 @@ impl Browser {
                     "background": t.background,
                     "focused": t.id == self.agent.focused,
                     "origin": t.origin.name(),
+                    "app": t.origin.app(),
                     "parent": t.parent,
                     "unattended": t.unattended,
                 })
@@ -981,6 +1003,82 @@ mod tests {
         assert!(a.task(ids[0]).is_none() && a.task(ids[1]).is_none());
         assert!(a.task(ids[2]).is_some() && a.task(busy).is_some());
         assert!(a.task(a.focused).is_some());
+    }
+
+    /// An app's own session task (21): background, nobody there, its tool calls its own.
+    fn app_task(a: &mut AgentUi) -> TaskId {
+        let id = running(a, "Claude Code", None);
+        let t = a.task_mut(id).unwrap();
+        t.background = true;
+        t.unattended = true;
+        t.origin = Origin::App { name: "Claude Code".into(), conn: 3, direct: true };
+        id
+    }
+
+    #[test]
+    fn an_apps_task_works_only_in_tabs_it_opened_or_was_given() {
+        let mut a = agent();
+        let id = app_task(&mut a);
+        let user = running(&mut a, "The user's own", Some(4));
+        assert!(a.switch(id));
+        assert_eq!(a.t.origin.direct_app(), Some((3, "Claude Code")));
+        assert_eq!(a.t.origin.app(), Some("Claude Code"));
+        // Like any background task: nothing on screen, no user tab without sharing.
+        assert_eq!(screen_refusal("activate_tab"), Some(NOT_ON_SCREEN));
+        assert_eq!(a.tab_for_call(None, None, Some(1)), Err(NO_TAB_YET.into()));
+        assert_eq!(a.tab_for_call(Some(1), None, Some(1)), Err(USERS_TAB.into()), "the user's tab, until they share it");
+        let refused = a.tab_for_call(Some(4), None, Some(1)).unwrap_err();
+        assert!(refused.contains("in use by another task"), "never another task's tab: {refused}");
+        a.t.tabs.insert(30);
+        assert_eq!(a.tab_for_call(Some(30), None, Some(1)), Ok(30), "a tab it opened");
+        // A tab the user shared joins its tabs.
+        a.t.tabs.insert(1);
+        assert_eq!(a.tab_for_call(Some(1), None, Some(1)), Ok(1));
+        assert!(a.switch(user));
+        assert!(a.tab_for_call(Some(30), None, Some(4)).unwrap_err().contains("in use by another task"), "and no other task acts in its tabs");
+    }
+
+    #[test]
+    fn an_apps_calls_meet_the_same_rules_as_the_agents() {
+        let mut a = agent();
+        a.grants.set_rule("blocked.example", Some(Level::Blocked));
+        a.grants.set_rule("readonly.example", Some(Level::Read));
+        a.grants.set_rule("trusted.example", Some(Level::Act));
+        let page = |a: &AgentUi, origin: &str| policy::check_page(origin, "Click", &Default::default(), &a.grants, false);
+        let read = |a: &AgentUi, origin: &str| policy::check_read(origin, &a.grants);
+        let mine = [
+            read(&a, "https://blocked.example"),
+            page(&a, "https://readonly.example"),
+            page(&a, "https://new.example"),
+            page(&a, "https://trusted.example"),
+        ];
+        let id = app_task(&mut a);
+        assert!(a.switch(id));
+        let apps = [
+            read(&a, "https://blocked.example"),
+            page(&a, "https://readonly.example"),
+            page(&a, "https://new.example"),
+            page(&a, "https://trusted.example"),
+        ];
+        assert_eq!(mine, apps, "the same decisions");
+        assert!(matches!(apps[0], policy::Decision::Deny(_)), "No access is no access");
+        assert!(matches!(apps[2], policy::Decision::Ask(_)), "a new site asks");
+        // "Only this task" for the agent doesn't carry over to the app's task.
+        let mut b = agent();
+        b.answer_site("https://shop.example", Answer::Task);
+        let app = app_task(&mut b);
+        assert!(b.switch(app));
+        assert!(matches!(policy::check_page("https://shop.example", "Click", &Default::default(), &b.grants, false), policy::Decision::Ask(_)));
+    }
+
+    #[test]
+    fn the_task_list_names_the_app() {
+        let mut a = agent();
+        let id = app_task(&mut a);
+        assert_eq!(a.task(id).unwrap().origin.name(), "app");
+        let run_task = Origin::App { name: "Codex".into(), conn: 4, direct: false };
+        assert_eq!((run_task.app(), run_task.direct_app()), (Some("Codex"), None), "a whole task handed over isn't a direct session");
+        assert_eq!((Origin::User.app(), Origin::User.direct_app()), (None, None));
     }
 
     #[test]

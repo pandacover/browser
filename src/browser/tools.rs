@@ -335,6 +335,10 @@ impl Browser {
                 return false;
             }
         };
+        // An app's call (21): only what apps are given, and the user's tabs only once shared.
+        if let Some(going) = self.outside_check(&call, row, &input) {
+            return going;
+        }
         self.offer_google(&input);
         let Some(action) = actions::find(&call.name).filter(|a| a.tool) else {
             // A connected server's tool?
@@ -868,7 +872,7 @@ impl Browser {
                     .space_order(sp.id)
                     .into_iter()
                     .chain(self.agent_group(sp.id))
-                    .filter(|&id| !self.agent.is_signin_tab(id))
+                    .filter(|&id| !self.agent.is_signin_tab(id) && self.outside_sees(id))
                     .filter_map(|id| self.tab(id))
                     .map(|t| {
                         if self.agent.grants.blocked(&t.url) {

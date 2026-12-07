@@ -172,6 +172,9 @@ pub enum Approval {
     /// Put the user's files into a page: "Upload cv.pdf to jobs.example.com?" (once per chat
     /// per site).
     Upload { origin: String, names: Vec<String> },
+    /// Let an app on this computer (spec 21) read and act in one of the user's own tabs: "Share
+    /// this tab with Claude Code?" (for that app's session).
+    ShareTab { app: String, tab: u32, title: String, origin: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]

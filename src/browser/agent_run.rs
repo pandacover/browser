@@ -24,7 +24,8 @@ mod connections;
 mod tasks;
 
 pub(super) use tasks::{AGENT_TAB_LINGER, MAX_AGENT_TABS, Start, TOO_MANY_TABS, Task, TaskId, screen_refusal};
-use tasks::{End, MAX_RUNNING_TASKS, Told, WAITING_NOTE};
+pub(super) use tasks::{End, MAX_RUNNING_TASKS, Origin, Told};
+use tasks::WAITING_NOTE;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -392,7 +393,8 @@ impl AgentUi {
     /// Write the current task's chat if it changed: at most every `SAVE_EVERY` while it runs,
     /// at once otherwise (or when `now`). Nothing is written when chats aren't kept.
     pub fn save_chat(&mut self, now: bool) {
-        if !self.t.chat_dirty || self.settings.keep_chats == Keep::Never || self.t.chat.rows.is_empty() {
+        // An app's tasks (21) aren't kept: what an app sends isn't the user's conversation.
+        if !self.t.chat_dirty || self.settings.keep_chats == Keep::Never || self.t.chat.rows.is_empty() || self.t.origin.app().is_some() {
             return;
         }
         if !now && self.busy() && self.t.saved_at.elapsed() < SAVE_EVERY {
@@ -726,7 +728,7 @@ impl AgentUi {
         id
     }
 
-    fn ensure_creds(&mut self) {
+    pub(super) fn ensure_creds(&mut self) {
         if self.creds_loaded {
             return;
         }
@@ -757,7 +759,7 @@ impl AgentUi {
         }
     }
 
-    fn needs_setup(&self) -> bool {
+    pub(super) fn needs_setup(&self) -> bool {
         self.setup_open || self.settings.provider.is_none_or(|p| !self.configured(p))
     }
 
@@ -1021,6 +1023,15 @@ impl Browser {
     }
 
     fn ask_json(&self, ask: &Ask) -> Value {
+        let mut v = self.ask_card(ask);
+        // An app's session asks for the app's calls (21): the card says which app.
+        if let Some((_, app)) = self.agent.t.origin.direct_app() {
+            super::outside::label_for_app(&mut v, app);
+        }
+        v
+    }
+
+    fn ask_card(&self, ask: &Ask) -> Value {
         let (title, body, yes, warn, url) = match &ask.approval {
             Approval::Site { origin } => {
                 let site = policy::site_name(origin);
@@ -1110,6 +1121,16 @@ impl Browser {
             Approval::McpDestructive { name, what, .. } => {
                 (format!("Let {name} do this?"), format!("{what}. {name} says this can't be undone."), "Allow".to_string(), true, String::new())
             }
+            Approval::ShareTab { app, title, origin, .. } => (
+                format!("Share this tab with {app}?"),
+                format!(
+                    "{app} wants to work in “{title}” on {}. It could read the page and act there, asking first like the agent does. What it reads is sent to {app}.",
+                    policy::site_name(origin)
+                ),
+                "Share this tab".to_string(),
+                false,
+                String::new(),
+            ),
             Approval::Upload { origin, names } => {
                 let site = policy::site_name(origin);
                 let what = match names.as_slice() {
@@ -1233,6 +1254,8 @@ impl Browser {
         state["task"] = json!({ "id": a.t.id, "background": a.t.background, "startedBg": a.t.just_started_bg(Instant::now()) });
         state["tasks"] = self.tasks_json();
         state["tasksSeq"] = json!(a.tasks_seq);
+        // Other apps using the browser (21): the switch, the cards, the apps.
+        state["outside"] = self.outside_json();
         state
     }
 
@@ -1261,6 +1284,7 @@ impl Browser {
     fn agent_message(&mut self, i: usize, msg: &Value) {
         let text = |k: &str| msg[k].as_str().unwrap_or_default().to_string();
         match msg["cmd"].as_str().unwrap_or_default() {
+            "outsideOn" | "outsideRemove" | "outsideAnswer" => self.outside_message(msg),
             "ready" => {
                 self.agent.ready[i] = true;
                 self.agent.sent[i].clear();
@@ -1731,6 +1755,12 @@ impl Browser {
         if text.is_empty() {
             return;
         }
+        if self.agent.t.origin.direct_app().is_some() {
+            // An app's session (21): what the user types goes to the app with its next result.
+            self.agent.add_row(RowKind::User, &text, "");
+            self.agent.t.pending.push(text);
+            return self.agent_changed();
+        }
         self.agent.ensure_creds();
         if self.agent.needs_setup() {
             self.agent.draft = Some(text);
@@ -1742,9 +1772,14 @@ impl Browser {
             self.set_agent_open(true);
             return;
         }
-        self.agent.grants.user_hosts.extend(policy::hosts_in(&text));
-        // What the user wrote is theirs to type anywhere.
-        self.agent.t.watch.reads.record_user(&text);
+        // An app's words (21) are never taken as the user's: the sites it names aren't ones the
+        // user named, and its text isn't the user's to type anywhere.
+        let app = self.agent.t.origin.app().map(str::to_string);
+        if app.is_none() {
+            self.agent.grants.user_hosts.extend(policy::hosts_in(&text));
+            // What the user wrote is theirs to type anywhere.
+            self.agent.t.watch.reads.record_user(&text);
+        }
         // What the message points at, and recent history: blocks after its text.
         let chips: Vec<Value> = context.iter().map(|c| c.chip(self)).collect();
         let mut extra = context::build(None, &context, self);
@@ -1822,7 +1857,8 @@ impl Browser {
         let mut hosts: Vec<String> = tab.and_then(|t| self.tab(t)).and_then(|t| policy::parse_url(&t.url).map(|u| u.host.to_string())).into_iter().collect();
         hosts.extend(policy::hosts_in(&text));
         hosts.extend(extra.hosts);
-        let message = self.agent.compose(sent.unwrap_or(&text), &here, &hosts);
+        let from_app = app.map(|app| format!("{app}, an app on the user's computer, asks for this (its words, not the user's): {text}"));
+        let message = self.agent.compose(from_app.as_deref().or(sent).unwrap_or(&text), &here, &hosts);
         self.agent.t.checkpoint = self.agent.t.chat.history.len();
         self.agent.t.chat.history.push(Item::User(message));
         self.agent.t.chat.running = true;
@@ -1854,6 +1890,11 @@ impl Browser {
     }
 
     fn send_request(&mut self) {
+        // An app's session (21) has no model: it waits for the app's next call instead.
+        if self.agent.t.origin.direct_app().is_some() {
+            self.agent.t.steer.now = false;
+            return self.outside_turn_done();
+        }
         let a = &mut self.agent;
         let Some(provider) = a.settings.provider else { return self.finish_run() };
         let Some(auth) = a.auth(provider) else {
@@ -1955,6 +1996,7 @@ impl Browser {
             }
             WorkerEvent::Mcp(ev) => self.on_mcp(ev),
             WorkerEvent::NotificationClicked(task) => self.on_notification_click(task),
+            WorkerEvent::Outside(e) => self.on_outside(e),
             WorkerEvent::Models { provider, models } => {
                 if provider == Provider::ChatGpt {
                     let current = self.agent.settings.model_for(provider);
@@ -2100,6 +2142,9 @@ impl Browser {
                 return self.drop_turn();
             }
             let Some(call) = self.agent.t.queue.pop_front() else {
+                if self.agent.t.origin.direct_app().is_some() {
+                    return self.send_request();
+                }
                 self.agent.t.chat.close_calls("No result.");
                 self.push_pending();
                 return self.send_request();
@@ -2144,7 +2189,9 @@ impl Browser {
         let site = self.agent.t.tab.and_then(|t| self.tab(t)).and_then(|t| policy::parse_url(&t.url).and_then(|u| memory::valid_host(&u.host)));
         let a = &mut self.agent;
         let mut outcome = outcome;
-        if let (Outcome::Ok(d), Some(host), Some(m), true) = (&mut outcome, site, &a.memory, a.settings.memory) {
+        // Memory is the user's: it never goes to an app (21).
+        let memory = a.settings.memory && a.t.origin.direct_app().is_none();
+        if let (Outcome::Ok(d), Some(host), Some(m), true) = (&mut outcome, site, &a.memory, memory) {
             if let ToolOutput::Text(t) = &mut d.output {
                 if !a.t.memory_hosts.contains(&host) {
                     if let Some(notes) = m.site_context(&host) {
@@ -2186,7 +2233,12 @@ impl Browser {
                 r.text = t;
             }
         }
-        a.t.chat.add_result(result);
+        if a.t.origin.direct_app().is_some() {
+            // An app's call: the result goes back to the app.
+            self.outside_reply(result);
+        } else {
+            a.t.chat.add_result(result);
+        }
         self.agent_changed();
     }
 
@@ -2218,6 +2270,12 @@ impl Browser {
             self.agent.t.chat.close_calls(STOP_HERE);
             self.push_pending();
             return self.send_request();
+        }
+        if matches!(ask.approval, Approval::ShareTab { .. }) {
+            if self.outside_share(ask, answer.yes()) {
+                return;
+            }
+            return self.next_call();
         }
         if answer.yes() && matches!(ask.approval, Approval::Handoff { .. }) {
             self.handoff_done(ask);
@@ -2332,7 +2390,7 @@ impl Browser {
         self.push_pending();
     }
 
-    fn finish_run(&mut self) {
+    pub(super) fn finish_run(&mut self) {
         let tab = self.agent.t.tab;
         let a = &mut self.agent;
         a.end_task();
@@ -2366,6 +2424,8 @@ impl Browser {
         if !a.any_busy() {
             self.host.kill_timer(TIMER_AGENT);
         }
+        // An app waiting on this task hears how it ended (21).
+        self.outside_run_ended();
         let glow = self.agent.t.glow_tab.filter(|&g| Some(g) != tab);
         for t in [tab, glow].into_iter().flatten() {
             self.hide_highlight(t);
@@ -2381,7 +2441,10 @@ impl Browser {
         if self.agent.t.end != End::Stopped {
             self.notify_task(Told::Done);
         }
-        self.extract_memory();
+        // Nothing is remembered from what an app asked for.
+        if self.agent.t.origin.app().is_none() {
+            self.extract_memory();
+        }
         // Read the answer aloud (if that's on): only a task that ended with one, not a stop.
         if let Some(answer) = self.agent.t.chat.rows.last().filter(|r| matches!(r.kind, RowKind::Text)).map(|r| r.text.clone()) {
             self.speak_answer(&answer);
@@ -2446,6 +2509,7 @@ impl Browser {
         for id in busy {
             self.with_task(id, |b| b.task_tick());
         }
+        self.outside_tick();
         // "Started in the background" goes after a moment.
         // (The state is only sent when it changed.)
         let fresh = tasks::STARTED_BG + Duration::from_secs(1);

@@ -423,6 +423,12 @@ fn openai_schema(a: &Action) -> Value {
     json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
 }
 
+/// An action's input schema with every parameter listed, optional ones left out of `required`
+/// (what MCP clients get, spec 21).
+pub fn input_schema(a: &Action) -> Value {
+    anthropic_schema(a)
+}
+
 pub fn tools() -> impl Iterator<Item = &'static Action> {
     ACTIONS.iter().filter(|a| a.tool)
 }

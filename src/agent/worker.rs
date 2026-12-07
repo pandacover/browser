@@ -33,6 +33,8 @@ pub enum WorkerEvent {
     Mcp(super::mcp::manager::Event),
     /// The user clicked a task's system notification (spec 08), from the platform's thread.
     NotificationClicked(u64),
+    /// An app on this computer said something over the local channel (spec 21).
+    Outside(crate::outside::server::Event),
 }
 
 pub type Post = fn(WorkerEvent);
