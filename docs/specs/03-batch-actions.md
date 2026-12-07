@@ -48,20 +48,24 @@ One step row:
 
 - While it runs: "Ticking 24 checkboxes · 7 of 24", with the progress ring on each item (04).
 - When it's done: "Ticked 24 checkboxes".
-- If some didn't run: "Ticked 22 of 24 checkboxes", with detail "2 skipped: already ticked" or
+- If some didn't run: "Ticked 22 of 24 checkboxes", with detail "2 skipped: already checked" or
   "Stopped at 9: “Archive” is covered by a dialog".
 
-Mixed batches read "Filled 6 fields in “Checkout”" or "Did 8 actions in “Inbox”".
+Mixed batches read "Filled 6 fields in “Checkout”" or "Did 8 actions in “Inbox”"; clicks only,
+"Made 5 clicks in “Inbox”".
 
 If a batch includes sensitive targets, the question lists them once:
 
 ```
-Click 3 buttons on mail.google.com?
+Click these 3 on mail.google.com?
   • “Delete” in “Weekly digest · …”
   • “Delete” in “Promo: 50% off …”
   • “Delete” in “Your order shipped”
 [Allow]  [Not now]
 ```
+
+(The policy sees a target's name, not its role, so the title says "these 3" rather than "3
+buttons". Items with different verbs read "Allow these 4 actions on …?" and keep their verbs.)
 
 ## Design
 
@@ -87,8 +91,12 @@ Click 3 buttons on mail.google.com?
 ```
 
 `check` and `uncheck` are new: they set a checkbox, switch, radio button or ARIA checkable to
-the given state. If it's already in that state they skip it ("already ticked"), so they're safe
+the given state. If it's already in that state they skip it ("already checked"), so they're safe
 to repeat after a partial run. That's what makes selecting rows reliable.
+
+OpenAI's strict mode has no `maxItems` and wants every field required, so its copy lists all six
+step fields as required and nullable, and `ref` is `anyOf` string, `{ref, control}` or null.
+Anthropic's copy is as above, with `maxItems: 50`.
 
 A step's `ref` may also be a row ref plus a control name from 02's header,
 `{"ref":"e101","control":"Archive"}`. Then `ref` is an object, so the schema allows a string or
@@ -101,7 +109,8 @@ rest into another act."
 
 ### Running it
 
-New `Act::Batch(Batch)` in `src/browser/tools.rs`:
+New `Act::Batch(Box<Batch>)` in `src/browser/tools.rs`, with the batch's code in its own module,
+`src/browser/tools/batch.rs`:
 
 ```rust
 pub(super) struct Batch {
@@ -116,9 +125,13 @@ pub(super) struct Batch {
 
 Stages:
 
-1. **`LocateAll`:** one page call, `locateMany({steps})`. It returns `locate`'s description for
-   every target (role, name, sensitive, obscured, editable, row text), or `gone` with 01's
-   candidates. No scrolling happens in this pass.
+1. **`LocateAll`:** one page call, `locateMany({steps, watch: true})`. It returns `locate`'s
+   description for every target (role, name, sensitive, obscured, editable, checked, row text),
+   or `{ok: false, error}` with 01's candidates. A step without a ref (`press`) describes the
+   focused element. No scrolling happens in this pass, and `obscured` is only looked for on
+   targets already on screen. It also starts 01's watch, so `changes` covers the whole batch. A
+   target that's gone refuses the whole batch before anything runs ("Nothing ran: step 3
+   (e131): …"), unless `keep_going` is set; then that step fails in its turn.
 2. **Policy, once.** Run `policy::check_page` for each step, with the verb and target from
    `page_target`.
    - **Any `Deny`** (a password field, the sign-in tab): the whole batch is refused before
@@ -126,8 +139,13 @@ Stages:
    - **Asks:** they're merged. If the site isn't allowed yet, there's one `Approval::Site` ask
      (as today). Every `Sensitive` step goes into one new
      `Approval::SensitiveMany { origin, items: Vec<String> }`.
-   - **Approval covers the exact items.** It applies to that exact set of `(ref, name)` pairs.
-     If a target's name differs at run time, that step asks again on its own.
+   - **Approval covers the exact items.** The items are the strings the user saw ("Click
+     “Delete” in “Weekly digest”": verb, name and row text), and the approval covers exactly
+     those (`policy::covers`). If a step's target reads differently at run time, that step
+     fails ("It's now …, which the user didn't allow in this batch") rather than stopping the
+     batch for a second question; the model can send it again on its own.
+   - The site ask comes first; once the site is allowed, the batch is looked at again and
+     asks for its sensitive items if it has any. `policy::check_batch` does this merging.
 3. **Each step:** scroll it into view, then locate it again (positions move as rows change).
    Then act through the same code as a single call:
    - CDP mouse and key events on Windows, through `touch_run`'s branches split into a
@@ -135,8 +153,17 @@ Stages:
    - page script calls on macOS.
 
    Then a short settle: wait until mutations have been quiet for 120 ms, at most 1.5 s, instead
-   of `SETTLE` 700 ms. A step that navigates (URL change, or `mayNavigate`) ends the batch
-   after it. The rest are `NotRun` ("The page changed after step 9; steps 10–24 didn't run").
+   of `SETTLE` 700 ms. The page script can't wait, so Rust sleeps 120 ms and then polls a new
+   `settled({token, ref})` every 100 ms; it answers whether the watch saw a mutation in the last
+   120 ms and, for a box, its state now. A step after which the tab's URL changed (or the
+   document is new) ends the batch. The rest are `NotRun` ("The page changed after step 9;
+   steps 10–24 didn't run").
+
+   A `check` on Windows is a DevTools click like any other; `settled` then says whether the box
+   changed, and the step fails with "It didn't change: the page ignored the click." if it
+   didn't. On macOS `setChecked` clicks and checks in one call. Both find the box that took the
+   old one's place when a site re-renders the row on selection (01's twins, used only when
+   there's exactly one). `locate` and the page actions take `{ref, control}` too.
 4. **End:** 01's `changes` covers the whole batch (watch before step 1). The result:
 
 ```
@@ -158,7 +185,8 @@ with a budget that uses the same weighting.
 ### Undo
 
 Page actions have no Undo today. A batch made only of `check` and `uncheck` gets one:
-`Undo::Checks { tab, refs: Vec<(String, bool)> }`. It puts each target that still exists back
+`Undo::Checks(tab, items)`, each item `{ref, control?, checked}` with the state before, run by
+the page script's `restoreChecks`. It puts each target that still exists back
 to its earlier state, with the same per-site rule (it's the user's own click on Undo, so no
 ask). Other batches have no Undo, as with single clicks.
 
@@ -167,8 +195,11 @@ ask). Other batches have no Undo, as with single clicks.
 - One `RowKind::Step` row. Its text comes from `phrases` ("Ticking 24 checkboxes"), its detail
   updates as steps run (`set_row_text` plus a progress `detail`), and the dock shows the same
   line.
-- `agent.js` needs no new row kind. The step's `detail` gains an optional count, rendered as
-  "7 of 24".
+- `agent.js` needs no new row kind. While it runs, the step's `detail` is the count, "7 of 24"
+  (`set_row_detail`), and the sidebar's step line adds it ("ticking 24 checkboxes · 7 of 24").
+  The question's items are a list under its title (`items` in the ask).
+- Stop between steps gives the batch's summary as the call's result ("… The user stopped it after
+  step 7; steps 8–24 didn't run."), and so does a page that stops answering mid-batch.
 
 ### macOS
 

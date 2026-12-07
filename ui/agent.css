@@ -93,6 +93,7 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .ask-head h3 { margin: 0; font: 600 var(--t)/1.35 var(--ui); color: var(--text); overflow-wrap: anywhere; }
 .ask-head p { margin: 3px 0 0; color: var(--muted); font-size: var(--t-s); line-height: 1.5; }
 .ask .url { padding: 10px 12px; border-radius: var(--r-l); background: var(--field); color: var(--text); font: 12.5px/1.45 "Cascadia Mono", Consolas, ui-monospace, monospace; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.ask .items { margin: 0; padding: 8px 12px 8px 28px; border-radius: var(--r-l); background: var(--field); color: var(--text); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .btn-primary, .btn-quiet { white-space: nowrap; height: 34px; display: inline-flex; align-items: center; gap: 9px; padding: 0 7px 0 14px; border-radius: var(--r); font-weight: 500; transition: background-color 120ms, opacity 120ms, transform 80ms; }
 .btn-primary { background: var(--ink); color: var(--on-ink); }

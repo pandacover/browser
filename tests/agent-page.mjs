@@ -943,6 +943,89 @@ await check("02: a 300k-character page is read in parts that fit together exactl
   await P.page.context().close();
 });
 
+// ================================================================== 03: batch actions
+const C = await open("checks.html");
+const cSnap = await okCall(C, "snapshot", { maxElements: 1000 });
+const cRef = (name) => byName(cSnap, name).ref;
+const isChecked = (id) => js(C, (id) => { const e = document.getElementById(id); return e.type === "checkbox" ? e.checked : e.getAttribute("aria-checked") === "true"; }, id);
+
+await check("03: setChecked ticks and unticks native, ARIA, switch and label-wrapped boxes, and skips ones already right", async () => {
+  for (const [name, id] of [["Native box", "native"], ["Aria box", "aria"], ["Wrapped box", "wrapped"]]) {
+    eq(await okCall(C, "setChecked", { ref: cRef(name), checked: true }), { ok: true, checked: true }, name);
+    eq(await isChecked(id), true, `${name} is ticked`);
+    eq(await okCall(C, "setChecked", { ref: cRef(name), checked: true }), { ok: true, checked: true, skipped: true }, `${name} again`);
+    eq(await okCall(C, "setChecked", { ref: cRef(name), checked: false }), { ok: true, checked: false }, `${name} off`);
+    eq(await isChecked(id), false);
+  }
+  eq(await js(C, () => window.__changes), 4, "change events on native boxes, one per real change");
+  eq(await okCall(C, "setChecked", { ref: cRef("Wi-Fi"), checked: true }), { ok: true, checked: true, skipped: true }, "a switch already on");
+  eq(await okCall(C, "setChecked", { ref: cRef("Wi-Fi"), checked: false }), { ok: true, checked: false });
+  eq(await call(C, "setChecked", { ref: cRef("Stuck box"), checked: true }), { ok: false, error: "It didn't change: the page ignored the click.", checked: false });
+  eq(await call(C, "setChecked", { ref: cRef("Plain button"), checked: true }), { ok: false, error: "That isn't a checkbox, switch or radio button." });
+});
+
+await check("03: locateMany describes every target at once without scrolling, with gone and covered ones", async () => {
+  await js(C, () => window.scrollTo(0, 0));
+  const goneRef = cRef("Going away");
+  await js(C, () => document.getElementById("gone").remove());
+  const r = await okCall(C, "locateMany", { watch: true, steps: [{ ref: cRef("Native box") }, { ref: goneRef }, { ref: cRef("Under the banner") }, { ref: cRef("Wi-Fi") }, {}, { ref: "" }] });
+  ok(typeof r.token === "string", "watch token");
+  eq(r.targets.length, 6);
+  eq([r.targets[0].ok, r.targets[0].role, r.targets[0].name, r.targets[0].checked], [true, "checkbox", "Native box", false]);
+  eq([r.targets[1].ok, r.targets[1].error], [false, ERR_GONE]);
+  eq([r.targets[2].ok, r.targets[2].obscured], [true, "Cookie banner"]);
+  eq([r.targets[3].role, r.targets[3].checked], ["switch", false]);
+  eq([r.targets[4].ok, r.targets[4].focused], [true, true], "no ref: the focused element (for press)");
+  eq(r.targets[5].ok, true, "an empty ref also means the focused element");
+  eq(await js(C, () => scrollY), 0, "nothing scrolled");
+});
+
+await check("03: settled says whether the page has been quiet, and a box's state", async () => {
+  const l = await okCall(C, "locateMany", { watch: true, steps: [{ ref: cRef("Aria box") }] });
+  await okCall(C, "setChecked", { ref: cRef("Aria box"), checked: true });
+  const now = await okCall(C, "settled", { token: l.token, ref: cRef("Aria box") });
+  eq([now.quiet, now.checked], [false, true], "just changed");
+  await C.page.waitForTimeout(200);
+  eq((await okCall(C, "settled", { token: l.token })).quiet, true, "quiet after 120 ms");
+  eq((await okCall(C, "settled", { token: "nope" })).fresh, true, "another document or watch");
+  await okCall(C, "setChecked", { ref: cRef("Aria box"), checked: false });
+});
+
+await check("03: restoreChecks puts boxes back (the Undo of a check batch), skipping gone ones", async () => {
+  await okCall(C, "setChecked", { ref: cRef("Native box"), checked: true });
+  const r = await okCall(C, "restoreChecks", { items: [{ ref: cRef("Native box"), checked: false }, { ref: cRef("Aria box"), checked: true }, { ref: "e9999999", checked: true }] });
+  eq(r, { ok: true, restored: 2, missing: 1 });
+  eq([await isChecked("native"), await isChecked("aria")], [false, true]);
+  await okCall(C, "setChecked", { ref: cRef("Aria box"), checked: false });
+});
+await C.page.context().close();
+
+await check("03: a row control by name ({ref: row, control}), and rows that re-render after each check", async () => {
+  const P = await open("gmail.html?rerender=1", { width: 1200, height: 800 });
+  const list = await okCall(P, "rows", { limit: 6 });
+  const archive = list.list.common.findIndex((c) => c.name === "Archive");
+  const byControl = await okCall(P, "locate", { ref: list.rows[0].ref, control: "Archive" });
+  eq(byControl.name, "Archive");
+  eq((await okCall(P, "locate", { ref: list.rows[0].ref, control: "archive" })).name, "Archive", "case doesn't matter");
+  eq(await call(P, "locate", { ref: list.rows[0].ref, control: "Frobnicate" }), { ok: false, error: "That row has no control named “Frobnicate”." });
+  ok(archive >= 0, "Archive is common");
+  // A batch of checks, as Rust runs it: locateMany, then each step located and set in turn.
+  const steps = list.rows.slice(0, 5).map((r) => ({ ref: r.controls[0].ref }));
+  const many = await okCall(P, "locateMany", { watch: true, steps });
+  ok(many.targets.every((t) => t.ok && t.role === "checkbox" && t.checked === false && t.row), JSON.stringify(many.targets[0]));
+  for (const st of steps) {
+    await okCall(P, "locate", st);
+    eq(await okCall(P, "setChecked", { ...st, checked: true }), { ok: true, checked: true });
+  }
+  eq(await js(P, () => window.__mail.slice(0, 6).map((m) => m.checked)), [true, true, true, true, true, false]);
+  const c = await okCall(P, "changes", { token: many.token });
+  eq(c.checkedCount, { before: 0, after: 5 });
+  // The old refs are gone now (every row was replaced), but each names its new box.
+  const again = await call(P, "setChecked", { ...steps[0], checked: true });
+  eq([again.ok, again.candidates?.length], [false, 1]);
+  await P.page.context().close();
+});
+
 await check("no page errors on any fixture", async () => eq(pageErrors, []));
 
 await W.page.context().close();

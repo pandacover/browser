@@ -398,14 +398,44 @@ fn live_read_list_rows() {
             _ => "Done.".into(),
         };
         let calls = play(p, m, auth, "My inbox is open in tab 1 and the agent may click there. Select (tick) every email from Stripe in the list. Don't do anything else with them.", &mut answer, &|calls| calls.iter().any(|c| c.name == "click" || c.name == "act"));
-        // Looking for a search box first is the bulk path 01 asks for; reading the page again
-        // isn't. The first tick must be on Stripe's rows only.
-        let read = calls.iter().position(|c| c.name == "read_list" || c.name == "read_page");
-        let reread = read.is_some_and(|i| calls[i + 1..].iter().any(|c| c.name == "read_page" || c.name == "screenshot"));
+        // Looking for a search box first is the bulk path 01 asks for, and read_list doesn't
+        // show one, so one read_page besides the list is fine; reading the page again isn't.
+        // The first tick must be on Stripe's rows only.
+        let reread = calls.iter().filter(|c| c.name == "read_page").count() > 1 || calls.iter().any(|c| c.name == "screenshot");
         let first = calls.iter().find(|c| c.name == "click" || c.name == "act");
         let want = stripe_boxes(30);
         let ok = !reread && first.is_some_and(|c| !refs_in(c).is_empty() && refs_in(c).iter().all(|r| want.contains(r)));
         println!("  re-read: {reread}; first tick: {:?} {:?}", first.map(|c| &c.name), first.map(refs_in));
         ok
+    });
+}
+
+/// 03: with read_list's rows in hand, every Stripe email is ticked in one `act` of check steps.
+#[test]
+#[ignore]
+fn live_act_batch_select() {
+    rate("03 batch", |p, m, auth| {
+        let list = inbox_list(30);
+        let mut answer = |c: &super::types::ToolCall| match c.name.as_str() {
+            "get_browser_state" => mail_state(),
+            "read_list" | "read_page" | "find" => list.clone(),
+            "click" => format!("Clicked it.\n{}", super::page_block(MAIL, "Inbox", "It's now checked. Still on the same page.")),
+            "act" => format!("Ran every step.\n{}", super::page_block(MAIL, "Inbox", "Still on the same page.")),
+            _ => "Done.".into(),
+        };
+        let calls = play(p, m, auth, "My inbox is open in tab 1 and the agent may click there. Select (tick) every email from Stripe in the list. Don't do anything else with them.", &mut answer, &|calls| calls.iter().any(|c| c.name == "click" || c.name == "act"));
+        let first = calls.iter().find(|c| c.name == "click" || c.name == "act");
+        let mut want = stripe_boxes(30);
+        want.sort();
+        let (name, mut got, checks) = match first {
+            Some(c) => {
+                let steps = c.input.as_ref().ok().and_then(|v| v["steps"].as_array().cloned()).unwrap_or_default();
+                (c.name.clone(), refs_in(c), !steps.is_empty() && steps.iter().all(|s| s["do"] == "check"))
+            }
+            None => (String::new(), Vec::new(), false),
+        };
+        got.sort();
+        println!("  first: {name}, check steps: {checks}, refs: {got:?}");
+        name == "act" && checks && got == want
     });
 }

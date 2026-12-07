@@ -123,6 +123,7 @@ function askHtml(a) {
   return `<div class="ask ${a.warn ? "warn" : ""}" data-ask="${a.id}">
     <div class="ask-head"><span class="ico">${a.warn ? I.warn : I.hand}</span><div><h3>${esc(a.title)}</h3><p>${esc(a.body)}</p></div></div>
     ${a.url ? `<div class="url">${esc(a.url)}</div>` : ""}
+    ${a.items && a.items.length ? `<ul class="items">${a.items.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
     <div class="actions"><button class="btn-primary" data-approve="yes">${esc(a.yes)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button><button class="btn-quiet" data-approve="no">${esc(a.no)}<kbd>Esc</kbd></button></div>
   </div>`;
 }

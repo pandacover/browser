@@ -30,6 +30,8 @@ pub enum Ty {
     Int,
     Bool,
     Enum(&'static [&'static str]),
+    /// `act`'s list of steps (`STEP_DOS`), checked step by step in `validate`.
+    Steps,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +96,10 @@ const TAB_REQ: Param = req("tab_id", Ty::Int, "The tab (from get_browser_state).
 const SPACE: Param = req("space_id", Ty::Int, "The space (from get_browser_state).");
 const REF: Param = req("ref", Ty::Str, "The element's ref from read_page or find, like \"e12\".");
 const SCROLL: &[&str] = &["down", "up", "top", "bottom"];
+/// What an `act` step can do.
+pub const STEP_DOS: &[&str] = &["click", "check", "uncheck", "type", "choose", "press"];
+/// The most steps one `act` takes.
+pub const MAX_ACT_STEPS: usize = 50;
 
 use Risk::*;
 use Ty::*;
@@ -220,6 +226,17 @@ pub const ACTIONS: &[Action] = &[
         ],
         Read,
     ),
+    action(
+        "act",
+        "Act on page",
+        "Several page actions in one tab, in order: click, check or uncheck, type, choose, press. For working through many items after reading them. Each step uses a ref from your last read. Stops at the first step that fails unless keep_going is true.",
+        &[
+            TAB,
+            req("steps", Steps, "Up to 50 steps, run in order."),
+            opt("keep_going", Bool, "Carry on past a failed step (default false)."),
+        ],
+        Page,
+    ),
     action("click", "Click", "Click an element (also checks a checkbox or opens a link).", &[REF, TAB], Page),
     action(
         "type_text",
@@ -269,7 +286,46 @@ fn json_type(ty: Ty) -> Value {
         Int => json!({ "type": "integer" }),
         Bool => json!({ "type": "boolean" }),
         Enum(values) => json!({ "type": "string", "enum": values }),
+        Steps => steps_schema(false),
     }
+}
+
+/// `act`'s steps. A step's ref is a ref, or a row ref and the name of a control in it.
+/// OpenAI's strict mode wants every field required (null when unused) and no maxItems.
+fn steps_schema(openai: bool) -> Value {
+    let row = json!({
+        "type": "object",
+        "properties": {
+            "ref": { "type": "string", "description": "The row's ref from read_list." },
+            "control": { "type": "string", "description": "The control's name in that row, like \"Archive\"." },
+        },
+        "required": ["ref", "control"],
+        "additionalProperties": false,
+    });
+    let field = |ty: &str, doc: &str| {
+        if openai { json!({ "type": [ty, "null"], "description": doc }) } else { json!({ "type": ty, "description": doc }) }
+    };
+    let mut refs = vec![json!({ "type": "string" }), row];
+    if openai {
+        refs.push(json!({ "type": "null" }));
+    }
+    let props = json!({
+        "do": { "type": "string", "enum": STEP_DOS, "description": "check and uncheck set a checkbox, switch or radio button, and skip it if it's already that way." },
+        "ref": { "anyOf": refs, "description": "The element's ref, or {\"ref\": row ref, \"control\": name} for a control read_list names. Not needed for press." },
+        "text": field("string", "For type."),
+        "value": field("string", "For choose: the option's text or value."),
+        "key": field("string", "For press."),
+        "submit": field("boolean", "For type: press Enter after."),
+    });
+    let required: Vec<&str> = if openai { vec!["do", "ref", "text", "value", "key", "submit"] } else { vec!["do"] };
+    let mut s = json!({
+        "type": "array",
+        "items": { "type": "object", "properties": props, "required": required, "additionalProperties": false },
+    });
+    if !openai {
+        s["maxItems"] = json!(MAX_ACT_STEPS);
+    }
+    s
 }
 
 /// Anthropic's schema: optional parameters are left out of `required`.
@@ -288,7 +344,7 @@ fn anthropic_schema(a: &Action) -> Value {
 fn openai_schema(a: &Action) -> Value {
     let mut props = Map::new();
     for p in a.params {
-        let mut t = json_type(p.ty);
+        let mut t = if matches!(p.ty, Steps) { steps_schema(true) } else { json_type(p.ty) };
         if !p.required {
             let base = t["type"].clone();
             t["type"] = json!([base, "null"]);
@@ -337,9 +393,56 @@ pub fn validate(a: &Action, input: &Value) -> Result<(), String> {
             Int => v.is_i64() || v.is_u64(),
             Bool => v.is_boolean(),
             Enum(values) => v.as_str().is_some_and(|s| values.contains(&s)),
+            Steps => v.is_array(),
         };
         if !ok {
             return Err(format!("\"{}\" has the wrong type.", p.name));
+        }
+        if let (Steps, Some(steps)) = (p.ty, v.as_array()) {
+            validate_steps(steps)?;
+        }
+    }
+    Ok(())
+}
+
+/// Each `act` step has what its `do` needs, and nothing unknown.
+fn validate_steps(steps: &[Value]) -> Result<(), String> {
+    if steps.is_empty() {
+        return Err("Give at least one step.".into());
+    }
+    if steps.len() > MAX_ACT_STEPS {
+        return Err(format!("At most {MAX_ACT_STEPS} steps; split the rest into another act."));
+    }
+    for (i, step) in steps.iter().enumerate() {
+        let n = i + 1;
+        let Some(obj) = step.as_object() else { return Err(format!("Step {n} must be an object.")) };
+        if let Some(key) = obj.keys().find(|k| !["do", "ref", "text", "value", "key", "submit"].contains(&k.as_str())) {
+            return Err(format!("Step {n}: Unknown field \"{key}\"."));
+        }
+        let get = |k: &str| obj.get(k).filter(|v| !v.is_null());
+        let Some(what) = get("do").and_then(Value::as_str).filter(|d| STEP_DOS.contains(d)) else {
+            return Err(format!("Step {n}: \"do\" must be click, check, uncheck, type, choose or press."));
+        };
+        for (k, ok) in [("text", get("text").is_none_or(Value::is_string)), ("value", get("value").is_none_or(Value::is_string)), ("key", get("key").is_none_or(Value::is_string)), ("submit", get("submit").is_none_or(Value::is_boolean))] {
+            if !ok {
+                return Err(format!("Step {n}: \"{k}\" has the wrong type."));
+            }
+        }
+        let nonempty = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+        let has_ref = match get("ref") {
+            Some(Value::Object(r)) => r.keys().all(|k| k == "ref" || k == "control") && nonempty(r.get("ref")) && nonempty(r.get("control")),
+            r => nonempty(r),
+        };
+        let need = match what {
+            "press" if !nonempty(get("key")) => Some("a key"),
+            "press" => None,
+            _ if !has_ref => Some("a ref (or a row ref and a control)"),
+            "type" if get("text").is_none() => Some("text"),
+            "choose" if !nonempty(get("value")) => Some("a value"),
+            _ => None,
+        };
+        if let Some(need) = need {
+            return Err(format!("Step {n} ({what}) needs {need}."));
         }
     }
     Ok(())
@@ -406,6 +509,48 @@ mod tests {
         let color = find("set_space_color").unwrap();
         assert!(validate(color, &json!({ "space_id": 1, "color": "#e5484d" })).is_ok());
         assert!(validate(color, &json!({ "space_id": 1, "color": "red" })).is_err());
+    }
+
+    #[test]
+    fn act_steps_are_checked_against_what_they_do() {
+        let act = find("act").unwrap();
+        let ok = |steps: Value| validate(act, &json!({ "steps": steps }));
+        assert!(ok(json!([{ "do": "check", "ref": "e1" }, { "do": "click", "ref": { "ref": "e100", "control": "Archive" } }])).is_ok());
+        assert!(ok(json!([{ "do": "type", "ref": "e2", "text": "hi", "submit": true }, { "do": "choose", "ref": "e3", "value": "Large" }, { "do": "press", "key": "Enter" }])).is_ok());
+        // OpenAI sends every field, null when unused.
+        assert!(ok(json!([{ "do": "uncheck", "ref": "e1", "text": null, "value": null, "key": null, "submit": null }])).is_ok());
+        assert_eq!(ok(json!([])).unwrap_err(), "Give at least one step.");
+        let many: Vec<Value> = (0..51).map(|i| json!({ "do": "check", "ref": format!("e{i}") })).collect();
+        assert_eq!(ok(json!(many)).unwrap_err(), "At most 50 steps; split the rest into another act.");
+        assert!(ok(json!([{ "do": "click" }])).unwrap_err().starts_with("Step 1 (click) needs a ref"));
+        assert!(ok(json!([{ "do": "check", "ref": "e1" }, { "do": "type", "ref": "e2" }])).unwrap_err().starts_with("Step 2 (type) needs text"));
+        assert!(ok(json!([{ "do": "choose", "ref": "e2" }])).unwrap_err().contains("needs a value"));
+        assert!(ok(json!([{ "do": "press" }])).unwrap_err().contains("needs a key"));
+        assert!(ok(json!([{ "do": "drag", "ref": "e1" }])).unwrap_err().contains("click, check, uncheck, type, choose or press"));
+        assert!(ok(json!([{ "do": "click", "ref": "e1", "evil": 1 }])).unwrap_err().contains("Unknown"));
+        assert!(ok(json!([{ "do": "click", "ref": { "ref": "e1" } }])).unwrap_err().contains("needs a ref"));
+        assert!(ok(json!([{ "do": "click", "ref": "" }])).unwrap_err().contains("needs a ref"));
+        assert!(ok(json!([{ "do": "type", "ref": "e1", "text": "x", "submit": "yes" }])).unwrap_err().contains("wrong type"));
+        assert!(ok(json!("click")).unwrap_err().contains("wrong type"));
+        assert!(validate(act, &json!({ "steps": [{ "do": "click", "ref": "e1" }], "keep_going": true, "tab_id": 3 })).is_ok());
+    }
+
+    #[test]
+    fn the_steps_schema_suits_each_provider() {
+        let a = anthropic_tools().into_iter().find(|t| t["name"] == "act").unwrap();
+        let steps = &a["input_schema"]["properties"]["steps"];
+        assert_eq!((steps["type"].as_str(), steps["maxItems"].as_u64()), (Some("array"), Some(50)));
+        assert_eq!(steps["items"]["required"], json!(["do"]));
+        assert_eq!(steps["items"]["additionalProperties"], false);
+        assert_eq!(a["input_schema"]["required"], json!(["steps"]));
+        // OpenAI's strict mode: every field required and nullable, no maxItems.
+        let o = openai_tools().into_iter().find(|t| t["name"] == "act").unwrap();
+        let items = &o["parameters"]["properties"]["steps"]["items"];
+        assert_eq!(items["required"].as_array().unwrap().len(), items["properties"].as_object().unwrap().len());
+        assert_eq!(items["properties"]["text"]["type"], json!(["string", "null"]));
+        assert!(items["properties"]["ref"]["anyOf"].as_array().unwrap().iter().any(|t| t["type"] == "null"));
+        assert_eq!(items["properties"]["ref"]["anyOf"][1]["required"], json!(["ref", "control"]));
+        assert!(o["parameters"]["properties"]["steps"].get("maxItems").is_none());
     }
 
     #[test]

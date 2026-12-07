@@ -1130,6 +1130,18 @@ await check("agent: Enter sends; while it works Esc stops; a question takes Ente
   await page.close();
 });
 
+await check("agent: a batch's question lists each sensitive item (escaped)", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const items = ["“Delete” in “Weekly digest · …”", "“Delete” in “<b>Promo</b>”", "and 6 more"];
+  const ask = { id: 4, title: "Click these 8 on mail.example.com?", body: "Allowing covers exactly these.", yes: "Allow", no: "Not now", warn: true, url: "", tab: null, items };
+  await deliver(page, agentState({ phase: "asking", ask, chat: { id: 1, title: "", rows: steps } }));
+  eq(await page.evaluate(() => [...document.querySelectorAll(".ask .items li")].map((l) => l.textContent)), items);
+  eq(await page.evaluate(() => document.querySelector(".ask .items b")), null, "page text is never markup");
+  await deliver(page, agentState({ phase: "asking", ask: { ...ask, id: 5, items: undefined }, chat: { id: 1, title: "", rows: steps } }));
+  eq(await page.evaluate(() => document.querySelector(".ask .items")), null, "no list without items");
+  await page.close();
+});
+
 await check("agent: the model menu lists models and effort, and switches provider", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState());

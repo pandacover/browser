@@ -34,6 +34,9 @@ pub enum Approval {
     Url { url: String },
     /// Can't be undone: "Delete the space “Work”".
     Consequential { what: String },
+    /// A batch (`act`) with sensitive targets, each listed: "Click “Delete” in “Promo”".
+    /// Allowing it covers exactly these items.
+    SensitiveMany { origin: String, items: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,6 +168,53 @@ pub fn check_page(origin: &str, verb: &str, target: &Target, g: &Grants, signin_
     if g.sites.contains(origin) { Decision::Run } else { Decision::Ask(Approval::Site { origin: origin.into() }) }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum BatchDecision {
+    Run,
+    Ask(Approval),
+    /// The whole batch is refused, because of this step (0-based).
+    Deny { step: usize, why: String },
+}
+
+/// A batch of page actions at `origin`: each step's verb, target and row text. A deny anywhere
+/// refuses the whole batch; a site not allowed yet is one question; sensitive steps are one
+/// question listing each, and `approved` (that question, answered yes) runs exactly those.
+pub fn check_batch(origin: &str, steps: &[(String, Target, String)], g: &Grants, signin_tab: bool, approved: Option<&Approval>) -> BatchDecision {
+    for (i, (verb, target, _)) in steps.iter().enumerate() {
+        // The same rules as one action, with sensitive targets asked about below, together.
+        let t = Target { sensitive: None, ..target.clone() };
+        if let Decision::Deny(why) = check_page(origin, verb, &t, g, signin_tab) {
+            return BatchDecision::Deny { step: if signin_tab || origin.is_empty() { 0 } else { i }, why };
+        }
+    }
+    if !g.sites.contains(origin) {
+        return BatchDecision::Ask(Approval::Site { origin: origin.into() });
+    }
+    let mut items: Vec<String> = Vec::new();
+    for (verb, target, row) in steps.iter().filter(|(_, t, _)| t.sensitive.is_some()) {
+        let item = batch_item(verb, target, row);
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    if items.is_empty() || approved.is_some_and(|a| items.iter().all(|i| covers(a, i))) {
+        BatchDecision::Run
+    } else {
+        BatchDecision::Ask(Approval::SensitiveMany { origin: origin.into(), items })
+    }
+}
+
+/// How a batch's sensitive step is listed: "Click “Delete” in “Weekly digest”".
+pub fn batch_item(verb: &str, target: &Target, row: &str) -> String {
+    let label = if target.label.is_empty() { "this".to_string() } else { format!("“{}”", short(&target.label, 60)) };
+    if row.trim().is_empty() { format!("{verb} {label}") } else { format!("{verb} {label} in “{}”", short(row, 40)) }
+}
+
+/// The user allowed this item (one listed in a batch's question).
+pub fn covers(approval: &Approval, item: &str) -> bool {
+    matches!(approval, Approval::SensitiveMany { items, .. } if items.iter().any(|i| i == item))
+}
+
 /// An action that can't be undone.
 pub fn check_consequential(what: String) -> Decision {
     Decision::Ask(Approval::Consequential { what })
@@ -248,6 +298,39 @@ mod tests {
         assert!(matches!(check_page("https://shop.com", "Type into", &pw, &g, false), Decision::Deny(_)));
         assert!(matches!(check_page("https://shop.com", "Click", &plain, &g, true), Decision::Deny(_)));
         assert!(matches!(check_page("", "Click", &plain, &g, false), Decision::Deny(_)));
+    }
+
+    #[test]
+    fn a_batch_asks_once_and_denies_as_a_whole() {
+        let mut g = Grants::default();
+        let o = "https://mail.example.com";
+        let plain = |l: &str| ("Click".to_string(), Target { label: l.into(), ..Default::default() });
+        let del = |row: &str| ("Click".to_string(), Target { label: "Delete".into(), sensitive: Some("delete".into()), password: false }, row.to_string());
+        let steps = |v: Vec<(String, Target)>| v.into_iter().map(|(verb, t)| (verb, t, String::new())).collect::<Vec<_>>();
+        // A site not allowed yet: one question for the site, however many steps.
+        assert_eq!(check_batch(o, &steps(vec![plain("Select"), plain("Select")]), &g, false, None), BatchDecision::Ask(Approval::Site { origin: o.into() }));
+        g.sites.insert(o.into());
+        assert_eq!(check_batch(o, &steps(vec![plain("Select"), plain("Select")]), &g, false, None), BatchDecision::Run);
+        // Sensitive steps are merged into one question that lists each.
+        let batch = vec![(plain("Select").0, plain("Select").1, String::new()), del("Weekly digest"), del("Promo"), del("Weekly digest")];
+        let BatchDecision::Ask(ask) = check_batch(o, &batch, &g, false, None) else { panic!() };
+        assert_eq!(ask, Approval::SensitiveMany { origin: o.into(), items: vec!["Click “Delete” in “Weekly digest”".into(), "Click “Delete” in “Promo”".into()] });
+        // Once approved, exactly those run; a different target asks again (with all of them).
+        assert_eq!(check_batch(o, &batch, &g, false, Some(&ask)), BatchDecision::Run);
+        let changed = vec![del("Weekly digest"), del("Your order")];
+        let BatchDecision::Ask(Approval::SensitiveMany { items, .. }) = check_batch(o, &changed, &g, false, Some(&ask)) else { panic!() };
+        assert_eq!(items, ["Click “Delete” in “Weekly digest”", "Click “Delete” in “Your order”"]);
+        assert!(covers(&ask, "Click “Delete” in “Promo”") && !covers(&ask, "Click “Delete” in “Your order”"));
+        assert!(!covers(&Approval::Site { origin: o.into() }, "Click “Delete” in “Promo”"));
+        // A password field anywhere refuses the whole batch, naming the step.
+        let pw = ("Type into".to_string(), Target { label: "Password".into(), password: true, ..Default::default() }, String::new());
+        let BatchDecision::Deny { step, why } = check_batch(o, &[del("a"), pw.clone()], &g, false, None) else { panic!() };
+        assert_eq!(step, 1);
+        assert!(why.contains("password"));
+        // Deny wins over asking for the site.
+        g.sites.clear();
+        assert!(matches!(check_batch(o, &[(plain("x").0, plain("x").1, String::new()), pw], &g, false, None), BatchDecision::Deny { step: 1, .. }));
+        assert!(matches!(check_batch(o, &steps(vec![plain("x")]), &g, true, None), BatchDecision::Deny { step: 0, .. }));
     }
 
     #[test]

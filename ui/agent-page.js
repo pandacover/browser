@@ -49,6 +49,9 @@
     emptyQuery: "Give some text to look for.",
     badCursor: "That isn't a cursor read_page gave. Read the page again without from.",
     noList: "There's no list or table here. Read the page, or give within: a ref inside the list.",
+    noControl: "That row has no control named ",
+    notCheckable: "That isn't a checkbox, switch or radio button.",
+    ignored: "It didn't change: the page ignored the click.",
     badSelector: "That CSS selector isn't valid.",
     noCondition: "Give the text, ref or selector to wait for.",
     badPoint: "Give the pointer's x and y in CSS pixels.",
@@ -451,11 +454,27 @@
     return el;
   }
 
+  // The element a call is aimed at: {ref}, or {ref: a row's ref, control: a control's name in
+  // that row} (read_list names the controls every row has).
   function target(a) {
     if (a.ref == null || a.ref === "") fail(ERR.noRef);
     var el = lookup(a.ref);
     if (!el) lost(a.ref, null, ERR.goneTwin, ERR.gone);
+    if (a.control != null && a.control !== "") el = controlIn(el, String(a.control));
     return el;
+  }
+
+  function controlIn(row, name) {
+    var want = norm(name), found = null;
+    var els = collect({ maxChars: 0, text: false, elements: true, root: row }).els;
+    for (var i = 0; i < els.length && !found; i++) if (els[i] !== row && norm(accName(els[i])) === want) found = els[i];
+    // Controls some sites show only on hover.
+    if (!found) eachEl(row, function (e) {
+      if (found) return false;
+      if (e !== row && isInteractive(e, tagOf(e), styleOf(e)) && norm(accName(e)) === want) found = e;
+    });
+    if (!found) fail(ERR.noControl + "“" + cut(collapse(name), 60) + "”.");
+    return found;
   }
 
   // ------------------------------------------------------------------ describing elements
@@ -1284,12 +1303,20 @@
   }
 
   // ------------------------------------------------------------------ actions
+  // Where to point at an element: itself, or for a checkbox the page hides behind its own
+  // drawing, the label that shows.
+  function hitTarget(el) {
+    if (shown(el)) return el;
+    var labels = el.labels ? Array.prototype.filter.call(el.labels, shown) : [];
+    return checkedOf(el) !== undefined && labels.length ? labels[0] : null;
+  }
+
   function locate(a) {
-    var el = target(a);
-    if (!shown(el)) lost(a.ref, el, ERR.hiddenTwin, ERR.notVisible);
+    var el = target(a), hitEl = hitTarget(el);
+    if (!hitEl) lost(a.ref, el, ERR.hiddenTwin, ERR.notVisible);
     var wasMoving = moving();
-    scrollIntoView(el);
-    var p = aim(el), role = roleOf(el), name = accName(el), sens = sensitivity(el, role, name);
+    scrollIntoView(hitEl);
+    var p = aim(hitEl), role = roleOf(el), name = accName(el), sens = sensitivity(el, role, name);
     var res = {
       ok: true, x: round(p.x), y: round(p.y), width: round(p.box.width), height: round(p.box.height),
       dpr: W.devicePixelRatio || 1, viewportWidth: W.innerWidth, viewportHeight: W.innerHeight,
@@ -1299,14 +1326,116 @@
     res.role = role;
     res.name = name;
     res.editable = isEditable(el);
-    var hit = hitTest(p.x, p.y);
-    var labelled = hit && el.labels && Array.prototype.some.call(el.labels, function (l) { return contains(l, hit); });
-    if (hit && !(contains(el, hit) || contains(hit, el) || labelled)) {
-      res.obscured = cut(collapse(attr(hit, "aria-label") || textOf(hit)) || tagOf(hit), 80);
-    }
+    var ch = checkedOf(el);
+    if (ch !== undefined) res.checked = ch;
+    var over = coveredBy(el, p);
+    if (over) res.obscured = over;
     if (wasMoving) res.moving = true;
     if (a.watch) res.token = startWatch(el);
     return res;
+  }
+
+  // What covers an element at point p, if something else does.
+  function coveredBy(el, p) {
+    var hit = hitTest(p.x, p.y);
+    var labelled = hit && el.labels && Array.prototype.some.call(el.labels, function (l) { return contains(l, hit); });
+    if (hit && !(contains(el, hit) || contains(hit, el) || labelled)) return cut(collapse(attr(hit, "aria-label") || textOf(hit)) || tagOf(hit), 80);
+    return "";
+  }
+
+  // A batch (act): every step's target described at once, without scrolling, for the safety
+  // rules. A step without a ref (a key press) is aimed at the focused element.
+  function locateMany(a) {
+    var steps = Array.isArray(a.steps) ? a.steps.slice(0, 50) : [];
+    var first = null;
+    var targets = steps.map(function (st) {
+      st = st && typeof st === "object" ? st : {};
+      try {
+        var el, d;
+        if (st.ref == null || st.ref === "") {
+          el = deepActive();
+          d = { ok: true, focused: true, editable: !!el && el !== el.ownerDocument.body && isEditable(el) };
+          if (el) { d.role = roleOf(el); d.name = accName(el); }
+        } else {
+          el = target(st);
+          var hitEl = hitTarget(el);
+          if (!hitEl) lost(st.ref, el, ERR.hiddenTwin, ERR.notVisible);
+          d = { ok: true, role: roleOf(el), name: accName(el), editable: isEditable(el) };
+          var ch = checkedOf(el);
+          if (ch !== undefined) d.checked = ch;
+          var row = rowText(rowOf(el));
+          if (row) d.row = row;
+          if (inView(hitEl)) {
+            var over = coveredBy(el, aim(hitEl));
+            if (over) d.obscured = over;
+          }
+        }
+        if (el) {
+          var sens = sensitivity(el, d.role || roleOf(el), d.name || "");
+          if (sens) d.sensitive = sens;
+        }
+        if (!first && el && !d.focused) first = el;
+        return d;
+      } catch (e) {
+        if (!(e instanceof Fail)) throw e;
+        var bad = { ok: false, error: e.message };
+        for (var k in e.extra || {}) bad[k] = e.extra[k];
+        return bad;
+      }
+    });
+    var res = { ok: true, targets: targets };
+    if (a.watch) res.token = startWatch(first);
+    return res;
+  }
+
+  // Set a checkbox, switch or radio button to a state, the way a click would. Already that
+  // way: skipped.
+  function setChecked(a) {
+    var el = target(a);
+    if (tagOf(el) === "label" && el.control) el = el.control;
+    var want = !!a.checked, was = checkedOf(el);
+    if (was === undefined) fail(ERR.notCheckable);
+    if (was === want) return { ok: true, checked: want, skipped: true };
+    if (isDisabled(el)) fail(ERR.disabled);
+    var hitEl = hitTarget(el);
+    if (!hitEl) lost(a.ref, el, ERR.hiddenTwin, ERR.notVisible);
+    scrollIntoView(hitEl);
+    pointerClick(hitEl);
+    if (!el.isConnected) {
+      // Sites re-render a row when it's selected: look at the box that took its place.
+      var twin = resolve(a.ref, a.control);
+      if (!twin) return { ok: true, checked: want, replaced: true };
+      el = twin;
+    }
+    var after = checkedOf(el);
+    if (after !== want) fail(ERR.ignored, { checked: after === undefined ? was : after });
+    return { ok: true, checked: want };
+  }
+
+  // A ref's element, or the one that took its place if there's exactly one (same role, name
+  // and row text), as a checkbox if it's a label for one.
+  function resolve(ref, control) {
+    var el = lookup(ref);
+    if (!el) {
+      var p = state.prints.get(String(ref)), c = p ? twins(p, null) : [];
+      el = c.length === 1 ? lookup(c[0].ref) : null;
+    }
+    if (el && control) { try { el = controlIn(el, String(control)); } catch (e) { el = null; } }
+    if (el && tagOf(el) === "label" && el.control) el = el.control;
+    return el;
+  }
+
+  // Undo for a batch of checks: each box that's still there back to how it was.
+  function restoreChecks(a) {
+    var items = Array.isArray(a.items) ? a.items : [], restored = 0, missing = 0;
+    items.forEach(function (it) {
+      var el = it && resolve(it.ref, it.control);
+      var hitEl = el && hitTarget(el);
+      if (!hitEl || checkedOf(el) === undefined) { missing++; return; }
+      if (checkedOf(el) !== !!it.checked && !isDisabled(el)) pointerClick(hitEl);
+      restored++;
+    });
+    return { ok: true, restored: restored, missing: missing };
   }
 
   function click(a) {
@@ -1563,12 +1692,13 @@
       el: el || null, docs: docs, url: String(location.href), title: String(D.title || ""),
       dialogs: openDialogs(docs), live: liveTexts(docs), row: row, rowText: rowText(row),
       focus: deepActive(), checked: checkedCount(docs), state: targetState(el),
-      count: 0, looked: 0, capped: false, removed: [], added: [], observers: [],
+      count: 0, looked: 0, capped: false, removed: [], added: [], observers: [], last: now(),
     };
     var host = function () { return pointerUi && pointerUi.host; };
     var rowLike = function (n) { return n.nodeType === 1 && n !== host() && matches(n, ROW_SEL); };
     w.take = function (records) {
       w.count += records.length;
+      if (records.length) w.last = now();
       for (var i = 0; i < records.length; i++) {
         if (w.looked >= MAX_RECORDS) { w.capped = true; return; }
         w.looked++;
@@ -1596,6 +1726,22 @@
   function watch(a) {
     var el = a.ref != null && a.ref !== "" ? lookup(a.ref) : null;
     return { ok: true, token: startWatch(el) };
+  }
+
+  // Between a batch's steps: has the page been quiet for a moment (120 ms), and how a box is now.
+  var QUIET_MS = 120;
+  function settled(a) {
+    var w = state.watch;
+    if (!w || w.token !== a.token) return { ok: true, fresh: true, url: String(location.href) };
+    w.observers.forEach(function (o) { w.take(o.takeRecords()); });
+    var res = { ok: true, quiet: now() - w.last >= QUIET_MS, url: String(location.href) };
+    if (a.ref != null && a.ref !== "") {
+      var el = resolve(a.ref, a.control);
+      var ch = el ? checkedOf(el) : undefined;
+      if (ch !== undefined) res.checked = ch;
+      else if (!el) res.gone = true;
+    }
+    return res;
   }
 
   function changes(a) {
@@ -1796,6 +1942,10 @@
     select: entry(select),
     check: entry(check),
     focusEditable: entry(focusEditable),
+    locateMany: entry(locateMany),
+    setChecked: entry(setChecked),
+    settled: entry(settled),
+    restoreChecks: entry(restoreChecks),
     watch: entry(watch),
     rows: entry(rows),
     changes: entry(changes),

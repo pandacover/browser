@@ -217,6 +217,14 @@ impl AgentUi {
         }
     }
 
+    /// A running step's progress ("7 of 24").
+    pub fn set_row_detail(&mut self, id: u64, detail: String) {
+        if let Some(r) = self.row_mut(id) {
+            r.detail = detail;
+            self.dirty = true;
+        }
+    }
+
     fn row_mut(&mut self, id: u64) -> Option<&mut Row> {
         self.chat.rows.iter_mut().rev().find(|r| r.id == id)
     }
@@ -292,6 +300,7 @@ impl AgentUi {
     fn current_step(&self) -> String {
         let running = self.chat.rows.iter().rev().find(|r| matches!(r.kind, RowKind::Step { state: StepState::Running, .. }));
         let text = match (running, self.phase) {
+            (Some(r), _) if !r.detail.is_empty() => format!("{} · {}", r.text, r.detail),
             (Some(r), _) => r.text.clone(),
             (None, Phase::Thinking) if !self.live_tool.is_empty() => self.live_tool.clone(),
             (None, Phase::Thinking) => "thinking".into(),
@@ -498,6 +507,17 @@ impl Browser {
                 url.clone(),
             ),
             Approval::Consequential { what } => (format!("{what}?"), "This can't be undone.".to_string(), "Go ahead".to_string(), true, String::new()),
+            Approval::SensitiveMany { origin, items } => (
+                sensitive_many_title(&policy::site_name(origin), items),
+                "These could buy, send, delete or sign in, so the agent always asks first. Allowing covers exactly these.".to_string(),
+                "Allow".to_string(),
+                true,
+                String::new(),
+            ),
+        };
+        let items = match &ask.approval {
+            Approval::SensitiveMany { items, .. } => sensitive_many_items(items),
+            _ => Vec::new(),
         };
         json!({
             "id": ask.row,
@@ -507,6 +527,7 @@ impl Browser {
             "no": "Not now",
             "warn": warn,
             "url": url,
+            "items": items,
             "tab": ask.tab.map(|t| self.tab_json(t)),
         })
     }
@@ -1088,7 +1109,8 @@ impl Browser {
                 self.push_pending();
                 return self.send_request();
             };
-            self.agent.steps += 1;
+            // A batch counts by its size (03).
+            self.agent.steps += tools::step_weight(&call.name, call.input.as_ref().unwrap_or(&Value::Null));
             if self.agent.steps > MAX_STEPS {
                 self.agent.queue.clear();
                 self.agent.chat.close_calls("Not run: the step limit for one message was reached. Tell the user what's done so far.");
@@ -1206,7 +1228,8 @@ impl Browser {
         self.agent.cancel.store(true, Ordering::Relaxed);
         self.agent.run += 1;
         if let Some(op) = self.agent.op.take() {
-            self.finish_call(&op.call.id, op.row, Outcome::Failed("Stopped by the user.".into()));
+            let msg = tools::stopped_text(op.act);
+            self.finish_call(&op.call.id, op.row, Outcome::Failed(msg));
         }
         if let Some(ask) = self.agent.ask.take() {
             self.finish_call(&ask.call.id, ask.row, Outcome::Declined("Stopped by the user.".into()));
@@ -1313,9 +1336,46 @@ impl Browser {
     }
 }
 
+/// The verb every item of a batch's question starts with ("Click"), if they share one.
+fn common_verb(items: &[String]) -> Option<&str> {
+    let verb = items.first()?.split_once(" “")?.0;
+    items.iter().all(|i| i.starts_with(&format!("{verb} “"))).then_some(verb)
+}
+
+/// A batch's question: "Click these 3 on mail.google.com?" when every item is the same kind of
+/// action, else "Allow these 3 actions on mail.google.com?".
+fn sensitive_many_title(site: &str, items: &[String]) -> String {
+    match common_verb(items) {
+        Some(verb) => format!("{verb} these {} on {site}?", items.len()),
+        None => format!("Allow these {} actions on {site}?", items.len()),
+    }
+}
+
+/// The items as the question lists them: without the verb the title already says, up to 10,
+/// then "and N more".
+fn sensitive_many_items(items: &[String]) -> Vec<String> {
+    let verb = common_verb(items).map(|v| format!("{v} "));
+    let mut out: Vec<String> = items.iter().take(10).map(|i| verb.as_deref().and_then(|v| i.strip_prefix(v)).unwrap_or(i).to_string()).collect();
+    if items.len() > 10 {
+        out.push(format!("and {} more", items.len() - 10));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_question_lists_its_items() {
+        let items: Vec<String> = (1..=12).map(|i| format!("Click “Delete” in “Mail {i}”")).collect();
+        assert_eq!(sensitive_many_title("mail.google.com", &items[..3]), "Click these 3 on mail.google.com?");
+        let shown = sensitive_many_items(&items);
+        assert_eq!((shown.len(), shown[0].as_str(), shown[10].as_str()), (11, "“Delete” in “Mail 1”", "and 2 more"));
+        let mixed = vec!["Click “Send”".to_string(), "Type into “Card”".to_string()];
+        assert_eq!(sensitive_many_title("a.com", &mixed), "Allow these 2 actions on a.com?");
+        assert_eq!(sensitive_many_items(&mixed), mixed);
+    }
 
     #[test]
     fn script_names_are_identifiers() {
@@ -1325,3 +1385,4 @@ mod tests {
         assert_ne!(a.script_id, AgentUi::load().script_id);
     }
 }
+

@@ -23,6 +23,11 @@ use crate::{
     library::{Kind, Page},
 };
 
+mod batch;
+
+pub(super) use batch::step_weight;
+use batch::{Batch, batch_phrases};
+
 /// The page side, with `__AGENT__` replaced by this run's random name.
 const PAGE_SCRIPT: &str = include_str!("../../ui/agent-page.js");
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -86,6 +91,8 @@ pub(super) enum Undo {
     Unsplit,
     Split(TabId, TabId),
     Mute(TabId),
+    /// A batch of checks (03): each box's ref and the state to put it back to.
+    Checks(TabId, Vec<Value>),
 }
 
 /// What a page call does.
@@ -101,6 +108,8 @@ pub(super) enum Act {
     /// read_list (02). With more: scroll rounds so far, whether the next script takes the new
     /// rows (or scrolls), and the rows taken so far.
     ReadList { input: Value, round: u32, taking: bool, rows: Vec<Value>, list: Value },
+    /// act (03): several steps in one tab.
+    Batch(Box<Batch>),
 }
 
 #[derive(Clone, Debug)]
@@ -132,18 +141,35 @@ pub(super) struct Op {
     /// The script or DevTools request it waits on (0: none).
     pub req: u64,
     pub deadline: Instant,
+    /// The step's text and Undo when it's done, if the act sets them (a batch).
+    pub text: Option<String>,
+    pub undo: Option<Undo>,
+}
+
+/// A call's result when the user stopped it: for a batch, which steps ran.
+pub(super) fn stopped_text(act: Act) -> String {
+    match act {
+        Act::Batch(mut b) if !b.targets.is_empty() => {
+            let n = b.next;
+            b.settling = None;
+            b.cut_short(format!("The user stopped it after step {n}"))
+        }
+        _ => "Stopped by the user.".into(),
+    }
+}
+
+/// How the panel names a tab: its title in quotes, or "the tab".
+pub(super) fn tab_place(b: &Browser, id: Option<TabId>) -> String {
+    id.and_then(|id| b.tab(id)).map_or("the tab".to_string(), |t| {
+        if t.url == NEW_TAB_URL || t.title.is_empty() { "the tab".into() } else { format!("“{}”", policy::short(&t.title, 36)) }
+    })
 }
 
 /// The step's line in the panel while it runs, and once it's done.
 pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String) {
     let s = |k: &str| policy::short(input[k].as_str().unwrap_or_default(), 48);
     let site = |k: &str| policy::site_name(&policy::origin_of(input[k].as_str().unwrap_or_default()));
-    let tab = || {
-        let id = input["tab_id"].as_u64().map(|v| v as TabId).or(b.agent.tab).or(b.active);
-        id.and_then(|id| b.tab(id)).map_or("the tab".to_string(), |t| {
-            if t.url == NEW_TAB_URL || t.title.is_empty() { "the tab".into() } else { format!("“{}”", policy::short(&t.title, 36)) }
-        })
-    };
+    let tab = || tab_place(b, input["tab_id"].as_u64().map(|v| v as TabId).or(b.agent.tab).or(b.active));
     let space = || {
         let id = input["space_id"].as_u64().map(|v| v as SpaceId);
         id.and_then(|id| b.spaces.iter().find(|s| s.id == id)).map_or("the space".to_string(), |s| format!("“{}”", s.name))
@@ -189,6 +215,7 @@ pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String
         "find" if s("text").is_empty() && !s("role").is_empty() => pair(format!("Looking for every {}", s("role")), format!("Looked for every {}", s("role"))),
         "find" => pair(format!("Looking for “{}”", s("text")), format!("Looked for “{}”", s("text"))),
         "click" => pair("Clicking".into(), "Clicked".into()),
+        "act" => batch_phrases(input["steps"].as_array().map_or(&[][..], Vec::as_slice), &tab()),
         "type_text" => pair(format!("Typing “{}”", s("text")), format!("Typed “{}”", s("text"))),
         "press_key" => pair(format!("Pressing {}", s("key")), format!("Pressed {}", s("key"))),
         "scroll" => pair(format!("Scrolling {}", s("direction")), format!("Scrolled {}", s("direction"))),
@@ -258,6 +285,7 @@ impl Browser {
             "click" | "type_text" | "select_option" | "press_key" => {
                 Some(Act::Touch { name: action.name.to_string(), input: input.clone(), approved: None, relocated: false })
             }
+            "act" => Some(Act::Batch(Box::new(Batch::new(&input, None)))),
             "scroll" => Some(Act::Scroll(input.clone())),
             "screenshot" => Some(Act::Screenshot),
             "wait_for" => {
@@ -296,6 +324,10 @@ impl Browser {
     /// page may have changed while the question was up).
     pub(super) fn run_approved(&mut self, call: ToolCall, row: u64, approval: Approval) -> bool {
         let input = call.input.clone().unwrap_or_default();
+        if call.name == "act" {
+            let act = Act::Batch(Box::new(Batch::new(&input, Some(approval))));
+            return self.begin_page(call, row, &input, act);
+        }
         if let Some(Risk::Page) = actions::find(&call.name).map(|a| a.risk) {
             let act = Act::Touch { name: call.name.clone(), input: input.clone(), approved: Some(approval), relocated: false };
             return self.begin_page(call, row, &input, act);
@@ -655,6 +687,11 @@ impl Browser {
                     self.split_with(right);
                 }
             }
+            Undo::Checks(id, items) => {
+                if let Some(v) = self.tab(id).and_then(|t| t.view.as_ref()) {
+                    v.eval(&self.page_call("restoreChecks", &json!({ "items": items })));
+                }
+            }
             Undo::Mute(id) => {
                 if let Some(v) = self.tab(id).and_then(|t| t.view.as_ref()) {
                     v.toggle_mute();
@@ -748,7 +785,7 @@ impl Browser {
             }
         };
         self.agent.tab = Some(tab);
-        self.agent.op = Some(Op { call, row, tab, act, stage: Stage::Load, req: 0, deadline: Instant::now() + LOAD_TIMEOUT });
+        self.agent.op = Some(Op { call, row, tab, act, stage: Stage::Load, req: 0, deadline: Instant::now() + LOAD_TIMEOUT, text: None, undo: None });
         self.host.set_timer(TIMER_AGENT, TICK_MS);
         self.ui_dirty = true;
         self.advance()
@@ -787,7 +824,11 @@ impl Browser {
                 }
                 self.start_act()
             }
-            Stage::Run | Stage::Locate | Stage::Touch(_) => now < deadline || self.op_fail("The page didn't respond in time."),
+            Stage::Run | Stage::Locate | Stage::Touch(_) if now >= deadline => match self.agent.op.as_ref().map(|o| o.act.clone()) {
+                Some(Act::Batch(b)) if !b.targets.is_empty() => self.batch_timeout(*b),
+                _ => self.op_fail("The page didn't respond in time."),
+            },
+            Stage::Run | Stage::Locate | Stage::Touch(_) => true,
             // The action itself happened: without an answer, say what's known.
             Stage::Changes { summary, url, detail } => now < deadline || {
                 let text = self.changes_text(tab_id, &summary, &url, &Value::Null);
@@ -810,6 +851,7 @@ impl Browser {
                 }
                 match &self.agent.op.as_ref().map(|o| o.act.clone()) {
                     Some(Act::Wait { text: None, .. }) => self.op_done(ToolOutput::Text("Waited.".into()), None),
+                    Some(Act::Batch(b)) => self.batch_go((**b).clone()),
                     _ => self.start_act(),
                 }
             }
@@ -885,6 +927,7 @@ impl Browser {
                 }
                 true
             }
+            Act::Batch(b) => self.batch_go(*b),
             Act::Touch { name, input, .. } => {
                 if name == "press_key" {
                     self.op_script("focusEditable", json!({ "watch": true }), Stage::Locate)
@@ -934,8 +977,13 @@ impl Browser {
         }
         let value: Value = match result {
             Ok(s) => page_value(&s),
+            // A batch says what ran before the page failed.
+            Err(e) if matches!(&act, Act::Batch(b) if !b.targets.is_empty()) => json!({ "ok": false, "error": format!("The page couldn't run that: {e}") }),
             Err(e) => return self.op_fail(&format!("The page couldn't run that: {e}")),
         };
+        if let Act::Batch(b) = act {
+            return self.batch_result(stage, *b, value);
+        }
         let script_error = || page_error(&value);
         match (stage, act) {
             (Stage::Locate, Act::Screenshot) => {
@@ -1075,13 +1123,21 @@ impl Browser {
             return self.op_fail("The tab isn't loaded.");
         };
         let (x, y) = (loc["x"].as_f64().unwrap_or(0.0), loc["y"].as_f64().unwrap_or(0.0));
-        let r = input["ref"].clone();
+        // {ref}, or a batch step's {ref, control}, plus what the act needs.
+        let with = |extra: Value| {
+            let mut args = batch::ref_args(&input["ref"]);
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                args[k] = v.clone();
+            }
+            args
+        };
         // The agent's pointer, where it's about to act.
         if name != "press_key" {
-            view.eval(&self.page_call("pointer", &json!({ "x": x, "y": y, "click": name == "click" })));
+            let clicks = matches!(name, "click" | "check" | "uncheck");
+            view.eval(&self.page_call("pointer", &json!({ "x": x, "y": y, "click": clicks })));
         }
         match name {
-            "click" => {
+            "click" | "check" | "uncheck" => {
                 let mouse = |kind: &str| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }).to_string();
                 let req = self.agent.next_request();
                 let moved = json!({ "type": "mouseMoved", "x": x, "y": y }).to_string();
@@ -1089,15 +1145,17 @@ impl Browser {
                     view.cdp("Input.dispatchMouseEvent", &mouse("mousePressed"), 0);
                     view.cdp("Input.dispatchMouseEvent", &mouse("mouseReleased"), req);
                     self.op_wait(req, Stage::Touch(loc))
+                } else if name == "click" {
+                    self.op_script("click", with(json!({})), Stage::Touch(loc))
                 } else {
-                    self.op_script("click", json!({ "ref": r }), Stage::Touch(loc))
+                    self.op_script("setChecked", with(json!({ "checked": name == "check" })), Stage::Touch(loc))
                 }
             }
             "type_text" => {
-                let args = json!({ "ref": r, "text": input["text"], "clear": true, "submit": input["submit"].as_bool().unwrap_or(false) });
+                let args = with(json!({ "text": input["text"], "clear": true, "submit": input["submit"].as_bool().unwrap_or(false) }));
                 self.op_script("type", args, Stage::Touch(loc))
             }
-            "select_option" => self.op_script("select", json!({ "ref": r, "value": input["value"], "label": input["value"] }), Stage::Touch(loc)),
+            "select_option" => self.op_script("select", with(json!({ "value": input["value"], "label": input["value"] })), Stage::Touch(loc)),
             _ => {
                 let key = input["key"].as_str().unwrap_or_default();
                 match key_code(key) {
@@ -1188,7 +1246,7 @@ impl Browser {
 
     fn op_done(&mut self, output: ToolOutput, detail: Option<String>) -> bool {
         if let Some(op) = self.agent.op.take() {
-            let done = Done { output, text: None, detail: detail.unwrap_or_default(), undo: None };
+            let done = Done { output, text: op.text, detail: detail.unwrap_or_default(), undo: op.undo };
             self.finish_call(&op.call.id, op.row, Outcome::Ok(done));
         }
         false
@@ -1375,7 +1433,7 @@ fn page_target(name: &str, input: &Value, loc: &Value) -> (String, Target) {
         password: sensitive == "password",
     };
     let verb = match name {
-        "click" => "Click".to_string(),
+        "click" | "check" | "uncheck" => "Click".to_string(),
         "type_text" => "Type into".to_string(),
         "select_option" => "Choose an option in".to_string(),
         _ => format!("Press {key} on"),
