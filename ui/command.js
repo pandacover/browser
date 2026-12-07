@@ -11,6 +11,8 @@
 // The composer's menus (ui/composer.js): "/" at the start runs a saved prompt and "@" mentions
 // a tab, space or bookmark, shown in place of the results. "@" only opens a menu at the start,
 // once there's a mention, or on the "Ask the agent" row, so name@example.com still navigates.
+// Voice (ui/dictation.js): the host sends {type:"dictation", ...}; what's said here asks the
+// agent. We send voice {on} | voiceEdit | voiceEscape | openSettings {page}.
 
 const host = window.chrome.webview;
 const send = (cmd, extra = {}) => host.postMessage(JSON.stringify({ cmd, ...extra }));
@@ -29,7 +31,7 @@ const EMPTY_LIMITS = { tabs: 2, bookmarks: 2, recent: 1, actions: 3 };
 // The window's tallest (COMMAND_MAX_HEIGHT_DIP in src/browser.rs), and what goes in it:
 // the box (58 + 1 + 12), a row 38, a group heading 33. Rows past it are left out.
 const MAX_HEIGHT = 520;
-const fitsHeight = (list) => 71 + 38 * list.length + 33 * new Set(list.map((i) => i.group).filter(Boolean)).size <= MAX_HEIGHT;
+const fitsHeight = (list) => 71 + ($("#voice-bar")?.hidden === false ? 24 : 0) + 38 * list.length + 33 * new Set(list.map((i) => i.group).filter(Boolean)).size <= MAX_HEIGHT;
 const ICONS = {
   search: '<svg viewBox="0 0 16 16"><circle cx="7.25" cy="7.25" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>',
   globe: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2"/><path d="M1.8 8h12.4M8 1.8c-2.2 2.5-2.2 9.9 0 12.4M8 1.8c2.2 2.5 2.2 9.9 0 12.4"/></svg>',
@@ -101,10 +103,17 @@ host.addEventListener("message", (event) => {
     update(true);
   } else if (msg.type === "composerItems") {
     composer.receive(msg);
+  } else if (msg.type === "dictation") {
+    voiceMsg = msg;
+    dictation.update(msg);
+    renderVoice();
   } else if (msg.type === "closed") {
     // Hidden by now: reset for next time.
     open = false;
     composer.clear();
+    dictation.reset();
+    voiceMsg = null;
+    renderVoice();
     items = [];
     suggestions = [];
     actions = [];
@@ -367,8 +376,91 @@ function choose(item) {
   else send("submit", { url: item.url, newTab: mode === "newTab" });
 }
 
+// ------------------------------------------------------------------ voice
+
+let voiceMsg = null;
+const dictation = dictationField({
+  field: query,
+  ghost: $("#cmd-ghost"),
+  changed: () => update(),
+  submit: askNow,
+});
+
+/** Spoken words ask the agent, whatever they look like. */
+function askNow() {
+  const text = query.value.trim();
+  if (text && open) {
+    open = false;
+    send("ask", { text });
+  }
+}
+
+function renderVoice() {
+  const mic = $("#mic");
+  const on = dictation.listening;
+  mic.classList.toggle("on", on);
+  mic.setAttribute("aria-pressed", String(on));
+  const key = voiceMsg?.key || (MAC ? "⌃Space" : "Ctrl+Space");
+  mic.title = on ? `Stop listening (${key})` : `Hold to talk to the agent (${key}), or click`;
+  const st = dictationStatus(voiceMsg);
+  const bar = $("#voice-bar");
+  const was = bar.hidden;
+  bar.hidden = !st;
+  bar.className = `voice-bar${st?.kind === "error" ? " error" : ""}`;
+  if (st) {
+    const parts = [];
+    if (st.kind === "listening" || st.kind === "finishing") parts.push('<span class="rec"></span>');
+    const text = document.createElement("span");
+    text.textContent = st.kind === "listening" || st.kind === "finishing" ? `${st.text}… ${st.notice || ""}`.trim() : st.text;
+    bar.replaceChildren();
+    bar.insertAdjacentHTML("beforeend", parts.join(""));
+    bar.append(text);
+    if (st.kind === "countdown") bar.insertAdjacentHTML("beforeend", '<button type="button" data-voice-edit>Edit</button>');
+    if (st.settings) bar.insertAdjacentHTML("beforeend", `<button type="button" data-settings="${st.settings === "speech" ? "speech" : "microphone"}">Open settings</button>`);
+  }
+  if (was !== bar.hidden) reportHeight();
+}
+
+function voiceEdit() {
+  if (dictation.takeBack()) {
+    send("voiceEdit");
+    renderVoice();
+    return true;
+  }
+  return false;
+}
+
+holdToTalk($("#mic"), send);
+renderVoice();
+$("#voice-bar").addEventListener("mousedown", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  e.preventDefault();
+  if (b.dataset.settings) send("openSettings", { page: b.dataset.settings });
+  else if (b.dataset.voiceEdit !== undefined) voiceEdit();
+});
+query.addEventListener("mousedown", voiceEdit);
+
 query.addEventListener("input", () => update());
 query.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && dictation.listening) {
+    e.preventDefault();
+    send("voiceEscape");
+    return;
+  }
+  // During the countdown Enter asks right away, Esc keeps the text unsent, and any other
+  // key edits it.
+  if (e.key === "Enter" && dictation.counting) {
+    e.preventDefault();
+    voiceEdit();
+    askNow();
+    return;
+  }
+  if (e.key === "Escape" && voiceEdit()) {
+    e.preventDefault();
+    return;
+  }
+  if (!["Control", "Shift", "Alt", "Meta"].includes(e.key)) voiceEdit();
   if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !items.length) return;
   if (e.key === "ArrowDown") select((selected + 1) % items.length);
   else if (e.key === "ArrowUp") select((selected - 1 + items.length) % items.length);

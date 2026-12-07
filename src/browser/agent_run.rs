@@ -659,6 +659,12 @@ impl AgentUi {
         self.steer.paused.is_some()
     }
 
+    /// The composer is there to take a message (the agent is set up).
+    pub fn ready_for_input(&mut self) -> bool {
+        self.ensure_creds();
+        !self.needs_setup()
+    }
+
     pub fn is_signin_tab(&self, id: TabId) -> bool {
         self.signin.as_ref().is_some_and(|s| s.tab == Some(id))
     }
@@ -861,6 +867,7 @@ impl Browser {
             }
             self.ask_for_models();
         } else {
+            self.voice_gone(crate::voice::Target::Panel);
             self.focus_content();
         }
     }
@@ -1228,6 +1235,7 @@ impl Browser {
                 self.agent.dirty = true;
                 if i == 0 {
                     self.agent.ensure_creds();
+                    self.voice_page_ready(crate::voice::Target::Panel);
                 }
             }
             "send" | "sendNow" if msg["cmd"] == "send" || !self.agent.busy() => {
@@ -1439,6 +1447,7 @@ impl Browser {
                 }
                 self.agent.dirty = true;
             }
+            "voice" | "voiceEdit" | "voiceEscape" | "voiceSetting" | "openSettings" if i == 0 => self.on_voice_message(crate::voice::Target::Panel, &msg),
             "newChat" | "openChat" | "deleteChat" | "deleteAllChats" | "continue" => {}
             other if self.on_mcp_message(other, &msg) => {}
             other => log(&format!("unknown agent command: {other}")),
@@ -2230,6 +2239,10 @@ impl Browser {
             self.hide_highlight(t);
         }
         self.extract_memory();
+        // Read the answer aloud (if that's on): only a task that ended with one, not a stop.
+        if let Some(answer) = self.agent.chat.rows.last().filter(|r| matches!(r.kind, RowKind::Text)).map(|r| r.text.clone()) {
+            self.speak_answer(&answer);
+        }
         self.agent_changed();
         self.agent.save_chat(true);
     }

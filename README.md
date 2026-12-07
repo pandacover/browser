@@ -49,6 +49,7 @@ cargo run
 | `src/browser/entry.rs` | Ways into the agent from a page: the selection pill and its quick actions (through `ui/page-entry.js`), Ctrl+Shift+J, the page's context menu (Windows) and the toolbar's page button |
 | `src/browser/page_kind.rs` | What the page button knows about a page (Gmail threads for now; site skills plug in here) |
 | `src/browser/context.rs` | What a message points at besides its words (`@` mentions of tabs, spaces and bookmarks; a selection, link, image or item from a page) and the blocks the model gets for them, and the recent-history block |
+| `src/voice/` | Voice: the dictation state machine over a `Recognizer` trait (`mod.rs`, unit tested), SAPI on Windows (`win.rs`), the Speech framework and AVFAudio on macOS (`mac.rs`); `src/browser/voice_run.rs` connects it to the hotkey, the pages and the agent; `ui/dictation.js` fills the field. `macos/Info.plist` (embedded by build.rs) holds the reasons macOS shows for the microphone and speech recognition |
 | `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
 | `src/browser/files.rs` | The agent's files in the browser: saving, listing and reading files, uploading into a page's file input, the downloads it causes, the panel's outputs and shared folders |
 | `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
@@ -295,6 +296,14 @@ cargo run
   image or page). On a Gmail thread the toolbar shows **Handle this email**, which opens the
   agent with the thread as context and a few suggested prompts. A site set to No access gets
   neither, and nothing picked out of its pages (or its tabs' titles and addresses) is sent.
+- **Voice:** hold Ctrl+Space (⌃Space on macOS) or the microphone button in the panel or the
+  command bar to talk; let go and the words, shown as they're heard, are sent after 2 seconds
+  (any key or a click in the box keeps them for editing). A click toggles listening on. While
+  the agent works, saying "stop" stops it; approvals still need a key or a click. Speech is
+  turned into text on this computer (SAPI's desktop recognizer on Windows, the Speech
+  framework with on-device recognition on macOS); the microphone is the app's, never a web
+  page's. The model menu turns on **Read answers aloud** and off **Send after speaking**
+  (`voice.json` in the profile).
 
 ### Spaces, pinned tabs and the archive
 
@@ -395,6 +404,7 @@ bookmarks and session. What's different:
 | Ctrl+J | ⌘J | Open / close the agent panel |
 | Esc | Esc | While the agent works: stop it (or answer "no" to its question) |
 | Ctrl+Enter | ⌘Enter | In the agent's message box while it works: Send now |
+| Ctrl+Space (hold) | ⌃Space (hold) | Talk to the agent (into the command bar when it's open, else the panel) |
 | F11 | ⌃⌘F | Full screen |
 | Ctrl+F, Ctrl+P, Ctrl+plus/minus | | Find, print, zoom (built into WebView2; not on macOS yet) |
 |  | ⌘Q, ⌘M, ⌘H | Quit, minimize, hide (macOS menus) |

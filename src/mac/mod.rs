@@ -58,8 +58,12 @@ use wry::{
 };
 
 use crate::{
-    browser::{self, Command, Corner, Corners, ENTRY_MESSAGE, Event, MAX_ENTRY_MESSAGE, PageState, Rect, Surface, TabId, TimerId, USER_INPUT_MESSAGE, WindowAction},
+    browser::{
+        self, Command, Corner, Corners, ENTRY_MESSAGE, Event, MAX_ENTRY_MESSAGE, PageState, Rect, Surface, TabId, TimerId,
+        USER_INPUT_MESSAGE, VoiceInput, WindowAction,
+    },
     theme::{Palette, Rgb},
+    voice,
 };
 
 mod files;
@@ -134,6 +138,8 @@ struct Timer {
 static ANY_THREAD_PROXY: OnceLock<Mutex<EventLoopProxy<UserEvent>>> = OnceLock::new();
 
 thread_local! {
+    /// The hold-to-talk key (⌃Space) is down.
+    static TALK_KEY: Cell<bool> = const { Cell::new(false) };
     static PROXY: RefCell<Option<EventLoopProxy<UserEvent>>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<Rc<Window>>> = const { RefCell::new(None) };
     static TIMERS: RefCell<Vec<Timer>> = const { RefCell::new(Vec::new()) };
@@ -211,6 +217,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 WindowEvent::Focused(true) => {
                     browser::with_browser(|b| b.on_window_focus());
+                }
+                // The hold-to-talk key's release would go to whatever has focus now.
+                WindowEvent::Focused(false) => {
+                    TALK_KEY.set(false);
+                    browser::post(Event::Voice(VoiceInput::Blur));
                 }
                 WindowEvent::CloseRequested => request_quit(),
                 _ => {}
@@ -651,22 +662,58 @@ fn install_click_monitor() {
 
     // Esc stops the agent while it works, wherever focus is (like the accelerator on
     // Windows). A menu item can't do it: it would take Esc from pages all the time.
+    // Hold-to-talk (⌃Space) needs the key going up as well, which menus don't see either.
     let keys = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
         let e = unsafe { event.as_ref() };
         // Caps Lock and Fn don't count.
         let held = NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option | NSEventModifierFlags::Shift;
-        let plain = (e.modifierFlags() & held).is_empty();
+        let mods = e.modifierFlags() & held;
+        let plain = mods.is_empty();
+        let ty = e.r#type();
+        if ty == NSEventType::FlagsChanged {
+            if TALK_KEY.get() && !mods.contains(NSEventModifierFlags::Control) {
+                TALK_KEY.set(false);
+                browser::post(Event::Voice(VoiceInput::Key(false)));
+            }
+            return event.as_ptr();
+        }
+        if ty == NSEventType::KeyUp {
+            if e.keyCode() == SPACE_KEY_CODE && TALK_KEY.get() {
+                TALK_KEY.set(false);
+                browser::post(Event::Voice(VoiceInput::Key(false)));
+                return null_mut();
+            }
+            return event.as_ptr();
+        }
+        if e.keyCode() == SPACE_KEY_CODE && mods == NSEventModifierFlags::Control {
+            if !e.isARepeat() {
+                TALK_KEY.set(true);
+                browser::post(Event::Voice(VoiceInput::Key(true)));
+            }
+            return null_mut();
+        }
+        if e.keyCode() == ESCAPE_KEY_CODE && plain && voice::claims_escape() {
+            browser::post(Event::Voice(VoiceInput::Escape));
+            return null_mut();
+        }
+        if voice::speaking() {
+            // Any key stops the reading, and still does what it does.
+            voice::set_speaking(false);
+            browser::post(Event::Voice(VoiceInput::StopSpeaking));
+        }
         if e.keyCode() == ESCAPE_KEY_CODE && plain && browser::agent_busy() {
             browser::post(Event::Command(Command::StopAgent));
             return null_mut();
         }
         event.as_ptr()
     });
-    let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &keys) };
+    let mask = NSEventMask::KeyDown | NSEventMask::KeyUp | NSEventMask::FlagsChanged;
+    let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &keys) };
     std::mem::forget(monitor);
 }
 
 const ESCAPE_KEY_CODE: u16 = 53;
+const SPACE_KEY_CODE: u16 = 49;
 
 fn tab_under(event: &NSEvent) -> Option<TabId> {
     let mtm = MainThreadMarker::new()?;

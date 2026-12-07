@@ -27,6 +27,8 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Speech",
     "Win32_System_Com",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
@@ -55,6 +57,9 @@ objc2-web-kit = "0.3"
 block2 = "0.6"
 # The Keychain, where the agent's keys and sign-in tokens are kept.
 security-framework = "3"
+# Voice: dictation on this computer (Speech), the microphone and spoken answers (AVFAudio).
+objc2-speech = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-avf-audio", "SFSpeechRecognizer", "SFSpeechRecognitionRequest", "SFSpeechRecognitionResult", "SFSpeechRecognitionTask", "SFTranscription"] }
+objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "block2", "AVAudioBuffer", "AVAudioEngine", "AVAudioFormat", "AVAudioIONode", "AVAudioNode", "AVAudioTime", "AVAudioTypes", "AVSpeechSynthesis"] }
 
 [profile.release]
 opt-level = 3

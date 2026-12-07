@@ -1,6 +1,6 @@
 # 23. Voice
 
-Status: Proposed · Phase 5 · Size M · Depends on: none
+Status: Built, on-device engine only (see "As built") · Phase 5 · Size M · Depends on: none
 
 ## Problem
 
@@ -56,7 +56,7 @@ Two engines, chosen in the model menu under **Voice**: **On this computer** (def
 
 | | On this computer | Your provider |
 |---|---|---|
-| Windows | `Windows.Media.SpeechRecognition.SpeechRecognizer` with a dictation constraint (WinRT, through the `windows` crate already used) | OpenAI transcription (`POST /v1/audio/transcriptions`, streaming) with the user's OpenAI key or ChatGPT plan, if accepted on that route; not available with an Anthropic key |
+| Windows | SAPI 5's in-process desktop recognizer (`SpInprocRecognizer` with the dictation grammar, `Win32::Media::Speech` in the `windows` crate). Not WinRT's `Windows.Media.SpeechRecognition.SpeechRecognizer`: its dictation and web-search grammars are Microsoft's online service (they fail with `SPERR_SPEECH_PRIVACY_POLICY_NOT_ACCEPTED`, 0x80045509, unless online speech recognition is on), so audio would leave the computer | OpenAI transcription (`POST /v1/audio/transcriptions`, streaming) with the user's OpenAI key or ChatGPT plan, if accepted on that route; not available with an Anthropic key |
 | macOS | `SFSpeechRecognizer` with `requiresOnDeviceRecognition = true` (Speech framework, through objc2) | same |
 | Privacy | audio stays on the device | audio goes to OpenAI |
 | Quality | good for dictation, weaker with names and mixed languages | better |
@@ -75,27 +75,36 @@ Native, not in the webview: the panel and command bar are local pages (`browser:
 granting microphone access to them through WebView2/WebKit permission prompts would add a web
 permission path that sites could confuse with. So:
 
-- The button sends `{type: "voice", on: true|false}` to the host.
-- Windows: the `SpeechRecognizer` session captures the default microphone itself.
+- The button sends `{cmd: "voice", on: true|false}` to the host.
+- Windows: the SAPI recognizer opens the default microphone itself (`SPCAT_AUDIOIN`'s
+  default token), on its own thread.
 - macOS: `AVAudioEngine` input node feeding `SFSpeechAudioBufferRecognitionRequest`; the
-  `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription` strings go in the
-  bundle's Info.plist.
-- Partial and final text come back as `{type: "dictation", text, final}` in the panel state;
-  `ui/agent.js` puts them in `#input`.
+  `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription` strings are in
+  `macos/Info.plist`, which build.rs embeds in the binary (`__TEXT,__info_plist`) since there
+  is no app bundle yet.
+- Partial and final text come back as their own message, not in the panel state:
+  `{type: "dictation", state, seq, text, partial, keep, sendIn, error, note, notice, key}`
+  (plus `settings` for the panel and a one-time `submit`), to the panel or the command bar,
+  whichever is being dictated into. `ui/dictation.js` puts them in the field.
 
-New module `src/voice.rs` with `start(lang, sink)`, `stop()`, and per-OS implementations in
-`src/win/voice.rs` and `src/mac/voice.rs`. The global hotkey (hold Ctrl+Space) is caught by
-the existing key handling in each platform module and only while a browser window is focused.
+New module `src/voice/` (`mod.rs`: the `Dictation` state machine over a `Recognizer` trait,
+`win.rs`, `mac.rs`) and the browser's side in `src/browser/voice_run.rs`. The hotkey (hold
+Ctrl+Space) is caught by the existing key handling in each platform module (WebView2's
+`AcceleratorKeyPressed`, and on macOS the local key monitor, which now also sees key-up and
+modifier changes) and only while a browser window is focused.
 
 ### Spoken replies
 
-- Windows: `Windows.Media.SpeechSynthesis.SpeechSynthesizer` → a `MediaPlayer`.
+- Windows: SAPI's `SpVoice`, speaking asynchronously (simpler than WinRT's
+  `SpeechSynthesizer` → `MediaPlayer`, and also on this computer).
 - macOS: `AVSpeechSynthesizer`.
 - On device only; text is the final answer with links and Markdown removed.
 
 ### Language
 
 The recognition language follows the OS input language, with an override in the Voice menu.
+(As built: Windows uses the default speech recognizer chosen in Settings → Time & language →
+Speech, macOS the user's language; there is no override yet.)
 
 ## Safety
 
@@ -118,6 +127,25 @@ The recognition language follows the OS input language, with an override in the 
   microphone and language packs).
 - Live: `live_transcribe` sends a short WAV fixture to the provider engine and expects the
   known sentence, only when an OpenAI key is saved.
+
+## As built
+
+- Built: hold-to-talk and click-to-toggle in the panel and the command bar (what's said in the
+  command bar asks the agent), live partial text in grey, the 2 s countdown with Edit, Esc and
+  keys, "stop" while the agent works, the first-use notice, errors with a link to the system's
+  setting (microphone, speech), Read answers aloud, and "Send after speaking" (the auto-send
+  setting). Settings are in `voice.json` in the profile.
+- Limits: a dictation stops itself at 4,000 characters or after two minutes, and then waits
+  for the user instead of sending. A focus change (another app) stops listening without
+  sending. Spoken answers are capped at about 1,500 characters, ending at a sentence.
+- Not built yet: the **Your provider** engine (it needs a separate raw-audio capture path on
+  each OS, and the ChatGPT plan's route must be checked live first), so no audio leaves the
+  computer and there's no `live_transcribe`; the new tab page's microphone; the language
+  override.
+- Tested: the state machine with a fake recognizer (`cargo test voice::`), the pages in
+  `tests/ui.mjs` (Chromium and WebKit), and on Windows the real SAPI engine dictating a sentence
+  SAPI's voice spoke into a WAV file (`cargo test sapi_dictation -- --ignored`; no microphone).
+  The microphone path itself and the macOS backend are manual tests.
 
 ## Open questions
 

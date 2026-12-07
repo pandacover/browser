@@ -13,6 +13,7 @@ mod library;
 mod prompts;
 mod session;
 mod theme;
+mod voice;
 
 #[cfg(windows)]
 #[path = "win/mod.rs"]

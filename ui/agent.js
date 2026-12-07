@@ -44,6 +44,10 @@
 // promptImport {text} | historyAuto {on} | historyTold | detach {id}. Tokens, environment values and the Google
 // client secret go to the host once, which keeps them in the credential store; they never come back.
 // Keys never come back from the host: setup only shows "…4f2a".
+//
+// Voice (ui/dictation.js): the host also sends {type:"dictation", ..., settings:{speak,
+// autoSend}}; we send voice {on} | voiceEdit | voiceEscape | voiceSetting {name, on} |
+// openSettings {page}. The microphone is recorded by the host, never by this page.
 
 const host = window.chrome.webview;
 const send = (cmd, extra = {}) => host.postMessage(JSON.stringify({ cmd, ...extra }));
@@ -76,6 +80,7 @@ const I = {
   dots: '<svg viewBox="0 0 16 16"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.4"/></svg>',
   file: '<svg viewBox="0 0 16 16"><path d="M3.75 2.75h5.5l3 3v7.5h-8.5zM9.25 2.75v3h3"/></svg>',
   folder: '<svg viewBox="0 0 16 16"><path d="M2.25 4.25a1 1 0 0 1 1-1h3l1.5 1.5h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1z"/></svg>',
+  mic: '<svg viewBox="0 0 16 16"><rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25"/><path d="M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25V14"/></svg>',
 };
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -108,6 +113,7 @@ let foldersView = false; // Files the agent can use is open, over the chat
 let historyOn = null; // the Recent history chip for this message (null: the setting decides)
 let historyNote = false; // its one-line explanation is showing
 let sheet = null; // {kind:"form", id?, focus} | {kind:"manage", paste}
+let voice = null; // the last dictation message
 
 // ------------------------------------------------------------------ helpers
 
@@ -849,6 +855,7 @@ function sendButtons() {
 
 /** Send: with the next request. Send now (while it works): changes course at once. */
 function submit(now = false) {
+  if (dictation.listening) return; // the words aren't all in yet
   const input = $("#input");
   const { text: raw, mentions } = composer.value();
   const text = raw.trim();
@@ -1029,6 +1036,47 @@ function sendMenu() {
   $("#menu").querySelectorAll(".mi").forEach((el) => el.addEventListener("click", () => $("#input").focus()));
 }
 
+// ------------------------------------------------------------------ voice
+
+const dictation = dictationField({ field: $("#input"), ghost: $("#ghost"), changed: fit, submit });
+
+function renderVoice() {
+  const m = voice;
+  const mic = $("#mic");
+  const on = dictation.listening;
+  mic.classList.toggle("on", on);
+  mic.setAttribute("aria-pressed", String(on));
+  // The host names the key as its system writes it (Ctrl+Space, ⌃Space).
+  const key = m?.key || (MAC ? "⌃Space" : "Ctrl+Space");
+  mic.title = on ? `Stop listening (${key})` : `Hold to talk (${key}), or click`;
+  const st = dictationStatus(m);
+  const lines = [];
+  if (st) {
+    if (st.kind === "listening" || st.kind === "finishing") lines.push(`<div class="line"><span class="rec"></span><span>${esc(st.text)}…</span><kbd>Esc</kbd></div>`);
+    else if (st.kind === "countdown") lines.push(`<div class="line"><span>${esc(st.text)} · <button type="button" class="link" data-voice-edit>Edit</button></span></div>`);
+    else if (st.kind === "error") lines.push(`<div class="line error">${I.warn}<span>${esc(st.text)}${st.settings ? ` <button type="button" class="link" data-settings="${esc(st.settings)}">Open settings</button>` : ""}</span></div>`);
+    else lines.push(`<div class="line"><span>${esc(st.text)}</span></div>`);
+    if (st.notice) lines.push(`<div class="line notice">${I.shield}<span>${esc(st.notice)}</span></div>`);
+  }
+  const bar = $("#voice-bar");
+  const html = lines.join("");
+  if (bar._html !== html) {
+    bar.innerHTML = html;
+    bar._html = html;
+  }
+  bar.hidden = !html;
+}
+
+/** A key or a click in the field during the countdown: keep the text, don't send it. */
+function voiceEdit() {
+  if (dictation.takeBack()) {
+    send("voiceEdit");
+    renderVoice();
+    return true;
+  }
+  return false;
+}
+
 // ------------------------------------------------------------------ dock
 
 function renderDock() {
@@ -1144,7 +1192,14 @@ function modelMenu() {
   } });
   items.push({ label: "Tools and connections…", icon: I.plug, run: openTools });
   items.push({ label: "Site notes", icon: I.read, run: () => send("notes") });
-  items.push({ label: "Change what runs the agent", icon: I.swap, run: () => send("changeProvider") });
+  const vs = voice?.settings;
+  if (vs) {
+    items.push("-", { heading: "Voice" });
+    items.push({ label: "Speech to text on this computer", on: true, disabled: true, run: () => {} });
+    items.push({ label: "Send after speaking", on: vs.autoSend, run: () => send("voiceSetting", { name: "autoSend", on: !vs.autoSend }) });
+    items.push({ label: "Read answers aloud", on: vs.speak, run: () => send("voiceSetting", { name: "speak", on: !vs.speak }) });
+  }
+  items.push("-", { label: "Change what runs the agent", icon: I.swap, run: () => send("changeProvider") });
   openMenu($("#model"), items);
 }
 
@@ -1225,6 +1280,10 @@ host.addEventListener("message", (e) => {
     render();
   } else if (msg && msg.type === "composerItems") {
     composer.receive(msg);
+  } else if (msg && msg.type === "dictation") {
+    voice = msg;
+    dictation.update(msg);
+    renderVoice();
   }
 });
 
@@ -1236,7 +1295,11 @@ document.addEventListener("click", (e) => {
   }
   if (!el.closest("#menu")) closeMenu();
   const d = el.dataset;
-  if (d.answer) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), answer: d.answer });
+  if (d.voiceEdit !== undefined) {
+    voiceEdit();
+    $("#input").focus();
+  } else if (d.settings) send("openSettings", { page: d.settings });
+  else if (d.answer) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), answer: d.answer });
   else if (d.remove) send("setSite", { site: d.remove, level: null });
   else if (d.act === "closeSites") closeSites();
   else if (d.act === "closeTools") closeTools();
@@ -1396,6 +1459,11 @@ const composer = Composer.attach($("#input"), {
 });
 
 $("#input").addEventListener("input", fit);
+$("#input").addEventListener("mousedown", voiceEdit);
+$("#input").addEventListener("scroll", () => {
+  $("#ghost").scrollTop = $("#input").scrollTop;
+});
+holdToTalk($("#mic"), send);
 $("#input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
@@ -1427,6 +1495,15 @@ $("#stop").addEventListener("click", () => send("stop"));
 // Enter answers yes to a question on screen, Esc no (or closes a menu). Esc also stops the
 // agent while it works (the host catches it everywhere else).
 document.addEventListener("keydown", (e) => {
+  // Dictation first: Esc cancels it (the host usually takes Esc before us), any other key
+  // during the countdown keeps the text for editing.
+  if (e.key === "Escape" && (dictation.listening || dictation.counting)) {
+    e.preventDefault();
+    if (dictation.counting) voiceEdit();
+    else send("voiceEscape");
+    return;
+  }
+  if (!["Control", "Shift", "Alt", "Meta"].includes(e.key) && voiceEdit()) return;
   if (e.key === "Escape" && !$("#menu").hidden) {
     e.preventDefault();
     closeMenu();
@@ -1474,4 +1551,6 @@ $("#close").title = `Close (${keyLabel("Ctrl+J")})`;
 $("#chats").insertAdjacentHTML("beforeend", I.chev);
 $("#send").innerHTML = I.up;
 $("#send-more").innerHTML = I.chev;
+$("#mic").innerHTML = I.mic;
+renderVoice();
 send("ready");

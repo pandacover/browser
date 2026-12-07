@@ -46,9 +46,9 @@ use windows::core::{Error, Result};
 use crate::{
     browser::{
         self, Command, Corner, Corners, ENTRY_MESSAGE, Event, FRAME_MESSAGE, MAX_ENTRY_MESSAGE, PageState, Rect, Surface, TabId, TimerId,
-        USER_INPUT_MESSAGE, WindowAction,
+        USER_INPUT_MESSAGE, VoiceInput, WindowAction,
     },
-    session,
+    session, voice,
     theme::{Palette, Rgb},
 };
 
@@ -89,6 +89,8 @@ pub type Env = ICoreWebView2Environment;
 
 thread_local! {
     static MAIN_HWND: Cell<HWND> = Cell::new(HWND::default());
+    /// The hold-to-talk key (Ctrl+Space) is down.
+    static TALK_KEY: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The main window again, for waking it from worker threads (posting to a window is safe from
@@ -220,6 +222,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_SETFOCUS => {
                 browser::with_browser(|b| b.on_window_focus());
                 LRESULT(0)
+            }
+            // Switching to another app: the hold-to-talk key's release would go there.
+            WM_ACTIVATEAPP => {
+                if wparam.0 == 0 {
+                    TALK_KEY.set(false);
+                    browser::post(Event::Voice(VoiceInput::Blur));
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_TIMER => {
                 browser::with_browser(|b| b.on_timer(wparam.0));
@@ -1386,13 +1396,26 @@ unsafe fn register_accelerators(controller: &ICoreWebView2Controller) -> Result<
                 let Some(args) = args else { return Ok(()) };
                 let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
                 args.KeyEventKind(&mut kind)?;
-                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
-                    && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
-                {
-                    return Ok(());
-                }
+                let down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
+                let up = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP;
                 let mut vk = 0u32;
                 args.VirtualKey(&mut vk)?;
+                let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                args.PhysicalKeyStatus(&mut status)?;
+                if let Some((input, handled)) = voice_for_key(VIRTUAL_KEY(vk as u16), down, up, status.WasKeyDown.as_bool()) {
+                    if handled {
+                        args.SetHandled(true)?;
+                    }
+                    if let Some(input) = input {
+                        browser::post(Event::Voice(input));
+                    }
+                    if handled {
+                        return Ok(());
+                    }
+                }
+                if !down {
+                    return Ok(());
+                }
                 if let Some(cmd) = command_for_key(VIRTUAL_KEY(vk as u16)) {
                     args.SetHandled(true)?;
                     browser::post(Event::Command(cmd));
@@ -1402,6 +1425,35 @@ unsafe fn register_accelerators(controller: &ICoreWebView2Controller) -> Result<
             &mut token,
         )
     }
+}
+
+/// Hold-to-talk: Ctrl+Space down (not its auto-repeat) and up (Space or Ctrl let go), Esc
+/// while dictating, and any key while an answer is read aloud. Returns what to tell the
+/// browser, and whether the key is used up (the page doesn't get it).
+fn voice_for_key(vk: VIRTUAL_KEY, down: bool, up: bool, repeat: bool) -> Option<(Option<VoiceInput>, bool)> {
+    let held = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+    let (ctrl, shift, alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
+    if down && vk == VK_SPACE && ctrl && !shift && !alt {
+        if repeat {
+            return Some((None, true));
+        }
+        TALK_KEY.set(true);
+        return Some((Some(VoiceInput::Key(true)), true));
+    }
+    if up && TALK_KEY.get() && [VK_SPACE, VK_CONTROL, VK_LCONTROL, VK_RCONTROL].contains(&vk) {
+        TALK_KEY.set(false);
+        return Some((Some(VoiceInput::Key(false)), vk == VK_SPACE));
+    }
+    if down && vk == VK_ESCAPE && !ctrl && !shift && !alt && voice::claims_escape() {
+        return Some((Some(VoiceInput::Escape), true));
+    }
+    let modifier = [VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_MENU, VK_LMENU, VK_RMENU].contains(&vk);
+    if down && !modifier && voice::speaking() {
+        // Stops the reading; the key still does what it does.
+        voice::set_speaking(false);
+        return Some((Some(VoiceInput::StopSpeaking), false));
+    }
+    None
 }
 
 fn command_for_key(vk: VIRTUAL_KEY) -> Option<Command> {
