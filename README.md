@@ -46,6 +46,7 @@ cargo run
 | `src/main.rs` | Picks the platform and starts it |
 | `src/browser.rs` | The browser itself, the same on both systems: tabs, spaces, pinning, archiving, split view, layout and the sidebar slide, UI messaging, tab sleeping, fullscreen. Everything native goes through `platform::Host` (the window, its panes, timers) and `platform::View` (one webview) |
 | `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop) |
+| `src/voice/` | Voice: the dictation state machine over a `Recognizer` trait (`mod.rs`, unit tested), SAPI on Windows (`win.rs`), the Speech framework and AVFAudio on macOS (`mac.rs`); `src/browser/voice_run.rs` connects it to the hotkey, the pages and the agent; `ui/dictation.js` fills the field. `macos/Info.plist` (embedded by build.rs) holds the reasons macOS shows for the microphone and speech recognition |
 | `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
 | `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
 | `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), Sign in with ChatGPT (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`) |
@@ -193,6 +194,14 @@ cargo run
   It never touches password fields, the ChatGPT sign-in tab, or the browser's own pages. Enter
   answers yes to a question, Esc no.
 - **Chats:** the chat menu (the panel's title) starts a new chat or reopens one of the last 20.
+- **Voice:** hold Ctrl+Space (⌃Space on macOS) or the microphone button in the panel or the
+  command bar to talk; let go and the words, shown as they're heard, are sent after 2 seconds
+  (any key or a click in the box keeps them for editing). A click toggles listening on. While
+  the agent works, saying "stop" stops it; approvals still need a key or a click. Speech is
+  turned into text on this computer (SAPI's desktop recognizer on Windows, the Speech
+  framework with on-device recognition on macOS); the microphone is the app's, never a web
+  page's. The model menu turns on **Read answers aloud** and off **Send after speaking**
+  (`voice.json` in the profile).
 
 ### Spaces, pinned tabs and the archive
 
@@ -292,6 +301,7 @@ bookmarks and session. What's different:
 | Ctrl+S | ⌘S | Hide / show the sidebar |
 | Ctrl+J | ⌘J | Open / close the agent panel |
 | Esc | Esc | While the agent works: stop it (or answer "no" to its question) |
+| Ctrl+Space (hold) | ⌃Space (hold) | Talk to the agent (into the command bar when it's open, else the panel) |
 | F11 | ⌃⌘F | Full screen |
 | Ctrl+F, Ctrl+P, Ctrl+plus/minus | | Find, print, zoom (built into WebView2; not on macOS yet) |
 |  | ⌘Q, ⌘M, ⌘H | Quit, minimize, hide (macOS menus) |

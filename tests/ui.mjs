@@ -234,6 +234,81 @@ await check("an empty archive says so", async () => {
   await deliver(bar, { type: "closed" });
 });
 
+// ------------------------------------------------------------------ command bar: voice
+const dict = (over = {}) => ({ type: "dictation", state: "idle", seq: 0, text: "", partial: "", keep: true, sendIn: 0, error: null, note: null, notice: null, key: "Ctrl+Space", ...over });
+const greyAndText = (page, ghostSel) => page.evaluate((g) => {
+  const p = document.querySelector(`${g} .partial`);
+  const ghost = document.querySelector(g);
+  return { ghost: !ghost.hidden, partial: p ? p.textContent : null,
+    grey: p ? getComputedStyle(p).color !== getComputedStyle(ghost).color : null };
+}, ghostSel);
+
+await check("command bar voice: the mic sits at the end of the box; holding it sends voice on, then off", async () => {
+  await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
+  const [mic, q] = [await rect(bar, "#mic"), await rect(bar, "#query")];
+  if (!(mic.left >= q.right && mic.width >= 24 && mic.height >= 24)) throw new Error(JSON.stringify({ mic, q }));
+  const before = (await sent(bar)).length;
+  await bar.mouse.move(mic.left + mic.width / 2, mic.top + mic.height / 2);
+  await bar.mouse.down();
+  eq((await sent(bar)).slice(before).filter((m) => m.cmd === "voice"), [{ cmd: "voice", on: true }]);
+  eq(await bar.evaluate(() => document.activeElement.id), "query", "focus stays in the box");
+  await bar.mouse.up();
+  eq((await sent(bar)).slice(before).filter((m) => m.cmd === "voice"), [{ cmd: "voice", on: true }, { cmd: "voice", on: false }]);
+  eq(await bar.evaluate(() => document.querySelector("#mic").title), "Hold to talk to the agent (Ctrl+Space), or click");
+});
+
+await check("command bar voice: heard words fill the box (grey until final), the status shows, and the countdown asks the agent", async () => {
+  await deliver(bar, dict({ state: "listening", seq: 4, partial: "weather in", notice: "Speech is turned into text on this computer." }));
+  eq(await bar.evaluate(() => [query.value, query.readOnly, document.querySelector("#mic").classList.contains("on")]), ["weather in", true, true]);
+  eq(await greyAndText(bar, "#cmd-ghost"), { ghost: true, partial: "weather in", grey: true });
+  eq(await bar.evaluate(() => document.querySelector("#voice-bar").innerText.trim()), "Listening… Speech is turned into text on this computer.");
+  const h = await lastSent(bar, "height");
+  if (!h || h.height < 58 + 24) throw new Error(`the window grows for the status line: ${JSON.stringify(h)}`);
+  await deliver(bar, dict({ state: "listening", seq: 4, text: "Weather in Lisbon this weekend", partial: "" }));
+  eq((await greyAndText(bar, "#cmd-ghost")).ghost, false);
+  eq(await bar.evaluate(() => items.some((i) => i.kind === "ask")), true, "it lists asking the agent too");
+  await deliver(bar, dict({ state: "countdown", seq: 4, text: "Weather in Lisbon this weekend", sendIn: 2 }));
+  eq(await bar.evaluate(() => [query.readOnly, document.querySelector("#voice-bar").textContent.trim()]), [false, "Sending in 2 sEdit"]);
+  await deliver(bar, dict({ state: "idle", seq: 4, text: "Weather in Lisbon this weekend", submit: true }));
+  eq(await lastSent(bar, "ask"), { cmd: "ask", text: "Weather in Lisbon this weekend" }, "asks, not searches");
+  await deliver(bar, { type: "closed" });
+  eq(await bar.evaluate(() => [query.value, query.readOnly, document.querySelector("#voice-bar").hidden, document.querySelector("#mic").classList.contains("on")]), ["", false, true, false]);
+});
+
+await check("command bar voice: during the countdown a key edits, Esc keeps it, Enter asks now", async () => {
+  for (const key of ["a", "Escape", "Enter"]) {
+    await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
+    await deliver(bar, dict({ state: "countdown", seq: 5, text: "open my calendar", sendIn: 2 }));
+    const before = (await sent(bar)).length;
+    await bar.focus("#query");
+    await bar.keyboard.press(key);
+    const after = (await sent(bar)).slice(before).map((m) => m.cmd).filter((c) => !["query", "height", "present"].includes(c));
+    if (key === "Enter") eq(after, ["voiceEdit", "ask"], key);
+    else eq(after, ["voiceEdit"], key);
+    // The host's idle state for that dictation no longer touches the box.
+    await deliver(bar, dict({ state: "idle", seq: 5, text: "open my calendar" }));
+    if (key === "a") eq(await bar.evaluate(() => query.value), "open my calendara", key);
+    if (key === "Escape") eq(await bar.evaluate(() => [query.value, document.querySelector("#voice-bar").hidden]), ["open my calendar", true], key);
+    await deliver(bar, { type: "closed" });
+  }
+});
+
+await check("command bar voice: Esc while listening cancels the dictation, not the bar; an error offers the setting", async () => {
+  await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
+  await deliver(bar, dict({ state: "listening", seq: 6, partial: "hm" }));
+  const before = (await sent(bar)).length;
+  await bar.focus("#query");
+  await bar.keyboard.press("Escape");
+  eq((await sent(bar)).slice(before).map((m) => m.cmd).filter((c) => c !== "present"), ["voiceEscape"]);
+  await deliver(bar, dict({ state: "idle", seq: 6, keep: false }));
+  eq(await bar.evaluate(() => query.value), "");
+  await deliver(bar, dict({ state: "idle", seq: 7, keep: false, error: { text: "No microphone found.", settings: "microphone" } }));
+  eq(await bar.evaluate(() => [document.querySelector("#voice-bar").classList.contains("error"), document.querySelector("#voice-bar").textContent.trim()]), [true, "No microphone found.Open settings"]);
+  await bar.click("#voice-bar button");
+  eq(await lastSent(bar, "openSettings"), { cmd: "openSettings", page: "microphone" });
+  await deliver(bar, { type: "closed" });
+});
+
 // ------------------------------------------------------------------ sidebar
 const ui = await newPage("chrome.html", 256, 800);
 const tab = (id, extra = {}) => ({ id, title: `Tab ${id}`, url: `https://t${id}.example/`, favicon: "", loading: false,
@@ -1214,6 +1289,144 @@ await check("agent dock: in a card only 160 wide the buttons still fit", async (
   await page.close();
 });
 
+await check("agent voice: the mic sits left of Send; holding it talks; keyboard Enter on it is a click", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  const [mic, sendBtn] = [await rect(page, "#mic"), await rect(page, "#send")];
+  if (!(mic.right <= sendBtn.left && Math.abs(mic.top - sendBtn.top) < 2)) throw new Error(JSON.stringify({ mic, sendBtn }));
+  await page.click("#input");
+  await page.mouse.move(mic.left + 16, mic.top + 16);
+  await page.mouse.down();
+  eq((await sent(page)).filter((m) => m.cmd === "voice"), [{ cmd: "voice", on: true }]);
+  eq(await page.evaluate(() => document.activeElement.id), "input", "the caret stays in the field");
+  await page.mouse.up();
+  eq((await sent(page)).filter((m) => m.cmd === "voice").pop(), { cmd: "voice", on: false });
+  await page.focus("#mic");
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).filter((m) => m.cmd === "voice").slice(-2), [{ cmd: "voice", on: true }, { cmd: "voice", on: false }]);
+  eq(await page.evaluate(() => document.querySelector("#mic").title), "Hold to talk (Ctrl+Space), or click");
+  await page.close();
+});
+
+await check("agent voice: heard words go after what was typed, grey until final; then the countdown sends the field", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  await page.click("#input");
+  await page.keyboard.type("About this page:");
+  await deliver(page, dict({ state: "listening", seq: 1, partial: "go through", notice: "Speech is turned into text on this computer.", settings: { speak: false, autoSend: true } }));
+  eq(await page.evaluate(() => [document.querySelector("#input").value, document.querySelector("#input").readOnly, document.querySelector("#mic").classList.contains("on"), document.querySelector("#mic").getAttribute("aria-pressed")]),
+    ["About this page: go through", true, true, "true"]);
+  eq(await greyAndText(page, "#ghost"), { ghost: true, partial: "go through", grey: true });
+  // The ghost lies exactly over the field, so the words don't jump when they turn final.
+  const [g, f] = [await rect(page, "#ghost"), await rect(page, "#input")];
+  eq([g.left, g.top, g.width], [f.left, f.top, f.width], "ghost over field");
+  eq(await page.evaluate(() => [...document.querySelectorAll("#voice-bar .line")].map((l) => l.textContent.trim())), ["Listening…Esc", "Speech is turned into text on this computer."]);
+  // Typing Enter while it still listens sends nothing.
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).filter((m) => m.cmd === "send").length, 0);
+  await deliver(page, dict({ state: "finishing", seq: 1, text: "Go through my unread email.", partial: "" }));
+  eq(await page.evaluate(() => [document.querySelector("#input").value, document.querySelector("#input").classList.contains("ghosted")]), ["About this page: Go through my unread email.", false]);
+  eq((await greyAndText(page, "#ghost")).ghost, false);
+  await deliver(page, dict({ state: "countdown", seq: 1, text: "Go through my unread email.", sendIn: 2 }));
+  eq(await page.evaluate(() => [document.querySelector("#input").readOnly, document.querySelector("#mic").classList.contains("on"), document.querySelector("#voice-bar").innerText.trim()]), [false, false, "Sending in 2 s · Edit"]);
+  await deliver(page, dict({ state: "countdown", seq: 1, text: "Go through my unread email.", sendIn: 1 }));
+  eq(await page.evaluate(() => document.querySelector("#voice-bar").innerText.trim()), "Sending in 1 s · Edit");
+  await deliver(page, dict({ state: "idle", seq: 1, text: "Go through my unread email.", submit: true }));
+  eq((await sent(page)).filter((m) => m.cmd === "send"), [{ cmd: "send", text: "About this page: Go through my unread email." }]);
+  eq(await page.evaluate(() => [document.querySelector("#input").value, document.querySelector("#voice-bar").hidden]), ["", true]);
+  // The same state again (a setting changed) doesn't send twice.
+  await deliver(page, dict({ state: "idle", seq: 1, text: "Go through my unread email.", submit: true }));
+  eq((await sent(page)).filter((m) => m.cmd === "send").length, 1);
+  await page.close();
+});
+
+await check("agent voice: a key, a click in the field or Edit stops the countdown and keeps the text", async () => {
+  for (const how of ["key", "click", "edit"]) {
+    const page = await newPage("agent.html", 380, 760);
+    await deliver(page, agentState());
+    await deliver(page, dict({ state: "countdown", seq: 2, text: "compare these", sendIn: 2 }));
+    if (how === "key") {
+      await page.focus("#input");
+      await page.keyboard.press("End");
+      await page.keyboard.type(" two");
+    } else if (how === "click") await page.click("#input");
+    else await page.click("#voice-bar [data-voice-edit]");
+    eq((await sent(page)).filter((m) => m.cmd === "voiceEdit").length, 1, how);
+    await deliver(page, dict({ state: "idle", seq: 2, text: "compare these" }));
+    eq(await page.evaluate(() => document.querySelector("#input").value), how === "key" ? "compare these two" : "compare these", how);
+    eq((await sent(page)).filter((m) => m.cmd === "send").length, 0, how);
+    await page.close();
+  }
+});
+
+await check("agent voice: Esc while listening cancels and puts the field back; it doesn't stop the agent", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ phase: "acting", chat: { id: 1, title: "", rows: steps } }));
+  await page.click("#input");
+  await page.keyboard.type("draft");
+  await deliver(page, dict({ state: "listening", seq: 3, text: "never", partial: "mind" }));
+  await page.keyboard.press("Escape");
+  const cmds = (await sent(page)).map((m) => m.cmd);
+  eq([cmds.includes("voiceEscape"), cmds.includes("stop")], [true, false]);
+  await deliver(page, dict({ state: "idle", seq: 3, keep: false }));
+  eq(await page.evaluate(() => [document.querySelector("#input").value, document.querySelector("#input").readOnly]), ["draft", false]);
+  // Once it's over, Esc stops the agent again.
+  await page.keyboard.press("Escape");
+  eq((await sent(page)).pop(), { cmd: "stop" });
+  await page.close();
+});
+
+await check("agent voice: permission, microphone and language errors say why and open the setting; no speech says so", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  for (const [error, label] of [
+    [{ text: "The browser isn't allowed to use the microphone.", settings: "microphone" }, "Open settings"],
+    [{ text: "Speech recognition on this computer isn't installed for your language.", settings: "speech" }, "Open settings"],
+    [{ text: "Speech recognition stopped working: audio device lost", settings: null }, null],
+  ]) {
+    await deliver(page, dict({ state: "idle", seq: 9, keep: false, error }));
+    eq(await page.evaluate(() => document.querySelector("#voice-bar .error span").textContent), error.text + (label ? ` ${label}` : ""));
+    if (label) {
+      await page.click("#voice-bar [data-settings]");
+      eq((await sent(page)).pop(), { cmd: "openSettings", page: error.settings });
+    }
+  }
+  await deliver(page, dict({ state: "idle", seq: 10, keep: false, note: "Didn't catch that." }));
+  eq(await page.evaluate(() => document.querySelector("#voice-bar").innerText.trim()), "Didn't catch that.");
+  await deliver(page, dict({ state: "idle", seq: 0 }));
+  eq(await page.evaluate(() => document.querySelector("#voice-bar").hidden), true);
+  await page.close();
+});
+
+await check("agent voice: words for the command bar don't touch the panel", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  // The host sends the page that isn't the target an idle state with no words.
+  await deliver(page, dict({ state: "idle", seq: 0 }));
+  await page.click("#input");
+  await page.keyboard.type("mine");
+  await deliver(page, dict({ state: "idle", seq: 0 }));
+  eq(await page.evaluate(() => [document.querySelector("#input").value, document.querySelector("#mic").classList.contains("on")]), ["mine", false]);
+  await page.close();
+});
+
+await check("agent voice: the model menu has Read answers aloud and Send after speaking", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  await deliver(page, dict({ settings: { speak: false, autoSend: true } }));
+  await page.click("#model");
+  const items = await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].map((b) => [b.innerText.trim(), !!b.querySelector(".tick svg"), b.disabled]));
+  const find = (l) => items.find((i) => i[0] === l);
+  eq([find("Speech to text on this computer"), find("Send after speaking"), find("Read answers aloud")],
+    [["Speech to text on this computer", true, true], ["Send after speaking", true, false], ["Read answers aloud", false, false]]);
+  await page.click("#menu .mi:has-text('Read answers aloud')");
+  eq((await sent(page)).pop(), { cmd: "voiceSetting", name: "speak", on: true });
+  await page.click("#model");
+  await page.click("#menu .mi:has-text('Send after speaking')");
+  eq((await sent(page)).pop(), { cmd: "voiceSetting", name: "autoSend", on: false });
+  await page.close();
+});
+
 await check("agent: talks to the macOS host through window.ipc", async () => {
   const page = await macHostPage("agent.html", 380, 760);
   eq((await ipc(page))[0], { cmd: "ready" });
@@ -1222,6 +1435,23 @@ await check("agent: talks to the macOS host through window.ipc", async () => {
   await page.click("#close");
   eq((await ipc(page)).pop(), { cmd: "close" });
   await page.close();
+});
+
+await check("voice: the command bar's mic and the panel's dictation work through the macOS host", async () => {
+  const page = await macHostPage("command.html", 680, 400);
+  await receive(page, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
+  await receive(page, dict({ key: "⌃Space" }));
+  eq(await page.evaluate(() => document.querySelector("#mic").title), "Hold to talk to the agent (⌃Space), or click");
+  await page.dispatchEvent("#mic", "click", { detail: 0 });
+  eq((await ipc(page)).filter((m) => m.cmd === "voice"), [{ cmd: "voice", on: true }, { cmd: "voice", on: false }]);
+  await receive(page, dict({ state: "listening", seq: 1, partial: "hello" }));
+  eq(await page.evaluate(() => query.value), "hello");
+  await page.close();
+  const panel = await macHostPage("agent.html", 380, 760);
+  await receive(panel, agentState());
+  await receive(panel, dict({ state: "listening", seq: 1, text: "hi", key: "⌃Space" }));
+  eq(await panel.evaluate(() => [document.querySelector("#input").value, document.querySelector("#mic").title]), ["hi", "Stop listening (⌃Space)"]);
+  await panel.close();
 });
 
 await check("no script errors", async () => eq(errors, []));

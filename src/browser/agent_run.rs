@@ -196,6 +196,12 @@ impl AgentUi {
         self.phase != Phase::Idle
     }
 
+    /// The composer is there to take a message (the agent is set up).
+    pub fn ready_for_input(&mut self) -> bool {
+        self.ensure_creds();
+        !self.needs_setup()
+    }
+
     pub fn is_signin_tab(&self, id: TabId) -> bool {
         self.signin.as_ref().is_some_and(|s| s.tab == Some(id))
     }
@@ -317,7 +323,7 @@ impl Browser {
         self.set_agent_open(!self.agent.open);
     }
 
-    fn set_agent_open(&mut self, open: bool) {
+    pub(super) fn set_agent_open(&mut self, open: bool) {
         self.agent.ensure_creds();
         if open && self.fullscreen {
             self.set_fullscreen(false);
@@ -335,6 +341,7 @@ impl Browser {
             }
             self.ask_for_models();
         } else {
+            self.voice_gone(crate::voice::Target::Panel);
             self.focus_content();
         }
     }
@@ -579,6 +586,7 @@ impl Browser {
                 self.agent.dirty = true;
                 if i == 0 {
                     self.agent.ensure_creds();
+                    self.voice_page_ready(crate::voice::Target::Panel);
                 }
             }
             "send" => {
@@ -703,6 +711,7 @@ impl Browser {
                 }
             }
             "focusPage" => self.focus_content(),
+            "voice" | "voiceEdit" | "voiceEscape" | "voiceSetting" | "openSettings" if i == 0 => self.on_voice_message(crate::voice::Target::Panel, &msg),
             "newChat" | "openChat" => {}
             other => log(&format!("unknown agent command: {other}")),
         }
@@ -1244,6 +1253,10 @@ impl Browser {
         self.host.kill_timer(TIMER_AGENT);
         if let Some(t) = tab {
             self.hide_pointer(t);
+        }
+        // Read the answer aloud (if that's on): only a task that ended with one, not a stop.
+        if let Some(answer) = self.agent.chat.rows.last().filter(|r| matches!(r.kind, RowKind::Text)).map(|r| r.text.clone()) {
+            self.speak_answer(&answer);
         }
         self.agent_changed();
     }

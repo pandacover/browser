@@ -113,6 +113,27 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .fav-blank { width: 14px; height: 14px; flex: none; color: var(--faint); }
 .composer textarea { min-height: 44px; max-height: 160px; border: 0; outline: 0; background: none; resize: none; padding: 4px 2px 0; line-height: 1.45; user-select: text; -webkit-user-select: text; }
 .composer textarea::placeholder { color: var(--muted); }
+/* Dictation: the field's own text goes clear while words are still being heard, and the ghost
+   laid exactly over it draws the same text with those words grey (ui/dictation.js). */
+.composer .field { position: relative; display: flex; flex-direction: column; }
+.composer .ghost { position: absolute; inset: 0; overflow: hidden; pointer-events: none; padding: 4px 2px 0; line-height: 1.45; white-space: pre-wrap; overflow-wrap: break-word; color: var(--text); }
+.composer .ghost .partial, .cmd-ghost .partial { color: var(--faint); }
+.composer textarea.ghosted { color: transparent; caret-color: var(--text); }
+.composer textarea[readonly] { caret-color: transparent; }
+.mic { width: 32px; height: 32px; flex: none; border-radius: 50%; display: grid; place-items: center; color: var(--text-soft); transition: background-color 120ms, color 120ms; }
+.mic:hover { background: var(--hover); color: var(--text); }
+.mic svg { width: 16px; height: 16px; }
+.mic.on { background: var(--close-hover); color: #fff; animation: mic-pulse 1.4s var(--ease) infinite; }
+.mic.on:hover { background: var(--close-hover); color: #fff; }
+@keyframes mic-pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--close-hover) 45%, transparent); } 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--close-hover) 0%, transparent); } }
+.voice-bar { display: flex; flex-direction: column; gap: 4px; padding: 0 2px; color: var(--muted); font-size: var(--t-s); }
+.voice-bar .line { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.voice-bar .line > span { min-width: 0; }
+.voice-bar svg { width: 14px; height: 14px; flex: none; }
+.voice-bar .rec { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--close-hover); animation: pulse 1.2s var(--ease) infinite; }
+.voice-bar .error { color: var(--close-hover); }
+.voice-bar kbd { margin-left: 2px; }
+.voice-bar .link { color: var(--text); font-size: var(--t-s); font-weight: 500; text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 2px; }
 .composer .row { display: flex; align-items: center; gap: 4px; }
 .composer .grow { flex: 1; }
 .model { min-width: 0; height: 28px; white-space: nowrap; display: inline-flex; align-items: center; gap: 7px; padding: 0 8px 0 6px; border-radius: var(--r); color: var(--muted); font-size: var(--t-s); overflow: hidden; transition: background-color 120ms, color 120ms; }

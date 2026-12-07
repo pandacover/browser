@@ -12,6 +12,7 @@ mod browser;
 mod library;
 mod session;
 mod theme;
+mod voice;
 
 #[cfg(windows)]
 #[path = "win/mod.rs"]

@@ -29,11 +29,16 @@
     <div id="transcript" class="transcript" role="log" aria-live="polite" hidden></div>
     <form id="composer" class="composer" autocomplete="off" hidden>
       <div id="ctx-row" class="ctx-row" hidden><span class="ctx" id="ctx"></span></div>
-      <textarea id="input" rows="2" spellcheck="true" aria-label="Message the agent"></textarea>
+      <div class="field">
+        <div id="ghost" class="ghost" aria-hidden="true" hidden></div>
+        <textarea id="input" rows="2" spellcheck="true" aria-label="Message the agent"></textarea>
+      </div>
+      <div id="voice-bar" class="voice-bar" role="status" hidden></div>
       <div class="row">
         <button id="model" type="button" class="model" aria-haspopup="menu"></button>
         <span class="grow"></span>
         <button id="stop" type="button" class="stop" hidden><span class="sq"></span>Stop<kbd>Esc</kbd></button>
+        <button id="mic" type="button" class="mic" aria-label="Talk" aria-pressed="false"></button>
         <button id="send" type="submit" class="send" aria-label="Send" disabled></button>
       </div>
     </form>
@@ -42,6 +47,7 @@
 
   <section id="dock" class="dock" hidden></section>
 
+  <script src="dictation.js"></script>
   <script src="agent.js"></script>
 </body>
 </html>

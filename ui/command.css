@@ -29,6 +29,25 @@ html, body {
   -webkit-user-select: text;
 }
 #query::placeholder { color: var(--faint); }
+
+/* Dictation (ui/dictation.js): what's still being heard shows grey in the ghost laid over the
+   box, whose own text goes clear meanwhile. */
+.cmd-field { flex: 1; min-width: 0; height: 100%; position: relative; display: flex; }
+.cmd-ghost { position: absolute; inset: 0; display: flex; align-items: center; overflow: hidden; white-space: pre; pointer-events: none; font: 16px var(--ui); color: var(--text); }
+.cmd-ghost .partial { color: var(--faint); }
+#query.ghosted { color: transparent; }
+#query[readonly] { caret-color: transparent; }
+.mic { width: 30px; height: 30px; flex: none; margin-right: -6px; border-radius: 50%; display: grid; place-items: center; color: var(--muted); transition: background-color 120ms, color 120ms; }
+.mic:hover { background: var(--hover); color: var(--text); }
+.mic svg { width: 16px; height: 16px; }
+.mic.on { background: var(--close-hover); color: #fff; animation: mic-pulse 1.4s var(--ease) infinite; }
+@keyframes mic-pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--close-hover) 45%, transparent); } 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--close-hover) 0%, transparent); } }
+.voice-bar { height: 30px; display: flex; align-items: center; gap: 7px; padding: 0 18px 8px 48px; margin-top: -6px; color: var(--muted); font-size: var(--t-s); white-space: nowrap; overflow: hidden; }
+.voice-bar[hidden] { display: none; }
+.voice-bar span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.voice-bar .rec { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--close-hover); }
+.voice-bar.error { color: var(--close-hover); }
+.voice-bar button { flex: none; color: var(--text); font-weight: 500; text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 2px; }
 #query::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); }
 
 #results {

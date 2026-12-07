@@ -11,6 +11,10 @@
 // chooseModel {model} | effort {effort} | newChat | openChat {id} | close | open | showMe |
 // openLink {url} | size {width, height} (dock) | focusPage.
 // Keys never come back from the host: setup only shows "…4f2a".
+//
+// Voice (ui/dictation.js): the host also sends {type:"dictation", ..., settings:{speak,
+// autoSend}}; we send voice {on} | voiceEdit | voiceEscape | voiceSetting {name, on} |
+// openSettings {page}. The microphone is recorded by the host, never by this page.
 
 const host = window.chrome.webview;
 const send = (cmd, extra = {}) => host.postMessage(JSON.stringify({ cmd, ...extra }));
@@ -36,6 +40,7 @@ const I = {
   globe: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c-2.1 2.4-2.1 9.6 0 12M8 2c2.1 2.4 2.1 9.6 0 12"/></svg>',
   swap: '<svg viewBox="0 0 16 16"><path d="M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13"/></svg>',
   read: '<svg viewBox="0 0 16 16"><path d="M3.75 2.75h5.5l3 3v7.5h-8.5zM9.25 2.75v3h3M6 8.5h4M6 10.75h2.75"/></svg>',
+  mic: '<svg viewBox="0 0 16 16"><rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25"/><path d="M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25V14"/></svg>',
 };
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -48,6 +53,7 @@ let lastFocus = 0;
 let unfolded = new Set(); // step groups the user opened
 let folded = new Set(); // ...or closed
 let setupChoice = ""; // which key form is open
+let voice = null; // the last dictation message
 
 // ------------------------------------------------------------------ helpers
 
@@ -290,12 +296,54 @@ function fit() {
 }
 
 function submit() {
+  if (dictation.listening) return; // the words aren't all in yet
   const input = $("#input");
   const text = input.value.trim();
   if (!text) return;
   send("send", { text });
   input.value = "";
   fit();
+}
+
+// ------------------------------------------------------------------ voice
+
+const dictation = dictationField({ field: $("#input"), ghost: $("#ghost"), changed: fit, submit });
+
+function renderVoice() {
+  const m = voice;
+  const mic = $("#mic");
+  const on = dictation.listening;
+  mic.classList.toggle("on", on);
+  mic.setAttribute("aria-pressed", String(on));
+  // The host names the key as its system writes it (Ctrl+Space, ⌃Space).
+  const key = m?.key || (MAC ? "⌃Space" : "Ctrl+Space");
+  mic.title = on ? `Stop listening (${key})` : `Hold to talk (${key}), or click`;
+  const st = dictationStatus(m);
+  const lines = [];
+  if (st) {
+    if (st.kind === "listening" || st.kind === "finishing") lines.push(`<div class="line"><span class="rec"></span><span>${esc(st.text)}…</span><kbd>Esc</kbd></div>`);
+    else if (st.kind === "countdown") lines.push(`<div class="line"><span>${esc(st.text)} · <button type="button" class="link" data-voice-edit>Edit</button></span></div>`);
+    else if (st.kind === "error") lines.push(`<div class="line error">${I.warn}<span>${esc(st.text)}${st.settings ? ` <button type="button" class="link" data-settings="${esc(st.settings)}">Open settings</button>` : ""}</span></div>`);
+    else lines.push(`<div class="line"><span>${esc(st.text)}</span></div>`);
+    if (st.notice) lines.push(`<div class="line notice">${I.shield}<span>${esc(st.notice)}</span></div>`);
+  }
+  const bar = $("#voice-bar");
+  const html = lines.join("");
+  if (bar._html !== html) {
+    bar.innerHTML = html;
+    bar._html = html;
+  }
+  bar.hidden = !html;
+}
+
+/** A key or a click in the field during the countdown: keep the text, don't send it. */
+function voiceEdit() {
+  if (dictation.takeBack()) {
+    send("voiceEdit");
+    renderVoice();
+    return true;
+  }
+  return false;
 }
 
 // ------------------------------------------------------------------ dock
@@ -383,6 +431,13 @@ function modelMenu() {
     items.push("-", { heading: "Effort" });
     for (const e of s.efforts) items.push({ label: e[0].toUpperCase() + e.slice(1), on: e === s.effort, run: () => send("effort", { effort: e }) });
   }
+  const vs = voice?.settings;
+  if (vs) {
+    items.push("-", { heading: "Voice" });
+    items.push({ label: "Speech to text on this computer", on: true, disabled: true, run: () => {} });
+    items.push({ label: "Send after speaking", on: vs.autoSend, run: () => send("voiceSetting", { name: "autoSend", on: !vs.autoSend }) });
+    items.push({ label: "Read answers aloud", on: vs.speak, run: () => send("voiceSetting", { name: "speak", on: !vs.speak }) });
+  }
   items.push("-", { label: "Change what runs the agent", icon: I.swap, run: () => send("changeProvider") });
   openMenu($("#model"), items);
 }
@@ -430,6 +485,10 @@ host.addEventListener("message", (e) => {
   if (msg && msg.type === "state") {
     state = msg;
     render();
+  } else if (msg && msg.type === "dictation") {
+    voice = msg;
+    dictation.update(msg);
+    renderVoice();
   }
 });
 
@@ -441,7 +500,11 @@ document.addEventListener("click", (e) => {
   }
   if (!el.closest("#menu")) closeMenu();
   const d = el.dataset;
-  if (d.approve) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), yes: d.approve === "yes" });
+  if (d.voiceEdit !== undefined) {
+    voiceEdit();
+    $("#input").focus();
+  } else if (d.settings) send("openSettings", { page: d.settings });
+  else if (d.approve) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), yes: d.approve === "yes" });
   else if (d.undo) send("undo", { id: Number(d.undo) });
   else if (d.fold) {
     const g = el.closest(".steps");
@@ -475,6 +538,11 @@ document.addEventListener("submit", (e) => {
 });
 
 $("#input").addEventListener("input", fit);
+$("#input").addEventListener("mousedown", voiceEdit);
+$("#input").addEventListener("scroll", () => {
+  $("#ghost").scrollTop = $("#input").scrollTop;
+});
+holdToTalk($("#mic"), send);
 $("#input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
@@ -498,6 +566,15 @@ $("#stop").addEventListener("click", () => send("stop"));
 // Enter answers yes to a question on screen, Esc no (or closes a menu). Esc also stops the
 // agent while it works (the host catches it everywhere else).
 document.addEventListener("keydown", (e) => {
+  // Dictation first: Esc cancels it (the host usually takes Esc before us), any other key
+  // during the countdown keeps the text for editing.
+  if (e.key === "Escape" && (dictation.listening || dictation.counting)) {
+    e.preventDefault();
+    if (dictation.counting) voiceEdit();
+    else send("voiceEscape");
+    return;
+  }
+  if (!["Control", "Shift", "Alt", "Meta"].includes(e.key) && voiceEdit()) return;
   if (e.key === "Escape" && !$("#menu").hidden) {
     e.preventDefault();
     closeMenu();
@@ -523,4 +600,6 @@ $("#close").innerHTML = I.x;
 $("#close").title = `Close (${keyLabel("Ctrl+J")})`;
 $("#chats").insertAdjacentHTML("beforeend", I.chev);
 $("#send").innerHTML = I.up;
+$("#mic").innerHTML = I.mic;
+renderVoice();
 send("ready");

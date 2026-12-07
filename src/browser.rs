@@ -30,6 +30,9 @@
 
 mod agent_run;
 mod tools;
+mod voice_run;
+
+pub use voice_run::VoiceInput;
 
 use std::{
     cell::{Cell, RefCell},
@@ -233,6 +236,8 @@ pub enum Event {
     NewTabMessage(TabId, String),
     /// From a worker thread (a model request, a sign-in).
     Agent(WorkerEvent),
+    /// The hold-to-talk key, Esc or focus for dictation, or what the recognizer heard.
+    Voice(VoiceInput),
 }
 
 /// The browser's own HTML surfaces.
@@ -365,6 +370,10 @@ pub fn drain_events() {
     if !from_workers.is_empty() {
         QUEUE.with(|q| q.borrow_mut().extend(from_workers.into_iter().map(Event::Agent)));
     }
+    let heard = crate::voice::drain();
+    if !heard.is_empty() {
+        QUEUE.with(|q| q.borrow_mut().extend(heard.into_iter().map(|r| Event::Voice(VoiceInput::Report(r)))));
+    }
     loop {
         let Some(event) = QUEUE.with(|q| q.borrow_mut().pop_front()) else {
             break;
@@ -468,6 +477,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         retiring_rects: [Rect::default(); 2],
         closing: Vec::new(),
         agent: agent_run::AgentUi::load(),
+        voice: voice_run::VoiceUi::load(),
         archived_flash: None,
     };
 
@@ -728,6 +738,7 @@ pub struct Browser {
     closing: Vec<Retiring>,
     /// The agent, its panel and dock.
     agent: agent_run::AgentUi,
+    voice: voice_run::VoiceUi,
     /// How many tabs were just archived for being left alone, and when.
     archived_flash: Option<(usize, Instant)>,
 }
@@ -778,6 +789,7 @@ impl Browser {
             Event::Script(req, result) => self.on_script(req, result),
             Event::NewTabMessage(id, msg) => self.on_new_tab_message(id, &msg),
             Event::Agent(ev) => self.on_worker(ev),
+            Event::Voice(input) => self.on_voice_input(input),
             Event::TabUpdated(id) => self.refresh_tab(id),
             Event::TabNavigating(id, uri) => {
                 if let Some(tab) = self.tab_mut(id) {
@@ -1190,6 +1202,7 @@ impl Browser {
         match msg["cmd"].as_str().unwrap_or_default() {
             "ready" => {
                 self.command_ready = true;
+                self.voice_page_ready(crate::voice::Target::CommandBar);
                 if let Some(mode) = self.command_pending.take() {
                     self.open_command_bar(mode);
                 }
@@ -1252,6 +1265,7 @@ impl Browser {
                 self.run_palette_action(&name);
             }
             "close" => self.close_command_bar(true),
+            "voice" | "voiceEdit" | "voiceEscape" | "openSettings" => self.on_voice_message(crate::voice::Target::CommandBar, &msg),
             other => log(&format!("unknown command bar command: {other}")),
         }
     }
@@ -1322,6 +1336,7 @@ impl Browser {
             return;
         }
         self.command_open = false;
+        self.voice_gone(crate::voice::Target::CommandBar);
         if self.command_shown {
             self.command_shown = false;
             self.host.hide_command_window();
@@ -1378,6 +1393,7 @@ impl Browser {
     /// per batch of events. A page that isn't ready yet asks for the state when it is.
     fn flush_ui_state(&mut self) {
         self.flush_agent();
+        self.flush_voice();
         if !self.ui_dirty {
             return;
         }
@@ -2792,6 +2808,7 @@ impl Browser {
                 self.finish_swap();
             }
             TIMER_AGENT => self.agent_tick(),
+            voice_run::TIMER_VOICE => self.voice_tick(),
             _ => {}
         }
         // Called straight from the timer, outside the event queue.
