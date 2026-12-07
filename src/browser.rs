@@ -48,6 +48,8 @@ use std::{
 
 use serde_json::{Value, json};
 
+use agent_run::TaskId;
+
 use crate::{
     actions::SPACE_COLORS,
     agent::{files::DownloadState, worker::WorkerEvent},
@@ -72,6 +74,8 @@ const RAIL_DIP: i32 = 6;
 const TOOLBAR_HEIGHT_DIP: i32 = 52;
 /// The agent panel, beside the page in the last card.
 const AGENT_PANEL_DIP: i32 = 372;
+/// The smallest size a parked agent tab lays out at (`Browser::park_bounds`).
+const PARK_MIN_DIP: (i32, i32) = (1280, 800);
 /// The seam between the two cards of a split: the window's color shows through it as a
 /// hairline, so two pages (or toolbars) of the same color don't run into each other.
 const SPLIT_DIVIDER_DIP: i32 = 1;
@@ -380,6 +384,56 @@ fn aging(now: u64, last_used: u64, archive_after: u64) -> f64 {
     (f.min(1.0) * 10.0).floor() / 10.0
 }
 
+// Which tabs to archive, suspend, close, park and save (spec 08's agent tabs), over plain tab
+// data so they're testable without a window. `keep` is what must stay: tabs on screen, each
+// space's shown tab, tabs a busy task holds.
+
+/// Today tabs left alone for `after` seconds go to the archive. Not pinned tabs, tabs playing
+/// sound, tabs in `keep`, or agent tabs (those close on their own, `expired_agent_tabs`).
+fn idle_tabs(tabs: &[Tab], now: u64, after: u64, keep: &[TabId]) -> Vec<TabId> {
+    tabs.iter()
+        .filter(|t| {
+            t.pin.is_none()
+                && t.owner.is_none()
+                && !t.audible
+                && !keep.contains(&t.id)
+                && now.saturating_sub(t.last_used) >= after
+        })
+        .map(|t| t.id)
+        .collect()
+}
+
+/// Tabs idle for `after` that can be frozen: not in `keep`, not frozen (or freezing) already.
+fn suspendable(tabs: &[Tab], now: Instant, after: Duration, keep: &[TabId]) -> Vec<TabId> {
+    tabs.iter()
+        .filter(|t| !keep.contains(&t.id) && !t.suspended && !t.suspending && now.duration_since(t.last_active) >= after)
+        .map(|t| t.id)
+        .collect()
+}
+
+/// Agent tabs whose time is up (`agent_until`), unless in `keep` (a task works in it again, or
+/// it's on screen).
+fn expired_agent_tabs(tabs: &[Tab], now: Instant, keep: &[TabId]) -> Vec<TabId> {
+    tabs.iter()
+        .filter(|t| t.owner.is_some() && t.agent_until.is_some_and(|u| now >= u) && !keep.contains(&t.id))
+        .map(|t| t.id)
+        .collect()
+}
+
+/// Which tabs to park (held by a task, off screen, with a webview) and which to let go of
+/// (parked, but no longer held or now on screen).
+fn park_changes(tabs: &[Tab], held: &[TabId], shown: &[TabId]) -> (Vec<TabId>, Vec<TabId>) {
+    let park = |t: &Tab| held.contains(&t.id) && !shown.contains(&t.id) && t.view.is_some();
+    let on = tabs.iter().filter(|t| park(t)).map(|t| t.id).collect();
+    let off = tabs.iter().filter(|t| t.parked && !park(t)).map(|t| t.id).collect();
+    (on, off)
+}
+
+/// The tabs the session keeps: not agent tabs.
+fn saved_tabs(tabs: &[Tab]) -> Vec<&Tab> {
+    tabs.iter().filter(|t| t.owner.is_none()).collect()
+}
+
 thread_local! {
     static QUEUE: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static BROWSER: RefCell<Option<Browser>> = const { RefCell::new(None) };
@@ -570,7 +624,7 @@ pub fn shutdown() {
             if let Some(mut browser) = guard.take() {
                 browser.save_session();
                 session::save_library(&mut browser.library);
-                browser.agent.save_chat(true);
+                browser.agent.save_chats(true);
                 browser.agent.shutdown();
                 browser.close_all();
             }
@@ -639,9 +693,47 @@ struct Tab {
     pane: usize,
     /// Last URL counted as a visit in history.
     recorded_url: String,
+    /// An agent tab: opened by this background task, shown in the space's Agent group, muted,
+    /// not saved with the session. `None` for the user's tabs (and once the user keeps it).
+    owner: Option<TaskId>,
+    /// When an agent tab closes by itself: set when its task ends (`AGENT_TAB_LINGER`).
+    agent_until: Option<Instant>,
+    /// Off screen but kept rendering, outside its card (`Browser::park_agent_tabs`).
+    parked: bool,
 }
 
 impl Tab {
+    fn new(id: TabId, url: String, title: String, favicon: String, asleep: bool, space: SpaceId) -> Self {
+        Tab {
+            id,
+            view: None,
+            creating: false,
+            pending_url: Some(url.clone()),
+            bounds: Rect::default(),
+            url,
+            title,
+            favicon,
+            loading: false,
+            can_back: false,
+            can_forward: false,
+            crashed: false,
+            audible: false,
+            muted: false,
+            last_active: Instant::now(),
+            suspended: asleep,
+            suspending: false,
+            background: WHITE,
+            space,
+            pin: None,
+            last_used: now_secs(),
+            pane: 0,
+            recorded_url: String::new(),
+            owner: None,
+            agent_until: None,
+            parked: false,
+        }
+    }
+
     fn page(&self) -> Page {
         Page::new(&self.url, &self.title, &self.favicon)
     }
@@ -1107,6 +1199,17 @@ impl Browser {
                     view.toggle_mute();
                 }
             }
+            // An agent tab's menu: keep it among today's tabs, or stop the task it belongs to.
+            "keepTab" => {
+                if let Some(id) = id {
+                    self.keep_tab(id);
+                }
+            }
+            "stopTask" => {
+                if let Some(task) = msg["task"].as_u64() {
+                    self.stop_task(task, "Stopped.");
+                }
+            }
             "focusContent" => self.focus_content(),
             "toggleSidebar" => self.run(Command::ToggleSidebar),
             "sidebarWidth" => {
@@ -1250,7 +1353,7 @@ impl Browser {
             "agentButton": pane == self.last_pane(),
             "agent": self.agent_button_state(),
             // The agent is working in this card's tab.
-            "running": tab.is_some_and(|t| self.agent_busy_tab() == Some(t.id)),
+            "running": tab.is_some_and(|t| self.agent.working_in(t.id).is_some()),
             "split": self.split_shown().is_some(),
             // The page button: {label} on pages a site skill knows (page_kind.rs).
             "pageItem": tab.map_or(Value::Null, |t| self.page_button(t.id)),
@@ -1329,7 +1432,9 @@ impl Browser {
             "ask" => {
                 let text = msg["text"].as_str().unwrap_or_default().to_string();
                 self.close_command_bar(false);
-                self.ask_from_command_bar(&text, context::Context::mentions(&msg["mentions"]));
+                // "Run in the background": a task of its own that leaves the screen alone.
+                let background = msg["background"].as_bool().unwrap_or(false);
+                self.ask_from_command_bar(&text, context::Context::mentions(&msg["mentions"]), background);
             }
             // The composer's / and @ menus (ui/composer.js).
             "composerItems" | "promptUsed" => {
@@ -1486,12 +1591,8 @@ impl Browser {
         }
         let Some(view) = &self.ui else { return };
         let now = now_secs();
-        // The current space only: pinned tabs, then today tabs.
-        let tabs: Vec<Value> = self
-            .space_order(self.space)
-            .iter()
-            .filter_map(|&id| self.tab(id))
-            .map(|t| {
+        // The current space only: pinned tabs, then today tabs; its agent tabs on their own.
+        let tab_json = |t: &Tab| {
                 let side = self.split.filter(|s| s.has(t.id)).map(|s| if s.left == t.id { "left" } else { "right" });
                 json!({
                     "id": t.id,
@@ -1511,21 +1612,31 @@ impl Browser {
                     // A pinned tab that has wandered off its own page.
                     "awayFromPin": t.pin.as_ref().is_some_and(|p| p.url != t.url),
                     "split": side,
+                    // An agent tab's task (the tab menu's "Stop task").
+                    "task": t.owner,
                     // The agent is working in it, or waiting for the user there.
                     "agent": self.agent_tab_marker(t.id),
                     // What the agent may do on its site (the tab menu's "Agent on this site").
                     "agentSite": self.tab_site_level(&t.url),
                     // How close an unpinned tab is to being archived (0 to 1), so it can fade.
-                    "aging": if t.pin.is_some() { 0.0 } else { aging(now, t.last_used, self.archive_after) },
+                    "aging": if t.pin.is_some() || t.owner.is_some() { 0.0 } else { aging(now, t.last_used, self.archive_after) },
                 })
-            })
-            .collect();
+        };
+        let tabs: Vec<Value> = self.space_order(self.space).iter().filter_map(|&id| self.tab(id)).map(tab_json).collect();
+        let group = self.agent_group(self.space);
+        let agent = json!({
+            "tabs": group.iter().filter_map(|&id| self.tab(id)).map(tab_json).collect::<Vec<_>>(),
+            // Agent tabs a task is working in now.
+            "working": group.iter().filter(|&&id| self.agent.holder(id).is_some()).count(),
+            "canMute": platform::CAN_MUTE,
+        });
         let spaces: Vec<Value> =
             self.spaces.iter().map(|s| json!({ "id": s.id, "name": s.name, "color": s.color })).collect();
         let state = json!({
             "type": "state",
             "active": self.active,
             "tabs": tabs,
+            "agent": agent,
             "space": self.space,
             "spaces": spaces,
             "splitShown": self.split_shown().is_some(),
@@ -1560,31 +1671,7 @@ impl Browser {
     fn add_tab(&mut self, url: String, title: String, favicon: String, asleep: bool) -> TabId {
         let id = self.next_id;
         self.next_id += 1;
-        self.tabs.push(Tab {
-            id,
-            view: None,
-            creating: false,
-            pending_url: Some(url.clone()),
-            bounds: Rect::default(),
-            url,
-            title,
-            favicon,
-            loading: false,
-            can_back: false,
-            can_forward: false,
-            crashed: false,
-            audible: false,
-            muted: false,
-            last_active: Instant::now(),
-            suspended: asleep,
-            suspending: false,
-            background: WHITE,
-            space: self.space,
-            pin: None,
-            last_used: now_secs(),
-            pane: 0,
-            recorded_url: String::new(),
-        });
+        self.tabs.push(Tab::new(id, url, title, favicon, asleep, self.space));
         self.ui_dirty = true;
         id
     }
@@ -1680,6 +1767,10 @@ impl Browser {
             self.host.move_to_pane(&view, pane)?;
         }
         view.configure_tab(id, &self.ui_dir)?;
+        // Agent tabs start muted (WebKit can't mute: a no-op on macOS).
+        if tab.owner.is_some() {
+            view.toggle_mute();
+        }
 
         let visible = self.visible_tabs().contains(&id);
         let bounds = self.tab_bounds(id);
@@ -1880,8 +1971,13 @@ impl Browser {
         } else if !visible.contains(&r.id) {
             // The tab's view now, in case it was replaced meanwhile.
             if let Some(v) = self.tab(r.id).and_then(|t| t.view.as_ref()) {
-                v.set_visible(false);
-                v.set_memory_target(false);
+                if self.agent.holder(r.id).is_some() {
+                    // A task works in it: off the card but still rendering (`park_agent_tabs`).
+                    v.set_bounds(self.park_bounds(r.id));
+                } else {
+                    v.set_visible(false);
+                    v.set_memory_target(false);
+                }
             }
         }
     }
@@ -2030,6 +2126,9 @@ impl Browser {
             return;
         };
         let mut tab = self.tabs.remove(from);
+        // An agent tab put among the user's own is theirs now ("Keep this tab").
+        tab.owner = None;
+        tab.agent_until = None;
         let pin = pinned.unwrap_or(tab.pin.is_some()) && tab.url != NEW_TAB_URL;
         if pin && tab.pin.is_none() {
             let url = if tab.view.is_some() { tab.url.clone() } else { tab.pending_url.clone().unwrap_or(tab.url.clone()) };
@@ -2040,7 +2139,7 @@ impl Browser {
         }
         let space = tab.space;
         let section: Vec<usize> =
-            self.tabs.iter().enumerate().filter(|(_, t)| t.space == space && t.pin.is_some() == pin).map(|(i, _)| i).collect();
+            self.tabs.iter().enumerate().filter(|(_, t)| t.space == space && t.owner.is_none() && t.pin.is_some() == pin).map(|(i, _)| i).collect();
         let pos = match section.get(to) {
             Some(&i) => i,
             None => section.last().map_or(self.tabs.len(), |&i| i + 1),
@@ -2053,7 +2152,9 @@ impl Browser {
     fn clear_today(&mut self) {
         let space = self.space;
         let visible = self.visible_tabs();
-        let mut ids: Vec<TabId> = self.tabs.iter().filter(|t| t.space == space && t.pin.is_none()).map(|t| t.id).collect();
+        // Agent tabs aren't today's tabs: they close when their task is done with them.
+        let mut ids: Vec<TabId> =
+            self.tabs.iter().filter(|t| t.space == space && t.pin.is_none() && t.owner.is_none()).map(|t| t.id).collect();
         // Tabs on screen go last, so the others aren't each shown on the way.
         ids.sort_by_key(|id| visible.contains(id));
         for id in ids {
@@ -2067,20 +2168,10 @@ impl Browser {
         let now = now_secs();
         let visible = self.visible_tabs();
         let mut shown: Vec<TabId> = self.spaces.iter().filter_map(|s| s.active).collect();
-        // Nor is the tab the agent is working in.
-        shown.extend(self.agent_busy_tab());
-        let idle: Vec<TabId> = self
-            .tabs
-            .iter()
-            .filter(|t| {
-                t.pin.is_none()
-                    && !t.audible
-                    && !visible.contains(&t.id)
-                    && !shown.contains(&t.id)
-                    && now.saturating_sub(t.last_used) >= self.archive_after
-            })
-            .map(|t| t.id)
-            .collect();
+        shown.extend(visible);
+        // Nor are the tabs a task is working in.
+        shown.extend(self.agent.held_tabs());
+        let idle = idle_tabs(&self.tabs, now, self.archive_after, &shown);
         if !idle.is_empty() {
             self.archived_flash = Some((idle.len(), Instant::now()));
         }
@@ -2109,10 +2200,17 @@ impl Browser {
         id
     }
 
-    /// A space's tabs in sidebar order: pinned first, then today.
+    /// A space's tabs in sidebar order: pinned first, then today. Not its agent tabs.
     fn space_order(&self, space: SpaceId) -> Vec<TabId> {
-        let section = |pinned: bool| self.tabs.iter().filter(move |t| t.space == space && t.pin.is_some() == pinned).map(|t| t.id);
+        let section = |pinned: bool| {
+            self.tabs.iter().filter(move |t| t.space == space && t.owner.is_none() && t.pin.is_some() == pinned).map(|t| t.id)
+        };
         section(true).chain(section(false)).collect()
+    }
+
+    /// A space's agent tabs (its Agent group), oldest first.
+    fn agent_group(&self, space: SpaceId) -> Vec<TabId> {
+        self.tabs.iter().filter(|t| t.space == space && t.owner.is_some()).map(|t| t.id).collect()
     }
 
     fn space_mut(&mut self, id: SpaceId) -> Option<&mut Space> {
@@ -2445,6 +2543,13 @@ impl Browser {
         if self.command_shown {
             self.close_command_bar(false);
             self.flush_ui_state();
+        }
+        // Back after a notification that couldn't be clicked (a flashing taskbar button, a
+        // bouncing Dock icon): show that task.
+        if let Some(task) = self.agent.attention.take() {
+            self.on_notification_click(task);
+            self.flush_ui_state();
+            return;
         }
         self.focus_content();
     }
@@ -2867,6 +2972,7 @@ impl Browser {
             TIMER_SUSPEND => {
                 self.suspend_idle_tabs();
                 self.archive_idle_tabs();
+                self.close_finished_agent_tabs();
             }
             TIMER_PEEK => self.peek_tick(),
             TIMER_SESSION => {
@@ -2875,7 +2981,7 @@ impl Browser {
                     self.ui_dirty = true;
                 }
                 self.save_session();
-                self.agent.save_chat(false);
+                self.agent.save_chats(false);
                 if self.library.dirty && self.library_saved_at.elapsed() >= LIBRARY_SAVE_EVERY {
                     session::save_library(&mut self.library);
                     self.library_saved_at = Instant::now();
@@ -2904,27 +3010,102 @@ impl Browser {
 
     fn suspend_idle_tabs(&mut self) {
         let now = Instant::now();
-        let mut visible = self.visible_tabs();
-        visible.extend(self.retiring.iter().map(|r| r.id));
-        visible.extend(self.agent_busy_tab());
-        let suspend_after = self.suspend_after;
-        for tab in &mut self.tabs {
-            let idle = now.duration_since(tab.last_active) >= suspend_after;
-            if visible.contains(&tab.id) || tab.suspended || tab.suspending || !idle {
-                continue;
-            }
+        let mut keep = self.visible_tabs();
+        keep.extend(self.retiring.iter().map(|r| r.id));
+        // A task's tabs keep running while it works in them.
+        keep.extend(self.agent.held_tabs());
+        for id in suspendable(&self.tabs, now, self.suspend_after, &keep) {
+            let Some(tab) = self.tab_mut(id) else { continue };
             let Some(v) = &tab.view else { continue };
-            tab.suspending = v.try_suspend(tab.id);
+            tab.suspending = v.try_suspend(id);
+        }
+    }
+
+    /// Agent tabs whose task ended `AGENT_TAB_LINGER` ago close quietly (unless a task works in
+    /// them again, or the user is looking at one: it goes once they look away).
+    fn close_finished_agent_tabs(&mut self) {
+        let mut keep = self.visible_tabs();
+        keep.extend(self.agent.held_tabs());
+        for id in expired_agent_tabs(&self.tabs, Instant::now(), &keep) {
+            self.remove_tab(id, false);
+        }
+    }
+
+    /// Keep tabs a task holds rendering while they're off screen: shown, but placed just
+    /// outside their card (like the closed agent panel), at least `PARK_MIN_DIP` big, at the
+    /// normal memory level. Chromium (and WebKit) then treat the page as visible, so it keeps
+    /// painting, running timers and answering screenshots. Tabs a task let go of go back to
+    /// being hidden.
+    pub(super) fn park_agent_tabs(&mut self) {
+        if self.minimized {
+            return;
+        }
+        let held = self.agent.held_tabs();
+        let mut shown = self.visible_tabs();
+        shown.extend(self.retiring.iter().map(|r| r.id));
+        let (park, unpark) = park_changes(&self.tabs, &held, &shown);
+        for id in park {
+            let b = self.park_bounds(id);
+            let Some(tab) = self.tab_mut(id) else { continue };
+            let Some(v) = tab.view.clone() else { continue };
+            if tab.bounds != b {
+                v.set_bounds(b);
+                tab.bounds = b;
+            }
+            if !tab.parked {
+                tab.parked = true;
+                v.set_visible(true);
+                v.set_memory_target(true);
+            }
+        }
+        for id in unpark {
+            let on_screen = shown.contains(&id);
+            let Some(tab) = self.tab_mut(id) else { continue };
+            tab.parked = false;
+            if let Some(v) = tab.view.as_ref().filter(|_| !on_screen) {
+                v.set_visible(false);
+                v.set_memory_target(false);
+            }
+        }
+    }
+
+    /// Where a parked tab goes: just right of its card, the card's size but not smaller than
+    /// `PARK_MIN_DIP` (so pages lay out as for a real window).
+    fn park_bounds(&self, id: TabId) -> Rect {
+        let pane = self.pane_index(id);
+        let r = self.pane_rects()[pane];
+        let card = self.tab_bounds(id);
+        let (w, h) = (card.width().max(self.host.scale(PARK_MIN_DIP.0)), card.height().max(self.host.scale(PARK_MIN_DIP.1)));
+        let left = r.width().max(0) + 1;
+        Rect { left, top: card.top, right: left + w, bottom: card.top + h }
+    }
+
+    /// Open a tab for a background task: in its space's Agent group, behind the scenes, muted.
+    pub(super) fn open_agent_tab(&mut self, url: String, task: TaskId, space: SpaceId) -> TabId {
+        let id = self.add_tab(url, String::new(), String::new(), false);
+        let tab = self.tabs.last_mut().expect("just added");
+        tab.loading = true;
+        tab.owner = Some(task);
+        tab.space = if self.spaces.iter().any(|s| s.id == space) { space } else { self.space };
+        self.ensure_webview(id);
+        id
+    }
+
+    /// "Keep this tab": an agent tab becomes one of today's tabs (top of the list).
+    fn keep_tab(&mut self, id: TabId) {
+        if self.tab(id).is_some_and(|t| t.owner.is_some()) {
+            self.move_tab(id, 0, Some(false));
         }
     }
 
     // ---------------------------------------------------------------- session
 
     fn session_json(&self) -> String {
-        let tab_index = |id: TabId| self.tabs.iter().position(|t| t.id == id);
+        // Agent tabs aren't saved: a task doesn't outlive the browser.
+        let saved: Vec<&Tab> = saved_tabs(&self.tabs);
+        let tab_index = |id: TabId| saved.iter().position(|t| t.id == id);
         let space_index = |id: SpaceId| self.spaces.iter().position(|s| s.id == id).unwrap_or(0);
-        let tabs: Vec<Value> = self
-            .tabs
+        let tabs: Vec<Value> = saved
             .iter()
             .map(|t| {
                 let url = t.pending_url.as_deref().filter(|_| t.view.is_none()).unwrap_or(&t.url);

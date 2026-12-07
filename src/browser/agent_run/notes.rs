@@ -31,7 +31,7 @@ impl AgentUi {
 
     /// Add the note for `url` to `text` if this chat hasn't had it yet. Returns its title.
     pub(in crate::browser) fn site_note(&mut self, url: &str, text: &mut String) -> Option<String> {
-        skills::attach(text, url, &self.skills, &self.settings.skills_off, &mut self.chat.notes_sent)
+        skills::attach(text, url, &self.skills, &self.settings.skills_off, &mut self.t.chat.notes_sent)
     }
 
     fn user_note(&self, name: &str) -> Option<&Skill> {

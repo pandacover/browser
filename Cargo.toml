@@ -40,6 +40,10 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
+    # Toasts for agent tasks (win/notify.rs).
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
 ]
 
 # macOS: WebKit (WKWebView) through wry, a window and event loop from tao, the menu bar from muda.
@@ -54,6 +58,8 @@ objc2-app-kit = "0.3"
 objc2-core-graphics = "0.3"
 objc2-quartz-core = "0.3"
 objc2-web-kit = "0.3"
+# Notifications for agent tasks in a bundled app (mac/notify.rs).
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 block2 = "0.6"
 # The Keychain, where the agent's keys and sign-in tokens are kept.
 security-framework = "3"

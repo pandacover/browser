@@ -15,7 +15,11 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{Browser, Command, CommandMode, NEW_TAB_URL, SIDEBAR_MAX_DIP, SIDEBAR_MIN_DIP, SpaceId, TIMER_AGENT, TabId, UI_ORIGIN, now_secs};
+use super::{
+    Browser, Command, CommandMode, NEW_TAB_URL, SIDEBAR_MAX_DIP, SIDEBAR_MIN_DIP, SpaceId, TIMER_AGENT, TabId, UI_ORIGIN,
+    agent_run::{MAX_AGENT_TABS, TOO_MANY_TABS, screen_refusal},
+    now_secs,
+};
 use crate::{
     actions::{self, Risk, SPACE_COLORS},
     agent::{
@@ -205,7 +209,7 @@ pub(super) fn tab_place(b: &Browser, id: Option<TabId>) -> String {
 pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String) {
     let s = |k: &str| policy::short(input[k].as_str().unwrap_or_default(), 48);
     let site = |k: &str| policy::site_name(&policy::origin_of(input[k].as_str().unwrap_or_default()));
-    let tab = || tab_place(b, input["tab_id"].as_u64().map(|v| v as TabId).or(b.agent.tab).or(b.active));
+    let tab = || tab_place(b, input["tab_id"].as_u64().map(|v| v as TabId).or(b.default_tab()));
     let space = || {
         let id = input["space_id"].as_u64().map(|v| v as SpaceId);
         id.and_then(|id| b.spaces.iter().find(|s| s.id == id)).map_or("the space".to_string(), |s| format!("“{}”", s.name))
@@ -297,10 +301,13 @@ pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String
 impl Browser {
     // ------------------------------------------------------------ running a call
 
-    /// The tab a call acts on: its tab_id, or the tab the agent works in, or the active one.
+    /// The tab a call acts on: its tab_id, or the tab the task works in, or (a foreground
+    /// task) the active one; never a tab another task holds, and for a background task only
+    /// its own (`AgentUi::tab_for_call`).
     pub(super) fn call_tab(&self, input: &Value) -> Result<TabId, String> {
-        let id = input["tab_id"].as_u64().map(|v| v as TabId).or(self.agent.tab.filter(|&t| self.tab(t).is_some())).or(self.active);
-        let Some(id) = id else { return Err("There's no tab to work in. Open one with open_tab.".into()) };
+        let asked = input["tab_id"].as_u64().map(|v| v as TabId);
+        let own = self.agent.t.tab.filter(|&t| self.tab(t).is_some());
+        let id = self.agent.tab_for_call(asked, own, self.active)?;
         if self.tab(id).is_none() {
             return Err(format!("There's no tab {id}. Call get_browser_state to see the tabs."));
         }
@@ -308,6 +315,13 @@ impl Browser {
             return Err("That tab is a sign-in page; the agent never uses it.".into());
         }
         Ok(id)
+    }
+
+    /// The tab a call without a tab_id means: the task's own, else (a foreground task) the
+    /// active one.
+    pub(super) fn default_tab(&self) -> Option<TabId> {
+        let own = self.agent.t.tab.filter(|&t| self.tab(t).is_some());
+        own.or(if self.agent.t.background { None } else { self.active })
     }
 
     /// Start a tool call. Returns true while it's still going (on the page, or asking the user);
@@ -332,6 +346,11 @@ impl Browser {
         };
         if let Err(e) = actions::validate(action, &input) {
             self.finish_call(&call.id, row, Outcome::Failed(e));
+            return false;
+        }
+        // A background task never changes what's on screen.
+        if let Some(m) = screen_refusal(action.name).filter(|_| self.agent.t.background) {
+            self.finish_call(&call.id, row, Outcome::Failed(m.into()));
             return false;
         }
         if action.name == "ask_user_to" {
@@ -494,10 +513,20 @@ impl Browser {
             "get_browser_state" => ok(self.browser_state()),
             "open_tab" => {
                 let url = s("url");
-                let background = input["background"].as_bool().unwrap_or(false);
-                let opener = self.agent.tab.or(self.active);
-                let new = self.open_tab(url.clone(), !background, opener);
-                self.agent.tab = Some(new);
+                let new = if self.agent.t.background {
+                    // In the Agent group of the task's space, never on screen.
+                    match self.open_for_background_task(url.clone()) {
+                        Ok(new) => new,
+                        Err(e) => return Outcome::Failed(e),
+                    }
+                } else {
+                    let background = input["background"].as_bool().unwrap_or(false);
+                    let opener = self.agent.t.tab.or(self.active);
+                    self.open_tab(url.clone(), !background, opener)
+                };
+                let background = self.agent.t.background || input["background"].as_bool().unwrap_or(false);
+                self.agent.t.tab = Some(new);
+                self.agent.t.tabs.insert(new);
                 Outcome::Ok(Done {
                     output: ToolOutput::Text(format!("Opened tab {new} on {url}. It's the tab you're working in now.")),
                     text: None,
@@ -508,8 +537,9 @@ impl Browser {
             "close_tab" => {
                 let (url, pinned) = self.tab(id).map(|t| (t.url.clone(), t.pin.is_some())).unwrap_or_default();
                 self.close_tab(id);
-                if self.agent.tab == Some(id) && !pinned {
-                    self.agent.tab = self.active;
+                if self.agent.t.tab == Some(id) && !pinned {
+                    // A background task works in another of its tabs, if it has one.
+                    self.agent.t.tab = if self.agent.t.background { self.agent.t.tabs.iter().next_back().copied() } else { self.active };
                 }
                 let undo = (!pinned && url != NEW_TAB_URL && !url.is_empty()).then_some(Undo::Reopen(url));
                 Outcome::Ok(Done {
@@ -522,7 +552,7 @@ impl Browser {
             "activate_tab" => {
                 let before = self.active;
                 self.activate(id);
-                self.agent.tab = Some(id);
+                self.agent.t.tab = Some(id);
                 match before.filter(|&b| b != id) {
                     Some(b) => ok_undo(format!("Tab {id} is on screen, and it's the tab you're working in."), Undo::Activate(b)),
                     None => ok(format!("Tab {id} is on screen, and it's the tab you're working in.")),
@@ -565,7 +595,7 @@ impl Browser {
                     return Outcome::Failed("No tab was closed recently.".into());
                 }
                 self.run(Command::ReopenClosedTab);
-                self.agent.tab = self.active;
+                self.agent.t.tab = self.active;
                 match self.active {
                     Some(new) => ok_undo(format!("Reopened it as tab {new}."), Undo::Close(new)),
                     None => ok("Reopened it."),
@@ -582,7 +612,7 @@ impl Browser {
                 let url = s("url");
                 let old = self.tab(id).map(|t| t.url.clone()).unwrap_or_default();
                 self.load_in_tab(id, &url);
-                self.agent.tab = Some(id);
+                self.agent.t.tab = Some(id);
                 let undo = (!old.is_empty() && old != NEW_TAB_URL).then_some(Undo::Go(id, old));
                 Outcome::Ok(Done { output: ToolOutput::Text(format!("Tab {id} is loading {url}.")), text: None, detail: String::new(), undo })
             }
@@ -602,21 +632,21 @@ impl Browser {
                         t.loading = true;
                     }
                 }
-                self.agent.tab = Some(id);
+                self.agent.t.tab = Some(id);
                 ok(format!("Done on tab {id}."))
             }
             "switch_space" => {
                 let Some(sp) = space_ok(self) else { return Outcome::Failed("There's no such space.".into()) };
                 let before = self.space;
                 self.switch_space(sp);
-                self.agent.tab = self.active;
+                self.agent.t.tab = self.active;
                 ok_undo(format!("Space {sp} is showing; tab {} is on screen.", self.active.unwrap_or(0)), Undo::Space(before))
             }
             "new_space" => {
                 let n = self.spaces.len();
                 let sp = self.add_space(s("name"), SPACE_COLORS[n % SPACE_COLORS.len()].into());
                 self.switch_space(sp);
-                self.agent.tab = self.active;
+                self.agent.t.tab = self.active;
                 ok(format!("Made space {sp} and switched to it."))
             }
             "rename_space" | "set_space_color" => {
@@ -641,7 +671,7 @@ impl Browser {
                     return Outcome::Failed("It's the only space; there must be one.".into());
                 }
                 self.delete_space(sp);
-                self.agent.tab = self.active;
+                self.agent.t.tab = self.active;
                 ok("Deleted the space; its tabs are in the archive.")
             }
             "move_tab_to_space" => {
@@ -676,7 +706,7 @@ impl Browser {
                     .map(|t| t.url.clone())
                     .collect();
                 self.clear_today();
-                self.agent.tab = self.active;
+                self.agent.t.tab = self.active;
                 ok_undo(format!("Archived {} tabs.", urls.len()), Undo::Restore(urls))
             }
             "search_archive" | "search_history" | "search_bookmarks" => ok(self.search_library(name, &s("query"))),
@@ -688,9 +718,17 @@ impl Browser {
                 if let Decision::Deny(m) = policy::check_read(&policy::origin_of(&url), &self.agent.grants) {
                     return Outcome::Failed(m);
                 }
+                let new = if self.agent.t.background {
+                    match self.open_for_background_task(url.clone()) {
+                        Ok(new) => new,
+                        Err(e) => return Outcome::Failed(e),
+                    }
+                } else {
+                    self.open_tab(url.clone(), true, None)
+                };
                 self.library.unarchive(&url);
-                let new = self.open_tab(url, true, None);
-                self.agent.tab = Some(new);
+                self.agent.t.tab = Some(new);
+                self.agent.t.tabs.insert(new);
                 ok_undo(format!("Restored it as tab {new}."), Undo::Close(new))
             }
             "toggle_bookmark" => {
@@ -809,15 +847,27 @@ impl Browser {
         self.ui_dirty = true;
     }
 
+    /// Open a tab for the current (background) task: an agent tab in its space, unless too
+    /// many are open already.
+    fn open_for_background_task(&mut self, url: String) -> Result<TabId, String> {
+        if self.tabs.iter().filter(|t| t.owner.is_some()).count() >= MAX_AGENT_TABS {
+            return Err(TOO_MANY_TABS.into());
+        }
+        let (task, space) = (self.agent.t.id, self.agent.t.space);
+        Ok(self.open_agent_tab(url, task, space))
+    }
+
     /// Spaces and their tabs, for get_browser_state. Never the sign-in tab.
     fn browser_state(&self) -> String {
         let spaces: Vec<Value> = self
             .spaces
             .iter()
             .map(|sp| {
+                // Its agent tabs after the user's own.
                 let tabs: Vec<Value> = self
                     .space_order(sp.id)
                     .into_iter()
+                    .chain(self.agent_group(sp.id))
                     .filter(|&id| !self.agent.is_signin_tab(id))
                     .filter_map(|id| self.tab(id))
                     .map(|t| {
@@ -825,7 +875,7 @@ impl Browser {
                             return blocked_tab(t.id, &t.url, t.pin.is_some());
                         }
                         let new_tab = t.url == NEW_TAB_URL || t.url.is_empty();
-                        json!({
+                        let mut tab = json!({
                             "tab_id": t.id,
                             "title": if new_tab { "New tab".into() } else { screen::clean_title(&t.title) },
                             "url": if new_tab { String::new() } else { screen::clean_url(&t.url) },
@@ -834,7 +884,15 @@ impl Browser {
                             "loading": t.loading,
                             "audible": t.audible,
                             "muted": t.muted,
-                        })
+                        });
+                        // Tabs a task opened, and tabs another task is using (hands off).
+                        if t.owner.is_some() {
+                            tab["agent_tab"] = json!(true);
+                        }
+                        if self.agent.holder(t.id).is_some_and(|h| h != self.agent.t.id) {
+                            tab["in_use_by_another_task"] = json!(true);
+                        }
+                        tab
                     })
                     .collect();
                 json!({ "space_id": sp.id, "name": sp.name, "color": sp.color, "showing": sp.id == self.space, "tabs": tabs })
@@ -843,7 +901,7 @@ impl Browser {
         let state = json!({
             "spaces": spaces,
             "active_tab": self.active,
-            "working_tab": self.agent.tab.filter(|&t| self.tab(t).is_some()),
+            "working_tab": self.agent.t.tab.filter(|&t| self.tab(t).is_some()),
             "split": self.split_shown().map(|s| [s.left, s.right]),
             "sidebar": self.sidebar_mode(),
             "sidebar_width": self.sidebar_width_dip,
@@ -889,7 +947,7 @@ impl Browser {
             "search_history" => "your history",
             _ => "your bookmarks",
         };
-        self.agent.watch.reads.record(source, &lines.join("\n"));
+        self.agent.t.watch.reads.record(source, &lines.join("\n"));
         agent::page_block(&format!("browser:{what}"), &format!("Search: {query}"), &format!("{} {what}:\n{}", found.len(), lines.join("\n")))
     }
 
@@ -904,8 +962,8 @@ impl Browser {
                 return false;
             }
         };
-        self.agent.tab = Some(tab);
-        self.agent.op = Some(Op { call, row, tab, act, stage: Stage::Load, req: 0, deadline: Instant::now() + LOAD_TIMEOUT, text: None, undo: None });
+        self.agent.t.tab = Some(tab);
+        self.agent.t.op = Some(Op { call, row, tab, act, stage: Stage::Load, req: 0, deadline: Instant::now() + LOAD_TIMEOUT, text: None, undo: None });
         self.host.set_timer(TIMER_AGENT, TICK_MS);
         self.ui_dirty = true;
         self.advance()
@@ -914,7 +972,7 @@ impl Browser {
     /// Move the page call along without new input (its page loaded, a wait ended, a timeout).
     /// Returns true while it's still going.
     pub(super) fn advance(&mut self) -> bool {
-        let Some(op) = &self.agent.op else { return false };
+        let Some(op) = &self.agent.t.op else { return false };
         let (tab_id, stage, deadline) = (op.tab, op.stage.clone(), op.deadline);
         let now = Instant::now();
         let Some(tab) = self.tab(tab_id) else { return self.op_fail("The tab was closed.") };
@@ -945,7 +1003,7 @@ impl Browser {
                 self.start_act()
             }
             Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) | Stage::Upload(..) if now >= deadline => {
-                match self.agent.op.as_ref().map(|o| o.act.clone()) {
+                match self.agent.t.op.as_ref().map(|o| o.act.clone()) {
                     Some(Act::Batch(b)) if !b.targets.is_empty() => self.batch_timeout(*b),
                     _ => self.op_fail("The page didn't respond in time."),
                 }
@@ -975,7 +1033,7 @@ impl Browser {
                 if now < until {
                     return true;
                 }
-                match &self.agent.op.as_ref().map(|o| o.act.clone()) {
+                match &self.agent.t.op.as_ref().map(|o| o.act.clone()) {
                     Some(Act::Wait { text: None, .. }) => self.op_done(ToolOutput::Text("Waited.".into()), None),
                     Some(Act::Batch(b)) => self.batch_go((**b).clone()),
                     _ => self.start_act(),
@@ -986,7 +1044,7 @@ impl Browser {
 
     /// The tab is ready: run the act's first script.
     fn start_act(&mut self) -> bool {
-        let Some(op) = &self.agent.op else { return false };
+        let Some(op) = &self.agent.t.op else { return false };
         let (tab_id, act) = (op.tab, op.act.clone());
         let url = self.tab(tab_id).map(|t| t.url.clone()).unwrap_or_default();
         if url == NEW_TAB_URL {
@@ -1060,7 +1118,7 @@ impl Browser {
             }
             Act::Wait { text: Some(t), .. } => self.op_script("check", json!({ "text": t }), Stage::Run),
             Act::Wait { text: None, until } => {
-                if let Some(op) = self.agent.op.as_mut() {
+                if let Some(op) = self.agent.t.op.as_mut() {
                     op.stage = Stage::Sleep(until);
                 }
                 true
@@ -1087,7 +1145,7 @@ impl Browser {
     }
 
     pub(super) fn op_script(&mut self, f: &str, args: Value, stage: Stage) -> bool {
-        let Some(view) = self.agent.op.as_ref().and_then(|op| self.tab(op.tab)).and_then(|t| t.view.clone()) else {
+        let Some(view) = self.agent.t.op.as_ref().and_then(|op| self.tab(op.tab)).and_then(|t| t.view.clone()) else {
             return self.op_fail("The tab isn't loaded.");
         };
         let req = self.agent.next_request();
@@ -1096,7 +1154,7 @@ impl Browser {
     }
 
     pub(super) fn op_wait(&mut self, req: u64, stage: Stage) -> bool {
-        if let Some(op) = self.agent.op.as_mut() {
+        if let Some(op) = self.agent.t.op.as_mut() {
             op.req = req;
             op.stage = stage;
             op.deadline = Instant::now() + SCRIPT_TIMEOUT;
@@ -1107,7 +1165,7 @@ impl Browser {
     /// A script or DevTools call for the current page call came back. Returns true while the
     /// call is still going.
     pub(super) fn op_result(&mut self, result: Result<String, String>) -> bool {
-        let Some(op) = self.agent.op.as_mut() else { return false };
+        let Some(op) = self.agent.t.op.as_mut() else { return false };
         op.req = 0;
         let (stage, act, tab) = (op.stage.clone(), op.act.clone(), op.tab);
         if let Stage::Changes { summary, url, detail } = stage {
@@ -1163,7 +1221,7 @@ impl Browser {
             }
             (Stage::Locate, Act::ReadList { .. }) => {
                 // Scrolled: give the list a moment to load, then take what's new.
-                if let Some(op) = self.agent.op.as_mut() {
+                if let Some(op) = self.agent.t.op.as_mut() {
                     if let Act::ReadList { taking, .. } = &mut op.act {
                         *taking = true;
                     }
@@ -1180,7 +1238,7 @@ impl Browser {
                     return self.op_done(ToolOutput::Text(text), None);
                 }
                 if value["settling"] == true {
-                    if let Some(op) = self.agent.op.as_mut() {
+                    if let Some(op) = self.agent.t.op.as_mut() {
                         op.stage = Stage::Sleep(Instant::now() + LIST_POLL);
                     }
                     return true;
@@ -1193,7 +1251,7 @@ impl Browser {
                 let list = if value["list"].is_object() { value["list"].clone() } else { list };
                 let bottom = list["atBottom"] == true;
                 if fresh > 0 && rows.len() < limit && !bottom && round + 1 < LIST_ROUNDS {
-                    if let Some(op) = self.agent.op.as_mut() {
+                    if let Some(op) = self.agent.t.op.as_mut() {
                         op.act = Act::ReadList { input, round: round + 1, taking: false, rows, list };
                     }
                     return self.start_act();
@@ -1223,7 +1281,7 @@ impl Browser {
                 } else if Instant::now() >= until {
                     self.op_fail(&format!("“{t}” didn't appear in time."))
                 } else {
-                    if let Some(op) = self.agent.op.as_mut() {
+                    if let Some(op) = self.agent.t.op.as_mut() {
                         op.stage = Stage::Sleep(Instant::now() + POLL);
                     }
                     true
@@ -1233,7 +1291,7 @@ impl Browser {
             (Stage::Locate, Act::Touch { name, input, approved, relocated }) => self.touch_located(&name, &input, approved, relocated, value),
             (Stage::Touch(loc), Act::Touch { name, input, .. }) => self.touch_done(&name, &input, &loc, &value),
             (stage, _) => {
-                if let Some(op) = self.agent.op.as_mut() {
+                if let Some(op) = self.agent.t.op.as_mut() {
                     op.stage = stage;
                 }
                 true
@@ -1245,7 +1303,7 @@ impl Browser {
     fn touch_located(&mut self, name: &str, input: &Value, approved: Option<Approval>, relocated: bool, loc: Value) -> bool {
         // The page itself was scrolling: look again in a moment.
         if loc["moving"] == true && !relocated {
-            if let Some(op) = self.agent.op.as_mut() {
+            if let Some(op) = self.agent.t.op.as_mut() {
                 if let Act::Touch { relocated, .. } = &mut op.act {
                     *relocated = true;
                 }
@@ -1253,7 +1311,7 @@ impl Browser {
             }
             return true;
         }
-        let Some(op) = &self.agent.op else { return false };
+        let Some(op) = &self.agent.t.op else { return false };
         let tab = op.tab;
         let url = self.tab(tab).map(|t| t.url.clone()).unwrap_or_default();
         // Enter or Space on a file input opens its picker.
@@ -1270,7 +1328,7 @@ impl Browser {
         let origin = policy::origin_of(&url);
         let page = policy::check_page(&origin, &verb, &target, &self.agent.grants, self.agent.is_signin_tab(tab));
         let typing = match name {
-            "type_text" => policy::check_typing(&origin, input["text"].as_str().unwrap_or_default(), &self.agent.watch.reads),
+            "type_text" => policy::check_typing(&origin, input["text"].as_str().unwrap_or_default(), &self.agent.t.watch.reads),
             _ => Decision::Run,
         };
         let decision = touch_decision(page, typing, approved.as_ref());
@@ -1278,14 +1336,14 @@ impl Browser {
             Decision::Run => self.touch_run(name, input, loc),
             Decision::Deny(m) => self.op_fail(&m),
             Decision::Ask(a) => {
-                let op = self.agent.op.take().expect("checked above");
+                let op = self.agent.t.op.take().expect("checked above");
                 self.agent_ask(op.call, op.row, a, Some(tab))
             }
         }
     }
 
     fn touch_run(&mut self, name: &str, input: &Value, loc: Value) -> bool {
-        let Some(view) = self.agent.op.as_ref().and_then(|op| self.tab(op.tab)).and_then(|t| t.view.clone()) else {
+        let Some(view) = self.agent.t.op.as_ref().and_then(|op| self.tab(op.tab)).and_then(|t| t.view.clone()) else {
             return self.op_fail("The tab isn't loaded.");
         };
         let (x, y) = (loc["x"].as_f64().unwrap_or(0.0), loc["y"].as_f64().unwrap_or(0.0));
@@ -1299,7 +1357,7 @@ impl Browser {
         };
         // Trusted input from here on is the agent's, not the user's (a batch's steps come here
         // without going through start_act).
-        if let Some(tab) = self.agent.op.as_ref().map(|op| op.tab) {
+        if let Some(tab) = self.agent.t.op.as_ref().map(|op| op.tab) {
             self.expect_agent_input(tab);
         }
         // The ring on what it's about to act on (fire-and-forget: drawing never fails a step).
@@ -1350,13 +1408,13 @@ impl Browser {
         if value["ok"] == false {
             return self.op_fail(&page_error(value));
         }
-        if let Some(tab) = self.agent.op.as_ref().map(|op| op.tab) {
+        if let Some(tab) = self.agent.t.op.as_ref().map(|op| op.tab) {
             self.page_eval(tab, "highlightDone", json!({ "ok": true }));
         }
         let label = policy::short(loc["name"].as_str().unwrap_or_default(), 60);
         let what = if label.is_empty() { "it".to_string() } else { format!("“{label}”") };
         let token = loc["token"].as_str().unwrap_or_default().to_string();
-        let url = self.agent.op.as_ref().and_then(|op| self.tab(op.tab)).map(|t| t.url.clone()).unwrap_or_default();
+        let url = self.agent.t.op.as_ref().and_then(|op| self.tab(op.tab)).map(|t| t.url.clone()).unwrap_or_default();
         match name {
             // First: did it try to open a file picker (stopped by the page script)?
             "click" => self.picker_check(Stage::Picker { summary: format!("Clicked {what}."), row: Some(format!("Clicked {what}")), token }),
@@ -1383,9 +1441,9 @@ impl Browser {
 
     /// Ask the page what the action changed (01), then finish with `summary` and that.
     fn ask_changes(&mut self, token: &str, summary: String, url: String, detail: String) -> bool {
-        let loaded = self.agent.op.as_ref().and_then(|op| self.tab(op.tab)).is_some_and(|t| t.view.is_some());
+        let loaded = self.agent.t.op.as_ref().and_then(|op| self.tab(op.tab)).is_some_and(|t| t.view.is_some());
         if token.is_empty() || !loaded {
-            let tab = self.agent.op.as_ref().map_or(0, |op| op.tab);
+            let tab = self.agent.t.op.as_ref().map_or(0, |op| op.tab);
             let text = self.changes_text(tab, &summary, &url, &Value::Null);
             return self.op_done(ToolOutput::Text(text), Some(detail));
         }
@@ -1408,13 +1466,13 @@ impl Browser {
 
     /// After a click, Enter or a submit: a navigation may start; wait for it to finish.
     fn settle(&mut self, summary: String, row: Option<String>, token: String) -> bool {
-        let url = self.agent.op.as_ref().and_then(|op| self.tab(op.tab)).map(|t| t.url.clone()).unwrap_or_default();
-        if let Some(op) = self.agent.op.as_mut() {
+        let url = self.agent.t.op.as_ref().and_then(|op| self.tab(op.tab)).map(|t| t.url.clone()).unwrap_or_default();
+        if let Some(op) = self.agent.t.op.as_mut() {
             op.stage = Stage::Settle { since: Instant::now(), summary, url, token };
             op.deadline = Instant::now() + SETTLE_MAX;
         }
         if let Some(text) = row {
-            self.agent.set_row_text(self.agent.op.as_ref().map_or(0, |o| o.row), text);
+            self.agent.set_row_text(self.agent.t.op.as_ref().map_or(0, |o| o.row), text);
         }
         true
     }
@@ -1423,7 +1481,7 @@ impl Browser {
     /// may be navigating away, and then the answer doesn't matter.
     fn picker_check(&mut self, stage: Stage) -> bool {
         let going = self.op_script("pickerCheck", json!({}), stage);
-        if let Some(op) = self.agent.op.as_mut() {
+        if let Some(op) = self.agent.t.op.as_mut() {
             op.deadline = Instant::now() + PICKER_CHECK;
         }
         going
@@ -1442,7 +1500,7 @@ impl Browser {
     }
 
     pub(super) fn op_done(&mut self, mut output: ToolOutput, detail: Option<String>) -> bool {
-        if let Some(op) = self.agent.op.take() {
+        if let Some(op) = self.agent.t.op.take() {
             let mut detail = detail.unwrap_or_default();
             // The site's notes (05), the first time this chat works on a page there.
             let url = self.tab(op.tab).map(|t| t.url.clone()).unwrap_or_default();
@@ -1459,7 +1517,7 @@ impl Browser {
     }
 
     pub(super) fn op_fail(&mut self, msg: &str) -> bool {
-        if let Some(op) = self.agent.op.take() {
+        if let Some(op) = self.agent.t.op.take() {
             match (&op.stage, &op.act) {
                 // The ring is on the target: "Couldn't click".
                 (Stage::Touch(_), _) => self.page_eval(op.tab, "highlightDone", json!({ "ok": false })),
@@ -1481,21 +1539,21 @@ impl Browser {
     /// The edge glow on the tab the agent works in, once per page (a navigation drops it with
     /// the old document); the tab it worked in before loses its ring and glow.
     pub(super) fn ensure_glow(&mut self, tab: TabId) {
-        if self.agent.glow_tab == Some(tab) {
+        if self.agent.t.glow_tab == Some(tab) {
             return;
         }
-        if let Some(old) = self.agent.glow_tab {
+        if let Some(old) = self.agent.t.glow_tab {
             self.hide_highlight(old);
         }
         self.page_eval(tab, "glow", json!({ "on": true }));
-        self.agent.glow_tab = Some(tab);
+        self.agent.t.glow_tab = Some(tab);
     }
 
     /// Take the agent's ring, glow, badges and outlines off a tab.
     pub(super) fn hide_highlight(&mut self, tab: TabId) {
         self.page_eval(tab, "highlightHide", json!({}));
-        if self.agent.glow_tab == Some(tab) {
-            self.agent.glow_tab = None;
+        if self.agent.t.glow_tab == Some(tab) {
+            self.agent.t.glow_tab = None;
         }
     }
 
@@ -1544,7 +1602,7 @@ impl Browser {
     /// What the agent read on a page: remembered for the typing rule, and anything kept from it
     /// shown to the user.
     fn read_on(&mut self, url: &str, body: &str, flagged: Vec<Flagged>) {
-        self.agent.watch.reads.record(&policy::origin_of(url), body);
+        self.agent.t.watch.reads.record(&policy::origin_of(url), body);
         if !flagged.is_empty() {
             self.flag_note(url, &flagged);
         }

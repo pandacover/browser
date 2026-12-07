@@ -68,7 +68,7 @@ pub(super) fn parse_env(text: &str) -> Result<Vec<(String, String)>, String> {
 impl AgentUi {
     /// The current chat's connected tools.
     pub(in crate::browser) fn chat_tools(&self) -> &[ToolSpec] {
-        self.chat.mcp_tools()
+        self.t.chat.mcp_tools()
     }
 
     pub(super) fn mcp_server(&self, id: &str) -> Option<&ServerConfig> {
@@ -84,7 +84,7 @@ impl AgentUi {
         json!({
             "servers": servers,
             "error": self.mcp_error,
-            "changed": self.mcp_changed && self.chat.tools.is_some(),
+            "changed": self.mcp_changed && self.t.chat.tools.is_some(),
         })
     }
 
@@ -92,24 +92,24 @@ impl AgentUi {
     /// them all again (a new chat). Returns false while listings are still going, until `now`
     /// passes the wait.
     pub(super) fn fix_tools(&mut self, now: Instant, post: crate::agent::worker::Post) -> bool {
-        if self.chat.tools.is_some() {
+        if self.t.chat.tools.is_some() {
             return true;
         }
         let enabled: Vec<ServerConfig> = self.settings.mcp_servers.iter().filter(|s| s.enabled).cloned().collect();
-        match self.tools_wait {
+        match self.t.tools_wait {
             None if !enabled.is_empty() => {
                 for cfg in &enabled {
                     self.mcp.refresh(cfg, post);
                 }
                 if self.mcp.listing() {
-                    self.tools_wait = Some(now + LISTING_WAIT);
+                    self.t.tools_wait = Some(now + LISTING_WAIT);
                     return false;
                 }
             }
             Some(until) if self.mcp.listing() && now < until => return false,
             _ => {}
         }
-        self.tools_wait = None;
+        self.t.tools_wait = None;
         let lists: Vec<(ServerConfig, Vec<ToolSpec>)> =
             enabled.iter().map(|c| (c.clone(), self.mcp.state(&c.id).map(|s| s.tools.clone()).unwrap_or_default())).collect();
         let reserved: Vec<&str> = actions::ACTIONS.iter().filter(|x| x.tool).map(|x| x.name).collect();
@@ -126,7 +126,7 @@ impl AgentUi {
         if total > tools.len() {
             self.add_row(RowKind::Notice, format!("Too many tools ({total}). Turn some off in Tools and connections."), "");
         }
-        self.chat.tools = Some(tools);
+        self.t.chat.tools = Some(tools);
         self.mcp_changed = false;
         true
     }
@@ -134,8 +134,8 @@ impl AgentUi {
     /// What to offer before the agent works on `url`: connecting Google, once a chat, when it's
     /// Gmail's or Calendar's page and Google isn't connected.
     pub(super) fn google_offer(&self, url: &str) -> Option<String> {
-        let offered = self.chat.rows.iter().any(|r| matches!(r.kind, RowKind::Offer { .. }));
-        if offered || self.google["connected"] == true || self.chat.mcp_tools().iter().any(|t| t.server == google::ID) {
+        let offered = self.t.chat.rows.iter().any(|r| matches!(r.kind, RowKind::Offer { .. }));
+        if offered || self.google["connected"] == true || self.t.chat.mcp_tools().iter().any(|t| t.server == google::ID) {
             return None;
         }
         let way = match policy::parse_url(url)?.host.as_str() {
@@ -159,12 +159,12 @@ impl Browser {
     /// Fix the chat's connected tools before its first request. Returns false while it should
     /// wait for listings still going (a while at most).
     pub(super) fn mcp_tools_ready(&mut self) -> bool {
-        let waiting = self.agent.tools_wait.is_some();
+        let waiting = self.agent.t.tools_wait.is_some();
         if self.agent.fix_tools(Instant::now(), post_from_worker) {
             return true;
         }
         if !waiting {
-            self.agent.phase = Phase::Thinking;
+            self.agent.t.phase = Phase::Thinking;
             self.host.set_timer(TIMER_AGENT, TICK_MS);
             self.agent_changed();
         }
@@ -174,7 +174,7 @@ impl Browser {
     /// A call the browser's actions don't know: a connected tool of this chat, or nothing.
     /// Returns None if there's no such tool; else whether the call is still going.
     pub(in crate::browser) fn start_mcp_call(&mut self, call: &ToolCall, row: u64, input: &Value) -> Option<bool> {
-        let spec = mcp::find(self.agent.chat.mcp_tools(), &call.name)?.clone();
+        let spec = mcp::find(self.agent.t.chat.mcp_tools(), &call.name)?.clone();
         let Some(cfg) = self.agent.mcp_server(&spec.server).cloned().filter(|c| c.enabled) else {
             self.finish_call(&call.id, row, Outcome::Failed(format!("{} is turned off. Tell the user.", spec.server_name)));
             return Some(false);
@@ -211,14 +211,14 @@ impl Browser {
     /// Send the call to its server (approved, or needing no approval).
     pub(in crate::browser) fn run_mcp_call(&mut self, call: ToolCall, row: u64) -> bool {
         let input = call.input.clone().unwrap_or_default();
-        let found = mcp::find(self.agent.chat.mcp_tools(), &call.name).cloned();
+        let found = mcp::find(self.agent.t.chat.mcp_tools(), &call.name).cloned();
         let Some((spec, cfg)) = found.and_then(|s| self.agent.mcp_server(&s.server).cloned().map(|c| (s, c))) else {
             self.finish_call(&call.id, row, Outcome::Failed(format!("There's no tool called {}.", call.name)));
             return false;
         };
         let a = &mut self.agent;
-        a.mcp_call = Some((call.id.clone(), row));
-        a.mcp.call(&cfg, &spec, input, a.run, call.id, a.cancel.clone(), post_from_worker);
+        a.t.mcp_call = Some((call.id.clone(), row));
+        a.mcp.call(&cfg, &spec, input, a.t.run, call.id, a.t.cancel.clone(), post_from_worker);
         self.host.set_timer(TIMER_AGENT, TICK_MS);
         true
     }
@@ -230,17 +230,29 @@ impl Browser {
                 if self.agent.mcp.on_listed(&server, generation, result, cfg.as_ref()) {
                     self.agent.dirty = true;
                 }
-                // A chat's first request was waiting for this.
-                if self.agent.tools_wait.is_some() && !self.agent.mcp.listing() && self.agent.phase == Phase::Thinking {
-                    self.send_request();
+                // A chat's first request was waiting for this (in any task).
+                if !self.agent.mcp.listing() {
+                    let waiting: Vec<_> = self.agent.tasks_iter().filter(|t| t.tools_wait.is_some() && t.phase == Phase::Thinking).map(|t| t.id).collect();
+                    for id in waiting {
+                        self.with_task(id, |b| b.send_request());
+                    }
                 }
             }
             Event::Called { run, call_id, output, is_error, text, undo } => {
-                if run != self.agent.run || self.agent.mcp_call.as_ref().is_none_or(|(id, _)| *id != call_id) {
+                // The task that made the call (by its run).
+                match self.agent.by_run(run) {
+                    Some(id) if id != self.agent.t.id => {
+                        self.with_task(id, |b| b.on_mcp(Event::Called { run, call_id, output, is_error, text, undo }));
+                        return;
+                    }
+                    Some(_) => {}
+                    None => return,
+                }
+                if self.agent.t.mcp_call.as_ref().is_none_or(|(id, _)| *id != call_id) {
                     return;
                 }
-                let (_, row) = self.agent.mcp_call.take().expect("checked above");
-                let (label, detail) = self.agent.chat.rows.iter().rev().find(|r| r.id == row).map(|r| (r.text.clone(), r.detail.clone())).unwrap_or_default();
+                let (_, row) = self.agent.t.mcp_call.take().expect("checked above");
+                let (label, detail) = self.agent.t.chat.rows.iter().rev().find(|r| r.id == row).map(|r| (r.text.clone(), r.detail.clone())).unwrap_or_default();
                 let outcome = match output {
                     ToolOutput::Text(t) if is_error => Outcome::Failed(t),
                     // "Google · Searching mail — 64 emails", with an Undo for a change.
@@ -478,7 +490,7 @@ impl Browser {
         let url = match input["url"].as_str() {
             Some(u) => u.to_string(),
             None => {
-                let id = input["tab_id"].as_u64().map(|v| v as TabId).or(self.agent.tab).or(self.active);
+                let id = input["tab_id"].as_u64().map(|v| v as TabId).or(self.default_tab());
                 id.and_then(|id| self.tab(id)).map(|t| t.url.clone()).unwrap_or_default()
             }
         };
@@ -541,8 +553,8 @@ mod tests {
         let mut a = super::super::tests::agent();
         // No servers: nothing to wait for.
         assert!(a.fix_tools(Instant::now(), quiet));
-        assert_eq!(a.chat.tools.as_deref(), Some(&[][..]));
-        a.new_chat(a.chat.provider, a.chat.model.clone());
+        assert_eq!(a.t.chat.tools.as_deref(), Some(&[][..]));
+        a.new_chat(a.t.chat.provider, a.t.chat.model.clone());
         ready_server(&mut a, "notes", &["search", "navigate"]);
         // A listing is going (a new chat lists again): the first request waits for it...
         a.settings.mcp_servers[0].kind = Kind::Local { command: "surely-not-a-command-here".into(), args: vec![], env: vec![] };
@@ -551,24 +563,24 @@ mod tests {
         assert!(!a.fix_tools(now + Duration::from_secs(1), quiet));
         // ...a while at most; then the last listing counts.
         assert!(a.fix_tools(now + LISTING_WAIT, quiet));
-        let tools = a.chat.tools.clone().unwrap();
+        let tools = a.t.chat.tools.clone().unwrap();
         assert_eq!(tools.iter().map(|t| t.short.as_str()).collect::<Vec<_>>(), ["search", "notes_navigate"]);
         // It had answered before, so its earlier tools count and nothing needs saying.
-        assert!(!a.chat.rows.iter().any(|r| r.kind == RowKind::Notice), "{:?}", a.chat.rows);
+        assert!(!a.t.chat.rows.iter().any(|r| r.kind == RowKind::Notice), "{:?}", a.t.chat.rows);
         // Changing servers mid-chat leaves this chat's tools alone, and says so. (What
         // `mcp_edited` does, without saving to the profile.)
         a.settings.mcp_servers[0].disabled_tools.push("search".into());
         a.mcp_changed = true;
-        assert_eq!(a.chat.tools.as_ref(), Some(&tools));
+        assert_eq!(a.t.chat.tools.as_ref(), Some(&tools));
         assert_eq!(a.mcp_json()["changed"], true);
         // The next chat gets the change.
-        a.new_chat(a.chat.provider, a.chat.model.clone());
+        a.new_chat(a.t.chat.provider, a.t.chat.model.clone());
         a.mcp.disconnect("notes");
         ready_server(&mut a, "jira", &["search"]);
         a.settings.mcp_servers.retain(|s| s.id == "jira");
-        a.tools_wait = Some(now);
+        a.t.tools_wait = Some(now);
         assert!(a.fix_tools(now, quiet));
-        assert_eq!(a.chat.mcp_tools().len(), 1);
+        assert_eq!(a.t.chat.mcp_tools().len(), 1);
         assert_eq!(a.mcp_json()["changed"], false);
     }
 
@@ -579,11 +591,11 @@ mod tests {
         a.mcp.states.get_mut("linear").unwrap().status = Status::NeedsSignIn("Bearer".into());
         let many: Vec<String> = (0..90).map(|i| format!("t{i}")).collect();
         ready_server(&mut a, "big", &many.iter().map(String::as_str).collect::<Vec<_>>());
-        a.tools_wait = Some(Instant::now());
+        a.t.tools_wait = Some(Instant::now());
         assert!(a.fix_tools(Instant::now(), quiet));
-        let notices: Vec<&str> = a.chat.rows.iter().filter(|r| r.kind == RowKind::Notice).map(|r| r.text.as_str()).collect();
+        let notices: Vec<&str> = a.t.chat.rows.iter().filter(|r| r.kind == RowKind::Notice).map(|r| r.text.as_str()).collect();
         assert_eq!(notices, ["LINEAR needs you to sign in (Tools and connections).", "Too many tools (90). Turn some off in Tools and connections."]);
-        assert_eq!(a.chat.mcp_tools().len(), mcp::MAX_TOOLS);
+        assert_eq!(a.t.chat.mcp_tools().len(), mcp::MAX_TOOLS);
     }
 
     #[test]
@@ -598,16 +610,16 @@ mod tests {
         // Once a chat.
         a.add_row(RowKind::Offer { link: ("Connect".into(), "#google".into()) }, "Connect Google…", "");
         assert_eq!(a.google_offer("https://mail.google.com/"), None);
-        assert_eq!(a.chat.rows.last().unwrap().to_json()["link"], json!({ "label": "Connect", "url": "#google" }));
-        assert_eq!(a.chat.rows.last().unwrap().to_json()["kind"], "notice");
+        assert_eq!(a.t.chat.rows.last().unwrap().to_json()["link"], json!({ "label": "Connect", "url": "#google" }));
+        assert_eq!(a.t.chat.rows.last().unwrap().to_json()["kind"], "notice");
         // Connected (or with its tools in the chat): nothing to offer.
-        a.new_chat(a.chat.provider, a.chat.model.clone());
+        a.new_chat(a.t.chat.provider, a.t.chat.model.clone());
         assert!(a.google_offer("https://mail.google.com/").is_some());
         a.google = json!({ "connected": true });
         assert_eq!(a.google_offer("https://mail.google.com/"), None);
         a.google = Value::Null;
         let (specs, _) = mcp::parse_tools(google::ID, google::NAME, &google::tools(true, false));
-        a.chat.tools = Some(specs);
+        a.t.chat.tools = Some(specs);
         assert_eq!(a.google_offer("https://mail.google.com/"), None);
     }
 

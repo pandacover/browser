@@ -5,14 +5,11 @@
 //!
 //! The per-task state is one `Steer`, so it can move into a task of its own (08) as one field.
 
-use std::{
-    sync::atomic::Ordering,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{AgentUi, Ask, Phase};
+use super::{AgentUi, Ask, Phase, Task};
 use crate::{
     agent::{
         self, RowKind, StepState,
@@ -79,56 +76,7 @@ pub(super) enum Course {
     AfterStep,
 }
 
-impl AgentUi {
-    /// "Send now" while busy: the message shows (with "Changing course…") and goes with the next
-    /// request. Sending a message also ends a pause.
-    pub(super) fn steer_now(&mut self, text: &str) -> Course {
-        self.add_row(RowKind::User, text, "");
-        self.pending.push(text.to_string());
-        self.add_row(RowKind::Note, CHANGING_COURSE, "");
-        if self.steer.paused.take().is_some() {
-            self.steer.reread = true;
-        }
-        // A turn that came back while paused was planned before this message.
-        self.steer.held = None;
-        if self.phase == Phase::Thinking {
-            // The old request's events are ignored from here (they carry the old run number).
-            self.cancel.store(true, Ordering::Relaxed);
-            self.run += 1;
-            self.steer.now = false;
-            self.take_reread();
-            return Course::Resend;
-        }
-        self.steer.now = true;
-        Course::AfterStep
-    }
-
-    /// The rest of the turn is dropped (`steer.now`): each queued call gets a "Skipped" row and
-    /// one error result, and what's pending (with the re-read note) goes into the history for
-    /// the next request. `labels`: each queued call's step text, in order.
-    pub(super) fn drop_turn(&mut self, labels: &[String]) {
-        self.steer.now = false;
-        let calls = self.queue.len();
-        self.queue.clear();
-        for i in 0..calls {
-            let text = labels.get(i).cloned().unwrap_or_else(|| "A step".into());
-            self.add_row(RowKind::Step { state: StepState::Skipped, undo: false }, text, "Not run");
-        }
-        self.chat.close_calls(if self.steer.reread { NOT_RUN_USED } else { NOT_RUN });
-        self.take_reread();
-        if !self.pending.is_empty() {
-            let text = std::mem::take(&mut self.pending).join("\n\n");
-            self.chat.history.push(Item::User(text));
-        }
-    }
-
-    /// The re-read note joins what's pending (once).
-    pub(super) fn take_reread(&mut self) {
-        if std::mem::take(&mut self.steer.reread) {
-            self.pending.push(REREAD_NOTE.to_string());
-        }
-    }
-
+impl Task {
     /// Whether a click or typing in tab `id` pauses the task: it's busy there, not paused yet,
     /// and not waiting for the user to do a step in that tab (a hand-off).
     pub(super) fn input_pauses(&self, id: TabId) -> bool {
@@ -138,10 +86,60 @@ impl AgentUi {
     pub(super) fn handing_off(&self, id: TabId) -> bool {
         self.ask.as_ref().is_some_and(|a| matches!(a.approval, Approval::Handoff { .. }) && a.tab == Some(id))
     }
+}
+
+impl AgentUi {
+    /// "Send now" while busy: the message shows (with "Changing course…") and goes with the next
+    /// request. Sending a message also ends a pause.
+    pub(super) fn steer_now(&mut self, text: &str) -> Course {
+        self.add_row(RowKind::User, text, "");
+        self.t.pending.push(text.to_string());
+        self.add_row(RowKind::Note, CHANGING_COURSE, "");
+        if self.t.steer.paused.take().is_some() {
+            self.t.steer.reread = true;
+        }
+        // A turn that came back while paused was planned before this message.
+        self.t.steer.held = None;
+        if self.t.phase == Phase::Thinking {
+            // The old request's events are ignored from here (they carry the old run number).
+            self.cancel_run();
+            self.t.steer.now = false;
+            self.take_reread();
+            return Course::Resend;
+        }
+        self.t.steer.now = true;
+        Course::AfterStep
+    }
+
+    /// The rest of the turn is dropped (`steer.now`): each queued call gets a "Skipped" row and
+    /// one error result, and what's pending (with the re-read note) goes into the history for
+    /// the next request. `labels`: each queued call's step text, in order.
+    pub(super) fn drop_turn(&mut self, labels: &[String]) {
+        self.t.steer.now = false;
+        let calls = self.t.queue.len();
+        self.t.queue.clear();
+        for i in 0..calls {
+            let text = labels.get(i).cloned().unwrap_or_else(|| "A step".into());
+            self.add_row(RowKind::Step { state: StepState::Skipped, undo: false }, text, "Not run");
+        }
+        self.t.chat.close_calls(if self.t.steer.reread { NOT_RUN_USED } else { NOT_RUN });
+        self.take_reread();
+        if !self.t.pending.is_empty() {
+            let text = std::mem::take(&mut self.t.pending).join("\n\n");
+            self.t.chat.history.push(Item::User(text));
+        }
+    }
+
+    /// The re-read note joins what's pending (once).
+    pub(super) fn take_reread(&mut self) {
+        if std::mem::take(&mut self.t.steer.reread) {
+            self.t.pending.push(REREAD_NOTE.to_string());
+        }
+    }
 
     pub(super) fn pause(&mut self, by: PauseBy, now: Instant) {
-        if self.steer.paused.is_none() {
-            self.steer.paused = Some(Pause { since: now, by, long: false });
+        if self.t.steer.paused.is_none() {
+            self.t.steer.paused = Some(Pause { since: now, by, long: false });
             self.dirty = true;
         }
     }
@@ -149,16 +147,16 @@ impl AgentUi {
     /// Continue / Hand back: the rest of this turn is dropped and the model is told to look again
     /// before acting. A turn that came back meanwhile is handed back to run.
     pub(super) fn resume(&mut self) -> Option<Turn> {
-        self.steer.paused.take()?;
-        self.steer.now = true;
-        self.steer.reread = true;
+        self.t.steer.paused.take()?;
+        self.t.steer.now = true;
+        self.t.steer.reread = true;
         self.dirty = true;
-        self.steer.held.take()
+        self.t.steer.held.take()
     }
 
     /// The dock's quieter line after 30 s. Returns true when that changed.
     pub(super) fn pause_tick(&mut self, now: Instant) -> bool {
-        match self.steer.paused.as_mut() {
+        match self.t.steer.paused.as_mut() {
             Some(p) if !p.long && now.duration_since(p.since) >= PAUSED_LONG => {
                 p.long = true;
                 true
@@ -217,7 +215,7 @@ impl Browser {
             return self.agent_start(text, tab, Vec::new(), false);
         }
         self.agent.grants.user_hosts.extend(policy::hosts_in(text));
-        let was_paused = self.agent.steer.paused.is_some();
+        let was_paused = self.agent.t.steer.paused.is_some();
         let course = self.agent.steer_now(text);
         if was_paused {
             self.unpause_page();
@@ -229,9 +227,9 @@ impl Browser {
             }
             Course::AfterStep => {
                 self.cut_op(CUT_STEER);
-                if let Some(ask) = self.agent.ask.take() {
+                if let Some(ask) = self.agent.t.ask.take() {
                     self.finish_call(&ask.call.id, ask.row, Outcome::Declined("The user changed the task.".into()));
-                    self.agent.phase = Phase::Acting;
+                    self.agent.t.phase = Phase::Acting;
                 }
                 self.agent_continue();
             }
@@ -241,10 +239,10 @@ impl Browser {
 
     /// The call in progress is cut short if it only reads or hasn't acted yet.
     fn cut_op(&mut self, why: &str) {
-        if !self.agent.op.as_ref().is_some_and(|op| op.can_cut()) {
+        if !self.agent.t.op.as_ref().is_some_and(|op| op.can_cut()) {
             return;
         }
-        let op = self.agent.op.take().expect("checked above");
+        let op = self.agent.t.op.take().expect("checked above");
         if matches!(op.act, Act::Screenshot) {
             self.page_eval(op.tab, "highlightRestore", json!({}));
         }
@@ -255,6 +253,7 @@ impl Browser {
     pub(super) fn drop_turn(&mut self) {
         let labels: Vec<String> = self
             .agent
+            .t
             .queue
             .iter()
             .map(|c| tools::phrases(self, &c.name, c.input.as_ref().unwrap_or(&Value::Null)).0)
@@ -264,10 +263,10 @@ impl Browser {
     }
 
     /// The user clicked or typed in tab `id` (the page script's `userInput`, both systems).
+    /// Only the task working in that tab pauses; others carry on.
     pub(in crate::browser) fn on_user_in_tab(&mut self, id: TabId) {
-        if self.agent.input_pauses(id) {
-            self.pause_task(PauseBy::Input);
-        }
+        let Some(task) = self.agent.working_in(id).filter(|t| t.input_pauses(id)).map(|t| t.id) else { return };
+        self.with_task(task, |b| b.pause_task(PauseBy::Input));
     }
 
     /// Windows: focus moved into tab `id`'s webview. Agent input (DevTools protocol) doesn't
@@ -286,12 +285,12 @@ impl Browser {
     /// Hold the queue: the current call finishes if it has acted (a read is cut), no new one
     /// starts, and a model request keeps streaming; its turn waits for Continue.
     fn pause_task(&mut self, by: PauseBy) {
-        if !self.agent.busy() || self.agent.steer.paused.is_some() {
+        if !self.agent.busy() || self.agent.t.steer.paused.is_some() {
             return;
         }
         self.agent.pause(by, Instant::now());
         self.cut_op(CUT_PAUSE);
-        if let Some(tab) = self.agent.tab {
+        if let Some(tab) = self.agent.t.tab {
             self.page_eval(tab, "glow", json!({ "on": true, "paused": true }));
             self.page_eval(tab, "highlight", json!({ "mode": "paused" }));
         }
@@ -304,7 +303,7 @@ impl Browser {
             return;
         }
         self.pause_task(PauseBy::TakeOver);
-        if let Some(tab) = self.agent.tab.filter(|&t| self.tab(t).is_some()) {
+        if let Some(tab) = self.agent.t.tab.filter(|&t| self.tab(t).is_some()) {
             self.activate(tab);
             self.focus_content();
         }
@@ -312,7 +311,7 @@ impl Browser {
 
     /// Continue / Hand back.
     pub(super) fn resume_task(&mut self) {
-        if self.agent.steer.paused.is_none() {
+        if self.agent.t.steer.paused.is_none() {
             return;
         }
         let held = self.agent.resume();
@@ -326,10 +325,10 @@ impl Browser {
 
     /// The page's paused look goes; the glow is back (which listens for the user again).
     fn unpause_page(&mut self) {
-        if let Some(tab) = self.agent.tab {
+        if let Some(tab) = self.agent.t.tab {
             self.page_eval(tab, "highlightHide", json!({}));
             self.page_eval(tab, "glow", json!({ "on": true }));
-            self.agent.glow_tab = Some(tab);
+            self.agent.t.glow_tab = Some(tab);
         }
     }
 
@@ -344,7 +343,7 @@ impl Browser {
         };
         let url = self.tab(tab).map(|t| t.url.clone()).unwrap_or_default();
         let what = policy::short(input["what"].as_str().unwrap_or_default(), 200);
-        self.agent.tab = Some(tab);
+        self.agent.t.tab = Some(tab);
         // The tab glows (the old one's glow goes); a glow that timed out comes back.
         self.ensure_glow(tab);
         self.page_eval(tab, "glow", json!({ "on": true }));
@@ -372,7 +371,7 @@ impl Browser {
     /// A new page loaded in the agent's tab: it glows (grey while paused) and listens for the
     /// user right away, not only from the agent's next page action.
     pub(in crate::browser) fn glow_after_load(&mut self, id: TabId) {
-        if !self.agent.busy() || self.agent.tab != Some(id) || self.agent.glow_tab.is_some() {
+        if !self.agent.busy() || self.agent.t.tab != Some(id) || self.agent.t.glow_tab.is_some() {
             return;
         }
         let url = self.tab(id).map(|t| t.url.clone()).unwrap_or_default();
@@ -380,12 +379,12 @@ impl Browser {
             return;
         }
         self.page_eval(id, "glow", json!({ "on": true, "paused": self.agent.holds_calls() }));
-        self.agent.glow_tab = Some(id);
+        self.agent.t.glow_tab = Some(id);
     }
 
     /// The panel's and dock's view of a pause.
     pub(super) fn pause_json(&self) -> Value {
-        match self.agent.steer.paused {
+        match self.agent.t.steer.paused {
             Some(p) => json!({ "by": if p.by == PauseBy::TakeOver { "takeover" } else { "input" }, "long": p.long }),
             None => Value::Null,
         }
@@ -399,7 +398,10 @@ mod tests {
         Chat,
         types::{Provider, Stop, ToolResult},
     };
-    use std::sync::{Arc, atomic::AtomicBool};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     fn call(id: &str, name: &str) -> ToolCall {
         ToolCall { id: id.into(), name: name.into(), input: Ok(json!({})) }
@@ -408,67 +410,67 @@ mod tests {
     /// A task in the middle of a turn of three calls: the first one has its result.
     fn acting() -> AgentUi {
         let mut a = AgentUi::load();
-        a.chat = Chat::new(1, Provider::Anthropic, "m".into());
-        a.phase = Phase::Acting;
-        a.chat.open_calls = vec!["a".into(), "b".into(), "c".into()];
-        a.chat.add_result(ToolResult::text("a", "clicked"));
-        a.queue = vec![call("b", "click"), call("c", "type_text")].into();
+        a.t.chat = Chat::new(1, Provider::Anthropic, "m".into());
+        a.t.phase = Phase::Acting;
+        a.t.chat.open_calls = vec!["a".into(), "b".into(), "c".into()];
+        a.t.chat.add_result(ToolResult::text("a", "clicked"));
+        a.t.queue = vec![call("b", "click"), call("c", "type_text")].into();
         a
     }
 
     #[test]
     fn steering_while_thinking_drops_the_request_and_asks_again_with_the_message() {
         let mut a = AgentUi::load();
-        a.phase = Phase::Thinking;
-        a.run = 7;
+        a.t.phase = Phase::Thinking;
+        a.t.run = 7;
         let old = Arc::new(AtomicBool::new(false));
-        a.cancel = old.clone();
+        a.t.cancel = old.clone();
         assert_eq!(a.steer_now("no, the Work label"), Course::Resend);
         assert!(old.load(Ordering::Relaxed), "the old request is cancelled");
-        assert_eq!(a.run, 8, "its events are ignored");
-        assert_eq!(a.pending, ["no, the Work label"]);
-        let texts: Vec<&str> = a.chat.rows.iter().map(|r| r.text.as_str()).collect();
+        assert_ne!(a.t.run, 7, "its events are ignored");
+        assert_eq!(a.t.pending, ["no, the Work label"]);
+        let texts: Vec<&str> = a.t.chat.rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(texts, ["no, the Work label", CHANGING_COURSE]);
-        assert!(!a.steer.now);
+        assert!(!a.t.steer.now);
     }
 
     #[test]
     fn steering_while_acting_closes_the_remaining_calls_with_one_result_each() {
         let mut a = acting();
         assert_eq!(a.steer_now("stop, use Work instead"), Course::AfterStep);
-        assert!(a.steer.now, "dropped before the next call starts");
+        assert!(a.t.steer.now, "dropped before the next call starts");
         a.drop_turn(&["Clicking".into(), "Typing “x”".into()]);
-        assert!(a.queue.is_empty() && !a.steer.now);
+        assert!(a.t.queue.is_empty() && !a.t.steer.now);
         // One result per call, in order: the one that ran, then two not run.
-        let Item::ToolResults(r) = &a.chat.history[0] else { panic!("{:?}", a.chat.history) };
+        let Item::ToolResults(r) = &a.t.chat.history[0] else { panic!("{:?}", a.t.chat.history) };
         assert_eq!(r.iter().map(|r| r.call_id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
         assert!(!r[0].is_error && r[1].is_error && r[2].is_error);
         // Then the new message.
-        assert!(matches!(&a.chat.history[1], Item::User(t) if t == "stop, use Work instead"));
-        assert_eq!(a.chat.history.len(), 2);
-        let skipped: Vec<&str> = a.chat.rows.iter().filter(|r| matches!(r.kind, RowKind::Step { state: StepState::Skipped, .. })).map(|r| r.text.as_str()).collect();
+        assert!(matches!(&a.t.chat.history[1], Item::User(t) if t == "stop, use Work instead"));
+        assert_eq!(a.t.chat.history.len(), 2);
+        let skipped: Vec<&str> = a.t.chat.rows.iter().filter(|r| matches!(r.kind, RowKind::Step { state: StepState::Skipped, .. })).map(|r| r.text.as_str()).collect();
         assert_eq!(skipped, ["Clicking", "Typing “x”"]);
-        assert!(a.pending.is_empty());
+        assert!(a.t.pending.is_empty());
     }
 
     #[test]
     fn a_paused_task_starts_no_calls_and_its_turn_waits() {
         let mut a = acting();
         let t0 = Instant::now();
-        assert!(!a.input_pauses(3), "not in a tab yet");
-        a.tab = Some(3);
-        assert!(a.input_pauses(3) && !a.input_pauses(4), "only the agent's own tab");
+        assert!(!a.t.input_pauses(3), "not in a tab yet");
+        a.t.tab = Some(3);
+        assert!(a.t.input_pauses(3) && !a.t.input_pauses(4), "only the agent's own tab");
         a.pause(PauseBy::Input, t0);
         assert!(a.holds_calls(), "next_call waits");
-        assert!(!a.input_pauses(3), "already paused");
+        assert!(!a.t.input_pauses(3), "already paused");
         // A turn that comes back meanwhile is kept for Continue.
         let turn = Turn { raw: json!([]), text: "done".into(), calls: vec![], stop: Stop::Done, model: "m".into() };
-        a.steer.held = Some(turn);
+        a.t.steer.held = Some(turn);
         // Paused a while: the quieter line, once.
         assert!(!a.pause_tick(t0 + Duration::from_secs(29)));
         assert!(a.pause_tick(t0 + Duration::from_secs(31)));
         assert!(!a.pause_tick(t0 + Duration::from_secs(40)));
-        assert_eq!(a.steer.paused.map(|p| p.long), Some(true));
+        assert_eq!(a.t.steer.paused.map(|p| p.long), Some(true));
         let held = a.resume();
         assert_eq!(held.map(|t| t.text), Some("done".into()));
         assert!(!a.holds_calls());
@@ -479,12 +481,12 @@ mod tests {
         let mut a = acting();
         a.pause(PauseBy::TakeOver, Instant::now());
         assert!(a.resume().is_none());
-        assert!(a.steer.now && a.steer.reread);
+        assert!(a.t.steer.now && a.t.steer.reread);
         a.drop_turn(&[]);
-        assert!(matches!(a.chat.history.last(), Some(Item::User(t)) if t == REREAD_NOTE));
+        assert!(matches!(a.t.chat.history.last(), Some(Item::User(t)) if t == REREAD_NOTE));
         // Only once.
         a.take_reread();
-        assert!(a.pending.is_empty());
+        assert!(a.t.pending.is_empty());
         // Nothing to resume: nothing happens.
         assert!(a.resume().is_none());
     }
@@ -492,28 +494,28 @@ mod tests {
     #[test]
     fn sending_now_while_paused_ends_the_pause_and_carries_the_note() {
         let mut a = AgentUi::load();
-        a.phase = Phase::Thinking;
+        a.t.phase = Phase::Thinking;
         a.pause(PauseBy::Input, Instant::now());
         assert_eq!(a.steer_now("try the other account"), Course::Resend);
-        assert!(a.steer.paused.is_none());
-        assert_eq!(a.pending, ["try the other account", REREAD_NOTE]);
+        assert!(a.t.steer.paused.is_none());
+        assert_eq!(a.t.pending, ["try the other account", REREAD_NOTE]);
     }
 
     #[test]
     fn a_hand_off_doesnt_pause_on_the_users_input() {
         let mut a = acting();
-        a.tab = Some(3);
-        a.phase = Phase::Asking;
-        a.ask = Some(Ask {
+        a.t.tab = Some(3);
+        a.t.phase = Phase::Asking;
+        a.t.ask = Some(Ask {
             call: call("h", "ask_user_to"),
             row: 9,
             approval: Approval::Handoff { what: "Sign in".into(), origin: "https://accounts.google.com".into() },
             tab: Some(3),
         });
-        assert!(a.handing_off(3) && !a.input_pauses(3));
+        assert!(a.t.handing_off(3) && !a.t.input_pauses(3));
         // Any other question still pauses on input.
-        a.ask.as_mut().unwrap().approval = Approval::Site { origin: "https://a.com".into() };
-        assert!(a.input_pauses(3));
+        a.t.ask.as_mut().unwrap().approval = Approval::Site { origin: "https://a.com".into() };
+        assert!(a.t.input_pauses(3));
     }
 
     #[test]

@@ -67,6 +67,7 @@ use crate::{
 };
 
 mod files;
+mod notify;
 
 pub use files::downloads_dir;
 
@@ -85,6 +86,8 @@ pub const TOP_RESIZE_DIP: i32 = 0;
 /// Not used here: it waits for a message from the page, and tab pages get no message channel
 /// on macOS (`window.ipc` only exists in the UI webviews).
 pub const PRERENDER_HIDE: bool = false;
+/// WKWebView has no way to mute a page, so agent tabs play sound (the Agent group says so).
+pub const CAN_MUTE: bool = false;
 /// Not used here either, for the same reason: the outgoing tab can't be held until the
 /// incoming one says it has drawn, because tab pages can't say so.
 pub const HOLD_OUTGOING_TABS: bool = false;
@@ -939,6 +942,24 @@ impl Host {
 
     pub fn is_maximized(&self) -> bool {
         self.window.is_maximized()
+    }
+
+    /// The user is in this window: the app is in front and the window is its key window.
+    pub fn window_active(&self) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else { return false };
+        objc2_app_kit::NSApplication::sharedApplication(mtm).isActive() && self.ns_window.isKeyWindow()
+    }
+
+    /// A system notification for agent task `task`. True if its click will come back
+    /// (`WorkerEvent::NotificationClicked`); false if the Dock icon bounced instead.
+    pub fn notify(&self, title: &str, body: &str, task: u64) -> bool {
+        notify::notify(title, body, task)
+    }
+
+    /// Bring the window forward (a notification was clicked).
+    pub fn bring_to_front(&self) {
+        self.window.set_minimized(false);
+        self.window.set_focus();
     }
 
     /// The cursor, in points from the window's top left.

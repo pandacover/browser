@@ -13,17 +13,22 @@
 //!
 //! Memory (`agent::memory`): a chat's first message carries what's remembered about the user,
 //! and after a task a small request picks up anything new, shown as "Remembered: …" with Undo.
+//!
+//! Several tasks run at once (`tasks.rs`): everything per run is in a `Task`, and this code
+//! works on the current one, `self.agent.t`.
 
 mod steer;
 
 mod connections;
 
+mod tasks;
+
+pub(super) use tasks::{AGENT_TAB_LINGER, MAX_AGENT_TABS, Start, TOO_MANY_TABS, Task, TaskId, screen_refusal};
+use tasks::{End, MAX_RUNNING_TASKS, Told, WAITING_NOTE};
+
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -34,7 +39,7 @@ use super::{
     context::{self, Context, SpaceFacts, SpaceId, TabFacts, World},
     entry::{self, Entry},
     log, now_secs, post_from_worker,
-    tools::{self, Op, Outcome, Stage, TICK_MS, Undo},
+    tools::{self, Outcome, Stage, TICK_MS},
 };
 use crate::{
     actions,
@@ -48,7 +53,7 @@ use crate::{
         openai,
         policy::{self, Approval, Grants},
         quick,
-        screen::{self, Flagged, Watch},
+        screen::{self, Flagged},
         types::{Item, Live, Provider, ProviderError, Stop, ToolCall, ToolOutput, ToolResult, Turn},
         worker::{self, Auth, Job, WorkerEvent},
     },
@@ -59,7 +64,6 @@ use crate::{
 
 /// What the model is told when the user says no.
 const NO: &str = "The user said no. Don't try another way around it; ask them what they'd like instead.";
-const MAX_PAST_CHATS: usize = 20;
 /// How often a running chat is saved, at most.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 /// What the model is told when the user continues a task the browser closed on.
@@ -92,6 +96,8 @@ pub(super) enum Phase {
     Acting,
     /// Waiting for the user to answer a question.
     Asking,
+    /// Waiting for another task to end (`MAX_RUNNING_TASKS`).
+    Waiting,
 }
 
 /// An answer to a question. Site questions take all of them; the others are yes (`Once`,
@@ -176,76 +182,53 @@ pub(super) struct AgentUi {
     sent: [String; 2],
     dirty: bool,
     pub settings: Settings,
+    /// Site rules and switches (shared by every task), and the current task's own grants
+    /// (`tasks::TaskGrants`).
     pub grants: Grants,
-    /// What screening for injected instructions remembers (`agent::screen`).
-    pub watch: Watch,
-    pub(super) chat: Chat,
-    /// Chats from this run, newest first (the saved ones are also in `saved`).
-    past: Vec<Chat>,
+    /// The current task: the one the loop works on. Between events, the focused one.
+    pub(super) t: Task,
+    /// The other tasks of this run: running ones, and finished ones (their chats are saved).
+    tasks: Vec<Task>,
+    /// The task the panel shows and the composer talks to.
+    pub(super) focused: TaskId,
+    next_task: u64,
+    next_run: u64,
     /// Where chats are kept (none in tests, which never touch the profile).
     store: Option<ChatStore>,
     /// The saved chats' index, newest first.
     saved: Vec<chats::Entry>,
-    /// The chat changed since it was last saved.
-    chat_dirty: bool,
-    saved_at: Instant,
-    run: u64,
-    cancel: Arc<AtomicBool>,
-    pub phase: Phase,
-    /// The tab it works in.
-    pub tab: Option<TabId>,
-    /// The tab whose page shows the working highlight's edge glow (until it navigates).
-    pub glow_tab: Option<TabId>,
-    queue: VecDeque<ToolCall>,
-    pub op: Option<Op>,
-    ask: Option<Ask>,
-    /// How many steps this message may still take before checking in.
-    budget: Budget,
-    /// The calls running or queued: (tool, input), to spot one going in circles.
-    calls: HashMap<String, (String, String)>,
-    /// The model's last word on what it's doing, for the check-in.
-    note: String,
     /// What's remembered about the user (none in tests, which never touch the profile).
     memory: Option<Memory>,
     /// The panel shows the memory view.
     memory_view: bool,
-    /// Sites whose notes this chat has been given.
-    memory_hosts: HashSet<String>,
-    /// Where this task's rows start, for what the user typed in it.
-    task_rows: usize,
     /// Memory requests on their way: what each needs to screen its answer.
     extracts: HashMap<u64, Extract>,
     next_extract: u64,
-    started: Option<Instant>,
-    /// The history's length before this task's message (a refused task is taken back to it).
-    checkpoint: usize,
-    /// The last task's steps and seconds, for "5 steps · 24 s".
-    last_run: Option<(u32, u64)>,
     /// Secrets, loaded on first use. Never sent to a webview.
     creds_loaded: bool,
     keys: HashMap<&'static str, String>,
     tokens: Option<Tokens>,
     chatgpt_models: Vec<(String, String)>,
     models_asked: bool,
-    live_text: String,
-    live_note: String,
-    live_tool: String,
-    pub undo: HashMap<u64, Undo>,
-    done_text: HashMap<u64, String>,
     next_row: u64,
     next_req: u64,
     dock_size: (i32, i32),
-    dock_until: Option<Instant>,
-    dock_text: String,
     dock_shown: bool,
+    /// The task the dock last showed (its buttons act on it).
+    dock_task: Option<TaskId>,
+    /// The panel's page has keyboard focus (Esc stops the task it shows).
+    panel_focus: bool,
+    /// Ask the panel to show the task list (the dock's "+2 running").
+    tasks_seq: u64,
+    /// A task whose notification can't be clicked (`Browser::notify_task`): coming back to the
+    /// window shows it.
+    pub(super) attention: Option<TaskId>,
     pub signin: Option<SignIn>,
     setup_error: String,
     /// Why the site typed in Site permissions wasn't added.
     site_error: String,
     /// The user asked to change what runs the agent.
     setup_open: bool,
-    /// Messages sent while it works (and notes like "the user undid…"), sent with the next request.
-    pending: Vec<String>,
     /// Text asked before the agent was set up, put back in the composer afterwards.
     draft: Option<String>,
     draft_seq: u64,
@@ -262,19 +245,13 @@ pub(super) struct AgentUi {
     notes_error: String,
     /// The name `ui/agent-page.js` installs itself under, random per run of the browser.
     pub script_id: String,
-    /// Something finished outside the event that started it (a tab loaded, a tab closed):
-    /// carry on at the end of this batch of events.
-    pub(super) kick: bool,
-    /// Send now, pausing while the user uses the tab, and hand-offs (07).
-    steer: steer::Steer,
+    /// Tasks where something finished outside the event that started it (a tab loaded, a tab
+    /// closed): they carry on at the end of this batch of events.
+    pub(super) kick: BTreeSet<TaskId>,
     /// Our own last `focus_content` into a tab (Windows: it raises the same focus event as a click).
     focus_by_us: Option<(TabId, Instant)>,
     /// Connected servers: their status, tools and connections.
     mcp: mcp::manager::Manager,
-    /// A connected tool's call under way (its call id and row).
-    mcp_call: Option<(String, u64)>,
-    /// A chat's first request is waiting (until then) for its servers' listings.
-    tools_wait: Option<Instant>,
     /// What went wrong in Tools and connections.
     mcp_error: String,
     /// The servers changed since this chat's tools were fixed.
@@ -287,8 +264,6 @@ pub(super) struct AgentUi {
     /// user started from on a page. Chips in the composer's context row; (id, what).
     pub attached: Vec<(u64, Context)>,
     next_attached: u64,
-    /// The chips shown under a user message in the transcript, by row.
-    chips: HashMap<u64, Vec<Value>>,
     /// Prompts the page button suggests (chips under the composer until a message is sent).
     suggest: Vec<String>,
     /// The selection pill and its quick actions (`entry.rs`).
@@ -321,75 +296,51 @@ impl AgentUi {
             pane: 0,
             sent: [String::new(), String::new()],
             dirty: true,
-            chat: Chat::new(chats::new_id(), provider, model),
-            past: Vec::new(),
+            t: Task::new(1, Chat::new(chats::new_id(), provider, model)),
+            tasks: Vec::new(),
+            focused: 1,
+            next_task: 1,
+            next_run: 0,
             store,
             saved: Vec::new(),
-            chat_dirty: false,
-            saved_at: Instant::now(),
-            run: 0,
-            cancel: Arc::new(AtomicBool::new(false)),
-            phase: Phase::Idle,
-            tab: None,
-            glow_tab: None,
-            queue: VecDeque::new(),
-            op: None,
-            ask: None,
-            budget: Budget::default(),
-            calls: HashMap::new(),
-            note: String::new(),
             memory,
             memory_view: false,
-            memory_hosts: HashSet::new(),
-            task_rows: 0,
             extracts: HashMap::new(),
             next_extract: MEMORY_RUNS,
-            started: None,
-            checkpoint: 0,
-            last_run: None,
             creds_loaded: false,
             keys: HashMap::new(),
             tokens: None,
             chatgpt_models: Vec::new(),
             models_asked: false,
-            live_text: String::new(),
-            live_note: String::new(),
-            live_tool: String::new(),
-            undo: HashMap::new(),
-            done_text: HashMap::new(),
             next_row: 0,
             next_req: 0,
             dock_size: DOCK_DEFAULT,
-            dock_until: None,
-            dock_text: String::new(),
             dock_shown: false,
+            dock_task: None,
+            panel_focus: false,
+            tasks_seq: 0,
+            attention: None,
             signin: None,
             setup_error: String::new(),
             site_error: String::new(),
             setup_open: false,
-            pending: Vec::new(),
             draft: None,
             draft_seq: 0,
             focus_seq: 0,
             script_id: format!("_ag{}", oauth::random_token(12).replace('-', "_")),
-            kick: false,
-            steer: steer::Steer::default(),
+            kick: BTreeSet::new(),
             focus_by_us: None,
             mcp: Default::default(),
-            mcp_call: None,
-            tools_wait: None,
             mcp_error: String::new(),
             mcp_changed: false,
             google: Value::Null,
             prompts: session::load_prompts(),
             attached: Vec::new(),
             next_attached: 0,
-            chips: HashMap::new(),
             suggest: Vec::new(),
             entry: Entry::default(),
             settings,
             grants,
-            watch: Watch::default(),
         };
         a.reload_skills();
         a.restore_chats();
@@ -403,7 +354,7 @@ impl AgentUi {
         store.purge(self.settings.keep_chats, chats::now());
         self.saved = store.index();
         if let Some(chat) = self.saved.first().and_then(|e| store.load(e.id)) {
-            self.chat = self.adopt(chat);
+            self.t.chat = self.adopt(chat);
         }
     }
 
@@ -415,42 +366,53 @@ impl AgentUi {
             r.id = self.next_row;
         }
         if chats::settle(&mut chat, &mut self.next_row) {
-            self.chat_dirty = true;
+            self.t.chat_dirty = true;
         }
         chat
     }
 
-    /// Write the chat if it changed: at most every `SAVE_EVERY` while it runs, at once otherwise
-    /// (or when `now`). Nothing is written when chats aren't kept.
+    /// Write the current task's chat if it changed: at most every `SAVE_EVERY` while it runs,
+    /// at once otherwise (or when `now`). Nothing is written when chats aren't kept.
     pub fn save_chat(&mut self, now: bool) {
-        if !self.chat_dirty || self.settings.keep_chats == Keep::Never || self.chat.rows.is_empty() {
+        if !self.t.chat_dirty || self.settings.keep_chats == Keep::Never || self.t.chat.rows.is_empty() {
             return;
         }
-        if !now && self.busy() && self.saved_at.elapsed() < SAVE_EVERY {
+        if !now && self.busy() && self.t.saved_at.elapsed() < SAVE_EVERY {
             return;
         }
         let Some(store) = &self.store else { return };
-        store.save(&self.chat, chats::now());
+        store.save(&self.t.chat, chats::now());
         self.saved = store.index();
-        self.chat_dirty = false;
-        self.saved_at = Instant::now();
+        self.t.chat_dirty = false;
+        self.t.saved_at = Instant::now();
+    }
+
+    /// Every task's chat, as `save_chat` (the session timer, and quitting).
+    pub fn save_chats(&mut self, now: bool) {
+        let ids: Vec<TaskId> = self.tasks_iter().map(|t| t.id).collect();
+        let current = self.t.id;
+        for id in ids {
+            self.switch(id);
+            self.save_chat(now);
+        }
+        self.switch(current);
     }
 
     /// The message that starts a task: messages sent while it worked, what the user asked, the
     /// tab context and, in a chat's first message only, what's remembered (the system prompt
     /// never changes, so memory goes here).
     fn compose(&mut self, text: &str, context: &str, hosts: &[String]) -> String {
-        let mut message = std::mem::take(&mut self.pending).join("\n\n");
+        let mut message = std::mem::take(&mut self.t.pending).join("\n\n");
         if !message.is_empty() {
             message.push_str("\n\n");
         }
         message.push_str(text);
         message.push_str(context);
-        if self.chat.history.is_empty() && self.settings.memory {
+        if self.t.chat.history.is_empty() && self.settings.memory {
             if let Some(block) = self.memory.as_ref().and_then(|m| m.context(hosts)) {
                 message.push_str("\n\n");
                 message.push_str(&block);
-                self.memory_hosts.extend(hosts.iter().filter_map(|h| memory::valid_host(h)));
+                self.t.memory_hosts.extend(hosts.iter().filter_map(|h| memory::valid_host(h)));
                 self.tell_memory();
             }
         }
@@ -472,7 +434,7 @@ impl AgentUi {
     /// (its number, system, input).
     fn memory_request(&mut self) -> Option<(u64, String)> {
         let memory = self.memory.as_ref()?;
-        let rows = self.chat.rows.get(self.task_rows..).unwrap_or_default();
+        let rows = self.t.chat.rows.get(self.t.task_rows..).unwrap_or_default();
         let typed: Vec<String> = rows.iter().filter(|r| r.kind == RowKind::User).map(|r| r.text.clone()).collect();
         let explicit: Vec<String> = typed.iter().filter(|t| memory::is_explicit(t)).cloned().collect();
         let (by, input) = if !explicit.is_empty() {
@@ -488,7 +450,7 @@ impl AgentUi {
         } else {
             return None;
         };
-        let texts = self.chat.history.iter().flat_map(|i| match i {
+        let texts = self.t.chat.history.iter().flat_map(|i| match i {
             Item::User(t) => vec![t.as_str()],
             Item::ToolResults(rs) => rs.iter().filter_map(|r| if let ToolOutput::Text(t) = &r.output { Some(t.as_str()) } else { None }).collect(),
             Item::Assistant(_) => Vec::new(),
@@ -496,7 +458,7 @@ impl AgentUi {
         let page = memory::page_text(texts);
         self.next_extract += 1;
         let run = self.next_extract;
-        self.extracts.insert(run, Extract { chat: self.chat.id, by, page, user: typed.join("\n") });
+        self.extracts.insert(run, Extract { chat: self.t.chat.id, by, page, user: typed.join("\n") });
         Some((run, input))
     }
 
@@ -519,7 +481,8 @@ impl AgentUi {
             }
             (_, None) => return,
         };
-        if self.chat.id != x.chat {
+        // Routed to its chat's task (`on_worker`); if that's gone, no row.
+        if self.t.chat.id != x.chat {
             return;
         }
         if changes.is_empty() {
@@ -535,14 +498,16 @@ impl AgentUi {
 
     fn memory_undo(&mut self, batch: u64) {
         if self.memory.as_ref().is_some_and(|m| m.undo(batch, chats::now())) {
-            for r in &mut self.chat.rows {
-                if let RowKind::Memory { batch: b, undone } = &mut r.kind {
-                    if *b == batch {
-                        *undone = true;
+            for t in self.tasks_iter_mut() {
+                for r in &mut t.chat.rows {
+                    if let RowKind::Memory { batch: b, undone } = &mut r.kind {
+                        if *b == batch {
+                            *undone = true;
+                            t.chat_dirty = true;
+                        }
                     }
                 }
             }
-            self.chat_dirty = true;
         }
         self.dirty = true;
     }
@@ -551,12 +516,14 @@ impl AgentUi {
         if let Some(m) = &self.memory {
             m.forget_all();
         }
-        for r in &mut self.chat.rows {
-            if let RowKind::Memory { undone, .. } = &mut r.kind {
-                *undone = true;
+        for t in self.tasks_iter_mut() {
+            for r in &mut t.chat.rows {
+                if let RowKind::Memory { undone, .. } = &mut r.kind {
+                    *undone = true;
+                    t.chat_dirty = true;
+                }
             }
         }
-        self.chat_dirty = true;
         self.dirty = true;
     }
 
@@ -569,16 +536,14 @@ impl AgentUi {
         }
     }
 
-    /// The chat menu's list: this run's chats, then saved ones (not the open one).
+    /// The chat menu's list: saved chats that aren't in this run's task list (which shows
+    /// those), newest first.
     fn chat_list(&self) -> Vec<Value> {
-        let mut seen = vec![self.chat.id];
+        let listed: Vec<u64> = self.tasks_iter().filter(|t| !t.is_empty()).map(|t| t.chat.id).collect();
+        let mut seen = vec![self.t.chat.id];
         let mut out = Vec::new();
-        for c in &self.past {
-            seen.push(c.id);
-            out.push(json!({ "id": c.id, "title": c.title }));
-        }
         for e in &self.saved {
-            if !seen.contains(&e.id) {
+            if !seen.contains(&e.id) && !listed.contains(&e.id) {
                 seen.push(e.id);
                 out.push(json!({ "id": e.id, "title": e.title }));
             }
@@ -586,56 +551,85 @@ impl AgentUi {
         out
     }
 
-    /// Show this chat (from this run, or read from disk) instead of the open one.
-    fn open_chat(&mut self, id: u64) {
-        let chat = match self.past.iter().position(|c| c.id == id) {
-            Some(i) => self.past.remove(i),
-            None => match self.store.as_ref().and_then(|s| s.load(id)) {
-                Some(c) => self.adopt(c),
-                None => return,
-            },
-        };
-        self.save_chat(true);
-        let old = std::mem::replace(&mut self.chat, chat);
-        if !old.rows.is_empty() {
-            self.past.insert(0, old);
-            self.past.truncate(MAX_PAST_CHATS);
+    /// Show this chat (a task of this run, or read from disk) in the panel. Returns false if
+    /// there's no such chat. The focused task must be current (between events).
+    fn open_chat(&mut self, id: u64) -> bool {
+        if let Some(task) = self.by_chat(id) {
+            return self.focus_task(task);
         }
-        self.grants.seen.clear();
-        self.grants.user_hosts.clear();
-        self.memory_hosts.clear();
-        self.watch.new_chat();
-        self.grants.mcp_chat.clear();
-        self.grants.uploads.clear();
-        self.last_run = None;
-        self.dirty = true;
+        let Some(chat) = self.store.as_ref().and_then(|s| s.load(id)) else { return false };
+        let chat = self.adopt(chat);
+        let task = self.add_task(chat);
+        // Settled on reading (a task the browser closed on): saved again.
+        if let Some(t) = self.task_mut(task) {
+            t.chat_dirty = true;
+        }
+        self.focus_task(task)
     }
 
-    /// Delete a chat and its files. The open one is replaced by a new chat.
+    /// Show task `id` in the panel. An empty task it leaves goes.
+    pub(super) fn focus_task(&mut self, id: TaskId) -> bool {
+        self.save_chat(true);
+        let old = self.t.id;
+        if !self.focus(id) {
+            return false;
+        }
+        if old != id && self.task(old).is_some_and(Task::is_empty) {
+            self.remove_task(old);
+        }
+        self.focus_seq += 1;
+        true
+    }
+
+    /// Delete a chat and its files, and its task if it's in this run's list (not while it
+    /// runs). The open one is replaced by a new chat.
     fn delete_chat(&mut self, id: u64) {
-        self.past.retain(|c| c.id != id);
+        if self.tasks_iter().any(|t| t.chat.id == id && t.busy()) {
+            return;
+        }
         if let Some(store) = &self.store {
             store.delete(id);
             self.saved = store.index();
         }
-        if self.chat.id == id {
-            self.chat = Chat::new(chats::new_id(), self.chat.provider, self.chat.model.clone());
-            self.chat_dirty = false;
-            self.last_run = None;
+        if self.t.chat.id == id {
+            self.t.chat = Chat::new(chats::new_id(), self.t.chat.provider, self.t.chat.model.clone());
+            self.reset_chat_state();
+        } else if let Some(task) = self.by_chat(id) {
+            self.remove_task(task);
         }
         self.dirty = true;
     }
 
     fn delete_all_chats(&mut self) {
-        self.past.clear();
+        if self.any_busy() {
+            return;
+        }
+        self.tasks.clear();
         self.saved.clear();
         if let Some(store) = &self.store {
             store.delete_all();
         }
-        self.chat = Chat::new(chats::new_id(), self.chat.provider, self.chat.model.clone());
-        self.chat_dirty = false;
-        self.last_run = None;
+        self.t.chat = Chat::new(chats::new_id(), self.t.chat.provider, self.t.chat.model.clone());
+        self.reset_chat_state();
         self.dirty = true;
+    }
+
+    /// A different chat in the current task: what belonged to the old one goes.
+    fn reset_chat_state(&mut self) {
+        self.grants.seen.clear();
+        self.grants.user_hosts.clear();
+        self.t.memory_hosts.clear();
+        self.t.watch.new_chat();
+        self.grants.mcp_chat.clear();
+        self.end_task();
+        self.grants.uploads.clear();
+        self.t.chat_dirty = false;
+        self.t.last_run = None;
+        self.t.ended = None;
+        self.t.end = End::Done;
+        self.t.outcome.clear();
+        self.t.tabs.clear();
+        self.t.told = None;
     }
 
     fn set_keep_chats(&mut self, keep: Keep) {
@@ -645,18 +639,19 @@ impl AgentUi {
             store.purge(keep, chats::now());
             self.saved = store.index();
         }
-        self.chat_dirty = true;
+        self.t.chat_dirty = true;
         self.save_chat(true);
         self.dirty = true;
     }
 
+    /// The current task is busy (between events: the one the panel shows).
     pub fn busy(&self) -> bool {
-        self.phase != Phase::Idle
+        self.t.busy()
     }
 
     /// Paused while the user uses the tab: no new call starts (07).
     pub fn holds_calls(&self) -> bool {
-        self.steer.paused.is_some()
+        self.t.steer.paused.is_some()
     }
 
     /// The composer is there to take a message (the agent is set up).
@@ -695,20 +690,20 @@ impl AgentUi {
     }
 
     pub(super) fn row_mut(&mut self, id: u64) -> Option<&mut Row> {
-        self.chat.rows.iter_mut().rev().find(|r| r.id == id)
+        self.t.chat.rows.iter_mut().rev().find(|r| r.id == id)
     }
 
     /// What a running step's row says once it's done, if the call has more to say.
     pub(super) fn done_text_set(&mut self, row: u64, text: String) {
-        self.done_text.insert(row, text);
+        self.t.done_text.insert(row, text);
     }
 
     pub(super) fn add_row(&mut self, kind: RowKind, text: impl Into<String>, detail: impl Into<String>) -> u64 {
         self.next_row += 1;
         let id = self.next_row;
-        self.chat.rows.push(Row { id, kind, text: text.into(), detail: detail.into() });
+        self.t.chat.rows.push(Row { id, kind, text: text.into(), detail: detail.into() });
         self.dirty = true;
-        self.chat_dirty = true;
+        self.t.chat_dirty = true;
         id
     }
 
@@ -799,47 +794,34 @@ impl AgentUi {
         self.grants.task_sites.clear();
     }
 
-    /// Put the current conversation away and start a new one.
+    /// A new conversation in the current task. The old one, if it has anything in it, stays in
+    /// this run's list as a task of its own.
     fn new_chat(&mut self, provider: Provider, model: String) {
         self.save_chat(true);
-        let old = std::mem::replace(&mut self.chat, Chat::new(chats::new_id(), provider, model));
+        let old = std::mem::replace(&mut self.t.chat, Chat::new(chats::new_id(), provider, model));
         if !old.rows.is_empty() {
-            self.past.insert(0, old);
-            self.past.truncate(MAX_PAST_CHATS);
+            self.add_task(old);
+            if let Some(t) = self.tasks.last_mut() {
+                // It keeps what it showed.
+                t.last_run = self.t.last_run;
+                t.ended = self.t.ended;
+                t.end = self.t.end;
+                t.outcome = std::mem::take(&mut self.t.outcome);
+                t.chips = std::mem::take(&mut self.t.chips);
+                t.undo = std::mem::take(&mut self.t.undo);
+                t.space = self.t.space;
+            }
         }
-        self.grants.seen.clear();
-        self.grants.user_hosts.clear();
-        self.memory_hosts.clear();
-        self.watch.new_chat();
-        self.grants.mcp_chat.clear();
-        self.end_task();
-        self.grants.uploads.clear();
-        self.last_run = None;
+        self.reset_chat_state();
+        self.prune_tasks();
         self.dirty = true;
-    }
-
-    /// The step running now, short, for the sidebar ("reading “Inbox”").
-    fn current_step(&self) -> String {
-        let running = self.chat.rows.iter().rev().find(|r| matches!(r.kind, RowKind::Step { state: StepState::Running, .. }));
-        let text = match (running, self.phase) {
-            (Some(r), _) if !r.detail.is_empty() => format!("{} · {}", r.text, r.detail),
-            (Some(r), _) => r.text.clone(),
-            (None, Phase::Thinking) if !self.live_tool.is_empty() => self.live_tool.clone(),
-            (None, Phase::Thinking) => "thinking".into(),
-            _ => String::new(),
-        };
-        let mut chars = text.chars();
-        match chars.next() {
-            Some(c) => c.to_lowercase().chain(chars).collect(),
-            None => text,
-        }
     }
 }
 
 impl Browser {
     pub(super) fn agent_changed(&mut self) {
         self.agent.dirty = true;
-        self.agent.chat_dirty = true;
+        self.agent.t.chat_dirty = true;
         self.ui_dirty = true;
     }
 
@@ -903,11 +885,12 @@ impl Browser {
     }
 
     fn dock_shown(&self) -> bool {
-        !self.agent.open
-            && !self.fullscreen
-            && !self.command_shown
-            && self.agent.ready[1]
-            && (self.agent.busy() || self.agent.dock_until.is_some())
+        !self.agent.open && !self.fullscreen && !self.command_shown && self.agent.ready[1] && self.dock_primary().0.is_some()
+    }
+
+    /// The task the dock shows, and how many others run (`AgentUi::dock_primary`).
+    fn dock_primary(&self) -> (Option<TaskId>, usize) {
+        self.agent.dock_primary(self.active, Instant::now(), DOCK_LINGER)
     }
 
     /// The dock: centered near the bottom of the card on screen.
@@ -930,22 +913,26 @@ impl Browser {
         }
     }
 
-    /// Send the panel and the dock what they show, if it changed.
+    /// Send the panel and the dock what they show, if it changed. Runs after every batch of
+    /// events: tasks that were kicked carry on, a waiting task starts if a slot is free.
     pub(super) fn flush_agent(&mut self) {
-        AGENT_BUSY.set(self.agent.busy());
-        if std::mem::take(&mut self.agent.kick) {
-            self.agent_continue();
+        // Between events the focused task is current.
+        let focused = self.agent.focused;
+        self.agent.switch(focused);
+        for id in std::mem::take(&mut self.agent.kick) {
+            self.with_task(id, |b| b.agent_continue());
         }
-        if self.agent.dock_until.is_some_and(|t| Instant::now() >= t) {
-            self.agent.dock_until = None;
-            self.agent.dirty = true;
+        while let Some(id) = self.agent.next_waiting() {
+            self.with_task(id, |b| b.send_request());
         }
+        self.park_agent_tabs();
+        AGENT_BUSY.set(self.agent.escape_target(self.agent.open && self.agent.panel_focus, self.active).is_some());
         let shown = self.dock_shown();
         if shown != self.agent.dock_shown {
             self.agent.dock_shown = shown;
+            self.agent.dirty = true;
             self.place_dock();
         }
-        AGENT_BUSY.set(self.agent.busy());
         if !self.agent.dirty && !self.ui_dirty {
             return;
         }
@@ -955,7 +942,20 @@ impl Browser {
                 continue;
             }
             let Some(view) = self.agent.views[i].clone() else { continue };
-            let state = self.agent_state(if i == 0 { "panel" } else { "dock" }).to_string();
+            let state = if i == 0 {
+                self.agent_state("panel")
+            } else {
+                // The dock shows its own task, which may not be the panel's.
+                let (primary, others) = self.dock_primary();
+                self.agent.dock_task = primary;
+                let mut state = match primary {
+                    Some(id) => self.with_task(id, |b| b.agent_state("dock")).unwrap_or(Value::Null),
+                    None => self.agent_state("dock"),
+                };
+                state["others"] = json!(others);
+                state
+            };
+            let state = state.to_string();
             if state != self.agent.sent[i] {
                 view.post_json(&state);
                 self.agent.sent[i] = state;
@@ -963,31 +963,27 @@ impl Browser {
         }
     }
 
-    /// The toolbar's Agent button: "open", "attn" (it needs you), "busy" or "off".
+    /// The toolbar's Agent button: "open", "attn" (a task needs you), "busy" or "off".
     pub(super) fn agent_button_state(&self) -> &'static str {
-        match (self.agent.open, self.agent.phase) {
-            (true, _) => "open",
-            (false, Phase::Asking) => "attn",
-            (false, _) if self.agent.holds_calls() => "attn",
-            (false, Phase::Idle) => "off",
-            (false, _) => "busy",
+        if self.agent.open {
+            "open"
+        } else if self.agent.tasks_iter().any(Task::needs_user) {
+            "attn"
+        } else if self.agent.any_busy() {
+            "busy"
+        } else {
+            "off"
         }
     }
 
-    /// The sidebar's mark on the tab the agent works in.
+    /// The sidebar's mark on a tab a task works in.
     pub(super) fn agent_tab_marker(&self, id: TabId) -> Value {
-        if !self.agent.busy() || self.agent.tab != Some(id) {
-            return Value::Null;
-        }
+        let Some(t) = self.agent.working_in(id) else { return Value::Null };
         json!({
-            "state": if self.agent.phase == Phase::Asking { "needs" } else if self.agent.holds_calls() { "paused" } else { "run" },
-            "step": self.agent.current_step(),
+            "state": if t.phase == Phase::Asking { "needs" } else if t.steer.paused.is_some() { "paused" } else { "run" },
+            "step": t.current_step(),
+            "task": t.id,
         })
-    }
-
-    /// The tab the agent is working in (kept awake and out of the archive).
-    pub(super) fn agent_busy_tab(&self) -> Option<TabId> {
-        self.agent.tab.filter(|_| self.agent.busy())
     }
 
     fn tab_json(&self, id: TabId) -> Value {
@@ -1114,7 +1110,7 @@ impl Browser {
         // page tried to give the agent instructions earlier in the task.
         let (context, warning) = match &ask.approval {
             Approval::Site { .. } => (String::new(), String::new()),
-            _ => screen::goal_lines(&self.agent.watch.goal, self.agent.watch.flagged_on.as_deref()),
+            _ => screen::goal_lines(&self.agent.t.watch.goal, self.agent.t.watch.flagged_on.as_deref()),
         };
         let preview = match &ask.approval {
             Approval::CrossSite { preview, .. } => preview.as_str(),
@@ -1160,9 +1156,9 @@ impl Browser {
                 },
             })
         });
-        let rows: Vec<Value> = a.chat.rows.iter().map(Row::to_json).collect();
+        let rows: Vec<Value> = a.t.chat.rows.iter().map(Row::to_json).collect();
         let (files, folders) = self.files_json();
-        json!({
+        let mut state = json!({
             "type": "state",
             "mode": mode,
             "setup": setup,
@@ -1176,17 +1172,17 @@ impl Browser {
             "models": provider.map(|p| a.models(p).into_iter().map(|(id, label)| json!({ "id": id, "label": label })).collect::<Vec<_>>()).unwrap_or_default(),
             "effort": (provider == Some(Provider::Anthropic)).then(|| a.settings.effort.clone()),
             "efforts": EFFORTS,
-            "chat": { "id": a.chat.id, "title": a.chat.title, "rows": rows },
-            "live": { "text": a.live_text, "note": a.live_note, "tool": a.live_tool },
-            "phase": match a.phase { Phase::Idle => "idle", Phase::Thinking => "thinking", Phase::Acting => "acting", Phase::Asking => "asking" },
-            "step": a.current_step(),
+            "chat": { "id": a.t.chat.id, "title": a.t.chat.title, "rows": rows },
+            "live": { "text": a.t.live_text, "note": a.t.live_note, "tool": a.t.live_tool },
+            "phase": match a.t.phase { Phase::Idle => "idle", Phase::Thinking => "thinking", Phase::Acting => "acting", Phase::Asking => "asking", Phase::Waiting => "waiting" },
+            "step": a.t.current_step(),
             "paused": self.pause_json(),
-            "ask": a.ask.as_ref().map(|k| self.ask_json(k)),
-            "tab": a.tab.map(|t| self.tab_json(t)),
+            "ask": a.t.ask.as_ref().map(|k| self.ask_json(k)),
+            "tab": a.t.tab.map(|t| self.tab_json(t)),
             "current": self.active.map(|t| self.tab_json(t)),
-            "here": a.tab.is_some() && a.tab == self.active,
-            "lastRun": a.last_run.map(|(steps, secs)| json!({ "steps": steps, "secs": secs })),
-            "dockText": a.dock_text,
+            "here": a.t.tab.is_some() && a.t.tab == self.active,
+            "lastRun": a.t.last_run.map(|(steps, secs)| json!({ "steps": steps, "secs": secs })),
+            "dockText": a.t.outcome,
             "history": a.chat_list(),
             "keepChats": a.settings.keep_chats.to_json(),
             "keepChoices": Keep::CHOICES.iter().map(|k| json!({ "value": k.to_json(), "label": k.label() })).collect::<Vec<_>>(),
@@ -1209,11 +1205,16 @@ impl Browser {
                 chip["id"] = json!(id);
                 chip
             }).collect::<Vec<_>>(),
-            "chips": a.chips.iter().filter(|(row, _)| a.chat.rows.iter().any(|r| r.id == **row)).map(|(row, c)| (row.to_string(), json!(c))).collect::<serde_json::Map<_, _>>(),
+            "chips": a.t.chips.iter().filter(|(row, _)| a.t.chat.rows.iter().any(|r| r.id == **row)).map(|(row, c)| (row.to_string(), json!(c))).collect::<serde_json::Map<_, _>>(),
             "historyAuto": a.settings.history_auto,
             "historyTold": a.settings.history_told,
             "suggest": a.suggest,
-        })
+        });
+        // This task, and every task of this run (the panel's list).
+        state["task"] = json!({ "id": a.t.id, "background": a.t.background, "startedBg": a.t.just_started_bg(Instant::now()) });
+        state["tasks"] = self.tasks_json();
+        state["tasksSeq"] = json!(a.tasks_seq);
+        state
     }
 
     // ------------------------------------------------------------ messages from its pages
@@ -1227,6 +1228,18 @@ impl Browser {
         if i == 1 && msg["cmd"] != "ready" && msg["cmd"] != "size" {
             self.host.dock_used();
         }
+        // The dock's buttons act on the task it shows, which may not be the panel's.
+        if i == 1 && matches!(msg["cmd"].as_str(), Some("stop" | "approve" | "takeOver" | "resume" | "showMe")) {
+            if let Some(id) = self.agent.dock_task {
+                self.with_task(id, |b| b.agent_message(i, &msg));
+            }
+            return;
+        }
+        self.agent_message(i, &msg);
+    }
+
+    /// A message from the panel (`i` 0) or the dock (1), for the current task.
+    fn agent_message(&mut self, i: usize, msg: &Value) {
         let text = |k: &str| msg[k].as_str().unwrap_or_default().to_string();
         match msg["cmd"].as_str().unwrap_or_default() {
             "ready" => {
@@ -1245,7 +1258,28 @@ impl Browser {
                 context.extend(Context::mentions(&msg["mentions"]));
                 let history = msg["history"].as_bool().unwrap_or(false);
                 self.agent.suggest.clear();
-                self.agent_start(&text("text"), tab, context, history);
+                if msg["background"] == true {
+                    // Run in background: a task of its own; the panel stays where it is.
+                    self.start_task(Start { history, ..Start::new(&text("text"), tab, context, true) });
+                } else {
+                    self.agent_start(&text("text"), tab, context, history);
+                }
+            }
+            "focusTask" => {
+                if let Some(id) = msg["id"].as_u64() {
+                    self.agent.focus_task(id);
+                }
+            }
+            "stopTask" => {
+                if let Some(id) = msg["id"].as_u64() {
+                    self.stop_task(id, "Stopped.");
+                }
+            }
+            "stopAll" => self.stop_all(),
+            "panelFocus" if i == 0 => self.agent.panel_focus = msg["on"] == true,
+            "openTasks" => {
+                self.agent.tasks_seq += 1;
+                self.set_agent_open(true);
             }
             "composerItems" | "promptUsed" | "promptSave" | "promptEdit" | "promptDelete" | "promptImport" => {
                 if let Some(reply) = self.on_composer_message(&msg) {
@@ -1341,16 +1375,15 @@ impl Browser {
                     self.agent.dirty = true;
                 }
             }
-            "newChat" if !self.agent.busy() => {
-                let p = self.agent.settings.provider.unwrap_or(self.agent.chat.provider);
-                let model = self.agent.settings.model_for(p);
-                self.agent.new_chat(p, model);
+            "newChat" | "newTask" => {
+                self.new_task();
                 self.agent.suggest.clear();
-                self.agent.focus_seq += 1;
             }
-            "openChat" if !self.agent.busy() => self.agent.open_chat(msg["id"].as_u64().unwrap_or(0)),
-            "deleteChat" if !self.agent.busy() => self.agent.delete_chat(msg["id"].as_u64().unwrap_or(0)),
-            "deleteAllChats" if !self.agent.busy() => self.agent.delete_all_chats(),
+            "openChat" => {
+                self.agent.open_chat(msg["id"].as_u64().unwrap_or(0));
+            }
+            "deleteChat" => self.agent.delete_chat(msg["id"].as_u64().unwrap_or(0)),
+            "deleteAllChats" => self.agent.delete_all_chats(),
             "keepChats" => {
                 let keep = Keep::from_json(&msg["keep"]);
                 if Keep::CHOICES.contains(&keep) {
@@ -1398,10 +1431,16 @@ impl Browser {
             "addFolder" => self.add_shared_folder(),
             "removeFolder" => self.remove_shared_folder(&text("path")),
             "close" => self.set_agent_open(false),
-            "open" => self.set_agent_open(true),
+            "open" => {
+                // From the dock: the panel opens on the task it showed.
+                if let Some(id) = self.agent.dock_task.filter(|_| i == 1) {
+                    self.agent.focus_task(id);
+                }
+                self.set_agent_open(true);
+            }
             "toggle" => self.toggle_agent(),
             "showMe" => {
-                if let Some(tab) = self.agent.ask.as_ref().and_then(|a| a.tab).or(self.agent.tab).filter(|&t| self.tab(t).is_some()) {
+                if let Some(tab) = self.agent.t.ask.as_ref().and_then(|a| a.tab).or(self.agent.t.tab).filter(|&t| self.tab(t).is_some()) {
                     self.activate(tab);
                     self.focus_content();
                 }
@@ -1448,7 +1487,7 @@ impl Browser {
                 self.agent.dirty = true;
             }
             "voice" | "voiceEdit" | "voiceEscape" | "voiceSetting" | "openSettings" if i == 0 => self.on_voice_message(crate::voice::Target::Panel, &msg),
-            "newChat" | "openChat" | "deleteChat" | "deleteAllChats" | "continue" => {}
+            "continue" | "panelFocus" => {}
             other if self.on_mcp_message(other, &msg) => {}
             other => log(&format!("unknown agent command: {other}")),
         }
@@ -1481,11 +1520,15 @@ impl Browser {
         self.set_agent_open(true);
     }
 
-    /// The command bar's "Ask the agent: …", with what it mentioned.
-    pub(super) fn ask_from_command_bar(&mut self, text: &str, mentions: Vec<Context>) {
-        self.set_agent_open(true);
+    /// The command bar's "Ask the agent: …" (or "Run in the background"), with what it mentioned.
+    pub(super) fn ask_from_command_bar(&mut self, text: &str, mentions: Vec<Context>, background: bool) {
         let tab = self.active;
         let history = self.agent.settings.history_auto;
+        if background {
+            self.start_task(Start { history, ..Start::new(text, tab, mentions, true) });
+            return;
+        }
+        self.set_agent_open(true);
         self.agent_start(text, tab, mentions, history);
     }
 
@@ -1647,14 +1690,14 @@ impl Browser {
     /// Continue: carry on with a task the browser closed on, in its own chat (and model).
     fn continue_task(&mut self) {
         let a = &mut self.agent;
-        if !a.chat.rows.iter().any(|r| r.kind == RowKind::Resume) {
+        if !a.t.chat.rows.iter().any(|r| r.kind == RowKind::Resume) {
             return;
         }
-        if a.settings.provider.is_some_and(|p| p != a.chat.provider) {
-            a.add_row(RowKind::Error { link: None }, format!("This chat ran on {}. Switch back to it to continue.", a.chat.provider.company()), "");
+        if a.settings.provider.is_some_and(|p| p != a.t.chat.provider) {
+            a.add_row(RowKind::Error { link: None }, format!("This chat ran on {}. Switch back to it to continue.", a.t.chat.provider.company()), "");
             return;
         }
-        for r in &mut a.chat.rows {
+        for r in &mut a.t.chat.rows {
             if r.kind == RowKind::Resume {
                 r.kind = RowKind::Note;
             }
@@ -1681,9 +1724,8 @@ impl Browser {
             return;
         }
         self.agent.grants.user_hosts.extend(policy::hosts_in(&text));
-        self.agent.dock_until = None;
         // What the user wrote is theirs to type anywhere.
-        self.agent.watch.reads.record_user(&text);
+        self.agent.t.watch.reads.record_user(&text);
         // What the message points at, and recent history: blocks after its text.
         let chips: Vec<Value> = context.iter().map(|c| c.chip(self)).collect();
         let mut extra = context::build(None, &context, self);
@@ -1709,18 +1751,23 @@ impl Browser {
             // Goes with the next request.
             let row = self.agent.add_row(RowKind::User, &text, "");
             if !chips.is_empty() {
-                self.agent.chips.insert(row, chips);
+                self.agent.t.chips.insert(row, chips);
             }
-            self.agent.pending.push(format!("{text}{}", extra.text));
+            self.agent.t.pending.push(format!("{text}{}", extra.text));
             self.agent_changed();
             return;
         }
         let provider = self.agent.settings.provider.expect("set up");
         let model = self.agent.settings.model_for(provider);
         // A conversation stays on one provider and model (a continued one keeps its own model).
-        let resuming = sent.is_some() && self.agent.chat.provider == provider;
-        if !resuming && (self.agent.chat.provider != provider || self.agent.chat.model != model) {
-            self.agent.new_chat(provider, model);
+        let resuming = sent.is_some() && self.agent.t.chat.provider == provider;
+        if !resuming && (self.agent.t.chat.provider != provider || self.agent.t.chat.model != model) {
+            if self.agent.t.chat.rows.is_empty() {
+                self.agent.t.chat.provider = provider;
+                self.agent.t.chat.model = model;
+            } else {
+                self.agent.new_chat(provider, model);
+            }
         }
         if !self.agent.settings.told.contains(&provider) {
             self.agent.settings.told.push(provider);
@@ -1731,17 +1778,21 @@ impl Browser {
                 "",
             );
         }
-        if self.agent.chat.title.is_empty() {
-            self.agent.chat.title = policy::short(&text, 48);
+        if self.agent.t.chat.title.is_empty() {
+            self.agent.t.chat.title = policy::short(&text, 48);
         }
-        self.agent.task_rows = self.agent.chat.rows.len();
+        self.agent.t.task_rows = self.agent.t.chat.rows.len();
         let row = self.agent.add_row(RowKind::User, &text, "");
         if !chips.is_empty() {
-            self.agent.chips.insert(row, chips);
+            self.agent.t.chips.insert(row, chips);
         }
-        self.agent.watch.new_task(&text);
+        self.agent.t.watch.new_task(&text);
         let tab = tab.or(self.active).filter(|&t| self.tab(t).is_some() && !self.agent.is_signin_tab(t));
-        self.agent.tab = tab;
+        // A background task gets the user's tab as context only (it opens its own); a
+        // foreground one works in it, unless another task holds it.
+        let me = self.agent.t.id;
+        let free = tab.filter(|&t| self.agent.holder(t).is_none_or(|o| o == me));
+        self.agent.t.tab = if self.agent.t.background { self.agent.t.tab.filter(|&t| self.tab(t).is_some()) } else { free };
         let mut here = context::build(tab, &[], self).text;
         // The site's notes (05), so the first plan is right.
         if let Some(url) = tab.and_then(|t| self.tab(t)).map(|t| t.url.clone()) {
@@ -1753,14 +1804,33 @@ impl Browser {
         hosts.extend(policy::hosts_in(&text));
         hosts.extend(extra.hosts);
         let message = self.agent.compose(sent.unwrap_or(&text), &here, &hosts);
-        self.agent.checkpoint = self.agent.chat.history.len();
-        self.agent.chat.history.push(Item::User(message));
-        self.agent.chat.running = true;
-        self.agent.budget = Budget::default();
-        self.agent.calls.clear();
-        self.agent.note.clear();
-        self.agent.started = Some(Instant::now());
-        self.agent.last_run = None;
+        self.agent.t.checkpoint = self.agent.t.chat.history.len();
+        self.agent.t.chat.history.push(Item::User(message));
+        self.agent.t.chat.running = true;
+        self.agent.t.budget = Budget::default();
+        self.agent.t.calls.clear();
+        self.agent.t.note.clear();
+        self.agent.t.started = Some(Instant::now());
+        self.agent.t.last_run = None;
+        self.agent.t.ended = None;
+        self.agent.t.end = End::Done;
+        self.agent.t.told = None;
+        if self.agent.t.space == 0 {
+            self.agent.t.space = self.space;
+        }
+        // Its tabs stay open while it works again.
+        let mine: Vec<TabId> = self.agent.t.tabs.iter().copied().collect();
+        for id in mine {
+            if let Some(tab) = self.tab_mut(id) {
+                tab.agent_until = None;
+            }
+        }
+        if self.agent.running() >= MAX_RUNNING_TASKS {
+            // A slot frees when another task ends (`flush_agent`).
+            self.agent.t.phase = Phase::Waiting;
+            self.agent.add_row(RowKind::Notice, WAITING_NOTE, "");
+            return self.agent_changed();
+        }
         self.send_request();
     }
 
@@ -1775,35 +1845,35 @@ impl Browser {
             return;
         }
         let a = &mut self.agent;
-        let model = a.chat.model.clone();
-        let connected = a.chat.mcp_tools();
+        let model = a.t.chat.model.clone();
+        let connected = a.t.chat.mcp_tools();
         let system = agent::system_prompt(provider.company(), !connected.is_empty(), connected.iter().any(|t| t.server == agent::google::ID));
         let body = match provider {
             Provider::Anthropic => {
                 let mut tools = actions::anthropic_tools();
                 tools.extend(mcp::anthropic_tools(connected));
-                if a.chat.trim_here {
-                    anthropic::body_trimmed_here(&model, &a.settings.effort, &system, &tools, &a.chat.history)
+                if a.t.chat.trim_here {
+                    anthropic::body_trimmed_here(&model, &a.settings.effort, &system, &tools, &a.t.chat.history)
                 } else {
-                    anthropic::body(&model, &a.settings.effort, &system, &tools, &a.chat.history)
+                    anthropic::body(&model, &a.settings.effort, &system, &tools, &a.t.chat.history)
                 }
             }
             _ => {
-                let mut body = openai::body(&model, &system, &actions::openai_tools(), &a.chat.history);
+                let mut body = openai::body(&model, &system, &actions::openai_tools(), &a.t.chat.history);
                 if let Some(list) = body["tools"].as_array_mut() {
                     list.extend(mcp::openai_namespaces(connected));
                 }
                 body
             }
         };
-        a.run += 1;
-        a.cancel = Arc::new(AtomicBool::new(false));
-        a.phase = Phase::Thinking;
-        a.steer.now = false;
-        a.live_text.clear();
-        a.live_note.clear();
-        a.live_tool.clear();
-        let job = Job { run: a.run, provider, model, body: body.to_string(), auth, cancel: a.cancel.clone() };
+        a.t.run = a.new_run();
+        a.t.cancel = Arc::new(AtomicBool::new(false));
+        a.t.phase = Phase::Thinking;
+        a.t.steer.now = false;
+        a.t.live_text.clear();
+        a.t.live_note.clear();
+        a.t.live_tool.clear();
+        let job = Job { run: a.t.run, provider, model, body: body.to_string(), auth, cancel: a.t.cancel.clone() };
         worker::spawn(job, post_from_worker);
         self.host.set_timer(TIMER_AGENT, TICK_MS);
         self.agent_changed();
@@ -1815,22 +1885,37 @@ impl Browser {
         {
             return self.on_quick_worker(ev);
         }
+        // A model request's events go to the task that made it (by its run number); a run
+        // that was stopped has no task, and its events are dropped.
+        if let WorkerEvent::Live { run, .. } | WorkerEvent::Turn { run, .. } = &ev {
+            if let Some(id) = self.agent.by_run(*run).filter(|&id| id != self.agent.t.id) {
+                self.with_task(id, |b| b.on_worker(ev));
+                return;
+            }
+        }
+        if let WorkerEvent::Memory { run, .. } = &ev {
+            let chat = self.agent.extracts.get(run).map(|x| x.chat);
+            if let Some(id) = chat.and_then(|c| self.agent.by_chat(c)).filter(|&id| id != self.agent.t.id) {
+                self.with_task(id, |b| b.on_worker(ev));
+                return;
+            }
+        }
         match ev {
-            WorkerEvent::Live { run, live } if run == self.agent.run && self.agent.phase == Phase::Thinking => {
+            WorkerEvent::Live { run, live } if run == self.agent.t.run && self.agent.t.phase == Phase::Thinking => {
                 match live {
-                    Live::Text(t) => self.agent.live_text.push_str(&t),
-                    Live::Note(n) => self.agent.live_note = n,
+                    Live::Text(t) => self.agent.t.live_text.push_str(&t),
+                    Live::Note(n) => self.agent.t.live_note = n,
                     Live::Tool(name) => {
-                        let connected = mcp::find(self.agent.chat.mcp_tools(), &name).map(|t| format!("{} · {}", t.server_name, t.title));
+                        let connected = mcp::find(self.agent.t.chat.mcp_tools(), &name).map(|t| format!("{} · {}", t.server_name, t.title));
                         let label = connected.unwrap_or_else(|| actions::find(&name).map_or(name.as_str(), |a| a.label).to_string());
-                        self.agent.live_tool = label;
+                        self.agent.t.live_tool = label;
                         self.ui_dirty = true;
                     }
                 }
                 self.agent.dirty = true;
             }
             WorkerEvent::Live { .. } => {}
-            WorkerEvent::Turn { run, result } if run == self.agent.run && self.agent.phase == Phase::Thinking => self.on_turn(result),
+            WorkerEvent::Turn { run, result } if run == self.agent.t.run && self.agent.t.phase == Phase::Thinking => self.on_turn(result),
             WorkerEvent::Turn { .. } => {}
             WorkerEvent::Tokens(t) => {
                 if let Err(e) = creds::save(creds::CHATGPT, &t.to_json()) {
@@ -1850,6 +1935,7 @@ impl Browser {
                 self.agent_changed();
             }
             WorkerEvent::Mcp(ev) => self.on_mcp(ev),
+            WorkerEvent::NotificationClicked(task) => self.on_notification_click(task),
             WorkerEvent::Models { provider, models } => {
                 if provider == Provider::ChatGpt {
                     let current = self.agent.settings.model_for(provider);
@@ -1868,24 +1954,24 @@ impl Browser {
 
     fn on_turn(&mut self, result: Result<Turn, ProviderError>) {
         let a = &mut self.agent;
-        a.live_text.clear();
-        a.live_note.clear();
-        a.live_tool.clear();
+        a.t.live_text.clear();
+        a.t.live_note.clear();
+        a.t.live_tool.clear();
         let turn = match result {
             Ok(t) => t,
             Err(ProviderError::Cancelled) => return,
             // This model won't clear and compact on the server: trim here from now on.
-            Err(e) if a.chat.provider == Provider::Anthropic && !a.chat.trim_here && anthropic::refuses_context_management(&e) => {
-                log(&format!("{}: no server-side context management ({}); trimming here", a.chat.model, e.message()));
-                a.chat.trim_here = true;
+            Err(e) if a.t.chat.provider == Provider::Anthropic && !a.t.chat.trim_here && anthropic::refuses_context_management(&e) => {
+                log(&format!("{}: no server-side context management ({}); trimming here", a.t.chat.model, e.message()));
+                a.t.chat.trim_here = true;
                 return self.send_request();
             }
             Err(e) => return self.agent_error(e),
         };
         if self.agent.holds_calls() {
             // Paused: it waits for Continue (or a new message).
-            self.agent.steer.held = Some(turn);
-            self.agent.phase = Phase::Acting;
+            self.agent.t.steer.held = Some(turn);
+            self.agent.t.phase = Phase::Acting;
             return self.agent_changed();
         }
         let a = &mut self.agent;
@@ -1894,16 +1980,16 @@ impl Browser {
             a.add_row(RowKind::Notice, "Older steps were summarized to make room.", "");
         }
         if let Some(line) = turn.text.lines().map(str::trim).rfind(|l| !l.is_empty()) {
-            a.note = policy::short(line, 160);
+            a.t.note = policy::short(line, 160);
         }
         match turn.stop {
             Stop::Refusal(category) => {
                 // Not kept: the conversation goes back to before this task's message, so the
                 // next message doesn't carry it.
-                let cut = a.checkpoint.min(a.chat.history.len());
-                a.chat.history.truncate(cut);
-                a.chat.open_calls.clear();
-                a.chat.results.clear();
+                let cut = a.t.checkpoint.min(a.t.chat.history.len());
+                a.t.chat.history.truncate(cut);
+                a.t.chat.open_calls.clear();
+                a.t.chat.results.clear();
                 let why = category.map(|c| format!(" ({c})")).unwrap_or_default();
                 a.add_row(RowKind::Error { link: None }, format!("The model declined to do this{why}."), "");
                 self.finish_run();
@@ -1915,25 +2001,25 @@ impl Browser {
             }
             Stop::Paused => {
                 if !empty {
-                    a.chat.history.push(Item::Assistant(turn.raw));
+                    a.t.chat.history.push(Item::Assistant(turn.raw));
                 }
                 self.send_request();
             }
             _ if !turn.calls.is_empty() => {
-                a.chat.history.push(Item::Assistant(turn.raw));
+                a.t.chat.history.push(Item::Assistant(turn.raw));
                 if !turn.text.trim().is_empty() {
                     a.add_row(RowKind::Text, turn.text.trim(), "");
                 }
-                a.chat.open_calls = turn.calls.iter().map(|c| c.id.clone()).collect();
-                a.chat.results.clear();
-                a.queue = turn.calls.into_iter().collect();
-                a.phase = Phase::Acting;
+                a.t.chat.open_calls = turn.calls.iter().map(|c| c.id.clone()).collect();
+                a.t.chat.results.clear();
+                a.t.queue = turn.calls.into_iter().collect();
+                a.t.phase = Phase::Acting;
                 self.agent_changed();
                 self.next_call();
             }
             stop => {
                 if !empty {
-                    a.chat.history.push(Item::Assistant(turn.raw));
+                    a.t.chat.history.push(Item::Assistant(turn.raw));
                 }
                 if !turn.text.trim().is_empty() {
                     a.add_row(RowKind::Text, turn.text.trim(), "");
@@ -1941,7 +2027,7 @@ impl Browser {
                 if stop == Stop::MaxTokens {
                     a.add_row(RowKind::Notice, "The answer was cut off.", "");
                 }
-                if !a.pending.is_empty() {
+                if !a.t.pending.is_empty() {
                     self.push_pending();
                     return self.send_request();
                 }
@@ -1956,42 +2042,57 @@ impl Browser {
             ProviderError::Auth(_) => Some(("Set up again".to_string(), "#setup".to_string())),
             _ => None,
         };
-        self.agent.add_row(RowKind::Error { link }, e.message(), "");
+        let limit = matches!(e, ProviderError::UsageLimit);
+        self.agent.add_row(RowKind::Error { link: link.clone() }, e.message(), "");
+        self.agent.t.end = End::Failed;
         self.finish_run();
+        if limit {
+            // The plan's limit is shared: every other task on it ends with the same row.
+            let provider = self.agent.t.chat.provider;
+            let others: Vec<TaskId> = self.agent.tasks_iter().filter(|t| t.busy() && t.chat.provider == provider).map(|t| t.id).collect();
+            for id in others {
+                self.with_task(id, |b| {
+                    b.agent.cancel_run();
+                    b.agent.add_row(RowKind::Error { link: link.clone() }, e.message(), "");
+                    b.agent.t.end = End::Failed;
+                    b.stop_quietly();
+                });
+            }
+        }
     }
 
     fn push_pending(&mut self) {
         self.agent.take_reread();
-        if !self.agent.pending.is_empty() {
-            let text = std::mem::take(&mut self.agent.pending).join("\n\n");
-            self.agent.chat.history.push(Item::User(text));
+        if !self.agent.t.pending.is_empty() {
+            let text = std::mem::take(&mut self.agent.t.pending).join("\n\n");
+            self.agent.t.chat.history.push(Item::User(text));
         }
     }
 
     /// Run the next tool call of the turn, or send the results back once all are in.
     pub(super) fn next_call(&mut self) {
         loop {
-            if self.agent.phase == Phase::Idle || self.agent.op.is_some() || self.agent.ask.is_some() || self.agent.holds_calls() || self.agent.mcp_call.is_some() {
+            if self.agent.t.phase == Phase::Idle || self.agent.t.op.is_some() || self.agent.t.ask.is_some() || self.agent.holds_calls() || self.agent.t.mcp_call.is_some() {
                 return;
             }
-            if self.agent.steer.now {
+            if self.agent.t.steer.now {
                 // Send now, or Continue after a pause: the rest of the turn isn't run.
                 return self.drop_turn();
             }
-            let Some(call) = self.agent.queue.pop_front() else {
-                self.agent.chat.close_calls("No result.");
+            let Some(call) = self.agent.t.queue.pop_front() else {
+                self.agent.t.chat.close_calls("No result.");
                 self.push_pending();
                 return self.send_request();
             };
             let input = call.input.clone().unwrap_or(Value::Null);
-            let stop = match self.agent.budget.check() {
+            let stop = match self.agent.t.budget.check() {
                 Verdict::Run => None,
                 Verdict::CheckIn => {
                     // Ask; the call waits. A grant only ever comes from the user's click.
                     self.agent.next_row += 1;
                     let id = self.agent.next_row;
-                    let approval = Approval::CheckIn { used: self.agent.budget.used, note: self.agent.note.clone() };
-                    self.agent.queue.push_front(call.clone());
+                    let approval = Approval::CheckIn { used: self.agent.t.budget.used, note: self.agent.t.note.clone() };
+                    self.agent.t.queue.push_front(call.clone());
                     self.agent_ask(call, id, approval, None);
                     return;
                 }
@@ -1999,17 +2100,17 @@ impl Browser {
                 Verdict::Circles => Some("Stopped: this was going in circles. Send a message to steer it.".to_string()),
             };
             if let Some(why) = stop {
-                self.agent.queue.clear();
-                self.agent.chat.close_calls("Not run: the task was stopped here. Tell the user what's done so far.");
+                self.agent.t.queue.clear();
+                self.agent.t.chat.close_calls("Not run: the task was stopped here. Tell the user what's done so far.");
                 self.agent.add_row(RowKind::Notice, why, "");
                 return self.finish_run();
             }
-            self.agent.budget.spend(&call.name, &input);
-            self.agent.calls.insert(call.id.clone(), (call.name.clone(), input.to_string()));
+            self.agent.t.budget.spend(&call.name, &input);
+            self.agent.t.calls.insert(call.id.clone(), (call.name.clone(), input.to_string()));
             let (running, done) = tools::phrases(self, &call.name, &input);
             let row = self.agent.add_row(RowKind::Step { state: StepState::Running, undo: false }, running, "");
-            self.agent.done_text.insert(row, done);
-            self.agent.phase = Phase::Acting;
+            self.agent.t.done_text.insert(row, done);
+            self.agent.t.phase = Phase::Acting;
             self.agent_changed();
             if self.start_call(call, row) {
                 return;
@@ -2020,21 +2121,21 @@ impl Browser {
     /// A call has its result: record it for the model and show it on its row.
     pub(super) fn finish_call(&mut self, call_id: &str, row: u64, outcome: Outcome) {
         // The first time the agent acts on a site this chat, its notes go with the result.
-        let site = self.agent.tab.and_then(|t| self.tab(t)).and_then(|t| policy::parse_url(&t.url).and_then(|u| memory::valid_host(&u.host)));
+        let site = self.agent.t.tab.and_then(|t| self.tab(t)).and_then(|t| policy::parse_url(&t.url).and_then(|u| memory::valid_host(&u.host)));
         let a = &mut self.agent;
         let mut outcome = outcome;
         if let (Outcome::Ok(d), Some(host), Some(m), true) = (&mut outcome, site, &a.memory, a.settings.memory) {
             if let ToolOutput::Text(t) = &mut d.output {
-                if !a.memory_hosts.contains(&host) {
+                if !a.t.memory_hosts.contains(&host) {
                     if let Some(notes) = m.site_context(&host) {
                         t.push_str("\n\n");
                         t.push_str(&notes);
                     }
-                    a.memory_hosts.insert(host);
+                    a.t.memory_hosts.insert(host);
                 }
             }
         }
-        let done_text = a.done_text.remove(&row);
+        let done_text = a.t.done_text.remove(&row);
         let (result, state, detail, text, undo) = match outcome {
             Outcome::Ok(d) => (
                 ToolResult { call_id: call_id.into(), output: d.output, is_error: false },
@@ -2049,14 +2150,14 @@ impl Browser {
         };
         let has_undo = undo.is_some();
         if let Some(u) = undo {
-            a.undo.insert(row, u);
+            a.t.undo.insert(row, u);
         }
-        if let Some((name, input)) = a.calls.remove(call_id) {
+        if let Some((name, input)) = a.t.calls.remove(call_id) {
             let said = match &result.output {
                 ToolOutput::Text(t) => t.as_str(),
                 ToolOutput::Image { base64, .. } => base64.as_str(),
             };
-            a.budget.record(&name, &input, said);
+            a.t.budget.record(&name, &input, said);
         }
         if let Some(r) = a.row_mut(row) {
             r.kind = RowKind::Step { state, undo: has_undo };
@@ -2065,35 +2166,36 @@ impl Browser {
                 r.text = t;
             }
         }
-        a.chat.add_result(result);
+        a.t.chat.add_result(result);
         self.agent_changed();
     }
 
     /// Ask the user before a call runs. Returns true (the call waits).
     pub(super) fn agent_ask(&mut self, call: ToolCall, row: u64, approval: Approval, tab: Option<TabId>) -> bool {
-        self.agent.ask = Some(Ask { call, row, approval, tab });
-        self.agent.phase = Phase::Asking;
-        self.agent.dock_until = None;
+        self.agent.t.ask = Some(Ask { call, row, approval, tab });
+        self.agent.t.phase = Phase::Asking;
         self.agent_changed();
+        // Questions never answer themselves, background or not: the user is told, and it waits.
+        self.notify_task(Told::Needs(row));
         true
     }
 
     fn approve(&mut self, id: u64, answer: Answer) {
-        if self.agent.ask.as_ref().is_none_or(|a| a.row != id) {
+        if self.agent.t.ask.as_ref().is_none_or(|a| a.row != id) {
             return;
         }
-        let ask = self.agent.ask.take().expect("checked above");
-        self.agent.phase = Phase::Acting;
+        let ask = self.agent.t.ask.take().expect("checked above");
+        self.agent.t.phase = Phase::Acting;
         self.agent_changed();
         if let Approval::CheckIn { .. } = ask.approval {
             // The call waits at the front of the queue.
             if answer.yes() {
-                self.agent.budget.grant();
+                self.agent.t.budget.grant();
                 return self.next_call();
             }
             // Stop here: no more calls, and the model says what's done.
-            self.agent.queue.clear();
-            self.agent.chat.close_calls(STOP_HERE);
+            self.agent.t.queue.clear();
+            self.agent.t.chat.close_calls(STOP_HERE);
             self.push_pending();
             return self.send_request();
         }
@@ -2121,7 +2223,7 @@ impl Browser {
             }
             Approval::CrossSite { to, .. } => {
                 let text = ask.call.input.as_ref().ok().and_then(|i| i["text"].as_str()).unwrap_or_default();
-                self.agent.watch.reads.allow(to, text);
+                self.agent.t.watch.reads.allow(to, text);
                 None
             }
             Approval::Upload { origin, .. } => {
@@ -2142,7 +2244,7 @@ impl Browser {
     }
 
     fn undo_step(&mut self, row: u64) {
-        let Some(undo) = self.agent.undo.remove(&row) else { return };
+        let Some(undo) = self.agent.t.undo.remove(&row) else { return };
         self.apply_undo(undo);
         let mut what = String::new();
         if let Some(r) = self.agent.row_mut(row) {
@@ -2153,17 +2255,19 @@ impl Browser {
             what = r.text.clone();
         }
         // The model should know, with the next request.
-        self.agent.pending.push(format!("(The user undid this step: {what}.)"));
+        self.agent.t.pending.push(format!("(The user undid this step: {what}.)"));
         self.agent_changed();
     }
 
-    /// Esc: "Not now" to a question on screen, otherwise stop.
+    /// Esc: "Not now" to a question, otherwise stop; for the task the user is looking at (the
+    /// panel's when the panel has focus, else the one working in the active tab), never another.
     pub(super) fn agent_escape(&mut self) {
-        match self.agent.ask.as_ref().filter(|a| !matches!(a.approval, Approval::Handoff { .. })).map(|a| a.row) {
-            Some(id) => self.approve(id, Answer::No),
+        let Some(id) = self.agent.escape_target(self.agent.open && self.agent.panel_focus, self.active) else { return };
+        self.with_task(id, |b| match b.agent.t.ask.as_ref().filter(|a| !matches!(a.approval, Approval::Handoff { .. })).map(|a| a.row) {
+            Some(row) => b.approve(row, Answer::No),
             // A hand-off has no "Not now": Esc stops.
-            None => self.stop_agent("Stopped."),
-        }
+            None => b.stop_agent("Stopped."),
+        });
     }
 
     /// The agent read a page with text that looked like instructions to it: tell the user, once
@@ -2171,59 +2275,65 @@ impl Browser {
     pub(super) fn flag_note(&mut self, url: &str, flagged: &[Flagged]) {
         let site = policy::site_name(&policy::origin_of(url));
         let site = if site.is_empty() { "this page".to_string() } else { site };
-        self.agent.watch.flagged_on = Some(site.clone());
-        if self.agent.watch.noted.insert(policy::link_key(url).to_string()) {
+        self.agent.t.watch.flagged_on = Some(site.clone());
+        if self.agent.t.watch.noted.insert(policy::link_key(url).to_string()) {
             self.agent.add_row(RowKind::Note, screen::note(&site), screen::detail(flagged));
         }
     }
 
-    /// Esc, the Stop button, or something that ends the task.
+    /// Esc, the Stop button, or something that ends the current task.
     pub(super) fn stop_agent(&mut self, note: &str) {
         if !self.agent.busy() {
             return;
         }
-        self.agent.cancel.store(true, Ordering::Relaxed);
-        self.agent.run += 1;
-        if let Some(op) = self.agent.op.take() {
-            let msg = tools::stopped_text(op.act);
-            self.finish_call(&op.call.id, op.row, Outcome::Failed(msg));
-        }
-        if let Some(ask) = self.agent.ask.take() {
-            if !matches!(ask.approval, Approval::CheckIn { .. }) {
-                self.finish_call(&ask.call.id, ask.row, Outcome::Declined("Stopped by the user.".into()));
-            }
-        }
-        if let Some((id, row)) = self.agent.mcp_call.take() {
-            self.finish_call(&id, row, Outcome::Failed("Stopped by the user.".into()));
-        }
-        self.agent.queue.clear();
-        self.agent.chat.close_calls("The user stopped the agent before this ran.");
-        self.push_pending();
+        self.agent.cancel_run();
+        self.agent.t.end = End::Stopped;
+        self.stop_quietly();
         self.agent.add_row(RowKind::Note, note, "");
         self.finish_run();
     }
 
+    /// End the current task's calls (each gets its result); `finish_run` comes after.
+    fn stop_quietly(&mut self) {
+        if let Some(op) = self.agent.t.op.take() {
+            let msg = tools::stopped_text(op.act);
+            self.finish_call(&op.call.id, op.row, Outcome::Failed(msg));
+        }
+        if let Some(ask) = self.agent.t.ask.take() {
+            if !matches!(ask.approval, Approval::CheckIn { .. }) {
+                self.finish_call(&ask.call.id, ask.row, Outcome::Declined("Stopped by the user.".into()));
+            }
+        }
+        if let Some((id, row)) = self.agent.t.mcp_call.take() {
+            self.finish_call(&id, row, Outcome::Failed("Stopped by the user.".into()));
+        }
+        self.agent.t.queue.clear();
+        self.agent.t.chat.close_calls("The user stopped the agent before this ran.");
+        self.push_pending();
+    }
+
     fn finish_run(&mut self) {
-        let tab = self.agent.tab;
+        let tab = self.agent.t.tab;
         let a = &mut self.agent;
         a.end_task();
-        a.phase = Phase::Idle;
-        a.queue.clear();
-        a.op = None;
-        a.ask = None;
-        a.steer = steer::Steer::default();
-        a.mcp_call = None;
-        a.tools_wait = None;
-        a.live_text.clear();
-        a.live_note.clear();
-        a.live_tool.clear();
-        a.calls.clear();
-        a.chat.running = false;
-        a.chat_dirty = true;
-        if let Some(start) = a.started.take() {
-            a.last_run = Some((a.budget.used, start.elapsed().as_secs()));
+        a.t.phase = Phase::Idle;
+        a.t.queue.clear();
+        a.t.op = None;
+        a.t.ask = None;
+        a.t.steer = steer::Steer::default();
+        a.t.mcp_call = None;
+        a.t.tools_wait = None;
+        a.t.live_text.clear();
+        a.t.live_note.clear();
+        a.t.live_tool.clear();
+        a.t.calls.clear();
+        a.t.chat.running = false;
+        a.t.chat_dirty = true;
+        if let Some(start) = a.t.started.take() {
+            a.t.last_run = Some((a.t.budget.used, start.elapsed().as_secs()));
         }
-        a.dock_text = a
+        a.t.outcome = a
+            .t
             .chat
             .rows
             .iter()
@@ -2231,16 +2341,29 @@ impl Browser {
             .find(|r| matches!(r.kind, RowKind::Text | RowKind::Error { .. } | RowKind::Note | RowKind::Notice))
             .map(|r| policy::short(r.text.lines().next().unwrap_or_default(), 90))
             .unwrap_or_else(|| "Done.".into());
-        a.dock_until = Some(Instant::now() + DOCK_LINGER);
-        AGENT_BUSY.set(false);
-        self.host.kill_timer(TIMER_AGENT);
-        let glow = self.agent.glow_tab.filter(|&g| Some(g) != tab);
+        let now = Instant::now();
+        a.t.ended = Some(now);
+        if !a.any_busy() {
+            self.host.kill_timer(TIMER_AGENT);
+        }
+        let glow = self.agent.t.glow_tab.filter(|&g| Some(g) != tab);
         for t in [tab, glow].into_iter().flatten() {
             self.hide_highlight(t);
         }
+        // Its own tabs stay a while, then close quietly (`close_finished_agent_tabs`).
+        let mine: Vec<TabId> = self.agent.t.tabs.iter().copied().collect();
+        let me = self.agent.t.id;
+        for id in mine {
+            if let Some(t) = self.tab_mut(id).filter(|t| t.owner == Some(me)) {
+                t.agent_until = Some(now + AGENT_TAB_LINGER);
+            }
+        }
+        if self.agent.t.end != End::Stopped {
+            self.notify_task(Told::Done);
+        }
         self.extract_memory();
         // Read the answer aloud (if that's on): only a task that ended with one, not a stop.
-        if let Some(answer) = self.agent.chat.rows.last().filter(|r| matches!(r.kind, RowKind::Text)).map(|r| r.text.clone()) {
+        if let Some(answer) = self.agent.t.chat.rows.last().filter(|r| matches!(r.kind, RowKind::Text)).map(|r| r.text.clone()) {
             self.speak_answer(&answer);
         }
         self.agent_changed();
@@ -2250,7 +2373,7 @@ impl Browser {
     /// Send the memory request for the task that just ended, if there is one to make.
     fn extract_memory(&mut self) {
         let a = &mut self.agent;
-        let Some(provider) = a.settings.provider.filter(|&p| p == a.chat.provider) else { return };
+        let Some(provider) = a.settings.provider.filter(|&p| p == a.t.chat.provider) else { return };
         let auth = match provider {
             Provider::Anthropic => a.keys.get(creds::ANTHROPIC_KEY).cloned().map(Auth::Key),
             Provider::OpenAi => a.keys.get(creds::OPENAI_KEY).cloned().map(Auth::Key),
@@ -2269,7 +2392,10 @@ impl Browser {
     // ------------------------------------------------------------ the page side
 
     pub(super) fn on_script(&mut self, req: u64, result: Result<String, String>) {
-        if req == 0 || self.agent.op.as_ref().is_none_or(|op| op.req != req) {
+        // The task waiting on this request.
+        let Some(id) = self.agent.by_req(req) else { return };
+        if id != self.agent.t.id {
+            self.with_task(id, |b| b.on_script(req, result));
             return;
         }
         if !self.op_result(result) {
@@ -2280,38 +2406,58 @@ impl Browser {
 
     /// Carry on after something that happened outside a call's own events.
     fn agent_continue(&mut self) {
-        if self.agent.op.is_some() {
+        if self.agent.t.op.is_some() {
             if !self.advance() {
                 self.next_call();
             }
-        } else if self.agent.phase == Phase::Acting && self.agent.ask.is_none() {
+        } else if self.agent.t.phase == Phase::Acting && self.agent.t.ask.is_none() {
             self.next_call();
         }
     }
 
+    /// The agent's timer: every busy task's turn.
     pub(super) fn agent_tick(&mut self) {
-        if !self.agent.busy() {
+        if !self.agent.any_busy() {
             self.host.kill_timer(TIMER_AGENT);
+            return;
+        }
+        let now = Instant::now();
+        let busy: Vec<TaskId> = self.agent.tasks_iter().filter(|t| t.busy()).map(|t| t.id).collect();
+        for id in busy {
+            self.with_task(id, |b| b.task_tick());
+        }
+        // "Started in the background" goes after a moment.
+        // (The state is only sent when it changed.)
+        let fresh = tasks::STARTED_BG + Duration::from_secs(1);
+        if self.agent.tasks_iter().any(|t| t.background && t.started.is_some_and(|s| now.duration_since(s) < fresh)) {
+            self.agent.dirty = true;
+        }
+    }
+
+    /// One task's turn of the timer.
+    fn task_tick(&mut self) {
+        if !self.agent.busy() {
             return;
         }
         if self.agent.pause_tick(Instant::now()) {
             self.agent_changed();
         }
-        if self.agent.op.is_some() {
+        if self.agent.t.op.is_some() {
             self.agent_continue();
         }
         // A chat's first request gave up waiting for a server's listing.
-        if self.agent.tools_wait.is_some_and(|until| Instant::now() >= until) && self.agent.phase == Phase::Thinking {
+        if self.agent.t.tools_wait.is_some_and(|until| Instant::now() >= until) && self.agent.t.phase == Phase::Thinking {
             self.send_request();
         }
     }
 
     pub(super) fn on_tab_loaded_for_agent(&mut self, id: TabId) {
         self.install_page_entry(id);
-        if self.agent.op.as_ref().is_some_and(|o| o.tab == id && matches!(o.stage, Stage::Load)) {
-            self.agent.kick = true;
+        let loading: Vec<TaskId> = self.agent.tasks_iter().filter(|t| t.op.as_ref().is_some_and(|o| o.tab == id && matches!(o.stage, Stage::Load))).map(|t| t.id).collect();
+        self.agent.kick.extend(loading);
+        if let Some(t) = self.agent.working_in(id).map(|t| t.id) {
+            self.with_task(t, |b| b.glow_after_load(id));
         }
-        self.glow_after_load(id);
         // The new tab page gets its tiles.
         if let Some(view) = self.tab(id).and_then(|t| t.view.clone()) {
             if view.state().url.as_deref() == Some(NEW_TAB_URL) {
@@ -2322,8 +2468,10 @@ impl Browser {
 
     /// A tab started loading a new page: the old document's highlight went with it.
     pub(super) fn on_tab_navigating_for_agent(&mut self, id: TabId) {
-        if self.agent.glow_tab == Some(id) {
-            self.agent.glow_tab = None;
+        for t in self.agent.tasks_iter_mut() {
+            if t.glow_tab == Some(id) {
+                t.glow_tab = None;
+            }
         }
     }
 
@@ -2337,18 +2485,16 @@ impl Browser {
             }
             self.cancel_sign_in();
         }
-        if self.agent.op.as_ref().is_some_and(|o| o.tab == id) {
-            let op = self.agent.op.take().expect("checked above");
-            self.finish_call(&op.call.id, op.row, Outcome::Failed("The tab was closed.".into()));
-            self.agent.kick = true;
+        // Every task forgets it; a call in progress there fails, and its task carries on.
+        for task in self.agent.forget_tab(id) {
+            self.with_task(task, |b| {
+                if let Some(op) = b.agent.t.op.take() {
+                    b.finish_call(&op.call.id, op.row, Outcome::Failed("The tab was closed.".into()));
+                    b.agent.kick.insert(b.agent.t.id);
+                }
+            });
         }
-        if self.agent.tab == Some(id) {
-            self.agent.tab = None;
-            self.agent.dirty = true;
-        }
-        if self.agent.glow_tab == Some(id) {
-            self.agent.glow_tab = None;
-        }
+        self.agent.dirty = true;
     }
 
     // ------------------------------------------------------------ ways in from a page (entry.rs)
@@ -2379,16 +2525,18 @@ impl Browser {
             return self.set_agent_open(true);
         }
         let model = self.agent.settings.model_for(provider);
-        self.agent.new_chat(provider, model);
+        if !self.agent.t.chat.rows.is_empty() || self.agent.t.chat.provider != provider {
+            self.agent.new_chat(provider, model);
+        }
         self.agent.suggest.clear();
-        self.agent.chat.title = policy::short(asked, 48);
+        self.agent.t.chat.title = policy::short(asked, 48);
         let chip = selection.chip(self);
         let row = self.agent.add_row(RowKind::User, asked, "");
-        self.agent.chips.insert(row, vec![chip]);
+        self.agent.t.chips.insert(row, vec![chip]);
         self.agent.add_row(RowKind::Text, answer, "");
-        self.agent.chat.history.push(Item::User(message));
-        self.agent.chat.history.push(Item::Assistant(quick::answer_item(provider, answer)));
-        self.agent.tab = Some(tab).filter(|&t| self.tab(t).is_some());
+        self.agent.t.chat.history.push(Item::User(message));
+        self.agent.t.chat.history.push(Item::Assistant(quick::answer_item(provider, answer)));
+        self.agent.t.tab = Some(tab).filter(|&t| self.tab(t).is_some());
         self.set_agent_open(true);
     }
 
@@ -2636,22 +2784,23 @@ mod tests {
         b.next_row = 40;
         b.store = Some(store);
         b.restore_chats();
-        assert_eq!(b.chat.id, last.id, "the most recent chat is open");
-        assert_eq!(b.chat.rows.iter().map(|r| r.id).collect::<Vec<_>>(), [41, 42], "fresh row ids");
-        assert_eq!(b.chat.rows[1].kind, RowKind::Resume);
-        assert!(matches!(b.chat.history.last(), Some(Item::ToolResults(r)) if r[0].is_error));
+        assert_eq!(b.t.chat.id, last.id, "the most recent chat is open");
+        assert_eq!(b.t.chat.rows.iter().map(|r| r.id).collect::<Vec<_>>(), [41, 42], "fresh row ids");
+        assert_eq!(b.t.chat.rows[1].kind, RowKind::Resume);
+        assert!(matches!(b.t.chat.history.last(), Some(Item::ToolResults(r)) if r[0].is_error));
         assert!(!b.busy(), "nothing restarts by itself");
         assert_eq!(b.chat_list(), vec![json!({ "id": old.id, "title": "Older" })]);
-        // Opening the older one puts this one in the list.
+        // Opening the older one keeps this one among this run's tasks (not in the history).
         b.open_chat(old.id);
-        assert_eq!(b.chat.title, "Older");
-        assert_eq!(b.chat_list()[0]["id"], last.id);
-        b.delete_chat(last.id);
+        assert_eq!(b.t.chat.title, "Older");
         assert!(b.chat_list().is_empty());
+        assert!(b.tasks_iter().any(|t| t.chat.id == last.id));
+        b.delete_chat(last.id);
+        assert!(!b.tasks_iter().any(|t| t.chat.id == last.id), "its task goes too");
         assert!(b.store.as_ref().unwrap().load(last.id).is_none());
         // Deleting the open chat starts a new one.
         b.delete_chat(old.id);
-        assert!(b.chat.rows.is_empty() && b.chat.id != old.id);
+        assert!(b.t.chat.rows.is_empty() && b.t.chat.id != old.id);
         b.store.as_ref().unwrap().delete_all();
     }
 
@@ -2659,24 +2808,24 @@ mod tests {
     fn chats_are_saved_unless_the_user_keeps_none() {
         let mut a = AgentUi::load();
         a.store = Some(temp_store("keep"));
-        a.chat = chat_with(&mut a, "Plan a trip");
-        a.chat_dirty = true;
+        a.t.chat = chat_with(&mut a, "Plan a trip");
+        a.t.chat_dirty = true;
         a.save_chat(false);
         assert_eq!(a.saved.len(), 1, "saved right away while idle");
-        assert!(!a.chat_dirty);
+        assert!(!a.t.chat_dirty);
         // While it runs, at most every two seconds.
-        a.phase = Phase::Thinking;
-        a.chat_dirty = true;
+        a.t.phase = Phase::Thinking;
+        a.t.chat_dirty = true;
         a.save_chat(false);
-        assert!(a.chat_dirty, "too soon");
+        assert!(a.t.chat_dirty, "too soon");
         a.save_chat(true);
-        assert!(!a.chat_dirty, "but at once when it must");
-        a.phase = Phase::Idle;
+        assert!(!a.t.chat_dirty, "but at once when it must");
+        a.t.phase = Phase::Idle;
         a.set_keep_chats(Keep::Never);
         assert!(a.saved.is_empty());
         assert!(!a.store.as_ref().unwrap().dir().exists(), "don't keep deletes what was kept");
-        a.chat.title = "Changed".into();
-        a.chat_dirty = true;
+        a.t.chat.title = "Changed".into();
+        a.t.chat_dirty = true;
         a.save_chat(true);
         assert!(!a.store.as_ref().unwrap().dir().exists(), "and writes nothing");
         a.set_keep_chats(Keep::Days(7));
@@ -2716,10 +2865,10 @@ mod tests {
 
 <tab"), "{first}");
         assert!(first.contains("<memory>") && first.contains("Prefers window seats.") && first.contains("Finance/2026"), "{first}");
-        assert!(a.memory_hosts.contains("mail.google.com"), "its site notes aren't sent again");
-        assert_eq!(a.chat.rows.iter().filter(|r| r.text == MEMORY_NOTICE).count(), 1, "told once");
+        assert!(a.t.memory_hosts.contains("mail.google.com"), "its site notes aren't sent again");
+        assert_eq!(a.t.chat.rows.iter().filter(|r| r.text == MEMORY_NOTICE).count(), 1, "told once");
         assert!(a.settings.memory_told);
-        a.chat.history.push(Item::User(first));
+        a.t.chat.history.push(Item::User(first));
         let later = a.compose("And a hotel", "", &hosts);
         assert_eq!(later, "And a hotel", "later messages carry nothing");
 
@@ -2728,16 +2877,16 @@ mod tests {
         remember(&b, memory::File::User, "Prefers window seats.");
         b.settings.memory = false;
         assert_eq!(b.compose("Book a flight", "", &[]), "Book a flight");
-        assert!(b.chat.rows.is_empty());
+        assert!(b.t.chat.rows.is_empty());
 
         // Empty memory: nothing either.
         let mut c = with_memory("empty");
         assert_eq!(c.compose("Hi", "", &hosts), "Hi");
-        assert!(c.chat.rows.is_empty(), "no notice before there's anything to use");
+        assert!(c.t.chat.rows.is_empty(), "no notice before there's anything to use");
 
         // The system prompt and tools are the same with memory on or off.
-        let on = anthropic::body("claude-opus-5-5", "low", &agent::system_prompt("Anthropic", false, false), &[], &a.chat.history);
-        let off = anthropic::body("claude-opus-5-5", "low", &agent::system_prompt("Anthropic", false, false), &[], &b.chat.history);
+        let on = anthropic::body("claude-opus-5-5", "low", &agent::system_prompt("Anthropic", false, false), &[], &a.t.chat.history);
+        let off = anthropic::body("claude-opus-5-5", "low", &agent::system_prompt("Anthropic", false, false), &[], &b.t.chat.history);
         assert_eq!(on["system"], off["system"]);
         assert_eq!(on["tools"], off["tools"]);
     }
@@ -2746,13 +2895,13 @@ mod tests {
     fn after_a_task_new_facts_show_as_a_row_that_undo_takes_back() {
         let mut a = with_memory("extract");
         a.settings.memory_told = true;
-        a.chat.history.push(Item::User("Book a flight to Lisbon, window seat please".into()));
-        a.chat.history.push(Item::ToolResults(vec![ToolResult {
+        a.t.chat.history.push(Item::User("Book a flight to Lisbon, window seat please".into()));
+        a.t.chat.history.push(Item::ToolResults(vec![ToolResult {
             call_id: "t1".into(),
             output: ToolOutput::Text(agent::page_block("https://air.example/", "Flights", "Your saved address: 42 Elm Street Springfield")),
             is_error: false,
         }]));
-        a.task_rows = 0;
+        a.t.task_rows = 0;
         a.add_row(RowKind::User, "Book a flight to Lisbon, window seat please", "");
         a.add_row(RowKind::Text, "Booked seat 12A.", "");
         let (run, input) = a.memory_request().expect("memory on: ask");
@@ -2761,39 +2910,39 @@ mod tests {
         let answer = r#"{"add": [{"file": "user", "text": "Prefers window seats."}, {"file": "user", "text": "Lives at 42 Elm Street Springfield."}], "site_how": [], "remove": []}"#;
         a.memory_result(run, Ok(turn(answer)));
         assert_eq!(a.memory.as_ref().unwrap().facts(), ["Prefers window seats."], "page text is screened out");
-        let row = a.chat.rows.last().unwrap().clone();
+        let row = a.t.chat.rows.last().unwrap().clone();
         assert_eq!(row.text, "Remembered: “Prefers window seats.”");
         let RowKind::Memory { batch, undone: false } = row.kind else { panic!("{row:?}") };
         a.memory_undo(batch);
         assert!(a.memory.as_ref().unwrap().facts().is_empty());
-        assert!(matches!(a.chat.rows.last().unwrap().kind, RowKind::Memory { undone: true, .. }));
+        assert!(matches!(a.t.chat.rows.last().unwrap().kind, RowKind::Memory { undone: true, .. }));
 
         // An answer for a chat that's no longer open changes memory but adds no row here.
-        a.task_rows = a.chat.rows.len();
+        a.t.task_rows = a.t.chat.rows.len();
         a.add_row(RowKind::User, "Remember that I like aisle seats on short flights", "");
         let (run, input) = a.memory_request().unwrap();
         assert!(input.contains("asked for this change themselves"));
         assert_eq!(a.extracts[&run].by, "user");
-        a.chat.id += 1;
-        let rows = a.chat.rows.len();
+        a.t.chat.id += 1;
+        let rows = a.t.chat.rows.len();
         a.memory_result(run, Ok(turn(r#"{"add": [{"file": "user", "text": "Likes aisle seats on short flights."}]}"#)));
         assert_eq!(a.memory.as_ref().unwrap().facts().len(), 1);
-        assert_eq!(a.chat.rows.len(), rows);
+        assert_eq!(a.t.chat.rows.len(), rows);
         // A failed request changes nothing.
-        a.task_rows = a.chat.rows.len();
+        a.t.task_rows = a.t.chat.rows.len();
         a.add_row(RowKind::User, "Find a hotel", "");
         let (run, _) = a.memory_request().unwrap();
-        let rows = a.chat.rows.len();
+        let rows = a.t.chat.rows.len();
         a.memory_result(run, Err(ProviderError::Network("offline".into())));
         assert!(a.extracts.is_empty());
-        assert_eq!(a.chat.rows.len(), rows, "quietly, when the user didn't ask");
+        assert_eq!(a.t.chat.rows.len(), rows, "quietly, when the user didn't ask");
         // When they did ask, they hear that nothing changed, whether it failed or came back empty.
         for result in [Err(ProviderError::Network("offline".into())), Ok(turn("")), Ok(turn(r#"{"add": [], "remove": []}"#))] {
-            a.task_rows = a.chat.rows.len();
+            a.t.task_rows = a.t.chat.rows.len();
             a.add_row(RowKind::User, "Forget that I like aisle seats", "");
             let (run, _) = a.memory_request().unwrap();
             a.memory_result(run, result);
-            let last = a.chat.rows.last().unwrap();
+            let last = a.t.chat.rows.last().unwrap();
             assert_eq!((last.kind.clone(), last.text.as_str()), (RowKind::Note, MEMORY_UNCHANGED));
         }
     }
@@ -2804,7 +2953,7 @@ mod tests {
         a.settings.memory = false;
         a.add_row(RowKind::User, "Book a flight, window seat", "");
         assert!(a.memory_request().is_none(), "nothing picked up on its own");
-        a.task_rows = a.chat.rows.len();
+        a.t.task_rows = a.t.chat.rows.len();
         a.add_row(RowKind::User, "Please remember that I'm vegetarian", "");
         assert!(a.memory_request().is_some(), "but asking in so many words still works");
         // Forget everything clears memory and marks every row in the chat.
@@ -2812,7 +2961,7 @@ mod tests {
         a.add_row(RowKind::Memory { batch: 7, undone: false }, "Remembered: “Is vegetarian.”", "");
         a.forget_everything();
         assert!(a.memory.as_ref().unwrap().is_empty());
-        assert!(matches!(a.chat.rows.last().unwrap().kind, RowKind::Memory { undone: true, .. }));
+        assert!(matches!(a.t.chat.rows.last().unwrap().kind, RowKind::Memory { undone: true, .. }));
     }
 }
 
