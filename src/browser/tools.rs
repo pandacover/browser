@@ -217,7 +217,12 @@ pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String
     let pair = |a: String, b: String| (a, b);
     match name {
         "get_browser_state" => pair("Looking at your tabs".into(), "Looked at your tabs".into()),
-        "open_tab" => pair(format!("Opening {}", site("url")), format!("Opened {}", site("url"))),
+        "open_tab" => {
+            // "Opening instagram.com (Japan account)" (16).
+            let p = super::profiles::step_suffix(input["profile"].as_str(), &b.profiles, b.agent.t.separate);
+            pair(format!("Opening {}{p}", site("url")), format!("Opened {}{p}", site("url")))
+        }
+        "list_profiles" => pair("Looking at your profiles".into(), "Looked at your profiles".into()),
         "close_tab" => pair(format!("Closing {}", tab()), format!("Closed {}", tab())),
         "activate_tab" => pair(format!("Switching to {}", tab()), format!("Switched to {}", tab())),
         "move_tab" => pair(format!("Moving {}", tab()), format!("Moved {}", tab())),
@@ -511,24 +516,35 @@ impl Browser {
         let view = self.tab(id).and_then(|t| t.view.clone());
         match name {
             "get_browser_state" => ok(self.browser_state()),
+            "list_profiles" => ok(format!("Profiles: each has its own sign-ins (cookies). Open a tab in one with open_tab's profile.
+{}", self.list_profiles_json())),
             "open_tab" => {
                 let url = s("url");
                 let new = if self.agent.t.background {
                     // In the Agent group of the task's space, never on screen.
-                    match self.open_for_background_task(url.clone()) {
+                    match self.open_for_background_task(url.clone(), input) {
                         Ok(new) => new,
                         Err(e) => return Outcome::Failed(e),
                     }
                 } else {
+                    let profile = match self.agent_open_profile(input, None) {
+                        Ok(p) => p,
+                        Err(e) => return Outcome::Failed(e),
+                    };
                     let background = input["background"].as_bool().unwrap_or(false);
                     let opener = self.agent.t.tab.or(self.active);
-                    self.open_tab(url.clone(), !background, opener)
+                    self.open_tab_in(url.clone(), !background, opener, profile)
                 };
                 let background = self.agent.t.background || input["background"].as_bool().unwrap_or(false);
                 self.agent.t.tab = Some(new);
                 self.agent.t.tabs.insert(new);
+                let profile = match self.tab(new).and_then(|t| t.profile).and_then(|p| self.profiles.get(p)) {
+                    Some(p) if p.temporary => format!(" in the temporary profile “{}” (signed out; gone when its tabs close)", p.name),
+                    Some(p) => format!(" in the profile “{}”", p.name),
+                    None => String::new(),
+                };
                 Outcome::Ok(Done {
-                    output: ToolOutput::Text(format!("Opened tab {new} on {url}. It's the tab you're working in now.")),
+                    output: ToolOutput::Text(format!("Opened tab {new} on {url}{profile}. It's the tab you're working in now.")),
                     text: None,
                     detail: if background { "In the background".into() } else { String::new() },
                     undo: Some(Undo::Close(new)),
@@ -719,12 +735,16 @@ impl Browser {
                     return Outcome::Failed(m);
                 }
                 let new = if self.agent.t.background {
-                    match self.open_for_background_task(url.clone()) {
+                    match self.open_for_background_task(url.clone(), &Value::Null) {
                         Ok(new) => new,
                         Err(e) => return Outcome::Failed(e),
                     }
                 } else {
-                    self.open_tab(url.clone(), true, None)
+                    let profile = match self.agent_open_profile(&Value::Null, None) {
+                        Ok(p) => p,
+                        Err(e) => return Outcome::Failed(e),
+                    };
+                    self.open_tab_in(url.clone(), true, None, profile)
                 };
                 self.library.unarchive(&url);
                 self.agent.t.tab = Some(new);
@@ -849,12 +869,14 @@ impl Browser {
 
     /// Open a tab for the current (background) task: an agent tab in its space, unless too
     /// many are open already.
-    fn open_for_background_task(&mut self, url: String) -> Result<TabId, String> {
+    fn open_for_background_task(&mut self, url: String, input: &Value) -> Result<TabId, String> {
         if self.tabs.iter().filter(|t| t.owner.is_some()).count() >= MAX_AGENT_TABS {
             return Err(TOO_MANY_TABS.into());
         }
         let (task, space) = (self.agent.t.id, self.agent.t.space);
-        Ok(self.open_agent_tab(url, task, space))
+        // The task's space's default profile, unless it asked for one or runs signed in apart.
+        let profile = self.agent_open_profile(input, Some(space))?;
+        Ok(self.open_agent_tab(url, task, space, profile))
     }
 
     /// Spaces and their tabs, for get_browser_state. Never the sign-in tab.
@@ -891,6 +913,10 @@ impl Browser {
                         }
                         if self.agent.holder(t.id).is_some_and(|h| h != self.agent.t.id) {
                             tab["in_use_by_another_task"] = json!(true);
+                        }
+                        // Its profile (16), when it isn't the main one.
+                        if let Some(name) = self.profile_name(t.profile) {
+                            tab["profile"] = json!(name);
                         }
                         tab
                     })
@@ -1714,6 +1740,9 @@ impl Browser {
 
     /// An action picked in the command bar.
     pub(super) fn run_palette_action(&mut self, name: &str) {
+        if self.run_profile_action(name) {
+            return;
+        }
         let cmd = match name {
             "close_tab" => Command::CloseTab,
             "reopen_closed_tab" => Command::ReopenClosedTab,

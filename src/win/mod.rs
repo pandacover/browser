@@ -46,8 +46,8 @@ use windows::core::{Error, Result};
 
 use crate::{
     browser::{
-        self, Command, Corner, Corners, ENTRY_MESSAGE, Event, FRAME_MESSAGE, MAX_ENTRY_MESSAGE, PageState, Rect, Surface, TabId, TimerId,
-        USER_INPUT_MESSAGE, VoiceInput, WindowAction,
+        self, Command, Corner, Corners, ENTRY_MESSAGE, Event, FRAME_MESSAGE, MAX_ENTRY_MESSAGE, PageState, ProfileId, Rect, Store, Support,
+        Surface, TabId, TimerId, USER_INPUT_MESSAGE, VoiceInput, WindowAction,
     },
     session, voice,
     theme::{Palette, Rgb},
@@ -461,9 +461,116 @@ impl Host {
         self.env = Some(env);
     }
 
-    /// Start creating a webview in `parent` (a tab's own host window, if `tab_host`); `make`
-    /// turns the result into the event to post.
-    fn create_view(&self, parent: HWND, tab_host: bool, make: impl Fn(Res<View>) -> Event + 'static) -> Res<()> {
+    /// Profiles (16): WebView2 profiles need controller options (`ICoreWebView2Environment10`,
+    /// in every current Evergreen runtime). One environment hosts them all; each profile has
+    /// its own folder under the user-data folder, and a temporary (InPrivate) one keeps its data
+    /// in memory, shared by its tabs.
+    pub fn profile_support(&self) -> Support {
+        let on = self.env.as_ref().is_some_and(|e| e.cast::<ICoreWebView2Environment10>().is_ok());
+        Support { profiles: on, shared_temporary: true }
+    }
+
+    /// Start making a controller in `parent`, in profile `store`.
+    fn start_controller(env: &Env, parent: HWND, store: &Store, handler: &ICoreWebView2CreateCoreWebView2ControllerCompletedHandler) -> Result<()> {
+        let name = match store {
+            Store::Main => return unsafe { env.CreateCoreWebView2Controller(parent, handler) },
+            Store::Saved { name, .. } | Store::Temporary { name } => name,
+        };
+        unsafe {
+            let env10 = env.cast::<ICoreWebView2Environment10>()?;
+            let options = env10.CreateCoreWebView2ControllerOptions()?;
+            options.SetProfileName(&HSTRING::from(name.as_str()))?;
+            options.SetIsInPrivateModeEnabled(matches!(store, Store::Temporary { .. }))?;
+            env10.CreateCoreWebView2ControllerWithOptions(parent, &options, handler)
+        }
+    }
+
+    /// Run `f` with profile `store`'s `ICoreWebView2Profile`, from a hidden webview made in it
+    /// for the purpose (closed by `f`'s `done`). Clearing or deleting a profile needs one, and
+    /// the profile may have no tab open.
+    fn with_profile(&self, store: &Store, f: impl FnOnce(ICoreWebView2Profile, Box<dyn FnOnce()>) + 'static) {
+        let Some(env) = &self.env else { return };
+        let Ok(host) = frame::create_tab_host(self.panes[0]) else { return };
+        let f = std::cell::RefCell::new(Some(f));
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
+            let controller = hr.and_then(|_| c.ok_or_else(|| Error::from(E_POINTER)));
+            let profile = controller.as_ref().ok().and_then(|c| unsafe { c.CoreWebView2() }.ok()).and_then(|v| {
+                v.cast::<ICoreWebView2_13>().and_then(|v13| unsafe { v13.Profile() }).ok()
+            });
+            let done: Box<dyn FnOnce()> = Box::new(move || unsafe {
+                if let Ok(c) = &controller {
+                    let _ = c.Close();
+                }
+                let _ = DestroyWindow(host);
+            });
+            match (profile, f.borrow_mut().take()) {
+                (Some(profile), Some(f)) => f(profile, done),
+                _ => {
+                    browser::log("profiles: couldn't open the profile to clear or delete it");
+                    done();
+                }
+            }
+            Ok(())
+        }));
+        if Self::start_controller(env, host, store, &handler).is_err() {
+            unsafe {
+                let _ = DestroyWindow(host);
+            }
+        }
+    }
+
+    /// "Sign out of everything": clear a profile's cookies, storage and cache
+    /// (`ICoreWebView2Profile2::ClearBrowsingDataAll`); `Event::ProfileCleared(id)` follows.
+    pub fn clear_profile(&self, store: &Store, id: ProfileId) {
+        self.with_profile(store, move |profile, done| {
+            let cleared = profile.cast::<ICoreWebView2Profile2>().and_then(|p2| {
+                let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
+                    browser::post(Event::ProfileCleared(id));
+                    Ok(())
+                }));
+                unsafe { p2.ClearBrowsingDataAll(&handler) }
+            });
+            if cleared.is_err() {
+                browser::log("profiles: this WebView2 runtime can't clear a profile's data");
+            }
+            done();
+        });
+    }
+
+    /// Delete a profile: its data is cleared, then the profile is marked for deletion
+    /// (`ICoreWebView2Profile8::Delete`), which closes its webviews and removes its folder.
+    pub fn delete_profile(&self, store: &Store) {
+        self.with_profile(store, move |profile, done| {
+            let Ok(p2) = profile.cast::<ICoreWebView2Profile2>() else {
+                done();
+                return;
+            };
+            let after = profile.clone();
+            let done = std::cell::RefCell::new(Some(done));
+            let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
+                match after.cast::<ICoreWebView2Profile8>() {
+                    // Delete closes the helper webview itself.
+                    Ok(p8) => {
+                        if unsafe { p8.Delete() }.is_err() {
+                            browser::log("profiles: deleting the profile's folder failed");
+                        }
+                    }
+                    Err(_) => browser::log("profiles: this WebView2 runtime can't delete a profile; its data was cleared"),
+                }
+                if let Some(done) = done.borrow_mut().take() {
+                    done();
+                }
+                Ok(())
+            }));
+            if unsafe { p2.ClearBrowsingDataAll(&handler) }.is_err() {
+                browser::log("profiles: clearing the profile before deleting it failed");
+            }
+        });
+    }
+
+    /// Start creating a webview in `parent` (a tab's own host window, if `tab_host`), in
+    /// profile `store`; `make` turns the result into the event to post.
+    fn create_view(&self, parent: HWND, tab_host: bool, store: &Store, make: impl Fn(Res<View>) -> Event + 'static) -> Res<()> {
         let destroy = |host: HWND| unsafe {
             let _ = DestroyWindow(host);
         };
@@ -482,7 +589,7 @@ impl Host {
             browser::post(make(view.map_err(|e| e.to_string())));
             Ok(())
         }));
-        let started = unsafe { env.CreateCoreWebView2Controller(parent, &handler) };
+        let started = Self::start_controller(env, parent, store, &handler);
         if let (Err(_), Some(host)) = (&started, host) {
             destroy(host);
         }
@@ -499,13 +606,14 @@ impl Host {
             Surface::Agent => self.panes[0],
             Surface::AgentDock => self.dock_popup,
         };
-        self.create_view(parent, false, move |view| Event::UiViewReady(surface, view))
+        self.create_view(parent, false, &Store::Main, move |view| Event::UiViewReady(surface, view))
     }
 
-    pub fn create_tab_view(&self, id: TabId, pane: usize, _ui_dir: &str, background: Rgb) -> Res<()> {
+    /// A tab's webview, in its profile (16).
+    pub fn create_tab_view(&self, id: TabId, pane: usize, _ui_dir: &str, background: Rgb, store: &Store) -> Res<()> {
         let host = frame::create_tab_host(self.panes[pane]).map_err(|e| e.to_string())?;
         frame::set_pane_color(host, background);
-        self.create_view(host, true, move |view| Event::TabViewReady(id, view))
+        self.create_view(host, true, store, move |view| Event::TabViewReady(id, view))
     }
 
     /// Move a tab's webview (its host window) into card pane `pane`.
@@ -1234,14 +1342,14 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
             })),
             &mut token,
         )?;
-        // Popups and target=_blank links open as tabs.
+        // Popups and target=_blank links open as tabs, in this tab's profile (16).
         view.add_NewWindowRequested(
-            &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+            &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut uri = PWSTR::null();
                     args.Uri(&mut uri)?;
                     args.SetHandled(true)?;
-                    browser::post(Event::OpenInNewTab(take_pwstr(uri)));
+                    browser::post(Event::PopupFromTab(id, take_pwstr(uri)));
                 }
                 Ok(())
             })),

@@ -47,6 +47,7 @@ cargo run
 | `src/browser.rs` | The browser itself, the same on both systems: tabs, spaces, pinning, archiving, split view, layout and the sidebar slide, UI messaging, tab sleeping, fullscreen. Everything native goes through `platform::Host` (the window, its panes, timers) and `platform::View` (one webview) |
 | `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop); `agent_run/connections.rs`: connected MCP servers in a chat and the Tools and connections view |
 | `src/browser/entry.rs` | Ways into the agent from a page: the selection pill and its quick actions (through `ui/page-entry.js`), Ctrl+Shift+J, the page's context menu (Windows) and the toolbar's page button |
+| `src/browser/profiles.rs` | Profiles (separate sign-ins per tab): the list, name and colour rules, which profile a new tab gets, the agent's `profile` parameter (unit tested); `profiles_run.rs` connects them to tabs, the sidebar's menus, the command bar and the agent |
 | `src/browser/page_kind.rs` | What the page button knows about a page (Gmail threads for now; site skills plug in here) |
 | `src/browser/context.rs` | What a message points at besides its words (`@` mentions of tabs, spaces and bookmarks; a selection, link, image or item from a page) and the blocks the model gets for them, and the recent-history block |
 | `src/voice/` | Voice: the dictation state machine over a `Recognizer` trait (`mod.rs`, unit tested), SAPI on Windows (`win.rs`), the Speech framework and AVFAudio on macOS (`mac.rs`); `src/browser/voice_run.rs` connects it to the hotkey, the pages and the agent; `ui/dictation.js` fills the field. `macos/Info.plist` (embedded by build.rs) holds the reasons macOS shows for the microphone and speech recognition |
@@ -92,6 +93,7 @@ cargo run
   `navigate, back, forward, reload, stop, newTab, closeTab, activate, moveTab {id, to, pinned?}, reopenTab, toggleMute, focusContent, reloadUi`,
   `pin, unpin, resetPin, setPinHere, clearToday, openArchive, toggleBookmark, splitWith {id}, separate, toggleSplit`,
   `switchSpace, newSpace, renameSpace, spaceColor, deleteSpace, moveToSpace {id, space}`,
+  `openInProfile {id, profile: id | "main" | "temporary"}, newProfile {name, id?}, renameProfile {profile, name}, profileColor {profile, color}, clearProfile {profile}, deleteProfile {profile}, spaceProfile {space, profile}` for profiles (errors come back as `{type: "profileError", text}`),
   plus `openCommandBar, toggleSidebar, sidebarWidth, minimize, maximize, close, dragWindow` for the window,
   and `search` (the search row), `askAboutTab {id}` and `agentSite {id, level}` for the agent.
   Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark, toggleSplit, toggleAgent, pageItem` (plus
@@ -333,10 +335,14 @@ All of it is kept in `library.json` in the profile folder, written at most every
 
 ### Session
 
-Spaces, tabs (URL, title, favicon, space, pinned page, when last seen), each space's shown tab, the
+Spaces, tabs (URL, title, favicon, space, pinned page, when last seen, profile), each space's shown tab and
+profile for new tabs, saved profiles (id, name, colour, macOS data store id), the
 split, the sidebar width and shown/hidden state, and the window's place are saved every 2 seconds
 when they change (and on exit) to `session.json` in the profile folder. Sessions saved by earlier
-builds (one list of tabs) still load. On the next start they come back. Restored tabs stay asleep, with no webview,
+builds (one list of tabs) still load, and sessions from before profiles open every tab in the main profile.
+Tabs in temporary profiles aren't saved; a tab whose saved profile is gone isn't restored.
+On Windows each saved profile's site data is in a WebView2 profile folder `p-<id>` in the profile folder;
+temporary profiles (`t-<id>`) are InPrivate and kept in memory only. On the next start they come back. Restored tabs stay asleep, with no webview,
 until you first open them. Passing URLs on the command line skips the restore.
 
 The profile lives in `%LOCALAPPDATA%\Browser\User Data` on Windows and

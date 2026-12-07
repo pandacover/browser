@@ -262,6 +262,26 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
   /* Fallback globe when a page has no favicon. */
   content: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23a3a3a3' stroke-width='1.3'%3E%3Ccircle cx='8' cy='8' r='6.2'/%3E%3Cpath d='M1.8 8h12.4M8 1.8c-2.2 2.5-2.2 9.9 0 12.4M8 1.8c2.2 2.5 2.2 9.9 0 12.4'/%3E%3C/svg%3E");
 }
+/* The tab's profile (16): a small coloured initial on the favicon's corner. */
+.tab-profile {
+  position: absolute;
+  right: -5px;
+  bottom: -4px;
+  z-index: 1;
+  min-width: 12px;
+  height: 12px;
+  padding: 0 2px;
+  border-radius: 4px;
+  background: var(--profile, var(--muted));
+  box-shadow: 0 0 0 1.5px var(--strip);
+  color: #fff;
+  font-size: 8.5px;
+  font-weight: 700;
+  line-height: 12px;
+  text-align: center;
+  pointer-events: none;
+}
+.tab-profile[hidden] { display: none; }
 .spinner {
   display: none;
   position: absolute;
@@ -553,6 +573,36 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.75 8.25l2.75 2.75 5.75-6'/%3E%3C/svg%3E") center / contain no-repeat;
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.75 8.25l2.75 2.75 5.75-6'/%3E%3C/svg%3E") center / contain no-repeat;
 }
+/* A name typed in the menu (a new or renamed profile), and why it can't be used. */
+.menu-field { padding: 4px 4px 6px; }
+.menu-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--line, transparent);
+  border-radius: var(--r-s);
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.menu-input:focus { box-shadow: 0 0 0 2px var(--space, #5b6cf0); }
+.menu-error { padding: 5px 4px 0; color: var(--close-hover, #e5484d); font-size: var(--t-xs); }
+.menu-error:empty { display: none; }
+#notice {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 56px;
+  z-index: 20;
+  padding: 8px 10px;
+  border-radius: var(--r-m, 8px);
+  background: var(--raised);
+  box-shadow: var(--float-shadow);
+  color: var(--text);
+  font-size: var(--t-s, 12px);
+}
+#notice[hidden] { display: none; }
 .menu-item:disabled { color: var(--faint); }
 .menu-item:disabled > svg { color: var(--faint); }
 .menu-item.danger:hover:not(:disabled) { background: var(--close-hover); color: #fff; }

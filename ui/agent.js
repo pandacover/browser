@@ -28,11 +28,12 @@
 // detail, state?, undo?, link?, memoryId?, undone?, file?}. A file row (a file the agent saved or
 // downloaded) is a chip with its steps.
 // A question: {id, title, body, buttons:[{answer, label}], no, more:{answer, label}|null, warn, url, tab}.
+// separateSignIn: profiles (16) are on, so Send offers "Run with a separate sign-in".
 // A long task's check-in is a question like any other ("Keep going" / "Stop here").
 // The composer's / and @ menus are ui/composer.js; it asks composerItems {kind, query, seq} and
 // gets {type:"composerItems", seq, kind, items}.
 //
-// We send: ready | send {text, mentions?, history?, background?} | sendNow {text, mentions?, history?} | takeOver | resume | stop |
+// We send: ready | send {text, mentions?, history?, background?, separate? (16)} | sendNow {text, mentions?, history?} | takeOver | resume | stop |
 // newTask | focusTask {id} | stopTask {id} | stopAll | openTasks (dock) | panelFocus {on} |
 // approve {id, answer:"once"|"task"|"always"|"never"|"no"} | undo {id} | setup {provider, key} |
 // signIn | cancelSignIn | changeProvider | closeSetup | useProvider {provider} | forget {provider} |
@@ -866,7 +867,7 @@ function sendButtons() {
 
 /** Send: with the next request. Send now (while it works): changes course at once. Run in
  *  background: a task of its own that never changes what's on screen. */
-function submit(now = false, background = false) {
+function submit(now = false, background = false, separate = false) {
   if (dictation.listening) return; // the words aren't all in yet
   const input = $("#input");
   const { text: raw, mentions } = composer.value();
@@ -876,6 +877,7 @@ function submit(now = false, background = false) {
   if (mentions.length) extra.mentions = mentions;
   if (historyChipOn()) extra.history = true;
   if (background) extra.background = true;
+  if (background && separate) extra.separate = true;
   send(now && !background && state && state.phase !== "idle" ? "sendNow" : "send", extra);
   composer.clear();
   historyOn = null;
@@ -1044,6 +1046,8 @@ function sendMenu() {
   const items = [{ label: "Send", keys: MAC ? "↵" : "Enter", run: () => submit() }];
   if (state && state.phase !== "idle") items.push({ label: "Send now", keys: MAC ? "⌘↵" : "Ctrl+Enter", run: () => submit(true) });
   items.push({ label: "Run in background", keys: MAC ? "⌥↵" : "Alt+Enter", run: () => submit(false, true) });
+  // In a temporary profile of its own (16), so it never touches the user's sign-ins.
+  if (state?.separateSignIn) items.push({ label: "Run with a separate sign-in", run: () => submit(false, true, true) });
   openMenu($("#send-more"), items);
   // Back to the composer once one is chosen.
   $("#menu").querySelectorAll(".mi").forEach((el) => el.addEventListener("click", () => $("#input").focus()));

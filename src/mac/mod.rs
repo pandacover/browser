@@ -41,9 +41,10 @@ use objc2_app_kit::{
 use objc2_core_graphics::CGColor;
 use objc2_quartz_core::CACornerMask;
 use objc2_foundation::{
-    NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration,
-    NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+    NSDate, NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration,
+    NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSUUID,
 };
+use objc2_web_kit::WKWebsiteDataStore;
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event::{Event as LoopEvent, WindowEvent},
@@ -52,15 +53,15 @@ use tao::{
     window::{Theme, Window, WindowBuilder},
 };
 use wry::{
-    NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewExtMacOS, WryWebView,
+    NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtDarwin, WebViewExtDarwin, WebViewExtMacOS, WryWebView,
     http::{Request, Response},
     raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle},
 };
 
 use crate::{
     browser::{
-        self, Command, Corner, Corners, ENTRY_MESSAGE, Event, MAX_ENTRY_MESSAGE, PageState, Rect, Surface, TabId, TimerId,
-        USER_INPUT_MESSAGE, VoiceInput, WindowAction,
+        self, Command, Corner, Corners, ENTRY_MESSAGE, Event, MAX_ENTRY_MESSAGE, PageState, ProfileId, Rect, Store, Support, Surface, TabId,
+        TimerId, USER_INPUT_MESSAGE, VoiceInput, WindowAction,
     },
     theme::{Palette, Rgb},
     voice,
@@ -800,6 +801,46 @@ impl Host {
 
     pub fn set_env(&mut self, _env: Env) {}
 
+    /// Profiles (16): a persistent `WKWebsiteDataStore` per saved profile
+    /// (`dataStoreForIdentifier:`, macOS 14+; wry silently falls back to the default store on
+    /// older systems, so profiles are off there). A temporary profile is wry's incognito mode,
+    /// a non-persistent store per webview: it can't be shared, so it holds one tab.
+    pub fn profile_support(&self) -> Support {
+        let on = NSProcessInfo::processInfo().operatingSystemVersion().majorVersion >= 14;
+        Support { profiles: on, shared_temporary: false }
+    }
+
+    /// "Sign out of everything": remove all of a saved profile's website data;
+    /// `Event::ProfileCleared(id)` follows. `then` runs after (deleting the store).
+    fn clear_store(&self, store: &Store, then: impl Fn() + 'static) {
+        let (Store::Saved { id: uuid, .. }, true, Some(mtm)) = (store, self.profile_support().profiles, MainThreadMarker::new()) else {
+            return;
+        };
+        unsafe {
+            let data = WKWebsiteDataStore::dataStoreForIdentifier(&NSUUID::from_bytes(*uuid), mtm);
+            let types = WKWebsiteDataStore::allWebsiteDataTypes(mtm);
+            let since = NSDate::dateWithTimeIntervalSince1970(0.0);
+            data.removeDataOfTypes_modifiedSince_completionHandler(&types, &since, &RcBlock::new(then));
+        }
+    }
+
+    pub fn clear_profile(&self, store: &Store, id: ProfileId) {
+        self.clear_store(store, move || browser::post(Event::ProfileCleared(id)));
+    }
+
+    /// Delete a saved profile's data store: cleared first, then removed (WebKit refuses while a
+    /// webview still uses it; its data is gone either way).
+    pub fn delete_profile(&self, store: &Store) {
+        let Store::Saved { id: uuid, .. } = store.clone() else { return };
+        self.clear_store(store, move || {
+            WebView::remove_data_store(&uuid, |r| {
+                if r.is_err() {
+                    browser::log("profiles: the data store is still in use; its data was cleared");
+                }
+            });
+        });
+    }
+
     pub fn create_ui_view(&self, surface: Surface, ui_dir: &str, background: Rgb) -> Res<()> {
         let (parent, script) = match surface {
             Surface::Sidebar => (&self.sidebar, HOST_SHIM.to_string()),
@@ -850,10 +891,16 @@ impl Host {
         Ok(())
     }
 
-    pub fn create_tab_view(&self, id: TabId, pane: usize, ui_dir: &str, background: Rgb) -> Res<()> {
+    /// A tab's webview, in its profile's data store (16).
+    pub fn create_tab_view(&self, id: TabId, pane: usize, ui_dir: &str, background: Rgb, store: &Store) -> Res<()> {
         let dir = ui_dir.to_string();
         let (r, g, b) = background;
-        let webview = WebViewBuilder::new()
+        let builder = match store {
+            Store::Main => WebViewBuilder::new(),
+            Store::Saved { id, .. } => WebViewBuilder::new().with_data_store_identifier(*id),
+            Store::Temporary { .. } => WebViewBuilder::new().with_incognito(true),
+        };
+        let webview = builder
             .with_bounds(wry_rect(Rect { left: 0, top: 0, right: 200, bottom: 200 }))
             .with_background_color((r, g, b, 255))
             // The built-in new tab page.
@@ -876,9 +923,9 @@ impl Host {
                     browser::post(Event::PageEntry(id, rest.to_string()));
                 }
             })
-            // Popups and target=_blank links open as tabs.
-            .with_new_window_req_handler(|url, _| {
-                browser::post(Event::OpenInNewTab(url));
+            // Popups and target=_blank links open as tabs, in this tab's profile (16).
+            .with_new_window_req_handler(move |url, _| {
+                browser::post(Event::PopupFromTab(id, url));
                 NewWindowResponse::Deny
             })
             // Into ~/Downloads (without a handler WebKit downloads are cancelled), reported to

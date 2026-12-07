@@ -65,6 +65,8 @@ pub struct SavedTab {
     pub pin: Option<SavedPage>,
     /// When it was last on screen, in Unix seconds (0: unknown).
     pub last_used: u64,
+    /// Its saved profile (16); None: the main profile.
+    pub profile: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -73,6 +75,19 @@ pub struct SavedSpace {
     pub color: String,
     /// Index into `Session::tabs` of the tab that was showing in this space.
     pub active: Option<usize>,
+    /// The profile its new tabs open in (16); None: the main profile.
+    pub profile: Option<u32>,
+}
+
+/// A saved profile (16): a cookie jar and site storage of its own. Temporary profiles are
+/// never saved.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SavedProfile {
+    pub id: u32,
+    pub name: String,
+    pub color: String,
+    /// The macOS data store's identifier.
+    pub store: [u8; 16],
 }
 
 #[derive(Debug, Default)]
@@ -88,6 +103,36 @@ pub struct Session {
     pub sidebar_docked: Option<bool>,
     /// Normal (restored) window rect in screen pixels, and whether it was maximized.
     pub window: Option<([i32; 4], bool)>,
+    /// Saved profiles, and the next profile id to give out (ids are never reused).
+    pub profiles: Vec<SavedProfile>,
+    pub next_profile: u32,
+}
+
+/// The `profiles` and `nextProfile` fields of `session.json`.
+pub fn profiles_json(profiles: &[SavedProfile], next: u32) -> Value {
+    let list: Vec<Value> = profiles
+        .iter()
+        .map(|p| {
+            let store: String = p.store.iter().map(|b| format!("{b:02x}")).collect();
+            serde_json::json!({ "id": p.id, "name": p.name, "color": p.color, "store": store })
+        })
+        .collect();
+    serde_json::json!({ "profiles": list, "nextProfile": next })
+}
+
+/// 32 hex digits, not all zero (WebKit refuses that identifier); otherwise a new random one.
+fn parse_store(hex: &str) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    let ok = hex.len() == 32
+        && hex.is_ascii()
+        && (0..16).all(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map(|v| b[i] = v).is_ok());
+    if !ok || b == [0; 16] {
+        let _ = getrandom::fill(&mut b);
+        if b == [0; 16] {
+            b[15] = 1;
+        }
+    }
+    b
 }
 
 pub fn load() -> Option<Session> {
@@ -102,9 +147,22 @@ pub fn parse(text: &str) -> Option<Session> {
     let page = |v: &Value| SavedPage { url: s(&v["url"]), title: s(&v["title"]), favicon: s(&v["favicon"]) };
     let index = |v: &Value| v.as_u64().map(|i| i as usize);
 
+    // Saved profiles (16): an id above 0 and a name each.
+    let mut profiles: Vec<SavedProfile> = Vec::new();
+    for p in v["profiles"].as_array().into_iter().flatten() {
+        let id = p["id"].as_u64().filter(|&id| id > 0 && id <= u32::MAX as u64).map(|id| id as u32);
+        let name = s(&p["name"]);
+        if let Some(id) = id.filter(|id| !name.trim().is_empty() && !profiles.iter().any(|q| q.id == *id)) {
+            profiles.push(SavedProfile { id, name, color: s(&p["color"]), store: parse_store(p["store"].as_str().unwrap_or_default()) });
+        }
+    }
+    let next_profile = v["nextProfile"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
+    let next_profile = next_profile.max(profiles.iter().map(|p| p.id).max().unwrap_or(0));
+    let profile = |v: &Value| v.as_u64().and_then(|id| profiles.iter().find(|p| p.id as u64 == id)).map(|p| p.id);
+
     let mut spaces: Vec<SavedSpace> = v["spaces"]
         .as_array()
-        .map(|a| a.iter().map(|sp| SavedSpace { name: s(&sp["name"]), color: s(&sp["color"]), active: index(&sp["active"]) }).collect())
+        .map(|a| a.iter().map(|sp| SavedSpace { name: s(&sp["name"]), color: s(&sp["color"]), active: index(&sp["active"]), profile: profile(&sp["profile"]) }).collect())
         .unwrap_or_default();
     if spaces.is_empty() {
         // Version 1: one space, whose active tab was "active".
@@ -121,8 +179,11 @@ pub fn parse(text: &str) -> Option<Session> {
             space: index(&t["space"]).filter(|&i| i < space_count).unwrap_or(0),
             pin: t["pin"].is_object().then(|| page(&t["pin"])).filter(|p| !p.url.is_empty()),
             last_used: t["lastUsed"].as_u64().unwrap_or(0),
+            profile: profile(&t["profile"]),
         };
-        if tab.page.url.is_empty() {
+        // A tab in a profile that's gone (temporary, or deleted) isn't restored.
+        let gone = !t["profile"].is_null() && tab.profile.is_none();
+        if tab.page.url.is_empty() || gone {
             remap.push(None);
         } else {
             remap.push(Some(tabs.len()));
@@ -152,6 +213,8 @@ pub fn parse(text: &str) -> Option<Session> {
         sidebar_width: v["sidebarWidth"].as_i64().map(|w| w as i32),
         sidebar_docked: v["sidebarDocked"].as_bool(),
         window,
+        profiles,
+        next_profile,
     })
 }
 
@@ -289,6 +352,54 @@ mod tests {
         let tabs = r#""spaces":[{},{}],"tabs":[{"url":"https://a/","space":0},{"url":"https://b/","space":1}]"#;
         assert_eq!(parse(&format!(r#"{{{tabs},"split":[0,1]}}"#)).unwrap().split, None);
         assert_eq!(parse(&format!(r#"{{{tabs},"split":[0,0]}}"#)).unwrap().split, None);
+    }
+
+    #[test]
+    fn reads_profiles_and_drops_tabs_whose_profile_is_gone() {
+        let s = parse(
+            r##"{"version":2,"space":0,
+                "profiles":[{"id":2,"name":"Work","color":"#e5484d","store":"0123456789abcdef0123456789abcdef"},
+                            {"id":5,"name":"Japan","color":"#30a46c","store":"zz"},
+                            {"id":0,"name":"Broken"},{"name":"No id"},{"id":6,"name":""}],
+                "nextProfile":7,
+                "spaces":[{"name":"Home","active":2,"profile":2},{"name":"Shop","active":3,"profile":9}],
+                "tabs":[{"url":"https://mail.example/","profile":2},
+                        {"url":"https://gone.example/","profile":4},
+                        {"url":"https://a.example/"},
+                        {"url":"https://jp.example/","space":1,"profile":5}],
+                "split":[0,2]}"##,
+        )
+        .unwrap();
+        assert_eq!(s.profiles.iter().map(|p| (p.id, p.name.as_str())).collect::<Vec<_>>(), vec![(2, "Work"), (5, "Japan")]);
+        assert_eq!(s.profiles[0].store, [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+        assert_ne!(s.profiles[1].store, [0; 16], "a bad store gets a new one rather than WebKit's forbidden zero");
+        assert_eq!(s.next_profile, 7);
+        // The tab in profile 4 (a temporary one, or deleted) isn't restored; indexes follow.
+        assert_eq!(s.tabs.iter().map(|t| (t.page.url.as_str(), t.profile)).collect::<Vec<_>>(),
+            vec![("https://mail.example/", Some(2)), ("https://a.example/", None), ("https://jp.example/", Some(5))]);
+        assert_eq!(s.spaces[0].active, Some(1));
+        assert_eq!(s.spaces[1].active, Some(2));
+        assert_eq!(s.split, Some((0, 1)));
+        assert_eq!((s.spaces[0].profile, s.spaces[1].profile), (Some(2), None), "a space's default that's gone is main");
+    }
+
+    #[test]
+    fn sessions_from_before_profiles_are_all_main() {
+        let s = parse(r#"{"tabs":[{"url":"https://a/"}],"spaces":[{"name":"Home"}]}"#).unwrap();
+        assert!(s.profiles.is_empty());
+        assert_eq!((s.tabs[0].profile, s.spaces[0].profile), (None, None));
+        assert_eq!(s.next_profile, 0);
+    }
+
+    #[test]
+    fn profiles_json_round_trips() {
+        let saved = vec![SavedProfile { id: 3, name: "Client A".into(), color: "#8e4ec6".into(), store: [9; 16] }];
+        let json = profiles_json(&saved, 4);
+        assert_eq!(json["nextProfile"], 4);
+        let text = format!(r#"{{"tabs":[{{"url":"https://a/","profile":3}}],"profiles":{},"nextProfile":4}}"#, json["profiles"]);
+        let s = parse(&text).unwrap();
+        assert_eq!(s.profiles, saved);
+        assert_eq!(s.tabs[0].profile, Some(3));
     }
 
     #[test]

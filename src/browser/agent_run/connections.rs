@@ -264,7 +264,9 @@ impl Browser {
             Event::SignInPage { server, url } => {
                 let ours = self.agent.signin.as_ref().is_some_and(|s| s.purpose == SignInFor::Mcp(server.clone()) && s.tab.is_none());
                 if ours {
-                    let tab = self.open_tab(url, true, self.active);
+                    // Sign-in tabs (MCP servers, Google) are always in the main profile (16).
+                    let profile = self.profile_for(crate::browser::profiles::Opened::SignIn, None);
+                    let tab = self.open_tab_in(url, true, self.active, profile);
                     if let Some(s) = self.agent.signin.as_mut() {
                         s.tab = Some(tab);
                     }

@@ -91,12 +91,16 @@
 
     <div id="resize-handle" title="Drag to resize the sidebar"></div>
     <div id="menu" role="menu" hidden></div>
+    <!-- What the host refused (a profile's name already taken…), for a few seconds. -->
+    <div id="notice" role="alert" hidden></div>
   </aside>
 
   <template id="tab-template">
     <div class="tab tab-row" role="tab">
       <span class="tab-icon">
         <img class="favicon" alt="" draggable="false">
+        <!-- The tab's profile (16): its initial in the profile's colour; none in the main profile. -->
+        <span class="tab-profile" hidden></span>
         <svg class="spinner" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>
         <!-- The agent works in this tab: a gradient ring turns around its icon. -->
         <svg class="arc" viewBox="0 0 24 24"><rect class="track" x=".75" y=".75" width="22.5" height="22.5" rx="7.25"/><rect class="run" x=".75" y=".75" width="22.5" height="22.5" rx="7.25" pathLength="100"/></svg>

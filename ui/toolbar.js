@@ -15,6 +15,7 @@ const reloadBtn = $("#reload");
 const address = $("#address");
 const addressText = $("#address-text");
 const addressHost = $("#address-host");
+const addressProfile = $("#address-profile");
 const addressPath = $("#address-path");
 const siteIcon = $("#site-icon");
 const copyBtn = $("#copy-link");
@@ -105,7 +106,11 @@ function render() {
   setText(addressHost, hostText);
   setText(addressPath, pathText);
   addressText.classList.toggle("empty", !hostText);
-  setTitle(address, `${url || "Search or enter address"} (${keys("Ctrl+L")})`);
+  // A tab in another profile (16) says which, before its site.
+  const profile = hostText ? tab?.profile?.name || "" : "";
+  setText(addressProfile, profile ? `${profile} · ` : "");
+  if (addressProfile.style.getPropertyValue("--profile") !== (tab?.profile?.color || "")) addressProfile.style.setProperty("--profile", tab?.profile?.color || "");
+  setTitle(address, `${profile ? `${profile} · ` : ""}${url || "Search or enter address"} (${keys("Ctrl+L")})`);
   setDisabled(copyBtn, !url);
   setDisabled(bookmarkBtn, !url);
   bookmarkBtn.classList.toggle("on", !!state.bookmarked);
