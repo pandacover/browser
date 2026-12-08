@@ -38,10 +38,7 @@ html, body {
   grid-template-columns: 32px minmax(0, 1fr) 32px;
   align-items: center;
   margin: 0 -2px;
-  app-region: drag;
 }
-#topbar button,
-#topbar input { app-region: no-drag; }
 /* Slid out over the page: the toggle follows the card's corner if the host says it moved. */
 body.peek #sidebar-toggle { transform: translate(var(--card-left, 0px), var(--card-top, 0px)); }
 /* macOS draws its window buttons (the traffic lights) at the top left: the row starts after them,
@@ -157,6 +154,48 @@ body.mac #topbar { padding: 0 60px; }
   gap: 2px;
 }
 
+.tab-group-header {
+  display: flex;
+  align-items: center;
+  min-height: 30px;
+  padding-right: 4px;
+  border-radius: var(--r);
+  color: var(--muted);
+  font-size: var(--t-xs);
+  font-weight: 600;
+  text-align: left;
+  transition: background-color 120ms, color 120ms;
+}
+.tab-group-header:hover, .tab-group-header:focus-within { background: var(--hover); color: var(--text); }
+.tab-group-header[data-active] { background: var(--tab-active); color: var(--text); }
+.tab-group-toggle {
+  min-width: 0;
+  flex: 1;
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 3px 0 10px;
+  border-radius: var(--r);
+  text-align: left;
+}
+.tab-group-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tab-group-count { flex: none; min-width: 16px; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+.tab-group-menu svg { width: 14px; height: 14px; flex: none; color: var(--muted); }
+.tab-group-menu { flex: none; width: 24px; height: 24px; display: grid; place-items: center; border-radius: var(--r-s); }
+.tab-group-menu:hover, .tab-group-menu[aria-expanded="true"] { background: var(--pressed); }
+#tabs > .tab[hidden] { display: none; }
+#tabs > .in-tab-group { width: calc(100% - 12px); margin-left: 12px; }
+#tabs > .in-tab-group:not(.dragging)::before {
+  content: "";
+  position: absolute;
+  inset: -1px auto -1px -4px;
+  width: 1px;
+  background: var(--line-strong);
+  pointer-events: none;
+}
+.tab-group-header button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
 .section {
   position: relative;
   flex: none;
@@ -233,7 +272,14 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
 #new-tab .tab-icon { display: grid; place-items: center; }
 #new-tab kbd { margin-right: 2px; background: none; box-shadow: none; color: var(--faint); font-weight: 400; }
 
-.tab.active { background: var(--tab-active); color: var(--text); }
+.tab.active { background: var(--tab-active); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
+.tab.active .tab-title { font-weight: 600; }
+.tab[data-colored]:not(.dragging) { background: color-mix(in srgb, var(--tab-color) 9%, var(--strip)); }
+.tab[data-colored]:hover:not(.active, .dragging) { background: color-mix(in srgb, var(--tab-color) 14%, var(--strip)); }
+.tab.active[data-colored]:not(.dragging) {
+  background: color-mix(in srgb, var(--tab-color) 18%, var(--tab-active));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tab-color) 40%, var(--line));
+}
 .tab.dragging {
   z-index: 2;
   background: var(--raised);
@@ -259,8 +305,7 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
   border-radius: 4px;
 }
 .favicon.missing {
-  /* Fallback globe when a page has no favicon. */
-  content: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23a3a3a3' stroke-width='1.3'%3E%3Ccircle cx='8' cy='8' r='6.2'/%3E%3Cpath d='M1.8 8h12.4M8 1.8c-2.2 2.5-2.2 9.9 0 12.4M8 1.8c2.2 2.5 2.2 9.9 0 12.4'/%3E%3C/svg%3E");
+  content: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23a3a3a3' stroke-width='1.3'%3E%3Crect x='2.25' y='3.25' width='11.5' height='9.5' rx='2'/%3E%3Cpath d='M2.25 6.25h11.5'/%3E%3C/svg%3E");
 }
 /* The tab's profile (16): a small coloured initial on the favicon's corner. */
 .tab-profile {
@@ -307,8 +352,7 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
-  /* Fade out long titles instead of an ellipsis. */
-  mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+  text-overflow: ellipsis;
 }
 .tab-sub { display: none; }
 
@@ -572,6 +616,8 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
   z-index: 10;
   min-width: 200px;
   max-width: calc(100vw - 12px);
+  max-height: calc(100vh - 12px);
+  overflow-y: auto;
   padding: 6px;
   border-radius: var(--r-l);
   background: var(--raised);

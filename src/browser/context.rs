@@ -131,11 +131,11 @@ pub fn build(here: Option<TabId>, items: &[Context], world: &dyn World) -> Built
     if let Some(t) = here.and_then(|id| world.tab(id).map(|t| (id, t))).filter(|(_, t)| !t.signin) {
         let (id, t) = t;
         push(if t.new_tab || t.url.is_empty() {
-            format!("(The user is on tab {id}, a new tab page.)")
+            format!("(The task starts in tab {id}, a new tab page.)")
         } else if world.blocked(&t.url) {
-            format!("(The user is on tab {id}, on {}, {NO_ACCESS}.)", policy::origin_of(&t.url))
+            format!("(The task starts in tab {id}, on {}, {NO_ACCESS}.)", policy::origin_of(&t.url))
         } else {
-            agent::page_block(&t.url, &t.title, &format!("The tab the user is on: tab {id}."))
+            agent::page_block(&t.url, &t.title, &format!("The task starts in tab {id}."))
         });
     }
     let mut seen = Vec::new();
@@ -325,7 +325,7 @@ mod tests {
         for leaked in ["Statement", "statements", "4,210", "transfer", "cheque", "Rent", "accounts/7", "My account"] {
             assert!(!b.text.contains(leaked), "{leaked} in {}", b.text);
         }
-        assert!(b.text.starts_with("\n\n(The user is on tab 66, on https://bank.example, a site the agent has no access to.)"), "{}", b.text);
+        assert!(b.text.starts_with("\n\n(The task starts in tab 66, on https://bank.example, a site the agent has no access to.)"), "{}", b.text);
         assert!(b.text.contains("(Mentioned by the user as @1: tab 66, on https://bank.example, a site the agent has no access to.)"));
         assert!(b.text.contains("(The user pointed at something on https://bank.example, a site the agent has no access to; it isn't shown.)"));
         assert!(b.text.contains("(Mentioned by the user as @2: a bookmark on https://bank.example, a site the agent has no access to.)"));
@@ -338,8 +338,8 @@ mod tests {
     #[test]
     fn the_tab_the_user_is_on_reads_as_before() {
         let b = build(Some(41), &[], &Fake);
-        assert_eq!(b.text, "\n\n<page url=\"https://flights.example/lisbon\" title=\"Flights to Lisbon\">\nThe tab the user is on: tab 41.\n</page>");
-        assert_eq!(build(Some(7), &[], &Fake).text, "\n\n(The user is on tab 7, a new tab page.)");
+        assert_eq!(b.text, "\n\n<page url=\"https://flights.example/lisbon\" title=\"Flights to Lisbon\">\nThe task starts in tab 41.\n</page>");
+        assert_eq!(build(Some(7), &[], &Fake).text, "\n\n(The task starts in tab 7, a new tab page.)");
         assert_eq!(build(Some(9), &[], &Fake).text, "", "never the sign-in tab");
         assert_eq!(build(Some(99), &[], &Fake).text, "");
         assert_eq!(build(None, &[], &Fake), Built::default());

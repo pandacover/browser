@@ -15,7 +15,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{AgentUi, Answer, Ask, Phase, tasks::{End, MAX_AGENT_TABS, Origin, Task, TaskId}};
+use super::{AgentTab, AgentUi, Answer, Ask, Phase, tasks::{End, MAX_AGENT_TABS, Origin, Task, TaskId}};
 use crate::{
     agent::{
         Chat, RowKind, chats,
@@ -358,7 +358,7 @@ impl Browser {
             a.grants.user_hosts.clear();
             a.grants.mcp_chat.clear();
             a.grants.uploads.clear();
-            b.agent_start_as(&r.prompt, Some(&message), None, Vec::new(), false);
+            b.agent_start_as(&r.prompt, Some(&message), AgentTab::FromTab(None), Vec::new(), false);
             // The run's heading in place of the prompt (shown once, in the routine's form).
             let from = b.agent.t.task_rows;
             if let Some(row) = b.agent.t.chat.rows.iter_mut().skip(from).find(|r| r.kind == RowKind::User) {

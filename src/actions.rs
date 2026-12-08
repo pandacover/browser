@@ -30,6 +30,7 @@ pub enum Ty {
     Int,
     Bool,
     Enum(&'static [&'static str]),
+    Point,
     /// `act`'s list of steps (`STEP_DOS`), checked step by step in `validate`.
     Steps,
     /// A list of values of one type.
@@ -99,9 +100,11 @@ const SPACE: Param = req("space_id", Ty::Int, "The space (from get_browser_state
 const REF: Param = req("ref", Ty::Str, "The element's ref from read_page or find, like \"e12\".");
 const SCROLL: &[&str] = &["down", "up", "top", "bottom"];
 /// What an `act` step can do.
-pub const STEP_DOS: &[&str] = &["click", "check", "uncheck", "type", "choose", "press"];
+pub const STEP_DOS: &[&str] = &["click", "check", "uncheck", "type", "choose", "press", "pointer"];
 /// The most steps one `act` takes.
 pub const MAX_ACT_STEPS: usize = 50;
+pub const MAX_POINTER_POINTS: usize = 64;
+pub const MAX_POINTER_HOLD_MS: u64 = 2000;
 const ROWS: Ty = Ty::List(&Ty::List(&Ty::Str));
 
 use Risk::*;
@@ -247,7 +250,7 @@ pub const ACTIONS: &[Action] = &[
     action(
         "act",
         "Act on page",
-        "Several page actions in one tab, in order: click, check or uncheck, type, choose, press. For working through many items after reading them. Each step uses a ref from your last read. Stops at the first step that fails unless keep_going is true.",
+        "Run page actions in one tab in order. Use it for multiple planned actions, such as several canvas strokes in one viewport. Pointer steps take x, y, and optional path, button and hold_ms. Other steps use a ref or a key. Stops at the first failure unless keep_going is true.",
         &[
             TAB,
             req("steps", Steps, "Up to 50 steps, run in order."),
@@ -256,6 +259,20 @@ pub const ACTIONS: &[Action] = &[
         Page,
     ),
     action("click", "Click", "Click an element (also checks a checkbox or opens a link).", &[REF, TAB], Page),
+    action(
+        "pointer",
+        "Use the pointer",
+        "Click, right-click, hold, or drag in a page's canvas or visual controls. Use viewport CSS pixels from a fresh screenshot. Moves to (x, y), presses the button, holds it through any path, and releases. Use click for known element refs.",
+        &[
+            req("x", Int, "Start x in viewport CSS pixels, measured from the left."),
+            req("y", Int, "Start y in viewport CSS pixels, measured from the top."),
+            opt("button", Enum(&["left", "right"]), "Left by default. Use right for the page's context menu."),
+            opt("hold_ms", Int, "Milliseconds to wait after pressing, from 0 to 2000."),
+            opt("path", List(&Point), "Up to 64 successive waypoints while held, each with integer x and y in the viewport. Omit for a click."),
+            TAB,
+        ],
+        Page,
+    ),
     action(
         "type_text",
         "Type",
@@ -399,6 +416,12 @@ fn json_type(ty: Ty) -> Value {
         Int => json!({ "type": "integer" }),
         Bool => json!({ "type": "boolean" }),
         Enum(values) => json!({ "type": "string", "enum": values }),
+        Point => json!({
+            "type": "object",
+            "properties": { "x": { "type": "integer" }, "y": { "type": "integer" } },
+            "required": ["x", "y"],
+            "additionalProperties": false,
+        }),
         Steps => steps_schema(false),
         List(item) => json!({ "type": "array", "items": json_type(*item) }),
     }
@@ -411,6 +434,7 @@ fn fits(ty: Ty, v: &Value) -> bool {
         Int => v.is_i64() || v.is_u64(),
         Bool => v.is_boolean(),
         Enum(values) => v.as_str().is_some_and(|s| values.contains(&s)),
+        Point => v.as_object().is_some_and(|point| point.len() == 2 && v["x"].is_u64() && v["y"].is_u64()),
         List(item) => v.as_array().is_some_and(|a| a.iter().all(|x| fits(*item, x))),
         Steps => v.is_array(),
     }
@@ -435,18 +459,30 @@ fn steps_schema(openai: bool) -> Value {
     if openai {
         refs.push(json!({ "type": "null" }));
     }
+    let ref_steps: Vec<_> = STEP_DOS.iter().copied().filter(|&step| step != "pointer").collect();
     let props = json!({
-        "do": { "type": "string", "enum": STEP_DOS, "description": "check and uncheck set a checkbox, switch or radio button, and skip it if it's already that way." },
-        "ref": { "anyOf": refs, "description": "The element's ref, or {\"ref\": row ref, \"control\": name} for a control read_list names. Not needed for press." },
+        "do": { "type": "string", "enum": ref_steps, "description": "check and uncheck set a checkbox, switch or radio button, and skip it if it's already that way." },
+        "ref": { "anyOf": refs, "description": "The element's ref, or {\"ref\": row ref, \"control\": name}. Omit for press or pointer." },
         "text": field("string", "For type."),
         "value": field("string", "For choose: the option's text or value."),
         "key": field("string", "For press."),
         "submit": field("boolean", "For type: press Enter after."),
     });
     let required: Vec<&str> = if openai { vec!["do", "ref", "text", "value", "key", "submit"] } else { vec!["do"] };
+    let pointer = find("pointer").expect("built-in pointer");
+    let mut pointer_step = if openai { openai_schema(pointer) } else { anthropic_schema(pointer) };
+    let pointer_props = pointer_step["properties"].as_object_mut().unwrap();
+    pointer_props.remove("tab_id");
+    pointer_props.insert("do".into(), json!({ "type": "string", "enum": ["pointer"] }));
+    let pointer_required = pointer_step["required"].as_array_mut().unwrap();
+    pointer_required.retain(|field| field != "tab_id");
+    pointer_required.push(json!("do"));
     let mut s = json!({
         "type": "array",
-        "items": { "type": "object", "properties": props, "required": required, "additionalProperties": false },
+        "items": { "anyOf": [
+            { "type": "object", "properties": props, "required": required, "additionalProperties": false },
+            pointer_step,
+        ] },
     });
     if !openai {
         s["maxItems"] = json!(MAX_ACT_STEPS);
@@ -527,6 +563,17 @@ pub fn validate(a: &Action, input: &Value) -> Result<(), String> {
             validate_steps(steps)?;
         }
     }
+    if a.name == "pointer" {
+        if !input["x"].is_u64() || !input["y"].is_u64() {
+            return Err("Pointer coordinates must be nonnegative integers.".into());
+        }
+        if !input["hold_ms"].is_null() && !input["hold_ms"].as_u64().is_some_and(|ms| ms <= MAX_POINTER_HOLD_MS) {
+            return Err(format!("hold_ms must be between 0 and {MAX_POINTER_HOLD_MS}."));
+        }
+        if input["path"].as_array().is_some_and(|p| p.len() > MAX_POINTER_POINTS) {
+            return Err(format!("A drag can have at most {MAX_POINTER_POINTS} waypoints."));
+        }
+    }
     Ok(())
 }
 
@@ -541,13 +588,21 @@ fn validate_steps(steps: &[Value]) -> Result<(), String> {
     for (i, step) in steps.iter().enumerate() {
         let n = i + 1;
         let Some(obj) = step.as_object() else { return Err(format!("Step {n} must be an object.")) };
-        if let Some(key) = obj.keys().find(|k| !["do", "ref", "text", "value", "key", "submit"].contains(&k.as_str())) {
+        if let Some(key) = obj.keys().find(|k| !["do", "ref", "text", "value", "key", "submit", "x", "y", "button", "hold_ms", "path"].contains(&k.as_str())) {
             return Err(format!("Step {n}: Unknown field \"{key}\"."));
         }
         let get = |k: &str| obj.get(k).filter(|v| !v.is_null());
         let Some(what) = get("do").and_then(Value::as_str).filter(|d| STEP_DOS.contains(d)) else {
-            return Err(format!("Step {n}: \"do\" must be click, check, uncheck, type, choose or press."));
+            return Err(format!("Step {n}: \"do\" must be click, check, uncheck, type, choose, press or pointer."));
         };
+        if what == "pointer" {
+            let params = obj.iter().filter(|(k, _)| k.as_str() != "do").filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
+            validate(find("pointer").expect("built-in pointer"), &Value::Object(params)).map_err(|e| format!("Step {n}: {e}"))?;
+            continue;
+        }
+        if ["x", "y", "button", "hold_ms", "path"].into_iter().any(|key| get(key).is_some()) {
+            return Err(format!("Step {n}: coordinates, path, button and hold_ms are for pointer steps."));
+        }
         for (k, ok) in [("text", get("text").is_none_or(Value::is_string)), ("value", get("value").is_none_or(Value::is_string)), ("key", get("key").is_none_or(Value::is_string)), ("submit", get("submit").is_none_or(Value::is_boolean))] {
             if !ok {
                 return Err(format!("Step {n}: \"{k}\" has the wrong type."));
@@ -628,6 +683,35 @@ mod tests {
     }
 
     #[test]
+    fn pointer_validates_the_hold_and_each_waypoint() {
+        let pointer = find("pointer").unwrap();
+        assert!(validate(pointer, &json!({ "x": 0, "y": 1, "button": "right" })).is_ok());
+        assert!(validate(pointer, &json!({ "x": 1, "y": 1, "hold_ms": 2000, "path": [{ "x": 3, "y": 4 }] })).is_ok());
+        for bad in [
+            json!({ "x": -1, "y": 1 }),
+            json!({ "x": 0, "y": 1, "hold_ms": 2001 }),
+            json!({ "x": 0, "y": 1, "path": [{ "x": 1 }] }),
+            json!({ "x": 0, "y": 1, "path": [{ "x": 1, "y": -1 }] }),
+            json!({ "x": 0, "y": 1, "path": vec![json!({ "x": 0, "y": 0 }); MAX_POINTER_POINTS + 1] }),
+        ] {
+            assert!(validate(pointer, &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn act_accepts_mixed_pointer_steps_and_rejects_an_invalid_stroke() {
+        let act = find("act").unwrap();
+        let mut input = json!({ "steps": [
+            { "do": "click", "ref": "e12", "x": null },
+            { "do": "pointer", "x": 12, "y": 14, "path": [{ "x": 18, "y": 20 }], "ref": null },
+            { "do": "pointer", "x": 20, "y": 30, "button": "right" },
+        ] });
+        assert!(validate(act, &input).is_ok());
+        input["steps"][1]["path"][0]["y"] = json!(-2);
+        assert!(validate(act, &input).unwrap_err().starts_with("Step 2:"));
+    }
+
+    #[test]
     fn validation() {
         let open = find("open_tab").unwrap();
         assert!(validate(open, &json!({ "url": "https://a.com" })).is_ok());
@@ -656,7 +740,7 @@ mod tests {
         assert!(ok(json!([{ "do": "check", "ref": "e1" }, { "do": "type", "ref": "e2" }])).unwrap_err().starts_with("Step 2 (type) needs text"));
         assert!(ok(json!([{ "do": "choose", "ref": "e2" }])).unwrap_err().contains("needs a value"));
         assert!(ok(json!([{ "do": "press" }])).unwrap_err().contains("needs a key"));
-        assert!(ok(json!([{ "do": "drag", "ref": "e1" }])).unwrap_err().contains("click, check, uncheck, type, choose or press"));
+        assert!(ok(json!([{ "do": "drag", "ref": "e1" }])).unwrap_err().contains("choose, press or pointer"));
         assert!(ok(json!([{ "do": "click", "ref": "e1", "evil": 1 }])).unwrap_err().contains("Unknown"));
         assert!(ok(json!([{ "do": "click", "ref": { "ref": "e1" } }])).unwrap_err().contains("needs a ref"));
         assert!(ok(json!([{ "do": "click", "ref": "" }])).unwrap_err().contains("needs a ref"));
@@ -670,12 +754,17 @@ mod tests {
         let a = anthropic_tools().into_iter().find(|t| t["name"] == "act").unwrap();
         let steps = &a["input_schema"]["properties"]["steps"];
         assert_eq!((steps["type"].as_str(), steps["maxItems"].as_u64()), (Some("array"), Some(50)));
-        assert_eq!(steps["items"]["required"], json!(["do"]));
-        assert_eq!(steps["items"]["additionalProperties"], false);
+        assert_eq!(steps["items"]["anyOf"][0]["required"], json!(["do"]));
+        assert_eq!(steps["items"]["anyOf"][0]["additionalProperties"], false);
+        assert_eq!(steps["items"]["anyOf"][1]["required"], json!(["x", "y", "do"]));
         assert_eq!(a["input_schema"]["required"], json!(["steps"]));
         // OpenAI's strict mode: every field required and nullable, no maxItems.
         let o = openai_tools().into_iter().find(|t| t["name"] == "act").unwrap();
-        let items = &o["parameters"]["properties"]["steps"]["items"];
+        let alternatives = o["parameters"]["properties"]["steps"]["items"]["anyOf"].as_array().unwrap();
+        for item in alternatives {
+            assert_eq!(item["required"].as_array().unwrap().len(), item["properties"].as_object().unwrap().len());
+        }
+        let items = &alternatives[0];
         assert_eq!(items["required"].as_array().unwrap().len(), items["properties"].as_object().unwrap().len());
         assert_eq!(items["properties"]["text"]["type"], json!(["string", "null"]));
         assert!(items["properties"]["ref"]["anyOf"].as_array().unwrap().iter().any(|t| t["type"] == "null"));

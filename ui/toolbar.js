@@ -178,8 +178,7 @@ copyBtn.addEventListener("click", async () => {
   }, 1200);
 });
 
-// Empty space in the toolbar moves the window. WebView2 normally handles `app-region: drag`
-// itself and this page never sees the click; if it does (and always on macOS), ask the host.
+// Empty space in the toolbar starts a native window drag or toggles maximization.
 $("#toolbar").addEventListener("mousedown", (e) => {
   if (e.button !== 0 || e.target.closest("button, #omnibox")) return;
   send(e.detail === 2 ? "maximize" : "dragWindow");

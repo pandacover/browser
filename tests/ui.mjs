@@ -381,6 +381,95 @@ await check("pinned tabs sit above the today line, today tabs below", async () =
   eq(await order(), ["1", "2", "today", "3", "4", "5"]);
 });
 
+await check("sidebar: group headings, creation, assignment, rename and ungroup", async () => {
+  const grouped = {
+    ...baseState, tabGroups: ["Review", "Later"],
+    tabs: baseState.tabs.map((t) => t.id === 1 || t.id === 4 ? { ...t, group: "Review" } : t),
+  };
+  await deliver(ui, grouped);
+  eq(await ui.evaluate(() => [...document.querySelector("#tabs").children].map((el) => el.dataset.tabGroup || el.dataset.id || el.id)),
+    ["2", "Review", "1", "today", "3", "5", "Review", "4", "Later"]);
+  eq(await ui.locator(".tab-group-count").allTextContents(), ["2", "2", "0"]);
+  await ui.click('.tab[data-id="4"]', { button: "right" });
+  await clickMenu("Tab group");
+  eq(await menuLabels(), ["No groups", "Review", "Later", "New group…"]);
+  await clickMenu("Later");
+  eq(await lastSent(ui, "setTabGroup"), { cmd: "setTabGroup", id: 4, space: 1, group: "Later" });
+  await ui.click('.tab[data-id="3"]', { button: "right" });
+  await clickMenu("Tab group");
+  await clickMenu("New group…");
+  await ui.fill(".menu-input", "  Research  ");
+  await ui.press(".menu-input", "Enter");
+  eq(await lastSent(ui, "createTabGroup"), { cmd: "createTabGroup", id: 3, space: 1, name: "Research" });
+  await ui.click('[data-tab-group="Later"] .tab-group-menu');
+  await clickMenu("Rename group…");
+  await ui.fill(".menu-input", "Reading");
+  await ui.press(".menu-input", "Enter");
+  eq(await lastSent(ui, "renameTabGroup"), { cmd: "renameTabGroup", space: 1, group: "Later", name: "Reading" });
+  await ui.click('[data-tab-group="Later"] .tab-group-menu');
+  await clickMenu("Ungroup tabs");
+  eq(await lastSent(ui, "deleteTabGroup"), { cmd: "deleteTabGroup", space: 1, group: "Later" });
+  await deliver(ui, baseState);
+  eq(await order(), ["1", "2", "today", "3", "4", "5"]);
+});
+
+await check("sidebar: collapse a group across Pinned and Today, then expand it", async () => {
+  const grouped = {
+    ...baseState, active: 4, tabGroups: ["Review"],
+    tabs: baseState.tabs.map((t) => t.id === 1 || t.id === 4 ? { ...t, group: "Review" } : t),
+  };
+  const headers = ui.getByRole("button", { name: "Tab group: Review" });
+  await deliver(ui, grouped);
+  await headers.first().press("Enter");
+  eq(await lastSent(ui, "setTabGroupCollapsed"), { cmd: "setTabGroupCollapsed", space: 1, group: "Review", collapsed: true });
+  await deliver(ui, { ...grouped, collapsedTabGroups: ["Review"] });
+  eq(await ui.locator('.tab[data-id="1"]').isHidden(), true);
+  eq(await ui.locator('.tab[data-id="4"]').isHidden(), true);
+  eq(await ui.locator('.tab[data-id="5"]').isVisible(), true);
+  eq(await ui.locator('.tab-group-header[data-active] .tab-group-toggle').count(), 1);
+  eq(await headers.first().getAttribute("aria-expanded"), "false");
+  eq(await headers.last().getAttribute("aria-expanded"), "false");
+  eq(await headers.last().getAttribute("aria-description"), "2 tabs");
+  eq(await headers.last().locator(".tab-group-count").textContent(), "2");
+  await ui.getByRole("button", { name: "Actions for Review" }).last().click();
+  eq(await menuLabels(), ["Rename group…", "Ungroup tabs"]);
+  await ui.keyboard.press("Escape");
+
+  const row = await rect(ui, '.tab[data-id="5"]');
+  const header = await headers.last().boundingBox();
+  await ui.mouse.move(row.left + 48, (row.top + row.bottom) / 2);
+  await ui.mouse.down();
+  await ui.mouse.move(row.left + 48, header.y + header.height - 2, { steps: 8 });
+  await ui.mouse.up();
+  eq(await lastSent(ui, "moveTab"), { cmd: "moveTab", id: 5, to: 0, pinned: false, group: "Review" });
+
+  await headers.last().click();
+  eq(await lastSent(ui, "setTabGroupCollapsed"), { cmd: "setTabGroupCollapsed", space: 1, group: "Review", collapsed: false });
+  await deliver(ui, grouped);
+  eq(await ui.locator('.tab[data-id="1"]').isVisible(), true);
+  eq(await ui.locator('.tab[data-id="4"]').isVisible(), true);
+  eq(await headers.last().getAttribute("aria-expanded"), "true");
+  await deliver(ui, baseState);
+});
+
+await check("sidebar: a tab color can be set and reset from the tab menu", async () => {
+  const row = ui.locator('.tab[data-id="5"]');
+  const color = "#30a46c";
+  await row.click({ button: "right" });
+  await clickMenu("Tab color");
+  await ui.getByRole("button", { name: `Colour ${color}` }).click();
+  eq(await lastSent(ui, "tabColor"), { cmd: "tabColor", id: 5, color });
+  await deliver(ui, { ...baseState, tabs: baseState.tabs.map((t) => t.id === 5 ? { ...t, color } : t) });
+  eq(await row.evaluate((el) => [el.hasAttribute("data-colored"), el.style.getPropertyValue("--tab-color")]), [true, color]);
+  await row.click({ button: "right" });
+  await clickMenu("Tab color");
+  eq(await ui.getByRole("button", { name: `Colour ${color}` }).evaluate((el) => el.classList.contains("selected")), true);
+  await clickMenu("Default color");
+  eq(await lastSent(ui, "tabColor"), { cmd: "tabColor", id: 5, color: null });
+  await deliver(ui, baseState);
+  eq(await row.evaluate((el) => [el.hasAttribute("data-colored"), el.style.getPropertyValue("--tab-color")]), [false, ""]);
+});
+
 await check("tab classes: unloaded, away from pin, split partner, active", async () => {
   const cls = (id) => ui.evaluate((id) => [...document.querySelector(`.tab[data-id="${id}"]`).classList], id);
   const c1 = await cls(1), c2 = await cls(2), c3 = await cls(3), c4 = await cls(4);
@@ -522,9 +611,9 @@ await check("tab buttons: the active tab always shows ⋯ and close; hover adds 
 await check("tab menu opens from ⋯ (left click): split, pin, copy link, ask the agent, move, close", async () => {
   await ui.hover('.tab[data-id="5"] .tab-title');
   await ui.click('.tab[data-id="5"] .tab-more');
-  eq(await menuLabels(), ["Split view", "Pin tab", "Copy link", "Ask the agent", "Work", "Close tab"]);
+  eq(await menuLabels(), ["Split view", "Pin tab", "Copy link", "Ask the agent", "Tab group", "Tab color", "Work", "Close tab"]);
   eq(await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].map((b) => b.querySelector(".menu-hint")?.textContent || "")),
-    ["", "", "Ctrl Shift C", "Ctrl J", "Alt 2", "Ctrl W"]);
+    ["", "", "Ctrl Shift C", "Ctrl J", "", "", "Alt 2", "Ctrl W"]);
   eq(await ui.evaluate(() => document.querySelector("#menu .menu-heading").textContent), "Move to space");
   eq(await ui.evaluate(() => document.querySelector('.tab[data-id="5"] .tab-more').getAttribute("aria-expanded")), "true");
   const box = await rect(ui, "#menu"), row = await rect(ui, '.tab[data-id="5"]');
@@ -741,7 +830,7 @@ await check("an agent tab's menu: Keep this tab, Stop task, Close (and clicking 
   const agentTabs = [tab(41, { task: 7, agent: { state: "run", step: "Opening mail.google.com" } }), tab(42, { task: 7 })];
   await deliver(ui, { ...baseState, agent: { tabs: agentTabs, working: 1, canMute: true } });
   await ui.click('.tab[data-id="41"]', { button: "right" });
-  eq(await menuLabels(), ["Keep this tab", "Stop task", "Copy link", "Close tab"]);
+  eq(await menuLabels(), ["Keep this tab", "Stop task", "Copy link", "Tab color", "Close tab"]);
   await clickMenu("Keep this tab");
   eq(await lastSent(ui, "keepTab"), { cmd: "keepTab", id: 41 });
   await ui.click('.tab[data-id="41"]', { button: "right" });
@@ -752,7 +841,7 @@ await check("an agent tab's menu: Keep this tab, Stop task, Close (and clicking 
   eq(await lastSent(ui, "closeTab"), { cmd: "closeTab", id: 41 });
   // A tab whose task isn't working in it now: no Stop task.
   await ui.click('.tab[data-id="42"]', { button: "right" });
-  eq(await menuLabels(), ["Keep this tab", "Copy link", "Close tab"]);
+  eq(await menuLabels(), ["Keep this tab", "Copy link", "Tab color", "Close tab"]);
   await ui.keyboard.press("Escape");
   // A click shows it like any tab; it isn't dragged into the user's list.
   await ui.evaluate(() => (window.__sent.length = 0));
@@ -1599,6 +1688,45 @@ const steps = [
   { id: 2, kind: "step", text: "Read Example Domain", detail: "", state: "done", undo: false },
   { id: 3, kind: "step", text: "Opened example.org", detail: "", state: "done", undo: true },
 ];
+
+await check("agent: themed target menu supports keyboard selection and protects the draft if the tab closes", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const review = { label: "Review", tabs: [{ id: 2, title: "Project board" }, { id: 3, title: "Issues", busy: true }] };
+  const ungrouped = { label: "No groups", tabs: [{ id: 1, title: "Example Domain" }] };
+  const show = (tabGroups, over = {}) => deliver(page, agentState({ tabGroups, ...over }));
+  await show([review, ungrouped]);
+  await page.focus("#target-picker");
+  await page.keyboard.press("ArrowDown");
+  eq(await page.locator("#menu .mlabel").allTextContents(), ["Review", "No groups"]);
+  eq(await page.getByRole("menuitemradio", { name: "Issues (in use), Review" }).isDisabled(), true);
+  eq(await page.getByRole("menuitemradio", { name: /Current tab/ }).getAttribute("aria-checked"), "true");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  eq(await page.locator("#target-title").textContent(), "Project board");
+  eq(await page.locator("#menu").isHidden(), true);
+  eq(await page.evaluate(() => document.activeElement.id), "target-picker");
+  await page.click("#target-picker");
+  eq(await page.getByRole("menuitemradio", { name: "Project board, Review" }).getAttribute("aria-checked"), "true");
+  await page.keyboard.press("Escape");
+  eq(await page.locator("#target-picker").getAttribute("aria-expanded"), "false");
+  eq(await page.evaluate(() => document.activeElement.id), "target-picker");
+  await page.fill("#input", "Open Filters");
+  await page.press("#input", "Enter");
+  eq(await lastSent(page, "send"), { cmd: "send", text: "Open Filters", targetTab: 2 });
+  await show([ungrouped]);
+  await page.fill("#input", "Keep my draft");
+  await page.press("#input", "Enter");
+  eq(await page.inputValue("#input"), "Keep my draft");
+  eq(await page.locator("#send").isDisabled(), true);
+  eq(await page.locator("#target-title").textContent(), "Tab unavailable");
+  await page.click("#target-picker");
+  await page.getByRole("menuitemradio", { name: /Current tab/ }).click();
+  await page.press("#input", "Enter");
+  eq(await lastSent(page, "send"), { cmd: "send", text: "Keep my draft" });
+  await show([review, ungrouped], { phase: "acting" });
+  eq(await page.locator("#target-picker").isHidden(), true);
+  await page.close();
+});
 
 await check("agent: setup lists the providers, keeps keys in password fields, and sends a key once", async () => {
   const page = await newPage("agent.html", 380, 760);
@@ -3120,6 +3248,27 @@ await check("agent: Run with a separate sign-in (16) starts a background task in
   await page.keyboard.type("x");
   await page.click("#send-more");
   eq(await texts(page, "#menu .mi"), ["Send\nEnter", "Run in background\nAlt+Enter"]);
+  await page.close();
+});
+
+await check("agent: move the current task to the background from its menu or paused card", async () => {
+  const page = await newPage("agent.html", 340, 700);
+  const task = { id: 7, background: false, canBackground: true };
+  const chat = { id: 1, title: "Draw a cat", rows: steps };
+  await deliver(page, agentState({ phase: "acting", task, chat }));
+  await page.click("#chats");
+  await page.getByRole("menuitem", { name: "Move to background" }).click();
+  eq((await sent(page)).pop(), { cmd: "backgroundTask", id: 7 });
+
+  await deliver(page, agentState({ phase: "acting", task, chat, paused: { by: "input", long: true } }));
+  await page.getByRole("button", { name: "Continue in background" }).click();
+  eq((await sent(page)).pop(), { cmd: "backgroundTask", id: 7 });
+
+  const background = { id: 7, background: true, canBackground: false };
+  await deliver(page, agentState({ phase: "acting", task: background, chat, paused: { by: "input", long: false } }));
+  eq(await page.getByRole("button", { name: "Continue in background" }).count(), 0);
+  await page.click("#chats");
+  eq(await page.getByRole("menuitem", { name: "Move to background" }).count(), 0);
   await page.close();
 });
 

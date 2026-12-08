@@ -196,6 +196,9 @@ impl tools::Op {
     /// reads. A click or typing past that point finishes: cutting it could leave a half-typed
     /// field, and its result is useful. A batch (03) can be cut only before its first step acts.
     fn can_cut(&self) -> bool {
+        if matches!(self.stage, Stage::Aim { .. } | Stage::Pointer(_)) {
+            return true;
+        }
         match &self.act {
             Act::Batch(b) => b.next == 0 && matches!(self.stage, Stage::Load | Stage::Locate),
             _ => self.is_read() || !matches!(self.stage, Stage::Touch(_) | Stage::Settle { .. } | Stage::Changes { .. }),
@@ -237,16 +240,21 @@ impl Browser {
         self.agent_changed();
     }
 
-    /// The call in progress is cut short if it only reads or hasn't acted yet.
+    /// Cut a read, a call that hasn't acted yet, or a pointer gesture we can release.
     fn cut_op(&mut self, why: &str) {
         if !self.agent.t.op.as_ref().is_some_and(|op| op.can_cut()) {
             return;
         }
         let op = self.agent.t.op.take().expect("checked above");
+        self.release_pointer(&op);
         if matches!(op.act, Act::Screenshot) {
-            self.page_eval(op.tab, "highlightRestore", json!({}));
+            self.page_eval(op.tab, "overlayRestore", json!({}));
         }
-        self.finish_call(&op.call.id, op.row, Outcome::Skipped(why.into()));
+        let summary = match op.act {
+            Act::Batch(mut batch) if batch.next > 0 => batch.cut_short(why.trim_end_matches('.').into()),
+            _ => why.into(),
+        };
+        self.finish_call(&op.call.id, op.row, Outcome::Skipped(summary));
     }
 
     /// The rest of the turn is dropped and the model asked again (see `AgentUi::drop_turn`).
@@ -292,7 +300,7 @@ impl Browser {
         self.cut_op(CUT_PAUSE);
         if let Some(tab) = self.agent.t.tab {
             self.page_eval(tab, "glow", json!({ "on": true, "paused": true }));
-            self.page_eval(tab, "highlight", json!({ "mode": "paused" }));
+            self.page_eval(tab, "cursor", json!({ "paused": true }));
         }
         self.agent_changed();
     }
@@ -326,7 +334,6 @@ impl Browser {
     /// The page's paused look goes; the glow is back (which listens for the user again).
     fn unpause_page(&mut self) {
         if let Some(tab) = self.agent.t.tab {
-            self.page_eval(tab, "highlightHide", json!({}));
             self.page_eval(tab, "glow", json!({ "on": true }));
             self.agent.t.glow_tab = Some(tab);
         }
@@ -376,6 +383,9 @@ impl Browser {
         }
         let url = self.tab(id).map(|t| t.url.clone()).unwrap_or_default();
         if url.starts_with(UI_ORIGIN) || !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        if matches!(policy::check_read(&policy::origin_of(&url), &self.agent.grants), policy::Decision::Deny(_)) {
             return;
         }
         self.page_eval(id, "glow", json!({ "on": true, "paused": self.agent.holds_calls() }));

@@ -375,8 +375,9 @@ impl Browser {
             } else if t.op.as_ref().is_some_and(|op| op.call.id == key) {
                 let op = t.op.take().expect("checked");
                 let tab = op.tab;
+                b.release_pointer(&op);
                 b.finish_call(&key, op.row, Outcome::Failed(CANCELLED.into()));
-                b.hide_highlight(tab);
+                b.hide_agent_overlay(tab);
                 b.agent.t.phase = Phase::Acting;
                 b.next_call();
             } else if t.ask.as_ref().is_some_and(|a| a.call.id == key) {

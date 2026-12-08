@@ -989,11 +989,8 @@ impl View {
             let settings = view.Settings()?;
             settings.SetIsStatusBarEnabled(false)?;
             settings.SetIsZoomControlEnabled(false)?;
-            // Lets `app-region: drag` in the sidebar and the toolbars move the window like a
-            // title bar.
-            if let Ok(s9) = settings.cast::<ICoreWebView2Settings9>() {
-                s9.SetIsNonClientRegionSupportEnabled(true)?;
-            }
+            // The sidebar and toolbars send dragWindow to the host. WebView2's own drag
+            // regions can hang the UI thread while repositioning their child windows.
             if !cfg!(debug_assertions) {
                 settings.SetAreDefaultContextMenusEnabled(false)?;
                 settings.SetAreDevToolsEnabled(false)?;

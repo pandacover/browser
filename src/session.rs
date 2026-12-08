@@ -61,6 +61,8 @@ pub struct SavedTab {
     pub page: SavedPage,
     /// Index into `Session::spaces`.
     pub space: usize,
+    pub group: Option<String>,
+    pub color: Option<String>,
     /// A pinned tab's own page (it goes back there when closed).
     pub pin: Option<SavedPage>,
     /// When it was last on screen, in Unix seconds (0: unknown).
@@ -79,6 +81,8 @@ pub struct SavedSpace {
     pub profile: Option<u32>,
     /// The Arc space or export section that created this space.
     pub arc_source: Option<String>,
+    pub tab_groups: Vec<String>,
+    pub collapsed_tab_groups: Vec<String>,
 }
 
 /// A saved profile (16): a cookie jar and site storage of its own. Temporary profiles are
@@ -141,6 +145,17 @@ pub fn load() -> Option<Session> {
     parse(&std::fs::read_to_string(session_path()).ok()?)
 }
 
+pub fn tab_group_name(raw: &str) -> Option<String> {
+    let name: String = raw.trim().chars().take(40).collect();
+    (!name.is_empty() && !name.eq_ignore_ascii_case("No groups") && !name.chars().any(char::is_control)).then_some(name)
+}
+
+fn parse_tab_groups(value: &Value) -> Vec<String> {
+    let mut names = std::collections::HashSet::new();
+    value.as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(tab_group_name)
+        .filter(|name| names.insert(name.to_lowercase())).collect()
+}
+
 /// Reads both this format (version 2: spaces, pinned tabs) and the first one (one flat list
 /// of tabs and the index of the active one).
 pub fn parse(text: &str) -> Option<Session> {
@@ -164,9 +179,15 @@ pub fn parse(text: &str) -> Option<Session> {
 
     let mut spaces: Vec<SavedSpace> = v["spaces"]
         .as_array()
-        .map(|a| a.iter().map(|sp| SavedSpace {
-            name: s(&sp["name"]), color: s(&sp["color"]), active: index(&sp["active"]), profile: profile(&sp["profile"]),
-            arc_source: sp["arcSource"].as_str().map(str::to_string),
+        .map(|a| a.iter().map(|sp| {
+            let tab_groups = parse_tab_groups(&sp["tabGroups"]);
+            let collapsed_tab_groups = parse_tab_groups(&sp["collapsedTabGroups"]).into_iter()
+                .filter(|name| tab_groups.contains(name)).collect();
+            SavedSpace {
+                name: s(&sp["name"]), color: s(&sp["color"]), active: index(&sp["active"]), profile: profile(&sp["profile"]),
+                arc_source: sp["arcSource"].as_str().map(str::to_string),
+                tab_groups, collapsed_tab_groups,
+            }
         }).collect())
         .unwrap_or_default();
     if spaces.is_empty() {
@@ -179,9 +200,12 @@ pub fn parse(text: &str) -> Option<Session> {
     let mut remap: Vec<Option<usize>> = Vec::new();
     let mut tabs = Vec::new();
     for t in v["tabs"].as_array()? {
+        let space = index(&t["space"]).filter(|&i| i < space_count).unwrap_or(0);
         let tab = SavedTab {
             page: page(t),
-            space: index(&t["space"]).filter(|&i| i < space_count).unwrap_or(0),
+            space,
+            group: t["group"].as_str().and_then(|name| spaces[space].tab_groups.iter().find(|g| g.as_str() == name)).cloned(),
+            color: t["color"].as_str().filter(|color| crate::actions::SPACE_COLORS.contains(color)).map(str::to_owned),
             pin: t["pin"].is_object().then(|| page(&t["pin"])).filter(|p| !p.url.is_empty()),
             last_used: t["lastUsed"].as_u64().unwrap_or(0),
             profile: profile(&t["profile"]),

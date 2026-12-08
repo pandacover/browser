@@ -38,6 +38,7 @@ mod page_kind;
 mod profiles;
 mod profiles_run;
 mod settings;
+mod tab_groups;
 mod tools;
 mod voice_run;
 
@@ -108,6 +109,7 @@ const SWAP_TIMEOUT_MS: u32 = 200;
 /// Checks the agent's page calls for timeouts while any are waiting.
 const TIMER_AGENT: TimerId = 7;
 const TIMER_UPDATE: TimerId = 8;
+const TIMER_POINTER: TimerId = 9;
 const UPDATE_INTERVAL_MS: u32 = 30 * 60 * 1000;
 /// Prefix of the message a page sends (through a script we run) once it has drawn a frame.
 pub const FRAME_MESSAGE: &str = "__browser_frame_";
@@ -481,6 +483,8 @@ fn session_value(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space: Sp
                 "title": if t.crashed { "" } else { t.title.as_str() },
                 "favicon": t.favicon,
                 "space": space_index(t.space),
+                "group": t.group,
+                "color": t.color,
                 "pin": t.pin.as_ref().map(|p| json!({ "url": p.url, "title": p.title, "favicon": p.favicon })),
                 "lastUsed": t.last_used,
                 "profile": profiles.existing(t.profile),
@@ -491,7 +495,8 @@ fn session_value(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space: Sp
         .iter()
         .map(|s| json!({
             "name": s.name, "color": s.color, "active": s.active.and_then(tab_index),
-            "profile": profiles.existing(s.profile), "arcSource": s.arc_source,
+            "profile": profiles.existing(s.profile), "arcSource": s.arc_source, "tabGroups": s.tab_groups,
+            "collapsedTabGroups": s.collapsed_tab_groups,
         }))
         .collect();
     let split_pair = split.and_then(|s| Some([tab_index(s.left)?, tab_index(s.right)?]));
@@ -778,6 +783,8 @@ struct Tab {
     /// The page's background color.
     background: Rgb,
     space: SpaceId,
+    group: Option<String>,
+    color: Option<String>,
     /// Pinned: the tab's own page, which it goes back to when closed.
     pin: Option<Page>,
     /// When it was last on screen, in Unix seconds (for archiving; survives restarts).
@@ -822,6 +829,8 @@ impl Tab {
             suspending: false,
             background: WHITE,
             space,
+            group: None,
+            color: None,
             pin: None,
             last_used: now_secs(),
             pane: 0,
@@ -848,6 +857,8 @@ struct Space {
     id: SpaceId,
     name: String,
     color: String,
+    tab_groups: Vec<String>,
+    collapsed_tab_groups: Vec<String>,
     /// The tab that was showing when you left this space.
     active: Option<TabId>,
     /// The profile its new tabs open in (16). None: the main profile.
@@ -1253,7 +1264,25 @@ impl Browser {
             }
             "moveTab" => {
                 if let (Some(id), Some(to)) = (id, msg["to"].as_u64()) {
-                    self.move_tab(id, to as usize, msg["pinned"].as_bool());
+                    let pinned = msg["pinned"].as_bool();
+                    match msg.get("group") {
+                        Some(Value::String(group)) => self.move_tab_in_group(id, to as usize, pinned, Some(Some(group.clone()))),
+                        Some(Value::Null) => self.move_tab_in_group(id, to as usize, pinned, Some(None)),
+                        None => self.move_tab(id, to as usize, pinned),
+                        _ => {}
+                    }
+                }
+            }
+            "createTabGroup" | "setTabGroup" | "renameTabGroup" | "deleteTabGroup" | "setTabGroupCollapsed" => self.on_tab_group_message(&msg),
+            "tabColor" => {
+                let color = match msg.get("color") {
+                    Some(Value::String(color)) if SPACE_COLORS.contains(&color.as_str()) => Some(color.clone()),
+                    Some(Value::Null) => None,
+                    _ => return,
+                };
+                if let Some(tab) = id.and_then(|id| self.tab_mut(id)) {
+                    tab.color = color;
+                    self.ui_dirty = true;
                 }
             }
             "pin" | "unpin" => {
@@ -1349,8 +1378,7 @@ impl Browser {
             "minimize" => self.window_action(WindowAction::Minimize),
             "maximize" => self.window_action(if self.maximized { WindowAction::Restore } else { WindowAction::Maximize }),
             "close" => self.window_action(WindowAction::Close),
-            // Fallback for `app-region: drag` (and the only way on macOS): start the native
-            // window move from the cursor.
+            // Start the native window move from the cursor.
             "dragWindow" => self.window_action(WindowAction::Drag),
             "reloadUi" => self.reload_ui(),
             // Profiles (16): the tab menu's Open in profile, the space menu's default, Profiles.
@@ -1744,6 +1772,8 @@ impl Browser {
                     "muted": t.muted,
                     "newTab": t.url == NEW_TAB_URL || t.url.is_empty(),
                     "pinned": t.pin.is_some(),
+                    "group": t.group,
+                    "color": t.color,
                     "unloaded": t.unloaded(),
                     // A pinned tab that has wandered off its own page.
                     "awayFromPin": t.pin.as_ref().is_some_and(|p| p.url != t.url),
@@ -1777,6 +1807,8 @@ impl Browser {
             "type": "state",
             "active": self.active,
             "tabs": tabs,
+            "tabGroups": self.current_space().map(|s| &s.tab_groups),
+            "collapsedTabGroups": self.current_space().map(|s| &s.collapsed_tab_groups),
             "agent": agent,
             "space": self.space,
             "spaces": spaces,
@@ -1862,6 +1894,8 @@ impl Browser {
                 let id = self.add_tab(t.page.url.clone(), t.page.title.clone(), t.page.favicon.clone(), true);
                 let tab = self.tabs.last_mut().expect("just added");
                 tab.space = spaces[t.space];
+                tab.group = t.group.clone();
+                tab.color = t.color.clone();
                 tab.pin = t.pin.as_ref().map(|p| Page::new(&p.url, &p.title, &p.favicon));
                 tab.last_used = if t.last_used == 0 { now } else { t.last_used };
                 tab.profile = t.profile;
@@ -1875,6 +1909,8 @@ impl Browser {
                 sp.active = saved.active.map(|i| ids[i]);
                 sp.profile = saved.profile;
                 sp.arc_source = saved.arc_source.clone();
+                sp.tab_groups = saved.tab_groups.clone();
+                sp.collapsed_tab_groups = saved.collapsed_tab_groups.clone();
             }
         }
         self.split = s.split.map(|(l, r)| Split { left: ids[l], right: ids[r] });
@@ -2301,10 +2337,24 @@ impl Browser {
     /// Move a tab to position `to` among its space's pinned or today tabs. `pinned` pins or
     /// unpins it on the way; pinning makes the page it's on its own.
     fn move_tab(&mut self, id: TabId, to: usize, pinned: Option<bool>) {
+        self.move_tab_in_group(id, to, pinned, None);
+    }
+
+    /// Sidebar drops can set a group and use a position within it.
+    fn move_tab_in_group(&mut self, id: TabId, to: usize, pinned: Option<bool>, group: Option<Option<String>>) {
         let Some(from) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
+        if let Some(Some(name)) = &group
+            && !self.spaces.iter().any(|s| s.id == self.tabs[from].space && s.tab_groups.contains(name))
+        {
+            return;
+        }
         let mut tab = self.tabs.remove(from);
+        let within_group = group.is_some();
+        if let Some(group) = group {
+            tab.group = group;
+        }
         // An agent tab put among the user's own is theirs now ("Keep this tab").
         tab.owner = None;
         tab.agent_until = None;
@@ -2317,8 +2367,9 @@ impl Browser {
             tab.suspended = tab.view.is_none();
         }
         let space = tab.space;
-        let section: Vec<usize> =
-            self.tabs.iter().enumerate().filter(|(_, t)| t.space == space && t.owner.is_none() && t.pin.is_some() == pin).map(|(i, _)| i).collect();
+        let section: Vec<usize> = self.tabs.iter().enumerate()
+            .filter(|(_, t)| t.space == space && t.owner.is_none() && t.pin.is_some() == pin && (!within_group || t.group == tab.group))
+            .map(|(i, _)| i).collect();
         let pos = match section.get(to) {
             Some(&i) => i,
             None => section.last().map_or(self.tabs.len(), |&i| i + 1),
@@ -2371,7 +2422,9 @@ impl Browser {
             name => name.chars().take(MAX_SPACE_NAME).collect(),
         };
         let color = if SPACE_COLORS.contains(&color.as_str()) { color } else { SPACE_COLORS[n % SPACE_COLORS.len()].to_string() };
-        self.spaces.push(Space { id, name, color, active: None, profile: None, arc_source: None });
+        self.spaces.push(Space {
+            id, name, color, tab_groups: Vec::new(), collapsed_tab_groups: Vec::new(), active: None, profile: None, arc_source: None,
+        });
         if n == 0 {
             self.space = id;
         }
@@ -2379,12 +2432,15 @@ impl Browser {
         id
     }
 
-    /// A space's tabs in sidebar order: pinned first, then today. Not its agent tabs.
+    /// A space's user tabs in sidebar order: pinned first, then today, grouped in each section.
     fn space_order(&self, space: SpaceId) -> Vec<TabId> {
-        let section = |pinned: bool| {
-            self.tabs.iter().filter(move |t| t.space == space && t.owner.is_none() && t.pin.is_some() == pinned).map(|t| t.id)
-        };
-        section(true).chain(section(false)).collect()
+        let groups = self.spaces.iter().find(|s| s.id == space).map_or(&[][..], |s| s.tab_groups.as_slice());
+        let mut tabs: Vec<&Tab> = self.tabs.iter().filter(|t| t.space == space && t.owner.is_none()).collect();
+        tabs.sort_by_key(|t| {
+            let group = t.group.as_ref().and_then(|g| groups.iter().position(|name| name == g));
+            (t.pin.is_none(), group.map_or(0, |i| i + 1))
+        });
+        tabs.into_iter().map(|t| t.id).collect()
     }
 
     /// A space's agent tabs (its Agent group), oldest first.
@@ -2462,6 +2518,7 @@ impl Browser {
         let Some(from) = self.tabs.iter().position(|t| t.id == id) else { return };
         let mut tab = self.tabs.remove(from);
         tab.space = space;
+        tab.group = None;
         let pos = if tab.pin.is_some() {
             self.tabs.iter().rposition(|t| t.space == space && t.pin.is_some()).map_or(self.tabs.len(), |i| i + 1)
         } else {
@@ -3185,6 +3242,7 @@ impl Browser {
                 self.finish_swap();
             }
             TIMER_AGENT => self.agent_tick(),
+            TIMER_POINTER => self.pointer_tick(),
             TIMER_UPDATE => {
                 self.host.set_timer(TIMER_UPDATE, UPDATE_INTERVAL_MS);
                 self.updater.check(false);
@@ -3221,7 +3279,7 @@ impl Browser {
     }
 
     /// Keep tabs a task holds rendering while they're off screen: shown, but placed just
-    /// outside their card (like the closed agent panel), at least `PARK_MIN_DIP` big, at the
+    /// outside their card (like the closed agent panel), at the
     /// normal memory level. Chromium (and WebKit) then treat the page as visible, so it keeps
     /// painting, running timers and answering screenshots. Tabs a task let go of go back to
     /// being hidden.
@@ -3258,13 +3316,20 @@ impl Browser {
         }
     }
 
-    /// Where a parked tab goes: just right of its card, the card's size but not smaller than
-    /// `PARK_MIN_DIP` (so pages lay out as for a real window).
+    /// Where a parked tab goes: just right of its card. A user's tab handed to a background
+    /// task keeps its viewport so its page layout and pointer coordinates remain usable.
     fn park_bounds(&self, id: TabId) -> Rect {
         let pane = self.pane_index(id);
         let r = self.pane_rects()[pane];
         let card = self.tab_bounds(id);
-        let (w, h) = (card.width().max(self.host.scale(PARK_MIN_DIP.0)), card.height().max(self.host.scale(PARK_MIN_DIP.1)));
+        let kept = self.tab(id).filter(|tab| {
+            tab.owner.is_none() && tab.bounds.width() > 0 && tab.bounds.height() > 0
+                && self.agent.holder(id).and_then(|task| self.agent.task(task)).is_some_and(|task| task.background)
+        });
+        let (w, h) = kept.map_or_else(
+            || (card.width().max(self.host.scale(PARK_MIN_DIP.0)), card.height().max(self.host.scale(PARK_MIN_DIP.1))),
+            |tab| (tab.bounds.width(), tab.bounds.height()),
+        );
         let left = r.width().max(0) + 1;
         Rect { left, top: card.top, right: left + w, bottom: card.top + h }
     }
@@ -3421,7 +3486,10 @@ mod tests {
     }
 
     fn space(id: u32, active: Option<TabId>, profile: Option<u32>) -> Space {
-        Space { id, name: format!("S{id}"), color: "#5b6cf0".into(), active, profile, arc_source: None }
+        Space {
+            id, name: format!("S{id}"), color: "#5b6cf0".into(), tab_groups: Vec::new(),
+            collapsed_tab_groups: Vec::new(), active, profile, arc_source: None,
+        }
     }
 
     #[test]
@@ -3435,6 +3503,35 @@ mod tests {
         all[2].owner = Some(1);
         let ids: Vec<TabId> = saved_tabs(&all, &p).iter().map(|t| t.id).collect();
         assert_eq!(ids, vec![1, 4]);
+    }
+
+    #[test]
+    fn session_round_trip_with_tab_groups() {
+        let mut tabs = tabs(3, Duration::ZERO);
+        tabs[0].group = Some("Review".into());
+        tabs[1].space = 2;
+        tabs[1].group = Some("Review".into());
+        tabs[2].group = Some("Removed group".into());
+        let mut spaces = vec![space(1, Some(1), None), space(2, Some(2), None)];
+        spaces[0].tab_groups = vec!["Review".into(), "Empty group".into()];
+        spaces[0].collapsed_tab_groups = vec!["Review".into(), "Removed group".into()];
+        let saved = session_value(&tabs, &spaces, None, 1, &Profiles::default());
+        let restored = session::parse(&saved.to_string()).unwrap();
+        assert_eq!(restored.spaces[0].tab_groups, ["Review", "Empty group"]);
+        assert_eq!(restored.spaces[0].collapsed_tab_groups, ["Review"]);
+        assert!(restored.spaces[1].tab_groups.is_empty());
+        assert!(restored.spaces[1].collapsed_tab_groups.is_empty());
+        assert_eq!(restored.tabs.iter().map(|t| t.group.as_deref()).collect::<Vec<_>>(), [Some("Review"), None, None]);
+    }
+
+    #[test]
+    fn session_keeps_tab_colors_from_the_palette() {
+        let mut all = tabs(3, Duration::ZERO);
+        all[0].color = Some("#30a46c".into());
+        all[1].color = Some("invalid".into());
+        let saved = session_value(&all, &[space(1, Some(1), None)], None, 1, &Profiles::default());
+        let restored = session::parse(&saved.to_string()).unwrap();
+        assert_eq!(restored.tabs.iter().map(|t| t.color.as_deref()).collect::<Vec<_>>(), [Some("#30a46c"), None, None]);
     }
 
     #[test]

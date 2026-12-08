@@ -15,8 +15,8 @@ your ChatGPT plan. See [The agent](#the-agent).
 
 Arc-style tab handling: **spaces** (separate sets of tabs, each with a name and color),
 **pinned tabs** above a line and **today tabs** below it, today tabs left unseen for 12 hours
-**archived** automatically, **split view** (two tabs side by side), and **history and bookmarks**
-searched from the command bar.
+**archived** automatically, **tab groups** within a space, **split view** (two tabs side by side),
+and **history and bookmarks** searched from the command bar.
 
 ## Run
 
@@ -99,7 +99,7 @@ cargo run
 | `ui/composer.js` `.css` | The composer's `/` (saved prompts) and `@` (mentions) menus and mention chips, shared by the agent panel, the command bar and the new tab page |
 | `ui/newtab.html` | New tab page: "Where to next?", one box to ask the agent or go to a site, and a few recent sites |
 | `ui/agent.html` `.css` `.js` | The agent: the panel beside the page, and the dock over the page while it works with the panel closed (one page, two modes) |
-| `ui/agent-page.js` | Injected into web pages for the agent: reads the page, finds and locates elements, types, scrolls, and draws the working highlight (the ring on what it acts on, the reading sweep, the edge glow) |
+| `ui/agent-page.js` | Injected into web pages for the agent: reads the page, locates targets, types, scrolls, and draws the agent cursor, reading sweep, and edge glow |
 | `ui/page-entry.js` | Injected into web pages once they load: reports the selection and draws the selection pill and the quick-action card (closed shadow root) |
 | `ui/tokens.css`, `ui/fonts/` | Shared colors, type and spacing for every UI page; Inter (OFL), bundled |
 | `ui/prototype/agent-native.html` | The design prototype the UI follows |
@@ -144,7 +144,7 @@ cargo run
   follows the split's right-hand tab even while the split isn't on screen, so it's drawn when a
   split shows.
 - **Window frame:** `WM_NCCALCSIZE` removes the title bar but keeps the native resize borders,
-  snapping, shadow and rounded corners. The sidebar's top row is the title bar (`app-region: drag`),
+  snapping, shadow and rounded corners. The sidebar's top row is the title bar,
   and so is the empty space in each card's toolbar. The window buttons are drawn by the last
   card's toolbar, at its right end.
   The page card is a child window that sits flush against the sidebar and the window's edges
@@ -214,24 +214,25 @@ cargo run
 - **What it can do:** see your tabs and spaces; open, switch, close, pin, mute and move tabs;
   make, rename, recolor and delete spaces; split view; search history, bookmarks and the archive,
   and reopen archived tabs; go to addresses, back and forward; read a page (its text plus
-  numbered elements), find on a page, click, type, choose options, press keys, scroll, wait, and
+  numbered elements), find on a page, click, hold and drag, right-click, type, choose options, press keys, scroll, wait, and
   take a screenshot (Windows); save what it made as a file, read files, attach files to a page's
   file input, and wait for a download (see Files below). Each step shows in the panel; steps that changed the
   browser have **Undo**. Steps fold into "N steps · S s" when a task ends. Every 100 steps of
   one message it asks whether to keep going ("Still working: 100 steps so far." Keep going /
   Stop here); it stops at 400, or when the same step gets the same result three times in a row.
   Stop (or Esc anywhere in the browser while it works) ends the task.
+  `act` runs up to 50 actions in order in one tab. A batch can mix element actions and
+  coordinate pointer gestures, such as several strokes on the same canvas.
 - **Long conversations** stay small: on Anthropic the server clears old tool results and then
   compacts the conversation (`context_management`); on OpenAI and ChatGPT, past about 80k tokens,
   old page reads and screenshots are replaced by a one-line note (`src/agent/trim.rs`). Model
   turns (thinking, encrypted reasoning, tool calls) always go back unchanged.
-- **How it acts on pages:** on Windows, clicks and key presses are real input (the DevTools
-  protocol's `Input.dispatch*`), aimed where `ui/agent-page.js` located the element; typing and
-  choosing options go through the page script. On macOS all of it goes through the page script.
-  A ring around the element it acts on ("Clicking · Label as") follows that element and slides
-  to the next; reading sweeps the page, and a soft glow lines the edges of the tab it works in.
-  None of it takes clicks or shows in screenshots. Pages the agent reads are fenced as
-  untrusted content in what the model sees.
+- **How it acts on pages:** on Windows, clicks, pointer gestures, and key presses use WebView2
+  input. The agent can aim at an element or use viewport coordinates for visual controls and
+  canvases. On macOS input goes through the page script, including site-handled right-clicks.
+  The triangular cursor stays visible while the agent works and glides to its next target. The cursor, reading sweep,
+  and edge glow let clicks through and disappear for screenshots. Pages the agent reads are
+  fenced as untrusted content in what the model sees.
 - **Steering:** a message sent while it works goes with its next request; **Send now** (the menu
   next to Send, or Ctrl+Enter / ⌘Enter) changes course at once: the step in progress finishes (or
   is cut short if it only reads) and the rest of that turn is skipped. A click or typing in the
@@ -239,6 +240,8 @@ cargo run
   **Take over** in the panel's header or the dock; **Continue** / **Hand back** lets it go on from
   the page as it is, after it looks again. For a captcha, a sign-in or a code it asks you to do
   the step ("The agent needs you on …") and waits for **Done**; it never sees what you typed.
+  **Move to background** in the task's title menu keeps the same task and page running while
+  you browse in another tab. **Continue in background** on a paused task also resumes it.
 - **Text aimed at the agent** (`src/agent/screen.rs`, the patterns in `ui/agent-page.js`): text
   a person can't see (transparent, off screen, tiny, the page's own colour) isn't read. Text,
   titles and addresses that look like instructions to an AI ("ignore previous instructions",
@@ -325,6 +328,11 @@ cargo run
   addresses of pages from the last 7 days that match the message, for one message (or always:
   **Use recent history automatically** in the model menu). The same `/` and `@` work in the
   command bar and on the new tab page.
+- **Target tab:** create or assign a group from a sidebar tab's **Tab group** menu. In the Agent
+  panel's **Tab** picker, select the tab for your message. The picker lists named groups and
+  **No groups**. The selected tab can stay off screen as the agent works in it.
+  Click a group name in the sidebar to collapse or expand its tabs. The count includes pinned
+  and today tabs. **Tab color** in a sidebar tab's menu sets its tint.
 - **Routines** (the chat menu → **Routines**): a task the agent does on a schedule (once, every N
   minutes but at least 15, daily, weekdays, weekly) or when a page changes (checked in a hidden
   agent tab every 15 minutes or more, optionally only the part with some words), while the

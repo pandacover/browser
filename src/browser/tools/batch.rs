@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Act, Stage, Undo, page_error, page_target};
+use super::{Act, Stage, Undo, page_error, page_target, pointer::pointer_checks};
 use crate::{
     agent::policy::{self, Approval, BatchDecision, Decision},
     browser::Browser,
@@ -114,6 +114,9 @@ pub(super) fn ref_args(r: &Value) -> Value {
 
 /// A step's ref as a summary names it: "e101", or "“Archive” in e100".
 fn ref_label(step: &Value) -> String {
+    if step["do"] == "pointer" {
+        return format!("{}, {}", step["x"], step["y"]);
+    }
     match &step["ref"] {
         Value::String(s) => s.clone(),
         Value::Object(o) => format!("“{}” in {}", o.get("control").and_then(Value::as_str).unwrap_or_default(), o.get("ref").and_then(Value::as_str).unwrap_or_default()),
@@ -150,6 +153,7 @@ fn did(what: &str) -> &'static str {
         "type" => "typed into",
         "choose" => "chose an option in",
         "press" => "pressed",
+        "pointer" => "made pointer gestures",
         _ => "clicked",
     }
 }
@@ -180,6 +184,7 @@ pub(in crate::browser) fn batch_summary(steps: &[Value], results: &[StepResult],
             let listed = refs.iter().all(|r| !r.is_empty()).then(|| format!(" ({})", short_refs(refs))).unwrap_or_default();
             match key.split_once(':') {
                 Some(("did", "pressed")) => format!("pressed {n}"),
+                Some(("did", "made pointer gestures")) => format!("made {n} pointer {}{listed}", if n == 1 { "gesture" } else { "gestures" }),
                 Some(("did", verb)) => format!("{verb} {n}{listed}"),
                 Some((_, why)) => format!("{n} {} {why}{listed}", if n == 1 { "was" } else { "were" }),
                 None => String::new(),
@@ -292,7 +297,11 @@ impl Browser {
         let Some(op) = &self.agent.t.op else { return false };
         let (tab, row) = (op.tab, op.row);
         if b.targets.is_empty() {
-            let steps: Vec<Value> = b.steps.iter().map(|s| if s["do"] == "press" { json!({}) } else { ref_args(&s["ref"]) }).collect();
+            let steps: Vec<Value> = b.steps.iter().map(|s| match s["do"].as_str() {
+                Some("press") => json!({}),
+                Some("pointer") => s.clone(),
+                _ => ref_args(&s["ref"]),
+            }).collect();
             self.batch_set(b);
             return self.op_script("locateMany", json!({ "steps": steps, "watch": true }), Stage::Locate);
         }
@@ -303,20 +312,21 @@ impl Browser {
             return self.op_script("settled", args, Stage::Run);
         }
         let url = self.tab(tab).map(|t| t.url.clone()).unwrap_or_default();
-        if b.ended.is_none() && policy::origin_of(&url) != b.origin {
-            b.ended = Some(format!("The tab went to another site after step {}", b.next));
+        if b.ended.is_none() && url != b.url {
+            b.ended = Some(format!("The page changed after step {}", b.next));
         }
         if b.next >= b.steps.len() || b.stopped() {
             return self.batch_finish(b, true);
         }
         self.agent.set_row_detail(row, format!("{} of {}", b.next + 1, b.steps.len()));
         self.ui_dirty = true;
-        let step = b.steps[b.next].clone();
+        let mut step = b.steps[b.next].clone();
+        step["token"] = json!(b.token);
         self.batch_set(b);
-        if step["do"] == "press" {
-            self.op_script("focusEditable", json!({}), Stage::Locate)
-        } else {
-            self.op_script("locate", ref_args(&step["ref"]), Stage::Locate)
+        match step["do"].as_str() {
+            Some("press") => self.op_script("focusEditable", json!({}), Stage::Locate),
+            Some("pointer") => self.op_eval(&self.live_page_call("pointerLocate", &step), Stage::Locate),
+            _ => self.op_script("locate", ref_args(&step["ref"]), Stage::Locate),
         }
     }
 
@@ -350,6 +360,7 @@ impl Browser {
             return self.op_fail("The page couldn't look at the steps' targets.");
         }
         let mut checks = Vec::new();
+        let mut check_steps = Vec::new();
         for (i, (step, t)) in b.steps.iter().zip(&targets).enumerate() {
             if t["ok"] != true {
                 if b.keep_going {
@@ -358,8 +369,16 @@ impl Browser {
                 let r = ref_label(step);
                 return self.op_fail(&format!("Nothing ran: step {} ({r}): {}", i + 1, page_error(t)));
             }
-            let (verb, target) = page_target(tool_of(step["do"].as_str().unwrap_or_default()), step, t);
-            checks.push((verb, target, t["row"].as_str().unwrap_or_default().to_string()));
+            if step["do"] == "pointer" {
+                for check in pointer_checks(step, t) {
+                    checks.push(check);
+                    check_steps.push(i);
+                }
+            } else {
+                let (verb, target) = page_target(tool_of(step["do"].as_str().unwrap_or_default()), step, t);
+                checks.push((verb, target, t["row"].as_str().unwrap_or_default().to_string()));
+                check_steps.push(i);
+            }
         }
         // Text read on another site is typed with type_text, which asks first (11).
         if let Some((step, from)) = cross_site_step(&origin, &b.steps, &self.agent.t.watch.reads) {
@@ -379,6 +398,7 @@ impl Browser {
                 self.batch_go(b)
             }
             BatchDecision::Deny { step, why } => {
+                let step = check_steps.get(step).copied().unwrap_or(0);
                 let r = b.steps.get(step).map(ref_label).filter(|r| !r.is_empty()).map(|r| format!(" ({r})")).unwrap_or_default();
                 self.op_fail(&format!("Nothing ran: step {}{r} isn't allowed. {why}", step + 1))
             }
@@ -401,6 +421,20 @@ impl Browser {
         let Some(op) = &self.agent.t.op else { return false };
         let tab = op.tab;
         let url = self.tab(tab).map(|t| t.url.clone()).unwrap_or_default();
+        if what == "pointer" {
+            let origin = policy::origin_of(&url);
+            let checks = pointer_checks(&step, &loc);
+            match policy::check_batch(&origin, &checks, &self.agent.grants, self.agent.is_signin_tab(tab), b.approved.as_ref()) {
+                BatchDecision::Run if origin == b.origin => {
+                    self.batch_set(b);
+                    return self.begin_pointer(&step, loc);
+                }
+                BatchDecision::Run => b.record(StepResult::Failed("The tab went to another site.".into())),
+                BatchDecision::Deny { why, .. } => b.record(StepResult::Failed(why)),
+                BatchDecision::Ask(_) => b.record(StepResult::Failed("The pointer target changed and needs approval.".into())),
+            }
+            return self.batch_go(b);
+        }
         let (verb, target) = page_target(tool_of(&what), &step, &loc);
         let row = b.targets[i]["row"].as_str().unwrap_or_default().to_string();
         let item = policy::batch_item(&verb, &target, &row);
@@ -465,6 +499,21 @@ impl Browser {
         b.record(StepResult::Ran);
         b.settling = Some((Instant::now(), verify));
         self.batch_sleep(b, STEP_SETTLE)
+    }
+
+    pub(super) fn batch_pointer_finished(&mut self, mut b: Batch) -> bool {
+        let drag = b.steps[b.next]["path"].as_array().is_some_and(|p| !p.is_empty());
+        if drag && b.steps.get(b.next + 1).is_none_or(|next| next["do"] == "pointer") {
+            b.record(StepResult::Ran);
+            return self.batch_go(b);
+        }
+        self.batch_touched(b, &Value::Null)
+    }
+
+    pub(super) fn batch_pointer_failed(&mut self, mut b: Batch, why: &str) -> bool {
+        b.record(StepResult::Failed(why.to_string()));
+        b.ended = Some("The pointer sequence was interrupted".into());
+        self.batch_finish(b, false)
     }
 
     /// The page after a step: quiet yet (or waited long enough)? Did the box change? Same page?

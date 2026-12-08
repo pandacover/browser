@@ -492,7 +492,7 @@ impl Browser {
         match fill.phase {
             Phase::Focus(i) => {
                 self.expect_agent_input(tab);
-                self.page_eval(tab, "highlight", json!({ "ref": slot(i).r, "mode": "type", "label": "Filling" }));
+                self.page_eval(tab, "cursor", json!({ "ref": slot(i).r }));
                 self.op_script("focusField", json!({ "ref": slot(i).r }), Stage::Fill(Box::new(fill)))
             }
             Phase::Insert(i) => {
@@ -596,7 +596,7 @@ impl Browser {
         self.agent.vault.vault().filled(&fill.entry, fill.what, password, now);
         self.vault_log(&fill.origin, &fill.account, fill.what, "filled", "");
         if let Some(tab) = self.agent.t.op.as_ref().map(|o| o.tab) {
-            self.page_eval(tab, "highlightDone", json!({ "ok": true }));
+            self.page_eval(tab, "cursorDone", json!({ "ok": true }));
         }
         if fill.submit.is_some() {
             fill.phase = Phase::Locate;
@@ -632,7 +632,7 @@ impl Browser {
     /// Something stopped the fill part way: say what was filled (never a value).
     fn fill_stopped(&mut self, fill: &Fill, why: &str) -> bool {
         if let Some(tab) = self.agent.t.op.as_ref().map(|o| o.tab) {
-            self.page_eval(tab, "highlightDone", json!({ "ok": false }));
+            self.page_eval(tab, "cursorDone", json!({ "ok": false }));
         }
         let done = if fill.filled.is_empty() { String::new() } else { format!(" Filled so far: {}.", fill.filled.join(", ")) };
         self.op_fail(&format!("{why}{done}"))
