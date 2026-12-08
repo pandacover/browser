@@ -67,6 +67,8 @@ body.sidebar-button #toggle-sidebar { display: grid; }
 #reload .stop-icon { display: none; }
 #reload.loading .stop-icon { display: block; }
 #reload.loading .reload-icon { display: none; }
+#reload[hidden], #retry-page[hidden] { display: none; }
+#retry-page { padding: 0 8px; }
 
 /* ------------------------------------------------------------------ omnibox */
 
@@ -111,6 +113,7 @@ body.sidebar-button #toggle-sidebar { display: grid; }
   mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
 }
 #address-host { color: var(--text); }
+#page-error { color: var(--text); font-weight: 500; }
 /* The tab's profile (16), in its colour: "Work · mail.google.com". */
 #address-profile { color: var(--profile); font-weight: 600; }
 #address-profile:empty { display: none; }

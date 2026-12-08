@@ -30,9 +30,9 @@ use muda::{
     accelerator::{Accelerator, Code, Modifiers},
 };
 use objc2::{
-    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, NSObject},
+    runtime::{AnyObject, NSObject, ProtocolObject, Sel},
 };
 use objc2_app_kit::{
     NSAlert, NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSResponder,
@@ -41,10 +41,13 @@ use objc2_app_kit::{
 use objc2_core_graphics::CGColor;
 use objc2_quartz_core::CACornerMask;
 use objc2_foundation::{
-    NSDate, NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration,
-    NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSUUID,
+    NSData, NSDate, NSDictionary, NSError, NSHTTPURLResponse, NSKeyValueChangeKey, NSKeyValueObservingOptions,
+    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSUUID,
 };
-use objc2_web_kit::WKWebsiteDataStore;
+use objc2_web_kit::{
+    WKNavigationAction, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate, WKURLSchemeHandler, WKURLSchemeTask,
+    WKUserContentController, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
+};
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event::{Event as LoopEvent, WindowEvent},
@@ -53,7 +56,8 @@ use tao::{
     window::{Theme, Window, WindowBuilder},
 };
 use wry::{
-    NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtDarwin, WebViewExtDarwin, WebViewExtMacOS, WryWebView,
+    NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebViewExtDarwin,
+    WebViewExtMacOS, WryWebView,
     http::{Request, Response},
     raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle},
 };
@@ -61,7 +65,7 @@ use wry::{
 use crate::{
     browser::{
         self, Command, Corner, Corners, ENTRY_MESSAGE, Event, MAX_ENTRY_MESSAGE, PageState, ProfileId, Rect, Store, Support, Surface, TabId,
-        TimerId, USER_INPUT_MESSAGE, VoiceInput, WindowAction,
+        TabViewId, TimerId, USER_INPUT_MESSAGE, VoiceInput, WindowAction,
     },
     theme::{Palette, Rgb},
     voice,
@@ -155,7 +159,7 @@ thread_local! {
     static WAKE_PENDING: Cell<bool> = const { Cell::new(false) };
     static QUIT: Cell<bool> = const { Cell::new(false) };
     /// Tab webviews (by address) and their tabs, to tell which tab a click lands in.
-    static TAB_VIEWS: RefCell<Vec<(usize, TabId)>> = const { RefCell::new(Vec::new()) };
+    static TAB_VIEWS: RefCell<Vec<(usize, TabViewId)>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -339,8 +343,8 @@ pub fn fatal(msg: &str) {
 }
 
 /// WebKit needs nothing started first.
-pub fn start_environment() -> Res<()> {
-    browser::post(Event::EnvironmentReady(Ok(())));
+pub fn start_environment(generation: u64) -> Res<()> {
+    browser::post(Event::EnvironmentReady(generation, Ok(())));
     Ok(())
 }
 
@@ -692,8 +696,8 @@ impl HasWindowHandle for Parent {
 /// `GotFocus` on Windows). AppKit has no such event for webviews, so every click is looked at.
 fn install_click_monitor() {
     let block = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
-        if let Some(id) = tab_under(unsafe { event.as_ref() }) {
-            browser::post(Event::TabFocused(id));
+        if let Some(key) = tab_under(unsafe { event.as_ref() }) {
+            key.post(Event::TabFocused(key.tab));
         }
         event.as_ptr()
     });
@@ -756,15 +760,15 @@ fn install_click_monitor() {
 const ESCAPE_KEY_CODE: u16 = 53;
 const SPACE_KEY_CODE: u16 = 49;
 
-fn tab_under(event: &NSEvent) -> Option<TabId> {
+fn tab_under(event: &NSEvent) -> Option<TabViewId> {
     let mtm = MainThreadMarker::new()?;
     let window = event.window(mtm)?;
     let hit = window.contentView()?.hitTest(event.locationInWindow())?;
     let mut view = Some(hit);
     while let Some(v) = view {
         let address = Retained::as_ptr(&v) as usize;
-        if let Some(id) = TAB_VIEWS.with(|t| t.borrow().iter().find(|(a, _)| *a == address).map(|(_, id)| *id)) {
-            return Some(id);
+        if let Some(key) = tab_view_at(address) {
+            return Some(key);
         }
         view = unsafe { v.superview() };
     }
@@ -840,8 +844,8 @@ impl Host {
 
     /// Profiles (16): a persistent `WKWebsiteDataStore` per saved profile
     /// (`dataStoreForIdentifier:`, macOS 14+; wry silently falls back to the default store on
-    /// older systems, so profiles are off there). A temporary profile is wry's incognito mode,
-    /// a non-persistent store per webview: it can't be shared, so it holds one tab.
+    /// older systems, so profiles are off there). A temporary profile has a non-persistent
+    /// store per independently opened tab, which its native popups inherit.
     pub fn profile_support(&self) -> Support {
         let on = NSProcessInfo::processInfo().operatingSystemVersion().majorVersion >= 14;
         Support { profiles: on, shared_temporary: false }
@@ -878,7 +882,7 @@ impl Host {
         });
     }
 
-    pub fn create_ui_view(&self, surface: Surface, ui_dir: &str, background: Rgb) -> Res<()> {
+    pub fn create_ui_view(&self, generation: u64, surface: Surface, ui_dir: &str, background: Rgb) -> Res<()> {
         let (parent, script) = match surface {
             Surface::Sidebar => (&self.sidebar, HOST_SHIM.to_string()),
             Surface::CommandBar => (&self.command, format!("{HOST_SHIM}\n{COMMAND_BLUR}")),
@@ -890,6 +894,7 @@ impl Host {
         };
         let dir = ui_dir.to_string();
         let (r, g, b) = background;
+        let post = move |event| browser::post(Event::FromUiView(generation, Box::new(event)));
         let webview = WebViewBuilder::new()
             .with_bounds(wry_rect(Rect { left: 0, top: 0, right: 200, bottom: 200 }))
             .with_background_color((r, g, b, 255))
@@ -901,89 +906,39 @@ impl Host {
                 }
                 let msg = request.into_body();
                 if surface == Surface::CommandBar && msg == DEACTIVATED {
-                    browser::post(Event::CommandBarDeactivated);
+                    post(Event::CommandBarDeactivated);
                 } else {
-                    browser::post(Event::UiMessage(surface, msg));
+                    post(Event::UiMessage(surface, msg));
                 }
             })
             // The UI webview must only ever show our own pages; anything else opens as a tab.
-            .with_navigation_handler(|url| {
+            .with_navigation_handler(move |url| {
                 if url.starts_with(UI_ORIGIN) {
                     return true;
                 }
-                browser::post(Event::OpenInNewTab(url));
+                post(Event::OpenInNewTab(url));
                 false
             })
-            .with_new_window_req_handler(|url, _| {
-                browser::post(Event::OpenInNewTab(url));
+            .with_new_window_req_handler(move |url, _| {
+                post(Event::OpenInNewTab(url));
                 NewWindowResponse::Deny
             })
+            .with_on_web_content_process_terminate_handler(move || post(Event::UiRendererExited(surface)))
             .with_devtools(cfg!(debug_assertions))
             .with_accept_first_mouse(true)
             // Making a webview must not bring the app to the front (focus is handled here).
             .with_focused(false)
             .build_as_child(&Parent::of(parent))
             .map_err(|e| e.to_string())?;
-        browser::post(Event::UiViewReady(surface, Ok(View::new(webview, None))));
+        browser::post(Event::UiViewReady(generation, surface, Ok(View::new(webview, None, None))));
         Ok(())
     }
 
     /// A tab's webview, in its profile's data store (16).
-    pub fn create_tab_view(&self, id: TabId, pane: usize, ui_dir: &str, background: Rgb, store: &Store) -> Res<()> {
-        let dir = ui_dir.to_string();
-        let (r, g, b) = background;
-        let builder = match store {
-            Store::Main => WebViewBuilder::new(),
-            Store::Saved { id, .. } => WebViewBuilder::new().with_data_store_identifier(*id),
-            Store::Temporary { .. } => WebViewBuilder::new().with_incognito(true),
-        };
-        let builder = match safari_user_agent() {
-            Some(user_agent) => builder.with_user_agent(user_agent),
-            None => builder,
-        };
-        let webview = builder
-            .with_bounds(wry_rect(Rect { left: 0, top: 0, right: 200, bottom: 200 }))
-            .with_background_color((r, g, b, 255))
-            // The built-in new tab page.
-            .with_custom_protocol(SCHEME.into(), move |_, request| serve_ui(&dir, &request))
-            .with_on_page_load_handler(move |event, url| match event {
-                PageLoadEvent::Started => browser::post(Event::TabNavigating(id, url)),
-                PageLoadEvent::Finished => browser::post(Event::TabLoaded(id)),
-            })
-            .with_document_title_changed_handler(move |_| browser::post(Event::TabUpdated(id)))
-            // Only the new tab page may talk to the browser (asking the agent, opening a tile);
-            // from other pages, only the agent page script's "the user clicked or typed here" and
-            // the selection pill's page script, whose messages are untrusted (the page can post
-            // them too).
-            .with_ipc_handler(move |request: Request<String>| {
-                let source = request.uri().to_string();
-                if source == NEW_TAB_URL {
-                    browser::post(Event::NewTabMessage(id, request.into_body()));
-                } else if source == SETTINGS_URL {
-                    browser::post(Event::SettingsMessage(id, request.into_body()));
-                } else if request.body() == USER_INPUT_MESSAGE {
-                    browser::post(Event::TabUserInput(id));
-                } else if let Some(rest) = request.body().strip_prefix(ENTRY_MESSAGE).filter(|r| r.len() <= MAX_ENTRY_MESSAGE) {
-                    browser::post(Event::PageEntry(id, rest.to_string()));
-                }
-            })
-            // Popups and target=_blank links open as tabs, in this tab's profile (16).
-            .with_new_window_req_handler(move |url, _| {
-                browser::post(Event::PopupFromTab(id, url));
-                NewWindowResponse::Deny
-            })
-            // Into ~/Downloads (without a handler WebKit downloads are cancelled), reported to
-            // the browser (the agent waits on its own downloads).
-            .with_download_started_handler(move |url, path| files::download_started(id, url, path))
-            .with_download_completed_handler(move |url, path, ok| files::download_completed(id, url, path, ok))
-            .with_devtools(true)
-            .with_back_forward_navigation_gestures(true)
-            .with_accept_first_mouse(true)
-            .with_focused(false)
-            .build_as_child(&Parent::of(&self.panes[pane]))
-            .map_err(|e| e.to_string())?;
-        let view = View::new(webview, Some(id));
-        browser::post(Event::TabViewReady(id, Ok(view)));
+    pub fn create_tab_view(&self, key: TabViewId, pane: usize, ui_dir: &str, background: Rgb, store: &Store) -> Res<()> {
+        let config = tab_configuration(ui_dir, store)?;
+        let view = build_tab_view(key, &self.panes[pane], config, background)?;
+        browser::post(Event::TabViewReady(key, Ok(view)));
         Ok(())
     }
 
@@ -1242,9 +1197,207 @@ fn mime_type(path: &Path) -> &'static str {
 
 // ------------------------------------------------------------------ webviews
 
+// Popup configurations share their opener's content controller and scheme handlers.
+// These delegates have configuration lifetime and route messages by their actual source view.
+const TAB_IPC_SCRIPT: &str = r#"Object.defineProperty(window, 'ipc', {
+    value: Object.freeze({ postMessage: function(s) { window.webkit.messageHandlers.ipc.postMessage(s) } })
+});"#;
+
+fn tab_view_at(address: usize) -> Option<TabViewId> {
+    TAB_VIEWS.with(|views| views.borrow().iter().find(|(a, _)| *a == address).map(|(_, key)| *key))
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "BrowserTabIpc"]
+    struct TabIpc;
+
+    unsafe impl NSObjectProtocol for TabIpc {}
+
+    unsafe impl WKScriptMessageHandler for TabIpc {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn did_receive(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
+            unsafe {
+                let Some(view) = message.webView() else { return };
+                let Some(key) = tab_view_at(Retained::as_ptr(&view) as usize) else { return };
+                let Ok(body) = message.body().downcast::<NSString>() else { return };
+                let Some(source) = message.frameInfo().request().URL().and_then(|url| url.absoluteString()) else { return };
+                let body = body.to_string();
+                let id = key.tab;
+                match source.to_string().as_str() {
+                    NEW_TAB_URL => key.post(Event::NewTabMessage(id, body)),
+                    SETTINGS_URL => key.post(Event::SettingsMessage(id, body)),
+                    _ if body == USER_INPUT_MESSAGE => key.post(Event::TabUserInput(id)),
+                    _ => {
+                        if let Some(rest) = body.strip_prefix(ENTRY_MESSAGE).filter(|r| r.len() <= MAX_ENTRY_MESSAGE) {
+                            key.post(Event::PageEntry(id, rest.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = String]
+    #[name = "BrowserTabScheme"]
+    struct TabScheme;
+
+    unsafe impl NSObjectProtocol for TabScheme {}
+
+    unsafe impl WKURLSchemeHandler for TabScheme {
+        #[unsafe(method(webView:startURLSchemeTask:))]
+        fn start_task(&self, _webview: &WKWebView, task: &ProtocolObject<dyn WKURLSchemeTask>) {
+            unsafe {
+                let Some(url) = task.request().URL() else {
+                    task.didFailWithError(&NSError::errorWithDomain_code_userInfo(&NSString::from_str("BrowserTabScheme"), 1, None));
+                    return;
+                };
+                let response = url.absoluteString().and_then(|s| Request::builder().uri(s.to_string()).body(Vec::new()).ok())
+                    .map(|request| serve_ui(self.ivars(), &request))
+                    .unwrap_or_else(|| Response::builder().status(404).body(Cow::Borrowed(&[][..])).expect("404 response"));
+                let mime = response.headers().get("Content-Type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream");
+                let headers = NSDictionary::from_slices(&[&*NSString::from_str("Content-Type")], &[&*NSString::from_str(mime)]);
+                let status = response.status().as_u16() as isize;
+                let Some(native) = NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
+                    NSHTTPURLResponse::alloc(), &url, status, None, Some(&headers),
+                ) else {
+                    task.didFailWithError(&NSError::errorWithDomain_code_userInfo(&NSString::from_str("BrowserTabScheme"), 1, None));
+                    return;
+                };
+                task.didReceiveResponse(&native);
+                task.didReceiveData(&NSData::from_vec(response.into_body().into_owned()));
+                task.didFinish();
+            }
+        }
+
+        #[unsafe(method(webView:stopURLSchemeTask:))]
+        fn stop_task(&self, _webview: &WKWebView, _task: &ProtocolObject<dyn WKURLSchemeTask>) {}
+    }
+);
+
+fn tab_configuration(ui_dir: &str, store: &Store) -> Res<Retained<WKWebViewConfiguration>> {
+    let mtm = MainThreadMarker::new().ok_or("WebKit views must be built on the main thread")?;
+    let config = unsafe { WKWebViewConfiguration::new(mtm) };
+    let scheme = mtm.alloc::<TabScheme>().set_ivars(ui_dir.to_string());
+    let scheme: Retained<TabScheme> = unsafe { msg_send![super(scheme), init] };
+    let ipc: Retained<TabIpc> = unsafe { msg_send![mtm.alloc::<TabIpc>(), init] };
+    unsafe {
+        let store = match store {
+            Store::Main => WKWebsiteDataStore::defaultDataStore(mtm),
+            Store::Saved { id, .. } => WKWebsiteDataStore::dataStoreForIdentifier(&NSUUID::from_bytes(*id), mtm),
+            Store::Temporary { .. } => WKWebsiteDataStore::nonPersistentDataStore(mtm),
+        };
+        config.setWebsiteDataStore(&store);
+        config.setURLSchemeHandler_forURLScheme(Some(ProtocolObject::from_ref(&*scheme)), &NSString::from_str(SCHEME));
+        config.userContentController().addScriptMessageHandler_name(ProtocolObject::from_ref(&*ipc), &NSString::from_str("ipc"));
+    }
+    Ok(config)
+}
+
+fn build_tab_view(key: TabViewId, parent: &NSView, config: Retained<WKWebViewConfiguration>, background: Rgb) -> Res<View> {
+    let id = key.tab;
+    let (r, g, b) = background;
+    let builder = WebViewBuilder::new().with_webview_configuration(config);
+    let builder = match safari_user_agent() {
+        Some(user_agent) => builder.with_user_agent(user_agent),
+        None => builder,
+    };
+    let webview = builder
+        .with_bounds(wry_rect(Rect { left: 0, top: 0, right: 200, bottom: 200 }))
+        .with_background_color((r, g, b, 255))
+        .with_initialization_script_for_main_only(TAB_IPC_SCRIPT, true)
+        .with_on_page_load_handler(move |event, url| match event {
+            PageLoadEvent::Started => key.post(Event::TabNavigating(id, url)),
+            PageLoadEvent::Finished => key.post(Event::TabLoaded(id)),
+        })
+        .with_document_title_changed_handler(move |_| key.post(Event::TabUpdated(id)))
+        .with_on_web_content_process_terminate_handler(move || key.post(Event::TabCrashed(id)))
+        .with_download_started_handler(move |url, path| files::download_started(id, url, path))
+        .with_download_completed_handler(move |url, path, ok| files::download_completed(id, url, path, ok))
+        .with_devtools(true)
+        .with_back_forward_navigation_gestures(true)
+        .with_accept_first_mouse(true)
+        .with_focused(false)
+        .with_visible(false)
+        .build_as_child(&Parent::of(parent))
+        .map_err(|e| e.to_string())?;
+
+    let wk = webview.webview();
+    let inner = unsafe { wk.UIDelegate() }.ok_or("WebKit UI delegate is missing")?;
+    let mtm = MainThreadMarker::new().ok_or("WebKit views must be built on the main thread")?;
+    let delegate = mtm.alloc::<TabWindowDelegate>().set_ivars(TabWindowIvars { key, inner });
+    let delegate: Retained<TabWindowDelegate> = unsafe { msg_send![super(delegate), init] };
+    unsafe { wk.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+    Ok(View::new(webview, Some(key), Some(delegate)))
+}
+
+struct TabWindowIvars {
+    key: TabViewId,
+    inner: Retained<ProtocolObject<dyn WKUIDelegate>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = TabWindowIvars]
+    #[name = "BrowserTabWindowDelegate"]
+    struct TabWindowDelegate;
+
+    // Wry still handles the file picker and media permissions.
+    unsafe impl NSObjectProtocol for TabWindowDelegate {
+        #[unsafe(method(respondsToSelector:))]
+        fn responds_to_selector(&self, selector: Sel) -> bool {
+            let own: bool = unsafe { msg_send![super(self), respondsToSelector: selector] };
+            own || self.ivars().inner.respondsToSelector(selector)
+        }
+    }
+
+    impl TabWindowDelegate {
+        #[unsafe(method_id(forwardingTargetForSelector:))]
+        fn forwarding_target(&self, selector: Sel) -> Option<Retained<AnyObject>> {
+            self.ivars().inner.respondsToSelector(selector).then(|| {
+                // ProtocolObject has the same native object layout as AnyObject.
+                unsafe { Retained::cast_unchecked(self.ivars().inner.clone()) }
+            })
+        }
+    }
+
+    unsafe impl WKUIDelegate for TabWindowDelegate {
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn create_popup(
+            &self,
+            opener: &WKWebView,
+            config: &WKWebViewConfiguration,
+            action: &WKNavigationAction,
+            _features: &WKWindowFeatures,
+        ) -> Option<Retained<WKWebView>> {
+            unsafe { opener.superview() }.and_then(|parent| {
+                let url = unsafe { action.request() }.URL().and_then(|u| u.absoluteString())
+                    .map(|s| s.to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "about:blank".into());
+                let key = TabViewId::new(browser::next_tab_id());
+                let result = build_tab_view(key, &parent, config.retain(), (255, 255, 255));
+                let native = result.as_ref().ok().map(|view| Retained::into_super(view.0.wk.clone()));
+                browser::post(Event::PopupReady(self.ivars().key, key, url, result));
+                native
+            })
+        }
+
+        #[unsafe(method(webViewDidClose:))]
+        fn close_popup(&self, _webview: &WKWebView) {
+            let key = self.ivars().key;
+            key.post(Event::TabCloseRequested(key.tab));
+        }
+    }
+);
+
 struct ObserverIvars {
     webview: Retained<WryWebView>,
-    tab: TabId,
+    tab: TabViewId,
 }
 
 define_class!(
@@ -1264,7 +1417,8 @@ define_class!(
             _change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
             _context: *mut c_void,
         ) {
-            browser::post(Event::TabUpdated(self.ivars().tab));
+            let key = self.ivars().tab;
+            key.post(Event::TabUpdated(key.tab));
         }
     }
 
@@ -1274,7 +1428,7 @@ define_class!(
 const OBSERVED_KEYS: [&str; 3] = ["URL", "canGoBack", "canGoForward"];
 
 impl PageObserver {
-    fn new(webview: Retained<WryWebView>, tab: TabId) -> Retained<Self> {
+    fn new(webview: Retained<WryWebView>, tab: TabViewId) -> Retained<Self> {
         let this = Self::alloc().set_ivars(ObserverIvars { webview, tab });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         for key in OBSERVED_KEYS {
@@ -1303,10 +1457,14 @@ struct ViewInner {
     webview: WebView,
     wk: Retained<WryWebView>,
     _observer: Option<Retained<PageObserver>>,
+    _window_delegate: Option<Retained<TabWindowDelegate>>,
 }
 
 impl Drop for ViewInner {
     fn drop(&mut self) {
+        if self._window_delegate.is_some() {
+            unsafe { self.wk.setUIDelegate(None) };
+        }
         // Its address may be reused, so it must not be mistaken for the tab any more.
         let address = Retained::as_ptr(&self.wk) as usize;
         TAB_VIEWS.with(|t| t.borrow_mut().retain(|(a, _)| *a != address));
@@ -1318,7 +1476,7 @@ impl Drop for ViewInner {
 pub struct View(Rc<ViewInner>);
 
 impl View {
-    fn new(webview: WebView, tab: Option<TabId>) -> View {
+    fn new(webview: WebView, tab: Option<TabViewId>, window_delegate: Option<Retained<TabWindowDelegate>>) -> View {
         let wk = webview.webview();
         // The browser lays out every child in a flipped pane. Wry's flexible Y margin can
         // move a child after layout when its pane grows (notably the command bar and split).
@@ -1327,16 +1485,16 @@ impl View {
         if let Some(id) = tab {
             TAB_VIEWS.with(|t| t.borrow_mut().push((Retained::as_ptr(&wk) as usize, id)));
         }
-        View(Rc::new(ViewInner { webview, wk, _observer: observer }))
+        View(Rc::new(ViewInner { webview, wk, _observer: observer, _window_delegate: window_delegate }))
     }
 
     /// Set up when it was made.
-    pub fn configure_ui(&self, _surface: Surface, _ui_dir: &str, _background: Rgb) -> Res<()> {
+    pub fn configure_ui(&self, _generation: u64, _surface: Surface, _ui_dir: &str, _background: Rgb) -> Res<()> {
         Ok(())
     }
 
     /// Set up when it was made.
-    pub fn configure_tab(&self, _id: TabId, _ui_dir: &str) -> Res<()> {
+    pub fn configure_tab(&self, _key: TabViewId, _ui_dir: &str) -> Res<()> {
         Ok(())
     }
 
@@ -1345,7 +1503,11 @@ impl View {
     }
 
     pub fn reload(&self) {
-        let _ = self.0.webview.reload();
+        let _ = self.try_reload();
+    }
+
+    pub fn try_reload(&self) -> Res<()> {
+        self.0.webview.reload().map_err(|e| e.to_string())
     }
 
     pub fn stop(&self) {
@@ -1381,6 +1543,9 @@ impl View {
     }
 
     pub fn close(&self) {
+        if self.0._window_delegate.is_some() {
+            unsafe { self.0.wk.setUIDelegate(None) };
+        }
         let _ = self.0.webview.set_visible(false);
         self.0.wk.removeFromSuperview();
     }
@@ -1396,7 +1561,7 @@ impl View {
     }
 
     /// Run a script and post `event(id, result)`, the result as JSON.
-    pub fn eval_with_result(&self, js: &str, id: TabId, event: fn(TabId, String) -> Event) {
+    pub fn eval_with_result(&self, js: &str, id: TabId, event: impl Fn(TabId, String) -> Event + Send + 'static) {
         let _ = self.0.webview.evaluate_script_with_callback(js, move |result| browser::post(event(id, result)));
     }
 
@@ -1439,7 +1604,7 @@ impl View {
     pub fn set_memory_target(&self, _visible: bool) {}
 
     /// WebKit has no way to freeze a page; it throttles hidden ones itself.
-    pub fn try_suspend(&self, _id: TabId) -> bool {
+    pub fn try_suspend(&self, _key: TabViewId) -> bool {
         false
     }
 

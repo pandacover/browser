@@ -1292,6 +1292,18 @@ await check("toolbar buttons send their commands, Split and Agent included", asy
     ["toggleSidebar", "back", "reload", "openCommandBar", "toggleBookmark", "toggleSplit", "toggleAgent", "minimize", "maximize", "close"]);
 });
 
+await check("toolbar shows a retry action when a tab cannot open", async () => {
+  await bar1.evaluate(() => (window.__sent.length = 0));
+  await deliver(bar1, { ...toolbarState, tab: { ...toolbarState.tab, error: "Could not open page" } });
+  eq(await bar1.locator("#page-error").textContent(), "Could not open page");
+  eq(await bar1.locator("#retry-page").isVisible(), true);
+  eq(await bar1.locator("#reload").isVisible(), false);
+  await bar1.click("#retry-page");
+  eq((await sent(bar1)).map((message) => message.cmd), ["reload"]);
+  await deliver(bar1, toolbarState);
+  eq(await bar1.locator("#retry-page").isVisible(), false);
+});
+
 await check("toolbar Agent button: off, open, busy (pulsing dot), needs you (gradient border), one fixed width", async () => {
   const look = () => bar1.evaluate(() => {
     const b = document.querySelector("#agent-button"), s = getComputedStyle(b), dot = b.querySelector(".pulse");
