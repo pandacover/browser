@@ -162,12 +162,21 @@ impl Updater {
         }
     }
 
+    pub fn ready_to_apply(&self) -> bool {
+        self.target.is_some() && self.release.is_some() && matches!(self.status, Status::Ready(_))
+    }
+
+    pub fn restart_blocked(&mut self, error: String) {
+        self.error = Some(format!("Couldn’t restart Browser. {error}"));
+    }
+
     /// Start the helper before closing so a launch failure can still be shown in this window.
     pub fn apply(&mut self, restart: bool) -> bool {
         let (Some(target), Status::Ready(dir), Some(release)) = (&self.target, &self.status, &self.release) else { return false };
         match start_helper(dir, target, release, restart) {
             Ok(()) => {
                 self.status = Status::Installing;
+                self.error = None;
                 true
             }
             Err(error) => {

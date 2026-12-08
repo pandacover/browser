@@ -35,8 +35,8 @@ use objc2::{
     runtime::{AnyObject, NSObject, ProtocolObject, Sel},
 };
 use objc2_app_kit::{
-    NSAlert, NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSResponder,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowButton,
+    NSAlert, NSAlertSecondButtonReturn, NSApplication, NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+    NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowButton,
 };
 use objc2_core_graphics::CGColor;
 use objc2_quartz_core::CACornerMask;
@@ -162,7 +162,7 @@ thread_local! {
     static TAB_VIEWS: RefCell<Vec<(usize, TabViewId)>> = const { RefCell::new(Vec::new()) };
 }
 
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(urls: Vec<String>, hidden: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     event_loop.set_activation_policy(ActivationPolicy::Regular);
     let proxy = event_loop.create_proxy();
@@ -199,9 +199,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let host = Host::new(window.clone(), palette)?;
     install_click_monitor();
 
-    let mut urls: Vec<String> = std::env::args().skip(1).collect();
-    // Started to run routines (19): no window until the Dock icon is clicked.
-    let hidden = crate::agent::routines::take_background(&mut urls);
     // Puts the window back where it was last time (if the session is restored).
     let maximized = browser::start(host, urls, palette)?;
     if maximized {
@@ -220,6 +217,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 WAKE_PENDING.set(false);
                 browser::drain_events();
             }
+            LoopEvent::UserEvent(UserEvent::Menu(id)) if id.as_ref() == "quitBrowser" => request_quit(),
             LoopEvent::UserEvent(UserEvent::Menu(id)) => {
                 if let Some(cmd) = menu_command(id.as_ref()) {
                     browser::post(Event::Command(cmd));
@@ -250,11 +248,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
+            LoopEvent::Opened { urls } => {
+                browser::post(Event::LaunchUrls(urls.into_iter().map(|url| url.to_string()).collect()));
+            }
             LoopEvent::LoopDestroyed => browser::shutdown(),
             _ => {}
         }
         run_due_timers();
-        if QUIT.get() {
+        if QUIT.replace(false) && confirm_quit() {
             browser::shutdown();
             *control_flow = ControlFlow::Exit;
             return;
@@ -283,6 +284,22 @@ pub fn wake() {
 pub fn wake_any_thread() {
     if let Some(Ok(p)) = ANY_THREAD_PROXY.get().map(|p| p.lock()) {
         let _ = p.send_event(UserEvent::Wake);
+    }
+}
+
+pub fn allow_launch_foreground(_: u32) {}
+
+fn confirm_quit() -> bool {
+    match browser::prepare_quit() {
+        Ok(()) => true,
+        Err(error) => {
+            let alert = NSAlert::new(MainThreadMarker::new().expect("AppKit main thread"));
+            alert.setMessageText(&NSString::from_str("Browser storage"));
+            alert.setInformativeText(&NSString::from_str(&error));
+            alert.addButtonWithTitle(&NSString::from_str("Keep Browser open"));
+            alert.addButtonWithTitle(&NSString::from_str("Close Browser anyway"));
+            alert.runModal() == NSAlertSecondButtonReturn
+        }
     }
 }
 
@@ -405,7 +422,7 @@ fn build_menu() -> muda::Result<Menu> {
             &PredefinedMenuItem::hide_others(None),
             &PredefinedMenuItem::show_all(None),
             &sep(),
-            &PredefinedMenuItem::quit(None),
+            &item("quitBrowser", "Quit Browser", cmd, Code::KeyQ),
         ],
     )?;
     let file = Submenu::with_items(
@@ -1013,6 +1030,12 @@ impl Host {
         self.window.set_visible(true);
         self.window.set_minimized(false);
         self.window.set_focus();
+    }
+
+    #[allow(deprecated)]
+    pub fn foreground_launch(&self) {
+        NSApplication::sharedApplication(MainThreadMarker::new().expect("AppKit main thread")).activateIgnoringOtherApps(true);
+        self.bring_to_front();
     }
 
     /// The cursor, in points from the window's top left.

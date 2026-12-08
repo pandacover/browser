@@ -105,7 +105,7 @@ thread_local! {
 /// any thread; the `HWND` type itself isn't `Send`).
 static MAIN_HWND_ANY: AtomicIsize = AtomicIsize::new(0);
 
-pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
+pub fn run(urls: Vec<String>, hidden: bool) -> std::result::Result<(), Box<dyn std::error::Error>> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -162,9 +162,6 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         );
         apply_to_window(hwnd, &palette);
 
-        let mut urls: Vec<String> = std::env::args().skip(1).collect();
-        // Started at login so routines can run: no window until the user opens it (19).
-        let hidden = crate::agent::routines::take_background(&mut urls);
         let host = Host::new(hwnd, &palette)?;
         // Puts the window back where it was last time (if the session is restored).
         let maximized = browser::start(host, urls, palette)?;
@@ -254,7 +251,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
+                let close = match browser::prepare_quit() {
+                    Ok(()) => true,
+                    Err(error) => {
+                        let message = format!("{error}\n\nClose Browser anyway?");
+                        MessageBoxW(Some(hwnd), &HSTRING::from(message), w!("Browser storage"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES
+                    }
+                };
+                if close {
+                    let _ = DestroyWindow(hwnd);
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -292,6 +298,10 @@ pub fn wake_any_thread() {
             let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
         }
     }
+}
+
+pub fn allow_launch_foreground(pid: u32) {
+    unsafe { let _ = AllowSetForegroundWindow(pid); }
 }
 
 /// Window commands from the UI. They aren't posted as messages because WebView2 can swallow
@@ -727,6 +737,21 @@ impl Host {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
             }
             let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    pub fn foreground_launch(&self) {
+        self.bring_to_front();
+        unsafe {
+            if GetForegroundWindow() != self.hwnd {
+                let _ = FlashWindowEx(&FLASHWINFO {
+                    cbSize: size_of::<FLASHWINFO>() as u32,
+                    hwnd: self.hwnd,
+                    dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                    uCount: 0,
+                    dwTimeout: 0,
+                });
+            }
         }
     }
 

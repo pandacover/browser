@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::{library::Library, prompts::Prompts};
+use crate::prompts::Prompts;
 
 /// Folder under %LOCALAPPDATA% (Windows) or ~/Library/Application Support (macOS) that holds
 /// the profile.
@@ -39,14 +39,6 @@ pub fn user_data_dir() -> PathBuf {
         let _ = std::fs::rename(&old, &dir);
     }
     dir.join("User Data")
-}
-
-fn session_path() -> PathBuf {
-    user_data_dir().join("session.json")
-}
-
-fn library_path() -> PathBuf {
-    user_data_dir().join("library.json")
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -139,10 +131,6 @@ fn parse_store(hex: &str) -> [u8; 16] {
         }
     }
     b
-}
-
-pub fn load() -> Option<Session> {
-    parse(&std::fs::read_to_string(session_path()).ok()?)
 }
 
 pub fn tab_group_name(raw: &str) -> Option<String> {
@@ -247,8 +235,26 @@ pub fn parse(text: &str) -> Option<Session> {
     })
 }
 
-pub fn save(json: &str) -> std::io::Result<()> {
-    try_write_atomic(&session_path(), json)
+pub fn serialize(s: &Session) -> Value {
+    use serde_json::json;
+
+    let tabs: Vec<_> = s.tabs.iter().map(|t| json!({
+        "url": t.page.url, "title": t.page.title, "favicon": t.page.favicon,
+        "space": t.space, "group": t.group, "color": t.color,
+        "pin": t.pin.as_ref().map(|p| json!({ "url": p.url, "title": p.title, "favicon": p.favicon })),
+        "lastUsed": t.last_used, "profile": t.profile,
+    })).collect();
+    let spaces: Vec<_> = s.spaces.iter().map(|sp| json!({
+        "name": sp.name, "color": sp.color, "active": sp.active, "profile": sp.profile,
+        "arcSource": sp.arc_source, "tabGroups": sp.tab_groups, "collapsedTabGroups": sp.collapsed_tab_groups,
+    })).collect();
+    let profiles = profiles_json(&s.profiles, s.next_profile);
+    json!({
+        "version": 2, "tabs": tabs, "spaces": spaces, "space": s.space, "split": s.split,
+        "profiles": profiles["profiles"], "nextProfile": s.next_profile,
+        "sidebarWidth": s.sidebar_width, "sidebarDocked": s.sidebar_docked,
+        "window": s.window.map(|(rect, maximized)| json!({ "rect": rect, "maximized": maximized })),
+    })
 }
 
 /// The agent's settings (no secrets: those are in the system's credential store).
@@ -285,18 +291,6 @@ pub fn load_routines() -> Option<String> {
 
 pub fn save_routines(json: &str) {
     write_atomic(&user_data_dir().join("routines.json"), json);
-}
-
-pub fn load_library() -> Library {
-    std::fs::read_to_string(library_path()).map(|t| Library::from_json(&t)).unwrap_or_default()
-}
-
-pub fn save_library(library: &mut Library) -> std::io::Result<()> {
-    if library.dirty {
-        try_write_atomic(&library_path(), library.to_json())?;
-        library.dirty = false;
-    }
-    Ok(())
 }
 
 /// The user's site notes (05), one Markdown file each.
