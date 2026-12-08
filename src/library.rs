@@ -1,7 +1,13 @@
 //! History, bookmarks and archived tabs, kept in `library.json` in the profile, and the
 //! search over them that feeds the command bar. No WebView2 or Win32 here, so it is unit tested.
 
-use std::{cmp::Reverse, collections::{HashMap, HashSet}};
+use std::{
+    borrow::Cow,
+    cmp::{Ordering, Reverse},
+    collections::{HashMap, HashSet},
+    ops::{Deref, DerefMut},
+    sync::Arc,
+};
 
 use serde_json::{Value, json};
 
@@ -12,7 +18,7 @@ const MAX_ARCHIVE: usize = 500;
 const MAX_FAVICON_LEN: usize = 2048;
 const DAY: u64 = 24 * 60 * 60;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub struct Page {
     pub url: String,
     pub title: String,
@@ -26,6 +32,7 @@ impl Page {
     }
 }
 
+#[derive(Clone)]
 pub struct Visit {
     pub page: Page,
     pub visits: u32,
@@ -33,6 +40,7 @@ pub struct Visit {
     pub last: u64,
 }
 
+#[derive(Clone)]
 pub struct Archived {
     pub page: Page,
     /// When it was archived, in Unix seconds.
@@ -64,16 +72,44 @@ pub struct Suggestion {
     pub at: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Library {
     /// Unordered; search sorts what it finds.
-    pub history: Vec<Visit>,
+    pub history: Entries<Visit>,
     /// Newest first.
-    pub bookmarks: Vec<Page>,
+    pub bookmarks: Entries<Page>,
     /// Newest first.
-    pub archive: Vec<Archived>,
-    /// Changed since it was last saved.
+    pub archive: Entries<Archived>,
+    /// Changed since it was last handed to the storage writer.
     pub dirty: bool,
+}
+
+/// Space-efficient snapshots for autosave and import. Only the first mutation to a shared
+/// collection copies it. Readers keep an immutable view of the version they started with.
+#[derive(Clone)]
+pub struct Entries<T>(Arc<Vec<T>>);
+
+impl<T> Default for Entries<T> {
+    fn default() -> Self { Self(Arc::default()) }
+}
+
+impl<T> FromIterator<T> for Entries<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self { Self(Arc::new(items.into_iter().collect())) }
+}
+
+impl<T> Deref for Entries<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Vec<T> { &self.0 }
+}
+
+impl<T: Clone> DerefMut for Entries<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> { Arc::make_mut(&mut self.0) }
+}
+
+impl<'a, T> IntoIterator for &'a Entries<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
 }
 
 /// Only real web pages (and local files) go into history and the archive.
@@ -89,26 +125,41 @@ fn bare(url: &str) -> &str {
 }
 
 impl Library {
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.history.0, &other.history.0)
+            && Arc::ptr_eq(&self.bookmarks.0, &other.bookmarks.0)
+            && Arc::ptr_eq(&self.archive.0, &other.archive.0)
+    }
+
+    #[cfg(test)]
     pub fn from_json(text: &str) -> Library {
-        let Ok(v) = serde_json::from_str::<Value>(text) else { return Library::default() };
+        Self::parse(text).unwrap_or_default()
+    }
+
+    pub fn parse(text: &str) -> Option<Library> {
+        let v = serde_json::from_str::<Value>(text).ok()?;
+        let fields = ["history", "bookmarks", "archive"];
+        if !fields.iter().any(|key| v.get(key).is_some())
+            || fields.iter().any(|key| v.get(key).is_some_and(|value| !value.is_array()))
+        {
+            return None;
+        }
         let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let page = |v: &Value| Page::new(&s(&v["url"]), &s(&v["title"]), &s(&v["favicon"]));
-        let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
+        let list = |key: &str| v[key].as_array().into_iter().flatten();
         let ok = |p: &Page| recordable(&p.url);
-        Library {
+        Some(Library {
             history: list("history")
-                .iter()
                 .map(|e| Visit { page: page(e), visits: e["visits"].as_u64().unwrap_or(1) as u32, last: e["last"].as_u64().unwrap_or(0) })
                 .filter(|e| ok(&e.page))
                 .collect(),
-            bookmarks: list("bookmarks").iter().map(page).filter(ok).collect(),
+            bookmarks: list("bookmarks").map(page).filter(ok).collect(),
             archive: list("archive")
-                .iter()
                 .map(|e| Archived { page: page(e), at: e["at"].as_u64().unwrap_or(0) })
                 .filter(|e| ok(&e.page))
                 .collect(),
             dirty: false,
-        }
+        })
     }
 
     pub fn to_json(&self) -> String {
@@ -171,20 +222,24 @@ impl Library {
                 changed = true;
             }
         };
-        if let Some(e) = self.history.iter_mut().find(|e| e.page.url == page.url) {
-            update(&mut e.page);
+        let needs_update = |p: &Page| p.url == page.url
+            && ((!page.title.is_empty() && p.title != page.title) || (!page.favicon.is_empty() && p.favicon != page.favicon));
+        if let Some(i) = self.history.iter().position(|e| needs_update(&e.page)) {
+            update(&mut self.history[i].page);
         }
-        if let Some(b) = self.bookmarks.iter_mut().find(|b| b.url == page.url) {
-            update(b);
+        if let Some(i) = self.bookmarks.iter().position(needs_update) {
+            update(&mut self.bookmarks[i]);
         }
         self.dirty |= changed;
     }
 
     /// Forget history older than the limit.
     pub fn prune(&mut self, now: u64) {
-        let before = self.history.len();
-        self.history.retain(|e| now.saturating_sub(e.last) < HISTORY_WINDOW);
-        self.dirty |= self.history.len() != before;
+        let recent = |e: &Visit| now.saturating_sub(e.last) < HISTORY_WINDOW;
+        if self.history.iter().any(|e| !recent(e)) {
+            self.history.retain(recent);
+            self.dirty = true;
+        }
     }
 
     /// Merge an imported library without duplicating existing URLs or replacing local bookmarks.
@@ -195,7 +250,7 @@ impl Library {
         let count_bookmarks = new_bookmarks.len();
         if count_bookmarks != 0 {
             new_bookmarks.append(&mut self.bookmarks);
-            self.bookmarks = new_bookmarks;
+            self.bookmarks = Entries(Arc::new(new_bookmarks));
             self.dirty = true;
         }
 
@@ -285,9 +340,10 @@ impl Library {
 
     /// Take a page back out of the archive (it's open again).
     pub fn unarchive(&mut self, url: &str) {
-        let before = self.archive.len();
-        self.archive.retain(|a| a.page.url != url);
-        self.dirty |= self.archive.len() != before;
+        if self.archive.iter().any(|a| a.page.url == url) {
+            self.archive.retain(|a| a.page.url != url);
+            self.dirty = true;
+        }
     }
 
     // ------------------------------------------------------------ search
@@ -295,30 +351,65 @@ impl Library {
     /// Bookmarks and history matching every word of `query`, best first.
     pub fn search(&self, query: &str, now: u64, limit: usize) -> Vec<Suggestion> {
         let words = words(query);
-        if words.is_empty() {
+        if words.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let mut found: Vec<(f64, Suggestion)> = Vec::new();
-        for b in &self.bookmarks {
-            if let Some(s) = match_score(&b.url, &b.title, &words) {
-                let visit = self.history.iter().find(|e| e.page.url == b.url);
-                let (visits, last) = visit.map_or((0, 0), |e| (e.visits, e.last));
-                let score = s + 4.0 + frecency(visits, last, now);
-                found.push((score, Suggestion { kind: Kind::Bookmark, page: b.clone(), at: last }));
-            }
-        }
-        for e in &self.history {
-            if self.is_bookmarked(&e.page.url) {
+        let mut bookmarks: HashMap<&str, Option<&Visit>> = self.bookmarks.iter().map(|p| (p.url.as_str(), None)).collect();
+        let mut found = Vec::new();
+        for (i, e) in self.history.iter().enumerate() {
+            if let Some(visit) = bookmarks.get_mut(e.page.url.as_str()) {
+                // Even if a loaded library repeats a URL, use its first visit record.
+                visit.get_or_insert(e);
                 continue;
             }
             if let Some(s) = match_score(&e.page.url, &e.page.title, &words) {
                 let score = s + frecency(e.visits, e.last, now);
-                found.push((score, Suggestion { kind: Kind::History, page: e.page.clone(), at: e.last }));
+                found.push((score, e.last, self.bookmarks.len() + i, Kind::History, &e.page));
             }
         }
-        found.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.at.cmp(&a.1.at)));
-        found.truncate(limit);
-        found.into_iter().map(|(_, s)| s).collect()
+        for (i, b) in self.bookmarks.iter().enumerate() {
+            if let Some(s) = match_score(&b.url, &b.title, &words) {
+                let (visits, last) = bookmarks[b.url.as_str()].map_or((0, 0), |e| (e.visits, e.last));
+                let score = s + 4.0 + frecency(visits, last, now);
+                found.push((score, last, i, Kind::Bookmark, b));
+            }
+        }
+        // Keep the original stable order for ties, including at the cutoff.
+        keep_top(&mut found, limit, |a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+        found.into_iter().map(|(_, at, _, kind, page)| Suggestion { kind, page: page.clone(), at }).collect()
+    }
+
+    /// The newest visits, excluding URLs shown as bookmarks, for the empty omnibox.
+    pub fn recent_unbookmarked(&self, limit: usize) -> Vec<&Visit> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let by_recency = |(i, a): &(usize, &Visit), (j, b): &(usize, &Visit)| b.last.cmp(&a.last).then(i.cmp(j));
+        let sorted = self.history.is_sorted_by(|a, b| a.last >= b.last);
+        // Probe a bounded set of recent visits before indexing the whole bookmark list.
+        // This is usually enough to fill the empty omnibox.
+        const PROBE_VISITS: usize = 20;
+        if limit <= PROBE_VISITS {
+            let shortlist: Vec<_> = if sorted {
+                self.history.iter().take(PROBE_VISITS).collect()
+            } else {
+                let mut ranked: Vec<_> = self.history.iter().enumerate().collect();
+                keep_top(&mut ranked, PROBE_VISITS, by_recency);
+                ranked.into_iter().map(|(_, visit)| visit).collect()
+            };
+            let recent: Vec<_> = shortlist.iter().copied().filter(|v| !self.is_bookmarked(&v.page.url)).take(limit).collect();
+            if recent.len() == limit || shortlist.len() == self.history.len() {
+                return recent;
+            }
+        }
+        let bookmarks: HashSet<&str> = self.bookmarks.iter().map(|p| p.url.as_str()).collect();
+        let available = self.history.iter().filter(|v| !bookmarks.contains(v.page.url.as_str()));
+        if sorted {
+            return available.take(limit).collect();
+        }
+        let mut recent: Vec<_> = available.enumerate().collect();
+        keep_top(&mut recent, limit, by_recency);
+        recent.into_iter().map(|(_, v)| v).collect()
     }
 
     /// History from the last `days` days that shares words with a message (not every word,
@@ -370,21 +461,41 @@ fn words(query: &str) -> Vec<String> {
     query.split_whitespace().map(str::to_lowercase).collect()
 }
 
+/// Partition the borrowed candidates and sort only the results we will return.
+fn keep_top<T>(items: &mut Vec<T>, limit: usize, compare: impl FnMut(&T, &T) -> Ordering + Copy) {
+    if items.len() > limit {
+        items.select_nth_unstable_by(limit, compare);
+        items.truncate(limit);
+    }
+    items.sort_unstable_by(compare);
+}
+
+fn lowercase(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|b| !b.is_ascii() || b.is_ascii_uppercase()) {
+        Cow::Owned(text.to_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// None unless every word appears in the title or the URL. Higher when the site's name
 /// starts with what was typed, or a word of the title does.
 fn match_score(url: &str, title: &str, words: &[String]) -> Option<f64> {
-    let url_l = bare(url).to_lowercase();
-    let title_l = title.to_lowercase();
+    let url_l = lowercase(bare(url));
+    let mut title_l = None;
     let mut score = 0.0;
     for (i, w) in words.iter().enumerate() {
+        if i == 0 && url_l.starts_with(w.as_str()) {
+            score += 6.0;
+            continue;
+        }
         let in_url = url_l.contains(w.as_str());
+        let title_l = title_l.get_or_insert_with(|| lowercase(title));
         let in_title = title_l.contains(w.as_str());
         if !in_url && !in_title {
             return None;
         }
-        if i == 0 && url_l.starts_with(w.as_str()) {
-            score += 6.0;
-        } else if title_l.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(w.as_str())) {
+        if title_l.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(w.as_str())) {
             score += 2.0;
         } else if in_url && url_l.split(['.', '/', '-', '?', '=']).any(|t| t.starts_with(w.as_str())) {
             score += 1.0;
@@ -493,6 +604,48 @@ mod tests {
     }
 
     #[test]
+    fn search_keeps_rank_ties_and_bookmark_filtering_at_the_cutoff() {
+        let mut lib = Library::default();
+        for url in ["https://a.example/", "https://b.example/"] {
+            let b = page(url, "Docs");
+            lib.bookmarks.push(b.clone());
+            lib.history.push(Visit { page: b, visits: 0, last: NOW - 1 });
+        }
+        lib.bookmarks.push(page("https://hidden.example/", "Reading"));
+        for (url, last, visits) in [
+            ("https://a.example/", NOW, 100),
+            ("https://docs.example/newer", NOW, 0),
+            ("https://docs.example/older", NOW - 1, 0),
+            ("https://hidden.example/", NOW, 100),
+        ] {
+            lib.history.push(Visit { page: page(url, "Docs"), visits, last });
+        }
+        let found = lib.search("docs", NOW, 3);
+        assert_eq!(urls(&found), ["https://docs.example/newer", "https://a.example/", "https://b.example/"]);
+        assert_eq!(found[1].at, NOW - 1);
+        assert!(lib.search("docs", NOW, 0).is_empty());
+    }
+
+    #[test]
+    fn recent_visits_skip_all_bookmarks_and_keep_history_order_for_ties() {
+        let mut lib = Library::default();
+        for i in 0..24 {
+            let page = page(&format!("https://example.com/{i}"), "Docs");
+            lib.bookmarks.push(page.clone());
+            lib.history.push(Visit { page, visits: 1, last: NOW });
+        }
+        for (url, last) in [("older", NOW - 5), ("first", NOW - 1), ("second", NOW - 1)] {
+            lib.history.push(Visit { page: page(&format!("https://{url}.example/"), "Docs"), visits: 1, last });
+        }
+        let result = |lib: &Library| lib.recent_unbookmarked(2).iter().map(|v| v.page.url.clone()).collect::<Vec<_>>();
+        assert_eq!(result(&lib), ["https://first.example/", "https://second.example/"]);
+        lib.history.sort_by_key(|v| Reverse(v.last));
+        assert_eq!(result(&lib), ["https://first.example/", "https://second.example/"]);
+        lib.bookmarks.clear();
+        assert_eq!(result(&lib), ["https://example.com/0", "https://example.com/1"]);
+    }
+
+    #[test]
     fn archive_is_newest_first_without_duplicates() {
         let mut lib = Library::default();
         lib.archive(page("https://one.example/", "One"), NOW);
@@ -538,7 +691,7 @@ mod tests {
         assert_eq!(back.history.len(), 1);
         assert_eq!(back.history[0].page.favicon, "https://example.com/i.ico");
         assert_eq!(back.history[0].last, NOW);
-        assert_eq!(back.bookmarks, vec![page("https://b.example/", "B")]);
+        assert_eq!(back.bookmarks.as_slice(), &[page("https://b.example/", "B")]);
         assert_eq!(back.archive[0].at, NOW);
         assert!(!back.dirty);
         assert!(Library::from_json("not json").history.is_empty());
@@ -564,5 +717,30 @@ mod tests {
         assert!(lib.recent_matching("the and of", NOW, 7, 20).is_empty());
         assert!(lib.recent_matching("", NOW, 7, 20).is_empty());
         assert_eq!(lib.recent_matching("solar", NOW, 7, 1).len(), 1);
+    }
+
+    #[test]
+    fn library_snapshots_detect_edits_during_an_import() {
+        let page = |url| Page::new(url, "", "");
+        let mut live = Library::default();
+        let base = live.clone();
+        let mut merged = base.clone();
+        merged.merge_import(vec![page("https://imported.example/")], vec![], vec![], 1);
+        assert!(live.same_snapshot(&base));
+        assert!(!merged.same_snapshot(&base));
+
+        live.record_visit(page("https://opened.example/"), 1);
+        live.toggle_bookmark(page("https://bookmarked.example/"));
+        live.archive(page("https://archived.example/"), 1);
+        live.dirty = false; // Autosave cleared the dirty flag while the worker was running.
+        assert!(!live.same_snapshot(&base));
+        assert!(base.history.is_empty() && base.bookmarks.is_empty() && base.archive.is_empty());
+
+        let mut rebased = live.clone();
+        rebased.merge_import(vec![page("https://imported.example/")], vec![], vec![], 1);
+        assert!(rebased.is_bookmarked("https://imported.example/"));
+        assert!(rebased.is_bookmarked("https://bookmarked.example/"));
+        assert_eq!(rebased.history[0].page.url, "https://opened.example/");
+        assert_eq!(rebased.archive[0].page.url, "https://archived.example/");
     }
 }

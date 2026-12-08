@@ -131,6 +131,10 @@ impl Profiles {
         (saved, self.next)
     }
 
+    pub(super) fn last_id(&self) -> ProfileId {
+        self.next
+    }
+
     fn next_id(&mut self) -> ProfileId {
         self.next = self.next.max(self.list.iter().map(|p| p.id).max().unwrap_or(0)) + 1;
         self.next
@@ -331,11 +335,9 @@ pub fn pick(opened: Opened, space: Option<ProfileId>, p: &Profiles, support: Sup
     match opened {
         Opened::User => space(),
         Opened::SignIn => Choice::Main,
-        Opened::Popup(opener) => match opener.and_then(|id| p.get(id)) {
-            None => Choice::Main,
-            Some(o) if o.temporary && !support.shared_temporary => Choice::NewTemporary,
-            Some(o) => Choice::Profile(o.id),
-        },
+        // The engine creates a popup in its opener's native store, including an
+        // ephemeral WKWebsiteDataStore that cannot be selected for an independent tab.
+        Opened::Popup(opener) => p.existing(opener).map_or(Choice::Main, Choice::Profile),
         Opened::Agent { choice: Some(choice), .. } => choice,
         Opened::Agent { separate: true, own, .. } => match p.existing(own) {
             Some(own) if support.shared_temporary => Choice::Profile(own),
@@ -587,8 +589,7 @@ mod tests {
         assert_eq!(pick(Opened::Popup(Some(japan)), Some(work), &p, BOTH), Choice::Profile(japan));
         assert_eq!(pick(Opened::Popup(None), Some(work), &p, BOTH), Choice::Main);
         assert_eq!(pick(Opened::Popup(Some(temp)), None, &p, BOTH), Choice::Profile(temp));
-        // On macOS a temporary tab's popup gets a temporary profile of its own, never main.
-        assert_eq!(pick(Opened::Popup(Some(temp)), None, &p, MAC), Choice::NewTemporary);
+        assert_eq!(pick(Opened::Popup(Some(temp)), None, &p, MAC), Choice::Profile(temp));
         // The agent: what it asked for, else its separate sign-in, else the space's default.
         assert_eq!(pick(agent(Some(Choice::Main), false, None), Some(work), &p, BOTH), Choice::Main);
         assert_eq!(pick(agent(Some(Choice::Profile(japan)), true, Some(temp)), None, &p, BOTH), Choice::Profile(japan));

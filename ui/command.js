@@ -26,6 +26,7 @@ const MAX_ITEMS = 10; // what fits in the bar's tallest window
 const MAX_TAB_RESULTS = 7;
 const MAX_TAB_RESULTS_WITH_PAGES = 4;
 const MAX_ACTIONS = 3;
+const QUERY_DELAY_MS = 45;
 // With nothing typed: how many of each group.
 const EMPTY_LIMITS = { tabs: 2, bookmarks: 2, recent: 1, actions: 3 };
 // The window's tallest (COMMAND_MAX_HEIGHT_DIP in src/browser.rs), and what goes in it:
@@ -54,11 +55,15 @@ const chip = (key) => (MAC && MAC_CHIPS[key]) || key;
 let open = false;
 let mode = "current"; // "newTab": results open in a new tab; "current": in the active tab; "archive"
 let tabs = [];
+let openUrls = new Set();
 let activeId = null;
 let initialText = "";
 let suggestions = []; // from the host: bookmarks and history, or archived tabs
+let emptySuggestions = [];
 let actions = []; // from the host: what can be run from here
-let seq = 0; // the latest query sent; older answers are ignored
+let seq = 0; // edits invalidate older answers before the next request is sent
+let queryTimer;
+let lastQueryText = "";
 let items = []; // the rows that can be chosen, in order
 let rowEls = []; // their elements (group headings sit between them)
 let selected = 0;
@@ -81,11 +86,13 @@ host.addEventListener("message", (event) => {
     open = true;
     mode = msg.mode;
     tabs = msg.tabs || [];
+    openUrls = new Set(tabs.map((tab) => tab.url));
     activeId = msg.active;
     initialText = msg.text || "";
     suggestions = msg.suggestions || [];
+    emptySuggestions = suggestions;
     actions = Array.isArray(msg.actions) ? msg.actions : [];
-    seq++;
+    resetQuery(initialText.trim());
     composer.setText(initialText);
     query.placeholder = PLACEHOLDERS[mode] || PLACEHOLDER;
     update(true); // the host sent the suggestions for this text along with it
@@ -100,6 +107,7 @@ host.addEventListener("message", (event) => {
   } else if (msg.type === "suggestions") {
     if (!open || msg.seq !== seq) return;
     suggestions = msg.items || [];
+    if (!lastQueryText) emptySuggestions = suggestions;
     update(true);
   } else if (msg.type === "composerItems") {
     composer.receive(msg);
@@ -110,16 +118,24 @@ host.addEventListener("message", (event) => {
   } else if (msg.type === "closed") {
     // Hidden by now: reset for next time.
     open = false;
+    resetQuery("");
     composer.clear();
     dictation.reset();
     voiceMsg = null;
     renderVoice();
     items = [];
     suggestions = [];
+    emptySuggestions = [];
     actions = [];
     render();
   }
 });
+
+function resetQuery(text) {
+  clearTimeout(queryTimer);
+  lastQueryText = text;
+  return ++seq;
+}
 
 // ------------------------------------------------------------------ results
 
@@ -191,7 +207,8 @@ function update(fromHost = false) {
   items = [];
 
   if (mode === "archive") {
-    for (const s of suggestions.filter((s) => matches(words, s.title, s.url)).slice(0, MAX_ITEMS)) {
+    const pages = text ? suggestions : emptySuggestions;
+    for (const s of pages.filter((s) => matches(words, s.title, s.url)).slice(0, MAX_ITEMS)) {
       items.push({
         kind: "archived",
         key: `a:${s.url}`,
@@ -208,8 +225,7 @@ function update(fromHost = false) {
     // Nothing typed: what you might want, in groups.
     const others = tabs.filter((t) => t.id !== activeId);
     items.push(...others.slice(0, EMPTY_LIMITS.tabs).map((t) => tabItem(t, "Open tabs")));
-    const openUrls = new Set(tabs.map((t) => t.url));
-    const fresh = suggestions.filter((s) => !openUrls.has(s.url));
+    const fresh = emptySuggestions.filter((s) => !openUrls.has(s.url));
     items.push(...fresh.filter((s) => s.kind === "bookmark").slice(0, EMPTY_LIMITS.bookmarks).map((s) => pageItem(s, "Bookmarks")));
     items.push(...fresh.filter((s) => s.kind === "history").slice(0, EMPTY_LIMITS.recent).map((s) => pageItem(s, "Recent")));
     items.push(...actions.slice(0, EMPTY_LIMITS.actions).map((a) => actionItem(a, "Actions")));
@@ -244,7 +260,6 @@ function update(fromHost = false) {
           icon: ICONS.agent,
         });
       }
-      const openUrls = new Set(tabs.map((t) => t.url));
       // Answers to an older query still match as long as every word does.
       const pages = suggestions.filter((s) => !openUrls.has(s.url) && s.url !== goUrl && matches(words, s.title, s.url));
       const found = actions.filter((a) => matches(words, a.label, a.detail || "")).slice(0, MAX_ACTIONS);
@@ -257,10 +272,14 @@ function update(fromHost = false) {
     }
   }
   while (items.length && !fitsHeight(items)) items.pop();
-  // Ask the host for what matches (in the archive, an empty box lists the newest).
-  if (!fromHost && open && (text || mode === "archive")) {
-    seq++;
-    send("query", { text, seq });
+  // The local rows respond immediately. Send only the latest edit after a short pause.
+  if (!fromHost && open && text !== lastQueryText) {
+    const request = resetQuery(text);
+    if (mode === "archive" || (text && text !== initialText.trim())) {
+      queryTimer = setTimeout(() => {
+        if (open && seq === request) send("query", { text, seq: request });
+      }, QUERY_DELAY_MS);
+    }
   }
   const kept = keep ? items.findIndex((i) => i.key === keep) : -1;
   selected = kept >= 0 ? kept : 0;

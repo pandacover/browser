@@ -12,6 +12,8 @@ const $ = (sel) => document.querySelector(sel);
 const backBtn = $("#back");
 const forwardBtn = $("#forward");
 const reloadBtn = $("#reload");
+const retryBtn = $("#retry-page");
+const pageError = $("#page-error");
 const address = $("#address");
 const addressText = $("#address-text");
 const addressHost = $("#address-host");
@@ -102,10 +104,15 @@ function render() {
   setTitle(reloadBtn, loading ? "Stop" : keys("Reload (F5)"));
 
   const url = tab?.url || "";
-  const [hostText, pathText] = url ? splitUrl(url) : ["", ""];
+  const error = tab?.error || "";
+  if (reloadBtn.hidden !== !!error) reloadBtn.hidden = !!error;
+  if (retryBtn.hidden !== !error) retryBtn.hidden = !error;
+  setTitle(retryBtn, error ? keys(`${error}. Retry (F5)`) : "");
+  setText(pageError, error);
+  const [hostText, pathText] = url && !error ? splitUrl(url) : ["", ""];
   setText(addressHost, hostText);
   setText(addressPath, pathText);
-  addressText.classList.toggle("empty", !hostText);
+  addressText.classList.toggle("empty", !hostText && !error);
   // A tab in another profile (16) says which, before its site.
   const profile = hostText ? tab?.profile?.name || "" : "";
   setText(addressProfile, profile ? `${profile} · ` : "");
@@ -155,6 +162,7 @@ $("#win-close").addEventListener("click", () => send("close"));
 backBtn.addEventListener("click", () => send("back"));
 forwardBtn.addEventListener("click", () => send("forward"));
 reloadBtn.addEventListener("click", () => send(reloadBtn.classList.contains("loading") ? "stop" : "reload"));
+retryBtn.addEventListener("click", () => send("reload"));
 address.addEventListener("click", () => send("openCommandBar"));
 bookmarkBtn.addEventListener("click", () => send("toggleBookmark"));
 splitBtn.addEventListener("click", () => send("toggleSplit"));

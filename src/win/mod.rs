@@ -19,7 +19,8 @@ pub use login::set_start_at_login;
 pub use files::downloads_dir;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    rc::Rc,
     sync::atomic::{AtomicIsize, Ordering},
     time::Duration,
 };
@@ -50,7 +51,7 @@ use windows::core::{Error, Result};
 use crate::{
     browser::{
         self, Command, Corner, Corners, ENTRY_MESSAGE, Event, FRAME_MESSAGE, MAX_ENTRY_MESSAGE, PageState, ProfileId, Rect, Store, Support,
-        Surface, TabId, TimerId, USER_INPUT_MESSAGE, VoiceInput, WindowAction,
+        Surface, TabId, TabViewId, TimerId, USER_INPUT_MESSAGE, VoiceInput, WindowAction,
     },
     session, voice,
     theme::{Palette, Rgb},
@@ -104,7 +105,7 @@ thread_local! {
 /// any thread; the `HWND` type itself isn't `Send`).
 static MAIN_HWND_ANY: AtomicIsize = AtomicIsize::new(0);
 
-pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
+pub fn run(urls: Vec<String>, hidden: bool) -> std::result::Result<(), Box<dyn std::error::Error>> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -161,9 +162,6 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         );
         apply_to_window(hwnd, &palette);
 
-        let mut urls: Vec<String> = std::env::args().skip(1).collect();
-        // Started at login so routines can run: no window until the user opens it (19).
-        let hidden = crate::agent::routines::take_background(&mut urls);
         let host = Host::new(hwnd, &palette)?;
         // Puts the window back where it was last time (if the session is restored).
         let maximized = browser::start(host, urls, palette)?;
@@ -253,7 +251,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
+                let close = match browser::prepare_quit() {
+                    Ok(()) => true,
+                    Err(error) => {
+                        let message = format!("{error}\n\nClose Browser anyway?");
+                        MessageBoxW(Some(hwnd), &HSTRING::from(message), w!("Browser storage"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES
+                    }
+                };
+                if close {
+                    let _ = DestroyWindow(hwnd);
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -293,6 +300,10 @@ pub fn wake_any_thread() {
     }
 }
 
+pub fn allow_launch_foreground(pid: u32) {
+    unsafe { let _ = AllowSetForegroundWindow(pid); }
+}
+
 /// Window commands from the UI. They aren't posted as messages because WebView2 can swallow
 /// posted WM_SYSCOMMANDs while it moves focus into a page.
 pub fn run_window_actions(actions: Vec<WindowAction>) {
@@ -329,7 +340,7 @@ pub fn fatal(msg: &str) {
 }
 
 /// Start the shared WebView2 environment; `Event::EnvironmentReady` follows.
-pub fn start_environment() -> Res<()> {
+pub fn start_environment(generation: u64) -> Res<()> {
     let user_data = session::user_data_dir();
     let options = CoreWebView2EnvironmentOptions::default();
     unsafe {
@@ -345,8 +356,23 @@ pub fn start_environment() -> Res<()> {
         options.set_additional_browser_arguments("--disable-features=CalculateNativeWinOcclusion".to_string());
     }
     let options: ICoreWebView2EnvironmentOptions = options.into();
-    let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|hr, env| {
-        browser::post(Event::EnvironmentReady(hr.and_then(|_| env.ok_or_else(|| Error::from(E_POINTER))).map_err(|e| {
+    let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
+        let ready = hr.and_then(|_| env.ok_or_else(|| Error::from(E_POINTER))).and_then(|env| {
+            let env5 = env.cast::<ICoreWebView2Environment5>()?;
+            let mut token = 0;
+            unsafe {
+                env5.add_BrowserProcessExited(
+                    &BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
+                        // The Browser ignores stale generations and is already gone at shutdown.
+                        browser::post(Event::BrowserProcessExited(generation));
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
+            Ok(env)
+        });
+        browser::post(Event::EnvironmentReady(generation, ready.map_err(|e| {
             format!(
                 "Could not start the Microsoft Edge WebView2 runtime.\n\n{e}\n\n\
                  Install it from https://developer.microsoft.com/microsoft-edge/webview2/"
@@ -586,33 +612,28 @@ impl Host {
 
     /// Start creating a webview in `parent` (a tab's own host window, if `tab_host`), in
     /// profile `store`; `make` turns the result into the event to post.
-    fn create_view(&self, parent: HWND, tab_host: bool, store: &Store, make: impl Fn(Res<View>) -> Event + 'static) -> Res<()> {
-        let destroy = |host: HWND| unsafe {
-            let _ = DestroyWindow(host);
-        };
+    fn create_view(&self, parent: HWND, tab_host: bool, store: &Store, make: impl FnOnce(Res<View>) -> Event + 'static) -> Res<()> {
+        let host = tab_host.then(|| TabHost(parent));
         let Some(env) = &self.env else {
-            if tab_host {
-                destroy(parent);
-            }
-            return Ok(());
+            return Err("WebView2 is not ready".into());
         };
-        let host = tab_host.then_some(parent);
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
-            let view = hr.and_then(|_| c.ok_or_else(|| Error::from(E_POINTER))).and_then(|c| View::new(c, host));
-            if let (Err(_), Some(host)) = (&view, host) {
-                destroy(host);
-            }
+            let view = match (hr, c) {
+                (Ok(()), Some(controller)) => View::new(controller, host),
+                (hr, controller) => {
+                    if let Some(controller) = controller {
+                        let _ = unsafe { controller.Close() };
+                    }
+                    Err(hr.err().unwrap_or_else(|| Error::from(E_POINTER)))
+                }
+            };
             browser::post(make(view.map_err(|e| e.to_string())));
             Ok(())
         }));
-        let started = Self::start_controller(env, parent, store, &handler);
-        if let (Err(_), Some(host)) = (&started, host) {
-            destroy(host);
-        }
-        started.map_err(|e| e.to_string())
+        Self::start_controller(env, parent, store, &handler).map_err(|e| e.to_string())
     }
 
-    pub fn create_ui_view(&self, surface: Surface, _ui_dir: &str, _background: Rgb) -> Res<()> {
+    pub fn create_ui_view(&self, generation: u64, surface: Surface, _ui_dir: &str, _background: Rgb) -> Res<()> {
         let parent = match surface {
             Surface::Sidebar => self.sidebar_pane,
             Surface::CommandBar => self.command_popup,
@@ -622,24 +643,24 @@ impl Host {
             Surface::Agent => self.panes[0],
             Surface::AgentDock => self.dock_popup,
         };
-        self.create_view(parent, false, &Store::Main, move |view| Event::UiViewReady(surface, view))
+        self.create_view(parent, false, &Store::Main, move |view| Event::UiViewReady(generation, surface, view))
     }
 
     /// A tab's webview, in its profile (16).
-    pub fn create_tab_view(&self, id: TabId, pane: usize, _ui_dir: &str, background: Rgb, store: &Store) -> Res<()> {
+    pub fn create_tab_view(&self, key: TabViewId, pane: usize, _ui_dir: &str, background: Rgb, store: &Store) -> Res<()> {
         let host = frame::create_tab_host(self.panes[pane]).map_err(|e| e.to_string())?;
         frame::set_pane_color(host, background);
-        self.create_view(host, true, store, move |view| Event::TabViewReady(id, view))
+        self.create_view(host, true, store, move |view| Event::TabViewReady(key, view))
     }
 
     /// Move a tab's webview (its host window) into card pane `pane`.
     pub fn move_to_pane(&self, view: &View, pane: usize) -> Res<()> {
-        let Some(host) = view.host else {
-            return unsafe { view.controller.SetParentWindow(self.panes[pane]) }.map_err(|e| e.to_string());
+        let Some(host) = view.host() else {
+            return unsafe { view.controller.native.SetParentWindow(self.panes[pane]) }.map_err(|e| e.to_string());
         };
         unsafe {
             SetParent(host, Some(self.panes[pane])).map_err(|e| e.to_string())?;
-            let _ = view.controller.NotifyParentWindowPositionChanged();
+            let _ = view.controller.native.NotifyParentWindowPositionChanged();
         }
         Ok(())
     }
@@ -716,6 +737,21 @@ impl Host {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
             }
             let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    pub fn foreground_launch(&self) {
+        self.bring_to_front();
+        unsafe {
+            if GetForegroundWindow() != self.hwnd {
+                let _ = FlashWindowEx(&FLASHWINFO {
+                    cbSize: size_of::<FLASHWINFO>() as u32,
+                    hwnd: self.hwnd,
+                    dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                    uCount: 0,
+                    dwTimeout: 0,
+                });
+            }
         }
     }
 
@@ -962,29 +998,80 @@ impl Host {
 
 // ------------------------------------------------------------------ webviews
 
+struct TabHost(HWND);
+
+impl Drop for TabHost {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+struct Controller {
+    native: ICoreWebView2Controller,
+    host: RefCell<Option<TabHost>>,
+    closed: Cell<bool>,
+}
+
+impl Controller {
+    fn close(&self) {
+        if !self.closed.replace(true) {
+            let _ = unsafe { self.native.Close() };
+            self.host.borrow_mut().take();
+        }
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Suppresses the default native window and keeps the engine's request pending until the
+/// browser has created an un-navigated view in the opener's profile.
+pub struct PopupRequest {
+    args: ICoreWebView2NewWindowRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+
+impl PopupRequest {
+    pub fn attach(self, view: &View) -> Res<()> {
+        unsafe { self.args.SetNewWindow(&view.view) }.map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for PopupRequest {
+    fn drop(&mut self) {
+        let _ = unsafe { self.deferral.Complete() };
+    }
+}
+
 /// One WebView2 webview.
 #[derive(Clone)]
 pub struct View {
-    controller: ICoreWebView2Controller,
+    controller: Rc<Controller>,
     view: ICoreWebView2,
-    /// A tab's own window, which its webview fills (`frame::create_tab_host`). The UI
-    /// webviews have none.
-    host: Option<HWND>,
 }
 
 impl View {
-    fn new(controller: ICoreWebView2Controller, host: Option<HWND>) -> Result<View> {
-        let view = unsafe { controller.CoreWebView2()? };
-        Ok(View { controller, view, host })
+    fn new(native: ICoreWebView2Controller, host: Option<TabHost>) -> Result<View> {
+        let controller = Rc::new(Controller { native, host: RefCell::new(host), closed: Cell::new(false) });
+        let view = unsafe { controller.native.CoreWebView2()? };
+        Ok(View { controller, view })
+    }
+
+    fn host(&self) -> Option<HWND> {
+        self.controller.host.borrow().as_ref().map(|host| host.0)
     }
 
     /// Settings and events for the sidebar, a card's toolbar or the command bar.
-    pub fn configure_ui(&self, surface: Surface, ui_dir: &str, background: Rgb) -> Res<()> {
-        self.configure_ui_inner(surface, ui_dir, background).map_err(|e| e.to_string())
+    pub fn configure_ui(&self, generation: u64, surface: Surface, ui_dir: &str, background: Rgb) -> Res<()> {
+        self.configure_ui_inner(generation, surface, ui_dir, background).map_err(|e| e.to_string())
     }
 
-    fn configure_ui_inner(&self, surface: Surface, ui_dir: &str, background: Rgb) -> Result<()> {
-        let (controller, view) = (&self.controller, &self.view);
+    fn configure_ui_inner(&self, generation: u64, surface: Surface, ui_dir: &str, background: Rgb) -> Result<()> {
+        let (controller, view) = (&self.controller.native, &self.view);
+        let post = move |event| browser::post(Event::FromUiView(generation, Box::new(event)));
         unsafe {
             let settings = view.Settings()?;
             settings.SetIsStatusBarEnabled(false)?;
@@ -1014,7 +1101,7 @@ impl View {
                         }
                         let mut msg = PWSTR::null();
                         if args.TryGetWebMessageAsString(&mut msg).is_ok() {
-                            browser::post(Event::UiMessage(surface, take_pwstr(msg)));
+                            post(Event::UiMessage(surface, take_pwstr(msg)));
                         }
                     }
                     Ok(())
@@ -1024,14 +1111,14 @@ impl View {
 
             // The UI webview must only ever show our own pages; anything else opens as a tab.
             view.add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(|_, args| {
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
                         let mut uri = PWSTR::null();
                         args.Uri(&mut uri)?;
                         let uri = take_pwstr(uri);
                         if !uri.starts_with(UI_ORIGIN) {
                             args.SetCancel(true)?;
-                            browser::post(Event::OpenInNewTab(uri));
+                            post(Event::OpenInNewTab(uri));
                         }
                     }
                     Ok(())
@@ -1039,30 +1126,44 @@ impl View {
                 &mut token,
             )?;
             view.add_NewWindowRequested(
-                &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+                &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
                         let mut uri = PWSTR::null();
                         args.Uri(&mut uri)?;
                         args.SetHandled(true)?;
-                        browser::post(Event::OpenInNewTab(take_pwstr(uri)));
+                        post(Event::OpenInNewTab(take_pwstr(uri)));
                     }
                     Ok(())
                 })),
                 &mut token,
             )?;
 
+            view.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                        args.ProcessFailedKind(&mut kind)?;
+                        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                            post(Event::UiRendererExited(surface));
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
             register_accelerators(controller)?;
         }
         Ok(())
     }
 
     /// Settings and events for a tab's webview.
-    pub fn configure_tab(&self, id: TabId, ui_dir: &str) -> Res<()> {
-        self.configure_tab_inner(id, ui_dir).map_err(|e| e.to_string())
+    pub fn configure_tab(&self, key: TabViewId, ui_dir: &str) -> Res<()> {
+        self.configure_tab_inner(key, ui_dir).map_err(|e| e.to_string())
     }
 
-    fn configure_tab_inner(&self, id: TabId, ui_dir: &str) -> Result<()> {
-        let (controller, view) = (&self.controller, &self.view);
+    fn configure_tab_inner(&self, key: TabViewId, ui_dir: &str) -> Result<()> {
+        let id = key.tab;
+        let (controller, view) = (&self.controller.native, &self.view);
         unsafe {
             // Lets the built-in new tab page load; DENY_CORS keeps web pages from reading it.
             view.cast::<ICoreWebView2_3>()?.SetVirtualHostNameToFolderMapping(
@@ -1075,13 +1176,13 @@ impl View {
                 let _ = s4.SetIsPasswordAutosaveEnabled(true);
                 let _ = s4.SetIsGeneralAutofillEnabled(true);
             }
-            register_tab_events(id, view)?;
+            register_tab_events(key, view)?;
             files::register_downloads(id, view)?;
             register_accelerators(controller)?;
             let mut token = 0i64;
             controller.add_GotFocus(
                 &FocusChangedEventHandler::create(Box::new(move |_, _| {
-                    browser::post(Event::TabFocused(id));
+                    key.post(Event::TabFocused(id));
                     Ok(())
                 })),
                 &mut token,
@@ -1095,7 +1196,11 @@ impl View {
     }
 
     pub fn reload(&self) {
-        let _ = unsafe { self.view.Reload() };
+        let _ = self.try_reload();
+    }
+
+    pub fn try_reload(&self) -> Res<()> {
+        unsafe { self.view.Reload() }.map_err(|e| e.to_string())
     }
 
     pub fn stop(&self) {
@@ -1112,14 +1217,14 @@ impl View {
 
     /// Bounds relative to the webview's pane (or popup).
     pub fn set_bounds(&self, r: Rect) {
-        let Some(host) = self.host else {
-            let _ = unsafe { self.controller.SetBounds(to_rect(r)) };
+        let Some(host) = self.host() else {
+            let _ = unsafe { self.controller.native.SetBounds(to_rect(r)) };
             return;
         };
         let (w, h) = (r.width().max(0), r.height().max(0));
         unsafe {
             let _ = SetWindowPos(host, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            let _ = self.controller.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
+            let _ = self.controller.native.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
         }
     }
 
@@ -1128,20 +1233,20 @@ impl View {
     pub fn set_visible(&self, visible: bool) {
         unsafe {
             if visible {
-                let _ = self.controller.SetIsVisible(true);
+                let _ = self.controller.native.SetIsVisible(true);
             }
-            if let Some(host) = self.host {
+            if let Some(host) = self.host() {
                 let _ = ShowWindow(host, if visible { SW_SHOWNA } else { SW_HIDE });
             }
             if !visible {
-                let _ = self.controller.SetIsVisible(false);
+                let _ = self.controller.native.SetIsVisible(false);
             }
         }
     }
 
     /// Put a tab underneath the other tabs in its pane, so one still on screen stays on top.
     pub fn send_to_back(&self) {
-        if let Some(host) = self.host {
+        if let Some(host) = self.host() {
             unsafe {
                 let _ = SetWindowPos(
                     host,
@@ -1157,23 +1262,18 @@ impl View {
     }
 
     pub fn set_background(&self, rgb: Rgb) {
-        set_background(&self.controller, rgb);
-        if let Some(host) = self.host {
+        set_background(&self.controller.native, rgb);
+        if let Some(host) = self.host() {
             frame::set_pane_color(host, rgb);
         }
     }
 
     pub fn focus(&self) {
-        let _ = unsafe { self.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+        let _ = unsafe { self.controller.native.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
     }
 
     pub fn close(&self) {
-        unsafe {
-            let _ = self.controller.Close();
-            if let Some(host) = self.host {
-                let _ = DestroyWindow(host);
-            }
-        }
+        self.controller.close();
     }
 
     /// The page receives it as a `message` event whose `data` is the parsed JSON.
@@ -1186,7 +1286,7 @@ impl View {
     }
 
     /// Run a script and post `event(id, result)`, the result as JSON.
-    pub fn eval_with_result(&self, js: &str, id: TabId, event: fn(TabId, String) -> Event) {
+    pub fn eval_with_result(&self, js: &str, id: TabId, event: impl Fn(TabId, String) -> Event + 'static) {
         let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, result| {
             if hr.is_ok() {
                 browser::post(event(id, result));
@@ -1293,10 +1393,10 @@ impl View {
     }
 
     /// Freeze the page; `Event::TabSuspended` follows. False if it couldn't be asked.
-    pub fn try_suspend(&self, id: TabId) -> bool {
+    pub fn try_suspend(&self, key: TabViewId) -> bool {
         let Ok(v3) = self.view.cast::<ICoreWebView2_3>() else { return false };
         let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
-            browser::post(Event::TabSuspended(id, hr.is_ok() && ok));
+            key.post(Event::TabSuspended(key.tab, hr.is_ok() && ok));
             Ok(())
         }));
         unsafe { v3.TrySuspend(&handler) }.is_ok()
@@ -1309,7 +1409,7 @@ impl View {
 
     /// Keeps dropdowns, tooltips and IME windows positioned correctly.
     pub fn notify_parent_moved(&self) {
-        let _ = unsafe { self.controller.NotifyParentWindowPositionChanged() };
+        let _ = unsafe { self.controller.native.NotifyParentWindowPositionChanged() };
     }
 }
 
@@ -1319,26 +1419,27 @@ fn set_background(controller: &ICoreWebView2Controller, (r, g, b): Rgb) {
     }
 }
 
-unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
+unsafe fn register_tab_events(key: TabViewId, view: &ICoreWebView2) -> Result<()> {
+    let id = key.tab;
     let mut token = 0i64;
     unsafe {
         view.add_SourceChanged(
             &SourceChangedEventHandler::create(Box::new(move |_, _| {
-                browser::post(Event::TabUpdated(id));
+                key.post(Event::TabUpdated(id));
                 Ok(())
             })),
             &mut token,
         )?;
         view.add_DocumentTitleChanged(
             &DocumentTitleChangedEventHandler::create(Box::new(move |_, _| {
-                browser::post(Event::TabUpdated(id));
+                key.post(Event::TabUpdated(id));
                 Ok(())
             })),
             &mut token,
         )?;
         view.add_HistoryChanged(
             &HistoryChangedEventHandler::create(Box::new(move |_, _| {
-                browser::post(Event::TabUpdated(id));
+                key.post(Event::TabUpdated(id));
                 Ok(())
             })),
             &mut token,
@@ -1352,26 +1453,31 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
                         uri = take_pwstr(s);
                     }
                 }
-                browser::post(Event::TabNavigating(id, uri));
+                key.post(Event::TabNavigating(id, uri));
                 Ok(())
             })),
             &mut token,
         )?;
         view.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
-                browser::post(Event::TabLoaded(id));
+                key.post(Event::TabLoaded(id));
                 Ok(())
             })),
             &mut token,
         )?;
-        // Popups and target=_blank links open as tabs, in this tab's profile (16).
+        // Let WebView2 preserve the native WindowProxy, named targets and noopener policy.
         view.add_NewWindowRequested(
             &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut uri = PWSTR::null();
-                    args.Uri(&mut uri)?;
                     args.SetHandled(true)?;
-                    browser::post(Event::PopupFromTab(id, take_pwstr(uri)));
+                    args.Uri(&mut uri)?;
+                    let mut uri = take_pwstr(uri);
+                    if uri.is_empty() {
+                        uri = "about:blank".into();
+                    }
+                    let deferral = args.GetDeferral()?;
+                    browser::post(Event::PopupRequested(key, uri, PopupRequest { args, deferral }));
                 }
                 Ok(())
             })),
@@ -1379,7 +1485,7 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
         )?;
         view.add_WindowCloseRequested(
             &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-                browser::post(Event::TabCloseRequested(id));
+                key.post(Event::TabCloseRequested(id));
                 Ok(())
             })),
             &mut token,
@@ -1393,15 +1499,15 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
                     let mut msg = PWSTR::null();
                     let text = args.TryGetWebMessageAsString(&mut msg).is_ok().then(|| take_pwstr(msg));
                     if let Some(m) = text.as_ref().filter(|m| m.starts_with(FRAME_MESSAGE) && m.len() < 40) {
-                        browser::post(Event::TabFramed(m.clone()));
+                        key.post(Event::TabFramed(m.clone()));
                         return Ok(());
                     }
                     if text.as_deref() == Some(USER_INPUT_MESSAGE) {
-                        browser::post(Event::TabUserInput(id));
+                        key.post(Event::TabUserInput(id));
                         return Ok(());
                     }
                     if let Some(rest) = text.as_ref().and_then(|m| m.strip_prefix(ENTRY_MESSAGE)).filter(|r| r.len() <= MAX_ENTRY_MESSAGE) {
-                        browser::post(Event::PageEntry(id, rest.to_string()));
+                        key.post(Event::PageEntry(id, rest.to_string()));
                         return Ok(());
                     }
                     let mut source = PWSTR::null();
@@ -1417,7 +1523,7 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
                             }
                         };
                         let event = if source == SETTINGS_URL { Event::SettingsMessage(id, msg) } else { Event::NewTabMessage(id, msg) };
-                        browser::post(event);
+                        key.post(event);
                     }
                 }
                 Ok(())
@@ -1427,7 +1533,7 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
         add_ask_to_context_menu(id, view)?;
         view.add_ContainsFullScreenElementChanged(
             &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |_, _| {
-                browser::post(Event::TabFullscreenChanged(id));
+                key.post(Event::TabFullscreenChanged(id));
                 Ok(())
             })),
             &mut token,
@@ -1440,7 +1546,7 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
                     if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
                         || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
                     {
-                        browser::post(Event::TabCrashed(id));
+                        key.post(Event::TabCrashed(id));
                     }
                 }
                 Ok(())
@@ -1450,14 +1556,14 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
         if let Ok(v8) = view.cast::<ICoreWebView2_8>() {
             v8.add_IsDocumentPlayingAudioChanged(
                 &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |_, _| {
-                    browser::post(Event::TabUpdated(id));
+                    key.post(Event::TabUpdated(id));
                     Ok(())
                 })),
                 &mut token,
             )?;
             v8.add_IsMutedChanged(
                 &IsMutedChangedEventHandler::create(Box::new(move |_, _| {
-                    browser::post(Event::TabUpdated(id));
+                    key.post(Event::TabUpdated(id));
                     Ok(())
                 })),
                 &mut token,
@@ -1466,7 +1572,7 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
         if let Ok(v15) = view.cast::<ICoreWebView2_15>() {
             v15.add_FaviconChanged(
                 &FaviconChangedEventHandler::create(Box::new(move |_, _| {
-                    browser::post(Event::TabUpdated(id));
+                    key.post(Event::TabUpdated(id));
                     Ok(())
                 })),
                 &mut token,

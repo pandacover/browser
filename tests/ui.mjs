@@ -107,6 +107,7 @@ const settled = (page) => page.waitForFunction(() => !document.querySelector(".e
 const bar = await newPage("command.html", 680, 640);
 const kinds = () => bar.evaluate(() => items.map((i) => i.kind));
 const type = (text) => bar.evaluate((t) => { query.value = t; query.dispatchEvent(new Event("input")); }, text);
+const waitForQuery = (text) => bar.waitForFunction((text) => window.__sent.some((m) => m.cmd === "query" && m.text === text), text);
 const tabs = [
   { id: 1, title: "Example Domain", url: "https://example.com/", favicon: "" },
   { id: 2, title: "Example Org", url: "https://example.org/", favicon: "" },
@@ -131,6 +132,7 @@ await check("Ctrl+L on the current page lists nothing but the address", async ()
 await check("typing an address lists the go item and matching tabs, and asks the host (e2e expects go,tab)", async () => {
   await type("example.org");
   eq(await kinds(), ["go", "tab"]);
+  await waitForQuery("example.org");
   const q = await lastSent(bar, "query");
   eq(q.text, "example.org");
 });
@@ -271,6 +273,7 @@ await check("archive mode lists archived tabs, filters, and restores", async () 
   eq(await bar.evaluate(() => items[0].hint), "Archived 2 h ago");
   await type("beta");
   eq(await kinds(), ["archived"]);
+  await waitForQuery("beta");
   eq((await lastSent(bar, "query")).text, "beta");
   await bar.evaluate(() => document.querySelector("#form").requestSubmit());
   eq((await lastSent(bar, "restore")).url, "https://b.example/");
@@ -281,6 +284,41 @@ await check("an empty archive says so", async () => {
   await deliver(bar, { type: "open", mode: "archive", text: "", active: 1, tabs, suggestions: [] });
   eq(await bar.evaluate(() => document.querySelectorAll("#results .empty").length), 1);
   await deliver(bar, { type: "closed" });
+});
+
+await check("rapid command edits coalesce and invalidate older replies immediately", async () => {
+  const defaultBookmark = { kind: "bookmark", title: "Default", url: "https://default.example/" };
+  await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [defaultBookmark] });
+  await type("initial");
+  await waitForQuery("initial");
+  const old = await lastSent(bar, "query");
+  const count = (await sent(bar)).filter((m) => m.cmd === "query").length;
+  await bar.evaluate((seq) => {
+    for (const text of ["m", "ma", "manual", "manual "]) {
+      query.value = text;
+      query.dispatchEvent(new Event("input"));
+    }
+    window.__deliver({ type: "suggestions", seq, items: [
+      { kind: "history", title: "Manual", url: "https://old.example/manual" },
+    ] });
+  }, old.seq);
+  eq(await kinds(), ["go", "ask"], "local rows render and the old response is ignored");
+  await waitForQuery("manual");
+  eq((await sent(bar)).filter((m) => m.cmd === "query").slice(count).map((m) => m.text), ["manual"]);
+  const manual = await lastSent(bar, "query");
+  await deliver(bar, { type: "suggestions", seq: manual.seq, items: [
+    { kind: "history", title: "Manual", url: "https://history.example/manual" },
+  ] });
+  await type("");
+  eq(await bar.evaluate(() => items.filter((i) => i.kind === "bookmark" || i.kind === "history").map((i) => i.label)), ["Default"]);
+  await bar.evaluate(() => {
+    query.value = "pending edit";
+    query.dispatchEvent(new Event("input"));
+    window.__deliver({ type: "closed" });
+  });
+  // Wait out the debounce to catch work queued by the old command session.
+  await bar.waitForTimeout(120);
+  eq((await sent(bar)).filter((m) => m.cmd === "query").slice(count).map((m) => m.text), ["manual"]);
 });
 
 // ------------------------------------------------------------------ command bar: voice
@@ -379,6 +417,37 @@ await check("sidebar says ready", async () => eq((await sent(ui))[0].cmd, "ready
 await check("pinned tabs sit above the today line, today tabs below", async () => {
   await deliver(ui, baseState);
   eq(await order(), ["1", "2", "today", "3", "4", "5"]);
+});
+
+await check("sidebar metadata updates one existing row and its menu data", async () => {
+  const grouped = {
+    ...baseState, tabGroups: ["Review"], collapsedTabGroups: ["Review"],
+    tabs: baseState.tabs.map((t) => t.id === 4 ? { ...t, group: "Review" } : t),
+  };
+  await deliver(ui, grouped);
+  const originalOrder = await order();
+  const updated = {
+    id: 4, title: "Updated tab", url: "https://updated.example/",
+    loading: true, audible: true, profile: { name: "Work", initial: "W", color: "#e5484d" },
+  };
+  const result = await ui.evaluate((tab) => {
+    const row = document.querySelector('.tab[data-id="4"]');
+    const observer = new MutationObserver(() => {});
+    observer.observe(document.querySelector("#tabs"), { attributes: true, childList: true, subtree: true });
+    window.__deliver({ type: "tabMetadata", space: 1, tabs: [tab] });
+    const onlyTarget = observer.takeRecords().every(({ target }) => row.contains(target));
+    observer.disconnect();
+    return [
+      row === document.querySelector('.tab[data-id="4"]'), onlyTarget, row.hidden,
+      row.classList.contains("split-partner"), row.classList.contains("loading"), row.classList.contains("audible"),
+      row.querySelector(".tab-title").textContent, row.querySelector(".tab-profile").textContent, findTab(4).url,
+    ];
+  }, updated);
+  eq(result, [true, true, true, true, true, true, "Updated tab", "W", "https://updated.example/"]);
+  eq(await order(), originalOrder);
+  await deliver(ui, { type: "tabMetadata", space: 2, tabs: [{ ...updated, title: "Other space" }] });
+  eq(await ui.locator('.tab[data-id="4"] .tab-title').textContent(), "Updated tab");
+  await deliver(ui, baseState);
 });
 
 await check("sidebar: group headings, creation, assignment, rename and ungroup", async () => {
@@ -1221,6 +1290,18 @@ await check("toolbar buttons send their commands, Split and Agent included", asy
   for (const sel of ["#toggle-sidebar", "#back", "#reload", "#address", "#bookmark", "#split", "#agent-button", "#win-min", "#win-max", "#win-close"]) await bar1.click(sel);
   eq((await sent(bar1)).map((m) => m.cmd),
     ["toggleSidebar", "back", "reload", "openCommandBar", "toggleBookmark", "toggleSplit", "toggleAgent", "minimize", "maximize", "close"]);
+});
+
+await check("toolbar shows a retry action when a tab cannot open", async () => {
+  await bar1.evaluate(() => (window.__sent.length = 0));
+  await deliver(bar1, { ...toolbarState, tab: { ...toolbarState.tab, error: "Could not open page" } });
+  eq(await bar1.locator("#page-error").textContent(), "Could not open page");
+  eq(await bar1.locator("#retry-page").isVisible(), true);
+  eq(await bar1.locator("#reload").isVisible(), false);
+  await bar1.click("#retry-page");
+  eq((await sent(bar1)).map((message) => message.cmd), ["reload"]);
+  await deliver(bar1, toolbarState);
+  eq(await bar1.locator("#retry-page").isVisible(), false);
 });
 
 await check("toolbar Agent button: off, open, busy (pulsing dot), needs you (gradient border), one fixed width", async () => {
