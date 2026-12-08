@@ -14,16 +14,24 @@
 //! Saved chats hold what pages said (email subjects, documents), so they follow the user's
 //! retention setting, and deleting one removes its files.
 
-use std::path::PathBuf;
+use std::{
+    collections::VecDeque,
+    io::{self, ErrorKind},
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use sha2::{Digest, Sha256};
 
 use base64::Engine;
 use serde_json::{Value, json};
 
 use super::{
     Chat, Row, RowKind, StepState,
-    types::{Item, Provider, ToolOutput, ToolResult},
+    types::{Item, Provider, RunOutcome, ToolOutput, ToolResult},
 };
-use crate::session::write_atomic;
+use crate::session::try_write_atomic;
 
 /// How long chats are kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,31 +119,52 @@ pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// What the model was told about calls the browser closed on.
-pub const CLOSED_CALL: &str = "The browser was closed before this ran.";
-/// The row a chat the browser closed mid-task gets.
-pub const CLOSED_ROW: &str = "Stopped: the browser closed.";
+/// A snapshot written before dispatch cannot tell which unanswered calls ran after that save.
+pub const CLOSED_CALL: &str = "The browser closed before this call's result was saved. Its effect may be unknown. Verify before repeating any write.";
+pub const CLOSED_ROW: &str = "The browser closed during this task. Check for unconfirmed effects before continuing.";
 
-/// A chat that was running when the browser closed: its open calls get results (so the history
-/// is valid for both providers), steps still running are marked failed, and a row offers
-/// Continue. Nothing runs by itself. Returns whether it was running.
 pub fn settle(chat: &mut Chat, next_row: &mut u64) -> bool {
     if !chat.running {
         return false;
     }
     chat.running = false;
+    chat.terminal = Some((RunOutcome::Stopped, CLOSED_ROW.into()));
+    let mut unresolved = 0;
+    let mut settled_rows = std::collections::HashMap::new();
+    for id in chat.open_calls.clone() {
+        if chat.results.iter().any(|r| r.call_id == id) {
+            continue;
+        }
+        let unknown = chat.effect_candidates.as_ref().is_none_or(|calls| calls.contains(&id));
+        if unknown {
+            unresolved += 1;
+        }
+        let (state, reason) = if unknown {
+            (StepState::Unknown, CLOSED_CALL)
+        } else {
+            (StepState::Skipped, "The browser closed before this read's result was saved.")
+        };
+        if let Some(&row) = chat.call_rows.get(&id) {
+            settled_rows.insert(row, (state, reason));
+        }
+        chat.add_result(ToolResult::error(&id, reason));
+    }
+    chat.unknown_effects += unresolved;
     chat.close_calls(CLOSED_CALL);
     for r in &mut chat.rows {
-        if let RowKind::Step { state: state @ StepState::Running, .. } = &mut r.kind {
-            *state = StepState::Failed;
-            r.detail = "The browser closed.".into();
+        if let RowKind::Step { state, undo: _ } = &mut r.kind && *state == StepState::Running {
+            let (next, reason) = settled_rows.get(&r.id).copied().unwrap_or((StepState::Unknown, CLOSED_CALL));
+            *state = next;
+            r.detail = reason.into();
         }
     }
     *next_row += 1;
-    chat.rows.push(Row { id: *next_row, kind: RowKind::Resume, text: CLOSED_ROW.into(), detail: String::new() });
+    let detail = if unresolved == 0 { String::new() } else { format!("{unresolved} call(s) had no saved result.") };
+    chat.rows.push(Row { id: *next_row, kind: RowKind::Resume, text: CLOSED_ROW.into(), detail });
     true
 }
 
+#[derive(Clone)]
 pub struct ChatStore {
     dir: PathBuf,
 }
@@ -157,59 +186,80 @@ impl ChatStore {
         self.dir.join("index.json")
     }
 
-    /// The saved chats, newest first. Rebuilt from the chat files if the index is missing or
-    /// damaged; an entry whose file is gone is dropped.
-    pub fn index(&self) -> Vec<Entry> {
-        let parsed = std::fs::read_to_string(self.index_path())
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Entry::from_json).collect::<Vec<_>>()));
-        let mut entries = match parsed {
-            Some(list) => list.into_iter().filter(|e| self.chat_path(e.id).is_file()).collect(),
-            None => self.rebuild(),
+    /// The index is a cache. Recover files committed before an interrupted index update.
+    pub fn index(&self) -> io::Result<Vec<Entry>> {
+        let index = self.index_path();
+        let parsed = match std::fs::read_to_string(&index) {
+            Ok(text) => serde_json::from_str::<Value>(&text).ok().and_then(|v| {
+                v.as_array()?.iter().map(Entry::from_json).collect::<Option<Vec<_>>>()
+            }),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
         };
-        entries.sort_by(|a, b| b.updated.cmp(&a.updated));
-        entries
+        let index_time = if parsed.is_some() { std::fs::metadata(&index)?.modified().ok() } else { None };
+        let mut cached: std::collections::HashMap<_, _> = parsed.into_iter().flatten().enumerate().map(|(i, e)| (e.id, (i + 1, e))).collect();
+        let mut entries = Vec::new();
+        let dir = match std::fs::read_dir(&self.dir) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        for file in dir {
+            let file = file?;
+            let name = file.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".json")).and_then(|s| s.parse::<u64>().ok()) else { continue };
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                continue;
+            }
+            if let Some(cached_entry) = cached.remove(&id)
+                && index_time.zip(metadata.modified().ok()).is_some_and(|(index, chat)| index > chat)
+            {
+                entries.push(cached_entry);
+            } else if let Ok(v) = serde_json::from_str::<Value>(&std::fs::read_to_string(file.path())?)
+                && v["id"].as_u64() == Some(id)
+                && let Some(provider) = v["provider"].as_str().and_then(Provider::from_name)
+            {
+                entries.push((0, Entry {
+                    id,
+                    title: v["title"].as_str().unwrap_or_default().into(),
+                    provider,
+                    model: v["model"].as_str().unwrap_or_default().into(),
+                    updated: v["updated"].as_u64().unwrap_or(0),
+                    rows: v["rows"].as_array().map_or(0, Vec::len),
+                }));
+            }
+        }
+        entries.sort_by_key(|(rank, e)| (std::cmp::Reverse(e.updated), *rank, std::cmp::Reverse(e.id)));
+        Ok(entries.into_iter().map(|(_, e)| e).collect())
     }
 
-    /// Every chat file that reads, as index entries.
-    fn rebuild(&self) -> Vec<Entry> {
-        let Ok(dir) = std::fs::read_dir(&self.dir) else { return Vec::new() };
-        dir.flatten()
-            .filter_map(|f| {
-                let name = f.file_name().into_string().ok()?;
-                let id: u64 = name.strip_suffix(".json")?.parse().ok()?;
-                let v: Value = serde_json::from_str(&std::fs::read_to_string(f.path()).ok()?).ok()?;
-                let chat = chat_from_json(&v, |_| None)?;
-                (chat.id == id).then(|| entry(&chat, v["updated"].as_u64().unwrap_or(0)))
-            })
-            .collect()
+    fn write_index(&self, entries: &[Entry]) -> io::Result<()> {
+        try_write_atomic(&self.index_path(), Value::Array(entries.iter().map(Entry::to_json).collect()).to_string())
     }
 
-    fn write_index(&self, entries: &[Entry]) {
-        write_atomic(&self.index_path(), Value::Array(entries.iter().map(Entry::to_json).collect()).to_string());
-    }
-
-    /// Write a chat (and any screenshot not written yet), and put it first in the index.
-    pub fn save(&self, chat: &Chat, updated: u64) {
+    /// Write screenshots first, then publish the chat and update its index entry.
+    pub fn save(&self, chat: &Chat, updated: u64) -> io::Result<Vec<Entry>> {
+        let mut entries = self.index()?;
         let shots = self.shots_dir(chat.id);
-        let mut store_shot = |call_id: &str, base64: &str| -> String {
-            let name = shot_name(call_id);
+        let mut error = Ok(());
+        let mut v = chat_to_json(chat, &mut |call_id, data| {
+            let name = shot_name(call_id, data);
             let path = shots.join(&name);
-            if !path.exists() {
-                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(base64) {
-                    write_atomic(&path, bytes);
-                }
+            if error.is_ok() && !path.is_file() {
+                error = base64::engine::general_purpose::STANDARD.decode(data)
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
+                    .and_then(|bytes| try_write_atomic(&path, bytes));
             }
             name
-        };
-        let mut v = chat_to_json(chat, &mut store_shot);
+        });
+        error?;
         v["updated"] = json!(updated);
-        write_atomic(&self.chat_path(chat.id), v.to_string());
-        let mut entries = self.index();
+        try_write_atomic(&self.chat_path(chat.id), v.to_string())?;
         entries.retain(|e| e.id != chat.id);
         entries.insert(0, entry(chat, updated));
-        self.write_index(&entries);
+        self.write_index(&entries)?;
+        Ok(entries)
     }
 
     /// A saved chat, with its screenshots read back. None if it's missing or damaged.
@@ -226,36 +276,42 @@ impl ChatStore {
         (chat.id == id).then_some(chat)
     }
 
-    /// Delete a chat's files, not just its index entry.
-    pub fn delete(&self, id: u64) {
-        let _ = std::fs::remove_file(self.chat_path(id));
-        let _ = std::fs::remove_dir_all(self.shots_dir(id));
-        let mut entries = self.index();
-        entries.retain(|e| e.id != id);
-        self.write_index(&entries);
+    fn delete_files(&self, id: u64) -> io::Result<()> {
+        missing_ok(std::fs::remove_file(self.chat_path(id).with_extension("json.tmp")))?;
+        // Keep the chat discoverable for retry if screenshot removal fails.
+        missing_ok(std::fs::remove_dir_all(self.shots_dir(id)))?;
+        missing_ok(std::fs::remove_file(self.chat_path(id)))
     }
 
-    /// Delete every saved chat (the whole folder).
-    pub fn delete_all(&self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+    pub fn delete(&self, id: u64) -> io::Result<Vec<Entry>> {
+        self.delete_files(id)?;
+        let entries = self.index()?;
+        self.write_index(&entries)?;
+        Ok(entries)
     }
 
-    /// Delete what the retention setting no longer keeps. Returns the ids deleted.
-    pub fn purge(&self, keep: Keep, now: u64) -> Vec<u64> {
-        let entries = self.index();
-        let gone: Vec<u64> = match keep {
-            Keep::Forever => Vec::new(),
-            Keep::Never => entries.iter().map(|e| e.id).collect(),
-            Keep::Days(d) => entries.iter().filter(|e| e.updated + u64::from(d) * 86_400 < now).map(|e| e.id).collect(),
-        };
+    pub fn delete_all(&self) -> io::Result<()> {
+        missing_ok(std::fs::remove_dir_all(&self.dir))
+    }
+
+    pub fn purge(&self, keep: Keep, now: u64) -> io::Result<Vec<Entry>> {
         if keep == Keep::Never {
-            self.delete_all();
-        } else {
-            for id in &gone {
-                self.delete(*id);
+            self.delete_all()?;
+            return Ok(Vec::new());
+        }
+        let mut entries = self.index()?;
+        if let Keep::Days(days) = keep {
+            let cutoff = now.saturating_sub(u64::from(days) * 86_400);
+            for e in entries.iter().filter(|e| e.updated < cutoff) {
+                self.delete_files(e.id)?;
+            }
+            let count = entries.len();
+            entries.retain(|e| e.updated >= cutoff);
+            if entries.len() != count {
+                self.write_index(&entries)?;
             }
         }
-        gone
+        Ok(entries)
     }
 
     #[cfg(test)]
@@ -264,14 +320,151 @@ impl ChatStore {
     }
 }
 
+fn missing_ok(result: io::Result<()>) -> io::Result<()> {
+    result.or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
+}
+
+pub enum Write {
+    Save { chat: Box<Chat>, revision: u64, updated: u64 },
+    Delete { id: u64, revision: u64 },
+    Purge { keep: Keep, now: u64, revision: u64 },
+}
+
+pub struct Saved {
+    pub chat: Option<u64>,
+    pub revision: u64,
+    pub result: io::Result<Vec<Entry>>,
+}
+
+pub struct Writer {
+    tx: Sender<Command>,
+    rx: Receiver<Saved>,
+    thread: Option<JoinHandle<io::Result<()>>>,
+}
+
+enum Command {
+    Write(Write),
+    Shutdown,
+}
+
+impl Writer {
+    pub fn start(store: ChatStore) -> io::Result<Self> {
+        let (tx, commands) = mpsc::channel();
+        let (report, rx) = mpsc::channel();
+        let thread = thread::Builder::new().name("chat-writer".into()).spawn(move || write_loop(&store, &commands, &report))?;
+        Ok(Self { tx, rx, thread: Some(thread) })
+    }
+
+    pub fn send(&self, write: Write) -> io::Result<()> {
+        self.tx.send(Command::Write(write)).map_err(|_| io::Error::other("The chat writer stopped."))
+    }
+
+    pub fn reports(&self) -> impl Iterator<Item = Saved> + '_ {
+        self.rx.try_iter()
+    }
+
+    #[cfg(test)]
+    pub fn wait_report(&self) -> Saved {
+        self.rx.recv_timeout(Duration::from_secs(5)).expect("chat writer report")
+    }
+
+    pub fn shutdown(mut self) -> io::Result<()> {
+        let _ = self.tx.send(Command::Shutdown);
+        self.thread.take().expect("writer thread").join().map_err(|_| io::Error::other("The chat writer stopped unexpectedly."))?
+    }
+}
+
+/// Superseding writes can drop queued snapshots. Retention changes are ordering barriers.
+/// Direct deletion invalidates every pending save it covers, including a failed one.
+fn enqueue(pending: &mut VecDeque<Write>, write: Write) {
+    match &write {
+        Write::Purge { keep: Keep::Never, .. } => pending.clear(),
+        Write::Delete { id, .. } => pending.retain(|op| !matches!(op, Write::Save { chat, .. } if chat.id == *id)),
+        Write::Save { chat, .. } => {
+            if let Some(i) = pending.iter().rposition(|op| match op {
+                Write::Save { chat: older, .. } => older.id == chat.id,
+                _ => true,
+            }) && matches!(pending[i], Write::Save { .. }) {
+                pending.remove(i);
+            }
+        }
+        _ => {}
+    }
+    pending.push_back(write);
+}
+
+fn write_loop(store: &ChatStore, commands: &Receiver<Command>, report: &Sender<Saved>) -> io::Result<()> {
+    let mut pending = VecDeque::new();
+    let mut shutdown = false;
+    let mut retry = false;
+    let mut shutdown_retry = false;
+    loop {
+        let command = if shutdown {
+            None
+        } else if retry {
+            match commands.recv_timeout(Duration::from_secs(1)) {
+                Ok(command) => Some(command),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    shutdown = true;
+                    None
+                }
+            }
+        } else if pending.is_empty() {
+            commands.recv().ok()
+        } else {
+            commands.try_recv().ok()
+        };
+        if !shutdown && !retry && pending.is_empty() && command.is_none() {
+            return Ok(());
+        }
+        for command in command.into_iter().chain(commands.try_iter()) {
+            match command {
+                Command::Write(write) => enqueue(&mut pending, write),
+                Command::Shutdown => shutdown = true,
+            }
+        }
+        let Some(write) = pending.front() else {
+            if shutdown {
+                return Ok(());
+            }
+            continue;
+        };
+        let (chat, revision, result) = match write {
+            Write::Save { chat, revision, updated } => (Some(chat.id), *revision, store.save(chat, *updated)),
+            Write::Delete { id, revision } => (None, *revision, store.delete(*id)),
+            Write::Purge { keep, now, revision } => (None, *revision, store.purge(*keep, *now)),
+        };
+        retry = result.is_err();
+        if shutdown && retry {
+            if shutdown_retry {
+                return result.map(|_| ());
+            }
+            shutdown_retry = true;
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        shutdown_retry = false;
+        let _ = report.send(Saved { chat, revision, result });
+        if !retry {
+            pending.pop_front();
+            if shutdown && pending.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+}
+
 fn entry(chat: &Chat, updated: u64) -> Entry {
     Entry { id: chat.id, title: chat.title.clone(), provider: chat.provider, model: chat.model.clone(), updated, rows: chat.rows.len() }
 }
 
 /// A screenshot's file name, from its call id (letters, digits, `-` and `_` only).
-fn shot_name(call_id: &str) -> String {
+fn shot_name(call_id: &str, data: &str) -> String {
     let safe: String = call_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(80).collect();
-    format!("shot-{safe}.jpg")
+    let hash = Sha256::digest(data.as_bytes());
+    let hash = u128::from_le_bytes(hash[..16].try_into().expect("16 bytes"));
+    format!("shot-{safe}-{hash:032x}.jpg")
 }
 
 fn media_type(s: &str) -> &'static str {
@@ -327,6 +520,10 @@ pub fn chat_to_json(chat: &Chat, store_shot: &mut dyn FnMut(&str, &str) -> Strin
         "effort": chat.effort,
         "title": chat.title,
         "running": chat.running,
+        "terminal": chat.terminal.as_ref().map(|(end, reason)| json!({ "outcome": end.name(), "reason": reason })),
+        "unknownEffects": chat.unknown_effects,
+        "callRows": chat.call_rows,
+        "effectCandidates": chat.effect_candidates,
         "trimHere": chat.trim_here,
         "notesSent": chat.notes_sent.iter().collect::<Vec<_>>(),
         "tools": chat.tools.as_ref().map(|t| t.iter().map(super::mcp::ToolSpec::to_json).collect::<Vec<_>>()),
@@ -346,6 +543,11 @@ pub fn chat_from_json(v: &Value, shot: impl Fn(&str) -> Option<String>) -> Optio
     chat.effort = v["effort"].as_str().filter(|e| super::EFFORTS.contains(e)).map(str::to_string);
     chat.title = v["title"].as_str().unwrap_or_default().into();
     chat.running = v["running"].as_bool().unwrap_or(false);
+    chat.terminal = v["terminal"]["outcome"].as_str().and_then(RunOutcome::from_name)
+        .map(|end| (end, v["terminal"]["reason"].as_str().unwrap_or_default().into()));
+    chat.unknown_effects = v["unknownEffects"].as_u64().unwrap_or(0) as usize;
+    chat.effect_candidates = v["effectCandidates"].as_array().map(|calls| calls.iter().filter_map(Value::as_str).map(str::to_string).collect());
+    chat.call_rows = v["callRows"].as_object().into_iter().flatten().filter_map(|(id, row)| Some((id.clone(), row.as_u64()?))).collect();
     chat.trim_here = v["trimHere"].as_bool().unwrap_or(false);
     chat.notes_sent = v["notesSent"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
     chat.tools = v["tools"].as_array().map(|t| t.iter().filter_map(super::mcp::ToolSpec::from_json).collect());
@@ -444,7 +646,7 @@ mod tests {
     fn a_chat_round_trips_byte_for_byte() {
         let store = ChatStore::new(temp_dir("roundtrip"));
         let c = sample(7);
-        store.save(&c, 1000);
+        store.save(&c, 1000).unwrap();
         let back = store.load(7).unwrap();
         same(&c, &back);
         assert_eq!(back.effort.as_deref(), Some("high"));
@@ -461,36 +663,37 @@ mod tests {
     #[test]
     fn screenshots_are_files_not_base64() {
         let store = ChatStore::new(temp_dir("shots"));
-        store.save(&sample(8), 1000);
+        store.save(&sample(8), 1000).unwrap();
         let text = std::fs::read_to_string(store.dir().join("8.json")).unwrap();
         assert!(!text.contains(&shot_base64()[..200]), "no base64 in the chat file");
-        assert!(text.contains("\"image\":\"shot-toolu_01.jpg\""));
-        let file = std::fs::read(store.dir().join("8").join("shot-toolu_01.jpg")).unwrap();
+        let name = shot_name("toolu_01", &shot_base64());
+        assert!(text.contains(&name));
+        let file = std::fs::read(store.dir().join("8").join(shot_name("toolu_01", &shot_base64()))).unwrap();
         assert_eq!(file, include_bytes!("../../tests/fixtures/screenshot.jpg"));
         // A screenshot someone deleted: the chat still loads, with a note in its place.
-        std::fs::remove_file(store.dir().join("8").join("shot-toolu_01.jpg")).unwrap();
+        std::fs::remove_file(store.dir().join("8").join(shot_name("toolu_01", &shot_base64()))).unwrap();
         let back = store.load(8).unwrap();
         let Item::ToolResults(r) = &back.history[2] else { panic!() };
         assert_eq!(r[0].output, ToolOutput::Text("[This screenshot is no longer saved.]".into()));
-        assert_eq!(shot_name("../../evil\\x"), "shot-evilx.jpg");
+        assert!(shot_name("../../evil\\x", "").starts_with("shot-evilx-"));
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
     #[test]
     fn the_index_lists_newest_first_and_survives_damage() {
         let store = ChatStore::new(temp_dir("index"));
-        assert!(store.index().is_empty(), "no folder yet: nothing saved");
+        assert!(store.index().unwrap().is_empty(), "no folder yet: nothing saved");
         assert!(store.load(1).is_none());
         let mut a = sample(1);
         a.title = "A".into();
-        store.save(&a, 100);
+        store.save(&a, 100).unwrap();
         let mut b = sample(2);
         b.title = "B".into();
-        store.save(&b, 200);
-        store.save(&a, 300);
-        let titles = |s: &ChatStore| s.index().iter().map(|e| e.title.clone()).collect::<Vec<_>>();
+        store.save(&b, 200).unwrap();
+        store.save(&a, 300).unwrap();
+        let titles = |s: &ChatStore| s.index().unwrap().iter().map(|e| e.title.clone()).collect::<Vec<_>>();
         assert_eq!(titles(&store), ["A", "B"]);
-        assert_eq!(store.index()[0], Entry { id: 1, title: "A".into(), provider: Provider::Anthropic, model: "claude-opus-5-5".into(), updated: 300, rows: 3 });
+        assert_eq!(store.index().unwrap()[0], Entry { id: 1, title: "A".into(), provider: Provider::Anthropic, model: "claude-opus-5-5".into(), updated: 300, rows: 3 });
         // A damaged index is rebuilt from the chats.
         std::fs::write(store.dir().join("index.json"), "{not json").unwrap();
         assert_eq!(titles(&store), ["A", "B"]);
@@ -502,7 +705,7 @@ mod tests {
         std::fs::write(store.dir().join("1.json"), "{\"id\":1,\"provider\":").unwrap();
         assert!(store.load(1).is_none());
         let _ = std::fs::remove_file(store.dir().join("index.json"));
-        assert!(store.index().is_empty());
+        assert!(store.index().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
@@ -527,7 +730,7 @@ mod tests {
         assert_eq!(r.iter().map(|r| r.call_id.as_str()).collect::<Vec<_>>(), ["call_9", "call_10"]);
         assert!(!r[0].is_error, "the result it had is kept");
         assert_eq!((r[1].is_error, &r[1].output), (true, &ToolOutput::Text(CLOSED_CALL.into())));
-        assert_eq!(c.rows[2].kind, RowKind::Step { state: StepState::Failed, undo: false });
+        assert_eq!(c.rows[2].kind, RowKind::Step { state: StepState::Unknown, undo: false });
         let last = c.rows.last().unwrap();
         assert_eq!((last.id, &last.kind, last.text.as_str()), (51, &RowKind::Resume, CLOSED_ROW));
         // Valid for both providers: every call has its result.
@@ -546,29 +749,72 @@ mod tests {
         let store = ChatStore::new(temp_dir("purge"));
         let day = 86_400;
         let now = 100 * day;
-        store.save(&sample(1), now - 31 * day);
-        store.save(&sample(2), now - 29 * day);
-        store.save(&sample(3), now - 8 * day);
-        assert!(store.dir().join("1").join("shot-toolu_01.jpg").exists());
-        assert!(store.purge(Keep::Forever, now).is_empty());
-        assert_eq!(store.purge(Keep::Days(30), now), vec![1]);
+        store.save(&sample(1), now - 31 * day).unwrap();
+        store.save(&sample(2), now - 29 * day).unwrap();
+        store.save(&sample(3), now - 8 * day).unwrap();
+        assert!(store.dir().join("1").join(shot_name("toolu_01", &shot_base64())).exists());
+        assert_eq!(store.purge(Keep::Forever, now).unwrap().len(), 3);
+        assert_eq!(store.purge(Keep::Days(30), now).unwrap().len(), 2);
         assert!(!store.dir().join("1.json").exists() && !store.dir().join("1").exists(), "files go, not just the entry");
-        assert_eq!(store.index().iter().map(|e| e.id).collect::<Vec<_>>(), [3, 2]);
-        assert_eq!(store.purge(Keep::Days(7), now), vec![3, 2]);
-        store.save(&sample(4), now);
-        assert_eq!(store.purge(Keep::Never, now), vec![4]);
+        assert_eq!(store.index().unwrap().iter().map(|e| e.id).collect::<Vec<_>>(), [3, 2]);
+        assert!(store.purge(Keep::Days(7), now).unwrap().is_empty());
+        store.save(&sample(4), now).unwrap();
+        assert!(store.purge(Keep::Never, now).unwrap().is_empty());
         assert!(!store.dir().exists(), "don't keep: the folder goes");
+    }
+
+    #[test]
+    fn a_delete_supersedes_a_failed_save_and_shutdown_drains_later_writes() {
+        let store = ChatStore::new(temp_dir("writer-order"));
+        std::fs::write(store.dir(), "blocked").unwrap();
+        let writer = Writer::start(store.clone()).unwrap();
+        let save = |id, revision| Write::Save { chat: Box::new(sample(id)), revision, updated: revision };
+        writer.send(save(1, 1)).unwrap();
+        let failed = writer.wait_report();
+        assert_eq!(failed.revision, 1);
+        assert!(failed.result.is_err());
+        writer.send(Write::Delete { id: 1, revision: 2 }).unwrap();
+        std::fs::remove_file(store.dir()).unwrap();
+        writer.send(save(2, 3)).unwrap();
+        writer.send(Write::Purge { keep: Keep::Never, now: 4, revision: 4 }).unwrap();
+        writer.send(save(3, 5)).unwrap();
+        writer.shutdown().unwrap();
+        assert!(store.load(1).is_none() && store.load(2).is_none());
+        assert_eq!(store.load(3).unwrap().id, 3);
+        store.delete_all().unwrap();
+    }
+
+    #[test]
+    fn restart_preserves_confirmed_results_and_only_flags_unconfirmed_writes() {
+        let mut c = sample(9);
+        c.effect_candidates = Some(["call_10".to_string()].into_iter().collect());
+        c.open_calls.push("read".into());
+        c.call_rows.insert("call_10".into(), 3);
+        c.call_rows.insert("read".into(), 4);
+        c.rows.push(Row { id: 4, kind: RowKind::Step { state: StepState::Running, undo: false }, text: "Reading the page".into(), detail: String::new() });
+        let json = chat_to_json(&c, &mut |_, _| "sample.jpg".into());
+        let mut loaded = chat_from_json(&json, |_| Some(shot_base64())).unwrap();
+        assert!(settle(&mut loaded, &mut 10));
+        assert_eq!(loaded.unknown_effects, 1);
+        assert_eq!(loaded.terminal.as_ref().unwrap().0, RunOutcome::Stopped);
+        assert!(matches!(loaded.rows[2].kind, RowKind::Step { state: StepState::Unknown, .. }));
+        assert!(matches!(loaded.rows[3].kind, RowKind::Step { state: StepState::Skipped, .. }));
+        let Some(Item::ToolResults(results)) = loaded.history.last() else { panic!("tool results") };
+        assert_eq!(results[0], c.results[0]);
+        assert_eq!(results[1], ToolResult::error("call_10", CLOSED_CALL));
+        assert!(results[2].is_error);
+        assert!(loaded.open_calls.is_empty());
     }
 
     #[test]
     fn delete_removes_the_files() {
         let store = ChatStore::new(temp_dir("delete"));
-        store.save(&sample(1), 10);
-        store.save(&sample(2), 20);
-        store.delete(1);
+        store.save(&sample(1), 10).unwrap();
+        store.save(&sample(2), 20).unwrap();
+        store.delete(1).unwrap();
         assert!(!store.dir().join("1.json").exists() && !store.dir().join("1").exists());
-        assert_eq!(store.index().len(), 1);
-        store.delete_all();
+        assert_eq!(store.index().unwrap().len(), 1);
+        store.delete_all().unwrap();
         assert!(!store.dir().exists());
     }
 
@@ -582,7 +828,7 @@ mod tests {
         let headers = anthropic::headers(key, &c.model, &body);
         assert!(headers.iter().any(|(_, v)| v == key));
         c.history.push(Item::User("thanks".into()));
-        store.save(&c, 5);
+        store.save(&c, 5).unwrap();
         for f in walk(store.dir()) {
             let bytes = std::fs::read(&f).unwrap();
             assert!(!String::from_utf8_lossy(&bytes).contains("SECRETSECRET"), "{f:?}");

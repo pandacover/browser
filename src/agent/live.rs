@@ -600,7 +600,7 @@ fn live_chatgpt_long_conversation() {
     let mut chat = super::Chat::new(chats::new_id(), Provider::ChatGpt, model.clone());
     chat.history = history;
     chat.rows.push(super::Row { id: 1, kind: super::RowKind::User, text: "test".into(), detail: String::new() });
-    store.save(&chat, chats::now());
+    store.save(&chat, chats::now()).unwrap();
     let mut back = store.load(chat.id).expect("reload");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(back.history, chat.history);

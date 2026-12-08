@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use super::{
     Browser, TIMER_AGENT, TabId,
-    agent_run::{Ask, End, MAX_RUNNING_TASKS, Origin, Phase, Start, Task, TaskId, Told},
+    agent_run::{Ask, End, MAX_RUNNING_TASKS, Origin, Phase, Start, TaskId, Told},
     now_secs, post_from_worker,
     tools::{Outcome, TICK_MS},
 };
@@ -57,11 +57,23 @@ const STOPPED_BY_USER: &str = "Stopped by the user.";
 const NOT_RUN: &str = "Not run: the user stopped here.";
 const OWN_PAGE: &str = "That's one of the browser's own pages.";
 
+/// Budget exhaustion ends this direct-call session. Keep the limit through the same
+/// inactivity window that normally rolls a direct session over to a fresh budget.
+struct DirectLimit {
+    until: Instant,
+    output: String,
+}
+
+fn direct_limit_result(end: End, code: &str, steps: u32, reason: &str) -> String {
+    json!({ "outcome": end.name(), "reason": code, "steps": steps, "error": reason, "retryAfterSeconds": IDLE.as_secs() }).to_string()
+}
+
 pub(super) struct OutsideUi {
     pub broker: Broker,
     server: Option<Server>,
     /// Each connection's session task.
     sessions: HashMap<ConnId, TaskId>,
+    limits: HashMap<ConnId, DirectLimit>,
     /// Calls an app is waiting on, by their id in its task: (task, connection, the app's id).
     calls: HashMap<String, (TaskId, ConnId, String)>,
     /// Whole tasks apps handed over: the connection and call that wait for the outcome.
@@ -82,7 +94,7 @@ impl OutsideUi {
             .ok()
             .map(|l| Server::start(l, Arc::new(|e| post_from_worker(WorkerEvent::Outside(e)))));
         let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        OutsideUi { broker, server, sessions: HashMap::new(), calls: HashMap::new(), runs: HashMap::new(), heard: HashMap::new(), exe }
+        OutsideUi { broker, server, sessions: HashMap::new(), limits: HashMap::new(), calls: HashMap::new(), runs: HashMap::new(), heard: HashMap::new(), exe }
     }
 
     fn send(&self, conn: ConnId, msg: Msg) {
@@ -129,11 +141,12 @@ pub(super) fn user_words(pending: &[String]) -> Option<String> {
 /// How a whole task ended, for the app that handed it over (`browser --task --json`'s shape).
 pub(super) fn run_outcome(task: TaskId, end: End, answer: &str, steps: u32, last: &str) -> (bool, Value) {
     let (outcome, error) = match end {
-        End::Done => ("done", None),
+        End::Completed => ("done", None),
         End::Stopped => ("stopped", Some(if last.is_empty() { STOPPED_BY_USER } else { last })),
+        End::Partial => ("partial", Some(if last.is_empty() { "The task partially completed." } else { last })),
         End::Failed => ("failed", Some(if last.is_empty() { "The task failed." } else { last })),
     };
-    (end == End::Done, json!({ "task": format!("t{task}"), "outcome": outcome, "answer": answer, "steps": steps, "error": error }))
+    (end == End::Completed, json!({ "task": format!("t{task}"), "outcome": outcome, "answer": answer, "steps": steps, "error": error }))
 }
 
 /// A question in an app's task says which app it's for.
@@ -195,10 +208,6 @@ pub(super) fn app_sees(me: TaskId, owner: Option<TaskId>) -> bool {
     owner.is_none_or(|o| o == me)
 }
 
-fn last_answer(t: &Task) -> String {
-    t.chat.rows.iter().rev().find(|r| matches!(r.kind, RowKind::Text)).map(|r| r.text.clone()).unwrap_or_default()
-}
-
 impl Browser {
     // ------------------------------------------------------------ the channel's events
 
@@ -231,6 +240,12 @@ impl Browser {
         }
         if tool == tools::RUN_TASK {
             return self.outside_run_task(conn, id, &input);
+        }
+        if let Some(limit) = self.outside.limits.get(&conn) {
+            if Instant::now() < limit.until {
+                return self.outside.fail(conn, &id, &limit.output);
+            }
+            self.outside.limits.remove(&conn);
         }
         let Some(task) = self.outside_session(conn) else { return self.outside.fail(conn, &id, broker::NOT_READY) };
         let key = format!("o{conn}.{id}");
@@ -294,7 +309,13 @@ impl Browser {
         t.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         t.started = Some(Instant::now());
         t.ended = None;
-        t.end = End::Done;
+        t.end = End::Completed;
+        t.end_reason.clear();
+        t.outcome.clear();
+        t.unknown_effects = 0;
+        t.chat.unknown_effects = 0;
+        t.chat.terminal = None;
+        t.task_rows = t.chat.rows.len();
         t.told = None;
         t.last_run = None;
         t.budget = Budget::default();
@@ -353,17 +374,17 @@ impl Browser {
     fn outside_cancel(&mut self, conn: ConnId, id: &str) {
         // A whole task: say where it stands. One waiting for the user stays for them to answer.
         if let Some((&task, _)) = self.outside.runs.iter().find(|(_, (c, i))| *c == conn && i == id) {
-            self.outside.runs.remove(&task);
-            let Some(t) = self.agent.task(task) else { return };
+            let Some(t) = self.agent.task(task) else {
+                self.outside.runs.remove(&task);
+                return;
+            };
             let steps = t.budget.used;
             if t.needs_user() {
+                self.outside.runs.remove(&task);
                 let v = json!({ "task": format!("t{task}"), "outcome": "needs_attention", "answer": "", "steps": steps, "error": "It's waiting for the user in the browser." });
                 return self.outside.fail(conn, id, &v.to_string());
             }
-            let (_, v) = run_outcome(task, End::Stopped, "", steps, CANCELLED);
-            self.outside.fail(conn, id, &v.to_string());
-            let app = t.origin.app().unwrap_or("The app").to_string();
-            return self.stop_task(task, &format!("Stopped: {app} cancelled it."));
+            return self.stop_task(task, CANCELLED);
         }
         let key = format!("o{conn}.{id}");
         let Some(&(task, ..)) = self.outside.calls.get(&key) else { return };
@@ -371,12 +392,20 @@ impl Browser {
             let t = &mut b.agent.t;
             if let Some(i) = t.queue.iter().position(|c| c.id == key) {
                 t.queue.remove(i);
+                let was_asking = t.ask.as_ref().is_some_and(|ask| ask.call.id == key);
+                if was_asking {
+                    t.ask = None;
+                    t.phase = Phase::Acting;
+                }
                 b.outside_reply(ToolResult::error(&key, CANCELLED.to_string()));
+                if was_asking {
+                    b.next_call();
+                }
             } else if t.op.as_ref().is_some_and(|op| op.call.id == key) {
                 let op = t.op.take().expect("checked");
                 let tab = op.tab;
                 b.release_pointer(&op);
-                b.finish_call(&key, op.row, Outcome::Failed(CANCELLED.into()));
+                b.finish_call(&key, op.row, op.interrupted(CANCELLED));
                 b.hide_agent_overlay(tab);
                 b.agent.t.phase = Phase::Acting;
                 b.next_call();
@@ -392,6 +421,7 @@ impl Browser {
 
     fn outside_closed(&mut self, conn: ConnId) {
         self.outside.broker.closed(conn);
+        self.outside.limits.remove(&conn);
         // A whole task carries on in the browser; nobody waits for its outcome now.
         self.outside.runs.retain(|_, (c, _)| *c != conn);
         self.outside.calls.retain(|_, (_, c, _)| *c != conn);
@@ -412,24 +442,15 @@ impl Browser {
     /// on ends with `reason`, their tasks stop, and they're told why.
     fn outside_end(&mut self, conns: Vec<ConnId>, reason: &str) {
         for conn in conns {
-            let calls: Vec<String> = self.outside.calls.iter().filter(|(_, (_, c, _))| *c == conn).map(|(k, _)| k.clone()).collect();
-            for key in calls {
-                if let Some((_, c, id)) = self.outside.calls.remove(&key) {
-                    self.outside.fail(c, &id, reason);
-                }
-            }
             let runs: Vec<TaskId> = self.outside.runs.iter().filter(|(_, (c, _))| *c == conn).map(|(t, _)| *t).collect();
             for task in runs {
-                if let Some((c, id)) = self.outside.runs.remove(&task) {
-                    let (_, v) = run_outcome(task, End::Stopped, "", 0, reason);
-                    self.outside.fail(c, &id, &v.to_string());
-                }
-                self.stop_task(task, &format!("Stopped: {reason}"));
+                self.stop_task(task, reason);
             }
             if let Some(task) = self.outside.sessions.remove(&conn) {
                 self.outside.heard.remove(&task);
-                self.stop_task(task, &format!("Stopped: {reason}"));
+                self.stop_task(task, reason);
             }
+            self.outside.limits.remove(&conn);
             self.outside.close(conn, reason);
         }
     }
@@ -439,8 +460,15 @@ impl Browser {
     /// A call of an app's session task has its result: it goes back to the app, with anything
     /// the user typed to it meanwhile.
     pub(super) fn outside_reply(&mut self, result: ToolResult) {
+        self.outside_reply_with_effect(result, false);
+    }
+
+    pub(super) fn outside_reply_with_effect(&mut self, result: ToolResult, unknown: bool) {
         let Some((_, conn, id)) = self.outside.calls.remove(&result.call_id) else { return };
         let mut output = content(&result.output);
+        if unknown {
+            output[0]["_meta"] = json!({ "effect": "unknown" });
+        }
         if let Some(words) = user_words(&self.agent.t.pending) {
             self.agent.t.pending.clear();
             if let Some(list) = output.as_array_mut() {
@@ -470,6 +498,20 @@ impl Browser {
         self.agent_changed();
     }
 
+    pub(super) fn outside_budget_end(&mut self, end: End, code: &'static str, reason: &str) {
+        let Some((conn, _)) = self.agent.t.origin.direct_app() else { return };
+        let output = direct_limit_result(end, code, self.agent.t.budget.used, reason);
+        let me = self.agent.t.id;
+        let keys: Vec<_> = self.outside.calls.iter().filter(|(_, (t, ..))| *t == me).map(|(key, _)| key.clone()).collect();
+        for key in keys {
+            self.outside_reply(ToolResult::error(&key, output.clone()));
+        }
+        self.outside.heard.remove(&me);
+        self.outside.limits.insert(conn, DirectLimit { until: Instant::now() + IDLE, output });
+        self.agent.add_row(RowKind::Notice, reason, "");
+        self.finish_run(end, reason);
+    }
+
     /// An app's task ended (`finish_run`): a whole task's outcome goes back; a session's calls
     /// still waiting end, and a stop by the user keeps the app away for a minute.
     pub(super) fn outside_run_ended(&mut self) {
@@ -477,13 +519,15 @@ impl Browser {
         let me = t.id;
         if let Some((conn, id)) = self.outside.runs.remove(&me) {
             let steps = t.last_run.map_or(0, |(s, _)| s);
-            let last = if t.end == End::Done { String::new() } else { t.outcome.clone() };
-            let (ok, v) = run_outcome(me, t.end, &last_answer(t), steps, &last);
+            let (ok, mut v) = run_outcome(me, t.end, t.answer().unwrap_or_default(), steps, &t.end_reason);
+            if t.unknown_effects > 0 {
+                v["unknownEffects"] = json!(t.unknown_effects);
+            }
             self.outside.send(conn, Msg::text(&id, ok, &v.to_string()));
         }
         if let Some((conn, _)) = t.origin.direct_app() {
             let stopped = t.end == End::Stopped;
-            let why = if stopped { STOPPED_BY_USER } else { "Not run: its task in the browser ended. Call again to go on." };
+            let why = if t.end_reason.is_empty() { "Not run: its task in the browser ended.".to_string() } else { t.end_reason.clone() };
             let left: Vec<String> = self.outside.calls.iter().filter(|(_, (task, ..))| *task == me).map(|(k, _)| k.clone()).collect();
             for key in left {
                 self.outside_reply(ToolResult::error(&key, why.to_string()));
@@ -552,8 +596,7 @@ impl Browser {
             self.outside.heard.remove(&id);
             self.with_task(id, |b| {
                 b.agent.t.told = Some(Told::Done);
-                b.agent.t.end = End::Done;
-                b.finish_run();
+                b.finish_run(End::Completed, "Session ended after inactivity.");
             });
         }
     }
@@ -620,14 +663,29 @@ mod tests {
 
     #[test]
     fn a_whole_tasks_outcome_in_the_command_lines_shape() {
-        let (ok, v) = run_outcome(7, End::Done, "Total: $129.00", 12, "");
+        let (ok, v) = run_outcome(7, End::Completed, "Total: $129.00", 12, "");
         assert!(ok);
         assert_eq!(v, json!({ "task": "t7", "outcome": "done", "answer": "Total: $129.00", "steps": 12, "error": null }));
         let (ok, v) = run_outcome(7, End::Stopped, "", 3, "");
         assert!(!ok);
         assert_eq!((v["outcome"].as_str(), v["error"].as_str()), (Some("stopped"), Some(STOPPED_BY_USER)));
+        let (ok, v) = run_outcome(7, End::Partial, "First item checked.", 100, "Step limit.");
+        assert!(!ok);
+        assert_eq!(v["outcome"], "partial");
+        assert_eq!(v["answer"], "First item checked.");
         let (_, v) = run_outcome(7, End::Failed, "", 0, "The agent isn't set up.");
         assert_eq!((v["outcome"].as_str(), v["error"].as_str()), (Some("failed"), Some("The agent isn't set up.")));
+    }
+
+    #[test]
+    fn a_direct_budget_stop_returns_a_tool_error_payload_without_a_model_answer() {
+        let payload = |end, code| serde_json::from_str::<Value>(&direct_limit_result(end, code, 100, "Session ended.")).unwrap();
+        let partial = payload(End::Partial, "check_in");
+        assert_eq!(partial, json!({ "outcome": "partial", "reason": "check_in", "steps": 100, "error": "Session ended.", "retryAfterSeconds": 300 }));
+        let stopped = payload(End::Stopped, "check_in_declined");
+        assert_eq!(stopped["outcome"], "stopped");
+        assert_eq!(stopped["reason"], "check_in_declined");
+        assert!(stopped.get("answer").is_none());
     }
 
     fn seen(owner: Option<TaskId>, mine: bool, url: &str) -> TabSeen {

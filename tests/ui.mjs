@@ -1769,6 +1769,20 @@ await check("agent: the transcript escapes text, folds finished steps and offers
   await page.close();
 });
 
+await check("agent: partial runs and save failures show their status", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const runOutcome = { status: "partial", label: "Partially completed", unknownEffects: 1 };
+  const chatError = "Couldn't update saved chats. The browser will retry.";
+  await deliver(page, agentState({ runOutcome, chatError }));
+  eq(await page.locator("#run-status").isVisible(), true);
+  eq(await page.locator("#run-status").textContent(), "Partially completed ? Some action effects are unknown");
+  eq(await page.locator("#chat-error").textContent(), chatError);
+  await deliver(page, agentState({ runOutcome: { status: "completed" } }));
+  eq(await page.locator("#run-status").isVisible(), false);
+  eq(await page.locator("#chat-error").isVisible(), false);
+  await page.close();
+});
+
 await check("agent: Enter sends; while it works Esc stops; a question takes Enter and Esc", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState());

@@ -63,6 +63,8 @@ const LIST_POLL: Duration = Duration::from_millis(150);
 pub(super) enum Outcome {
     Ok(Done),
     Failed(String),
+    /// The action was dispatched and its result was lost or interrupted.
+    Unknown(String),
     /// The user said no.
     Declined(String),
     /// Not run or cut short: the user changed the task or started using the tab (07).
@@ -192,17 +194,22 @@ pub(super) struct Op {
     /// The step's text and Undo when it's done, if the act sets them (a batch).
     pub text: Option<String>,
     pub undo: Option<Undo>,
+    pub effect_dispatched: bool,
 }
 
-/// A call's result when the user stopped it: for a batch, which steps ran.
-pub(super) fn stopped_text(act: Act) -> String {
-    match act {
-        Act::Batch(mut b) if !b.targets.is_empty() => {
-            let n = b.next;
-            b.settling = None;
-            b.cut_short(format!("The user stopped it after step {n}"))
+impl Op {
+    pub(super) fn interrupted(&self, reason: &str) -> Outcome {
+        let detail = match &self.act {
+            Act::Batch(batch) if batch.next > 0 || self.effect_dispatched => {
+                (**batch).clone().cut_short(reason.trim_end_matches('.').into(), self.effect_dispatched)
+            }
+            _ => reason.to_string(),
+        };
+        if self.effect_dispatched {
+            Outcome::Unknown(detail)
+        } else {
+            Outcome::Skipped(detail)
         }
-        _ => "Stopped by the user.".into(),
     }
 }
 
@@ -1044,7 +1051,7 @@ impl Browser {
             }
         };
         self.agent.t.tab = Some(tab);
-        self.agent.t.op = Some(Op { call, row, tab, act, stage: Stage::Load, req: 0, deadline: Instant::now() + LOAD_TIMEOUT, text: None, undo: None });
+        self.agent.t.op = Some(Op { call, row, tab, act, stage: Stage::Load, req: 0, deadline: Instant::now() + LOAD_TIMEOUT, text: None, undo: None, effect_dispatched: false });
         self.host.set_timer(TIMER_AGENT, TICK_MS);
         self.ui_dirty = true;
         self.advance()
@@ -1096,8 +1103,9 @@ impl Browser {
             Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) | Stage::Upload(..) | Stage::Fill(_) | Stage::Capture { .. }
                 if now >= deadline => {
                 match self.agent.t.op.as_ref().map(|o| o.act.clone()) {
+                    Some(Act::Batch(_)) if matches!(stage, Stage::Touch(_)) => self.op_lost("The page didn't confirm this batch action."),
                     Some(Act::Batch(b)) if !b.targets.is_empty() => self.batch_timeout(*b),
-                    _ => self.op_fail("The page didn't respond in time."),
+                    _ => self.op_lost("The page didn't respond in time."),
                 }
             }
             Stage::Aim { .. } | Stage::Pointer(_) => unreachable!("pointer advanced above"),
@@ -1261,6 +1269,8 @@ impl Browser {
 
     pub(super) fn op_wait(&mut self, req: u64, stage: Stage) -> bool {
         if let Some(op) = self.agent.t.op.as_mut() {
+            op.effect_dispatched |= matches!(stage, Stage::Touch(_) | Stage::Upload(UploadStep::Set | UploadStep::Script, _))
+                || matches!(&stage, Stage::Fill(fill) if fill.may_have_written());
             op.req = req;
             op.stage = stage;
             op.deadline = Instant::now() + SCRIPT_TIMEOUT;
@@ -1294,11 +1304,12 @@ impl Browser {
         }
         let value: Value = match result {
             Ok(s) => page_value(&s),
+            Err(e) if matches!(&act, Act::Batch(_)) && matches!(stage, Stage::Touch(_)) => return self.op_lost(&format!("The page didn't confirm this batch action: {e}")),
             // A batch says what ran before the page failed.
             Err(e) if matches!(&act, Act::Batch(b) if !b.targets.is_empty()) => json!({ "ok": false, "error": format!("The page couldn't run that: {e}") }),
             // Hiding the overlay is only drawing: the screenshot goes ahead.
             Err(_) if matches!(stage, Stage::Hide(_)) => Value::Null,
-            Err(e) => return self.op_fail(&format!("The page couldn't run that: {e}")),
+            Err(e) => return self.op_lost(&format!("The page couldn't run that: {e}")),
         };
         if let Act::Batch(b) = act {
             return self.batch_result(stage, *b, value);
@@ -1659,6 +1670,17 @@ impl Browser {
             self.finish_call(&op.call.id, op.row, Outcome::Ok(done));
         }
         false
+    }
+
+    fn op_lost(&mut self, msg: &str) -> bool {
+        if self.agent.t.op.as_ref().is_some_and(|op| op.effect_dispatched) {
+            let op = self.agent.t.op.take().expect("checked above");
+            self.release_pointer(&op);
+            self.finish_call(&op.call.id, op.row, op.interrupted(msg));
+            false
+        } else {
+            self.op_fail(msg)
+        }
     }
 
     pub(in crate::browser) fn op_fail(&mut self, msg: &str) -> bool {

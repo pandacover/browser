@@ -106,7 +106,7 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .fan-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--faint); }
 .fan-item[data-state="done"] .fan-dot { background: var(--text-soft); box-shadow: none; }
 .fan-item[data-state="run"] .fan-dot { background: var(--accent); box-shadow: none; animation: pulse 1.2s ease-in-out infinite; }
-.fan-item[data-state="needs"] .fan-dot, .fan-item[data-state="fail"] .fan-dot { background: var(--warn); box-shadow: none; }
+.fan-item[data-state="needs"] .fan-dot, .fan-item[data-state="fail"] .fan-dot, .fan-item[data-state="partial"] .fan-dot, .fan-item[data-state="stopped"] .fan-dot { background: var(--warn); box-shadow: none; }
 .fan-title { flex: none; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 .fan-sum { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .fan-item[data-state="queued"] .fan-title { color: var(--muted); }
@@ -125,7 +125,9 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .step .node svg { width: 13px; height: 13px; }
 .step.run .node { color: var(--text); }
 .step.run .node svg { animation: spin .9s linear infinite; }
-.step.fail .node { color: var(--warn); }
+.step.fail .node, .step.unknown .node { color: var(--warn); }
+.run-status { padding: 8px 12px; color: var(--warn); font-size: var(--t-s); }
+
 .step .what { flex: 1; min-width: 0; padding-top: 3px; color: var(--text-soft); font-size: var(--t-s); line-height: 1.45; overflow-wrap: anywhere; }
 .step .what small { display: block; margin-top: 2px; color: var(--muted); font-size: var(--t-xs); }
 .step.run .what > span { background: linear-gradient(90deg, var(--text-soft) 30%, var(--faint) 50%, var(--text-soft) 70%) 0 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 1.6s linear infinite; }

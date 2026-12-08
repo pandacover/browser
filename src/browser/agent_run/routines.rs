@@ -206,7 +206,7 @@ impl AgentUi {
         self.draft_allowed(&d)?;
         let id = self.routines.list.add(d, now, z)?;
         self.t.chat.rows[i].kind = RowKind::Proposal { routine: Some(id.clone()), cancelled: false };
-        self.t.chat_dirty = true;
+        self.t.chat_changed();
         self.dirty = true;
         self.routines.save();
         Ok(id)
@@ -215,7 +215,7 @@ impl AgentUi {
     fn cancel_proposed(&mut self, row: u64) {
         if let Some(r) = self.t.chat.rows.iter_mut().find(|r| r.id == row && r.kind == (RowKind::Proposal { routine: None, cancelled: false })) {
             r.kind = RowKind::Proposal { routine: None, cancelled: true };
-            self.t.chat_dirty = true;
+            self.t.chat_changed();
             self.dirty = true;
         }
     }
@@ -226,7 +226,8 @@ fn run_outcome(end: End, report: Report, answer: Option<&str>, why: &str) -> Out
     match end {
         End::Stopped => Outcome::Stopped,
         End::Failed => Outcome::Failed(why.to_string()),
-        End::Done => {
+        End::Partial => Outcome::Partial(why.to_string()),
+        End::Completed => {
             let answer = answer.unwrap_or_default();
             if report == Report::Changes && routines::is_quiet(answer) {
                 return Outcome::Quiet;
@@ -326,7 +327,7 @@ impl Browser {
         let task = match open {
             Some(t) => t,
             None => {
-                let saved = r.chat.and_then(|c| self.agent.store.as_ref().and_then(|s| s.load(c)));
+                let saved = r.chat.and_then(|c| self.agent.load_saved_chat(c));
                 let chat = match saved {
                     Some(c) => self.agent.adopt(c).0,
                     None => Chat::new(chats::new_id(), provider, model.clone()),
@@ -366,7 +367,7 @@ impl Browser {
                 row.kind = RowKind::Note;
                 row.text = heading;
             }
-            b.agent.t.chat_dirty = true;
+            b.agent.t.chat_changed();
         });
         let started = self.agent.task(task).is_some_and(Task::busy);
         let chat = self.agent.task(task).map(|t| t.chat.id);
@@ -391,7 +392,7 @@ impl Browser {
         let Some(report) = self.agent.routines.list.get(&id).map(|r| r.report) else { return true };
         let from = self.agent.t.task_rows.min(self.agent.t.chat.rows.len());
         let answer = self.agent.t.chat.rows[from..].iter().rev().find(|r| r.kind == RowKind::Text).map(|r| r.text.clone());
-        let outcome = run_outcome(self.agent.t.end, report, answer.as_deref(), &self.agent.t.outcome);
+        let outcome = run_outcome(self.agent.t.end, report, answer.as_deref(), &self.agent.t.end_reason);
         let now = now_secs() as i64;
         match &outcome {
             Outcome::Quiet => {
@@ -767,18 +768,18 @@ mod tests {
 
     #[test]
     fn how_a_run_ended_and_who_is_told() {
-        let quiet = run_outcome(End::Done, Report::Changes, Some("Nothing new."), "");
+        let quiet = run_outcome(End::Completed, Report::Changes, Some("Nothing new."), "");
         assert_eq!(quiet, Outcome::Quiet);
         assert!(!tells(&quiet), "nothing new: no notification");
-        let found = run_outcome(End::Done, Report::Changes, Some("Two emails need a reply:\n- Anna"), "");
+        let found = run_outcome(End::Completed, Report::Changes, Some("Two emails need a reply:\n- Anna"), "");
         assert_eq!(found, Outcome::Reported("Two emails need a reply:".into()));
         assert!(tells(&found));
         // Every run reports, even "nothing new".
-        assert_eq!(run_outcome(End::Done, Report::Every, Some("Nothing new"), ""), Outcome::Reported("Nothing new".into()));
+        assert_eq!(run_outcome(End::Completed, Report::Every, Some("Nothing new"), ""), Outcome::Reported("Nothing new".into()));
         assert_eq!(run_outcome(End::Failed, Report::Changes, None, "Your plan's limit was reached."), Outcome::Failed("Your plan's limit was reached.".into()));
         assert!(tells(&Outcome::Failed(String::new())));
         assert_eq!(run_outcome(End::Stopped, Report::Changes, Some("x"), ""), Outcome::Stopped);
-        assert_eq!(run_outcome(End::Done, Report::Changes, None, "Stopped: this was going in circles."), Outcome::Reported(String::new()));
+        assert_eq!(run_outcome(End::Partial, Report::Changes, Some("Nothing new."), "Repeated steps."), Outcome::Partial("Repeated steps.".into()));
     }
 
     #[test]

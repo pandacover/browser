@@ -6,7 +6,7 @@
 //! {"task": "t7", "outcome": "done", "answer": "…", "steps": 12, "error": null}
 //! ```
 //!
-//! `outcome` is done, stopped, needs_attention (it waits for the user, past the timeout) or
+//! `outcome` is done, partial, stopped, needs_attention (it waits for the user, past the timeout) or
 //! failed. The exit code is 0 for done, 2 for needs_attention, 1 otherwise. It never opens a
 //! window of its own; the task shows in the browser like any other, and the user approves this
 //! command line as an app the first time.
@@ -71,11 +71,12 @@ pub struct Outcome {
     pub answer: String,
     pub steps: u64,
     pub error: Option<String>,
+    pub unknown_effects: u64,
 }
 
 impl Outcome {
     pub fn failed(error: &str) -> Outcome {
-        Outcome { task: String::new(), outcome: "failed".into(), answer: String::new(), steps: 0, error: Some(error.into()) }
+        Outcome { task: String::new(), outcome: "failed".into(), answer: String::new(), steps: 0, error: Some(error.into()), unknown_effects: 0 }
     }
 
     /// The browser's JSON for a run_task, or what it said instead.
@@ -88,11 +89,16 @@ impl Outcome {
             answer: v["answer"].as_str().unwrap_or_default().to_string(),
             steps: v["steps"].as_u64().unwrap_or(0),
             error: v["error"].as_str().map(str::to_string),
+            unknown_effects: v["unknownEffects"].as_u64().unwrap_or(0),
         }
     }
 
     pub fn to_json(&self) -> Value {
-        json!({ "task": self.task, "outcome": self.outcome, "answer": self.answer, "steps": self.steps, "error": self.error })
+        let mut value = json!({ "task": self.task, "outcome": self.outcome, "answer": self.answer, "steps": self.steps, "error": self.error });
+        if self.unknown_effects > 0 {
+            value["unknownEffects"] = json!(self.unknown_effects);
+        }
+        value
     }
 
     /// 0 done, 2 needs the user, 1 anything else.
@@ -110,15 +116,20 @@ impl Outcome {
             return (format!("{}\n", self.to_json()), String::new());
         }
         let line = |s: &str| if s.is_empty() { String::new() } else { format!("{s}\n") };
-        match self.outcome.as_str() {
+        let mut result = match self.outcome.as_str() {
             "done" => (line(&self.answer), String::new()),
             "needs_attention" => {
                 let why = self.error.as_deref().filter(|e| !e.is_empty()).unwrap_or("it's waiting for an answer");
                 (line(&self.answer), format!("The task needs you in the browser: {why}\n"))
             }
+            "partial" => (line(&self.answer), line(self.error.as_deref().unwrap_or("Partially completed."))),
             "stopped" => (line(&self.answer), line(self.error.as_deref().unwrap_or("Stopped."))),
             _ => (String::new(), line(self.error.as_deref().unwrap_or("The task failed."))),
+        };
+        if self.unknown_effects > 0 {
+            result.1.push_str(&format!("{} action(s) have an unknown effect. Verify before repeating them.\n", self.unknown_effects));
         }
+        result
     }
 }
 
@@ -242,7 +253,7 @@ mod tests {
 
     #[test]
     fn exit_codes_and_what_is_printed() {
-        let done = Outcome { task: "t7".into(), outcome: "done".into(), answer: "Total: $129.00".into(), steps: 12, error: None };
+        let done = Outcome { task: "t7".into(), outcome: "done".into(), answer: "Total: $129.00".into(), steps: 12, error: None, unknown_effects: 0 };
         assert_eq!(done.code(), 0);
         assert_eq!(done.print(false), ("Total: $129.00\n".into(), String::new()));
         let (out, err) = done.print(true);
@@ -251,6 +262,11 @@ mod tests {
         let needs = Outcome { outcome: "needs_attention".into(), ..done.clone() };
         assert_eq!(needs.code(), 2);
         assert!(needs.print(false).1.contains("needs you"), "{:?}", needs.print(false));
+        let partial = Outcome::from_text(r#"{"task":"t7","outcome":"partial","answer":"A confirmed result","steps":12,"error":"Step limit.","unknownEffects":1}"#);
+        assert_eq!(partial.code(), 1);
+        assert_eq!(partial.to_json()["unknownEffects"], 1);
+        assert_eq!(partial.print(false).0, "A confirmed result\n");
+        assert!(partial.print(false).1.contains("unknown effect"));
         for o in ["stopped", "failed"] {
             assert_eq!(Outcome { outcome: o.into(), ..done.clone() }.code(), 1, "{o}");
         }
@@ -282,7 +298,7 @@ mod tests {
     fn a_whole_task_comes_back_as_json() {
         let b = FakeBrowser::start("task-done", true, Some(Answer::Allow), exec);
         let o = run(link(&b), &args("find the latest invoice and give me its total", 30));
-        assert_eq!(o, Outcome { task: "t7".into(), outcome: "done".into(), answer: "Total: $129.00".into(), steps: 12, error: None });
+        assert_eq!(o, Outcome { task: "t7".into(), outcome: "done".into(), answer: "Total: $129.00".into(), steps: 12, error: None, unknown_effects: 0 });
         assert!(b.saw("asked Command line"), "the command line is an app the user approves");
         assert!(b.saw("call run_task"));
     }

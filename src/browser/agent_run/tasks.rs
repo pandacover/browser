@@ -101,15 +101,7 @@ impl Origin {
     }
 }
 
-/// How a task's last run ended.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::browser) enum End {
-    Done,
-    /// The user stopped it.
-    Stopped,
-    /// An error ended it.
-    Failed,
-}
+pub(in crate::browser) use crate::agent::types::RunOutcome as End;
 
 /// What the user was last told about a task (one notification per task per event).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,6 +145,10 @@ pub(in crate::browser) struct Task {
     pub chat: Chat,
     /// The chat changed since it was last saved.
     pub chat_dirty: bool,
+    pub chat_version: u64,
+    /// The version captured by the last queued snapshot, and the writer's revision.
+    pub chat_queued: Option<(u64, u64)>,
+    pub chat_saved: u64,
     pub saved_at: Instant,
     /// Its model request's number, unique across tasks (`AgentUi::new_run`), so a worker event
     /// finds its task; anything from a run that was stopped is ignored.
@@ -193,6 +189,12 @@ pub(in crate::browser) struct Task {
     /// When its last run ended, and how.
     pub ended: Option<Instant>,
     pub end: End,
+    pub end_reason: String,
+    pub unknown_effects: usize,
+    pub verifying_effects: bool,
+    pub finalizing: Option<super::Finalizing>,
+    /// Save acknowledgment required before the current model turn may dispatch calls.
+    pub dispatch_after_save: Option<(u64, Instant)>,
     /// What the dock says once it's done ("Done. Two options found.").
     pub outcome: String,
     /// The history's length before this task's message (a refused task is taken back to it).
@@ -241,6 +243,9 @@ impl Task {
             id,
             chat,
             chat_dirty: false,
+            chat_version: 0,
+            chat_queued: None,
+            chat_saved: 0,
             saved_at: Instant::now(),
             run: 0,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -264,7 +269,12 @@ impl Task {
             task_rows: 0,
             started: None,
             ended: None,
-            end: End::Done,
+            end: End::Completed,
+            end_reason: String::new(),
+            unknown_effects: 0,
+            verifying_effects: false,
+            finalizing: None,
+            dispatch_after_save: None,
             outcome: String::new(),
             checkpoint: 0,
             last_run: None,
@@ -333,14 +343,45 @@ impl Task {
         match self.phase {
             Phase::Waiting => "waiting",
             Phase::Asking => "needs",
-            Phase::Idle => match self.end {
-                End::Done => "done",
-                End::Stopped => "stopped",
-                End::Failed => "failed",
-            },
+            Phase::Idle if self.end == End::Completed => "done",
+            Phase::Idle => self.end.name(),
             _ if self.steer.paused.is_some() => "paused",
             _ => "run",
         }
+    }
+
+    pub fn chat_changed(&mut self) {
+        self.chat_dirty = true;
+        self.chat_version += 1;
+    }
+
+    /// Navigation and reads can collect evidence about an interrupted write.
+    pub fn may_write(&self, name: &str) -> bool {
+        if let Some(action) = crate::actions::find(name) {
+            return !matches!(action.risk, crate::actions::Risk::Read | crate::actions::Risk::Navigate);
+        }
+        crate::agent::mcp::find(self.chat.mcp_tools(), name).is_none_or(|tool| !tool.read_only)
+    }
+
+    pub fn restore_outcome(&mut self) {
+        if let Some((end, reason)) = &self.chat.terminal {
+            self.end = *end;
+            self.end_reason = reason.clone();
+            self.outcome = if reason.is_empty() { end.label().into() } else { reason.clone() };
+            self.unknown_effects = self.chat.unknown_effects;
+        }
+    }
+
+    pub fn run_rows(&self) -> &[crate::agent::Row] {
+        &self.chat.rows[self.task_rows.min(self.chat.rows.len())..]
+    }
+
+    pub fn made_progress(&self) -> bool {
+        self.unknown_effects > 0 || self.run_rows().iter().any(|r| matches!(r.kind, RowKind::Step { state: StepState::Done, .. }))
+    }
+
+    pub fn answer(&self) -> Option<&str> {
+        self.run_rows().iter().rev().find(|r| r.kind == RowKind::Text).map(|r| r.text.as_str())
     }
 
     /// The step running now, short, for the sidebar and the list ("reading “Inbox”").
@@ -836,8 +877,15 @@ impl Browser {
         let title = parent.map_or(&t.chat.title, |p| &p.chat.title);
         let name = if title.is_empty() { "A task".to_string() } else { policy::short(title, 60) };
         let (title, body) = match told {
-            Told::Done if t.end == End::Failed => (format!("{name} stopped"), t.outcome.clone()),
-            Told::Done => (format!("{name} is done"), t.outcome.clone()),
+            Told::Done => {
+                let status = match t.end {
+                    End::Completed => "completed",
+                    End::Partial => "partially completed",
+                    End::Stopped => "stopped",
+                    End::Failed => "failed",
+                };
+                (format!("{name} {status}"), t.outcome.clone())
+            }
             Told::Needs(_) => {
                 let what = t.ask.as_ref().map(|a| self.ask_json(a)["title"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
                 (format!("{name} needs you"), what)
@@ -898,7 +946,29 @@ pub(super) mod tests {
 
     fn op(tab: TabId, req: u64) -> Op {
         let call = ToolCall { id: "c".into(), name: "read_page".into(), input: Ok(Value::Null) };
-        Op { call, row: 1, tab, act: Act::Read, stage: Stage::Run, req, deadline: Instant::now(), text: None, undo: None }
+        Op { call, row: 1, tab, act: Act::Read, stage: Stage::Run, req, deadline: Instant::now(), text: None, undo: None, effect_dispatched: false }
+    }
+
+    #[test]
+    fn cancellation_distinguishes_awaiting_dispatch_from_an_uncertain_effect() {
+        let mut a = agent();
+        a.t.phase = Phase::Acting;
+        a.t.run = a.new_run();
+        let run = a.t.run;
+        let old_cancel = a.t.cancel.clone();
+        let mut step = op(1, 47);
+        step.call.name = "click".into();
+        assert!(a.t.may_write(&step.call.name));
+        assert!(!a.t.may_write("read_page"));
+        assert!(matches!(step.interrupted("Cancelled."), crate::browser::tools::Outcome::Skipped(_)));
+        step.effect_dispatched = true;
+        a.t.op = Some(step);
+        a.cancel_run();
+        assert!(old_cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(a.by_run(run), None);
+        let step = a.t.op.take().unwrap();
+        assert_eq!(a.by_req(47), None, "a late confirmation cannot update the cancelled step");
+        assert!(matches!(step.interrupted("Cancelled."), crate::browser::tools::Outcome::Unknown(_)));
     }
 
     #[test]

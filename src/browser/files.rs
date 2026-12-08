@@ -349,7 +349,7 @@ impl Browser {
         };
         let ms = input["ms"].as_u64().unwrap_or(DOWNLOAD_WAIT).min(DOWNLOAD_WAIT_MAX);
         let deadline = Instant::now() + Duration::from_millis(ms);
-        self.agent.t.op = Some(Op { call, row, tab, act: Act::Download, stage: Stage::Download, req: 0, deadline, text: None, undo: None });
+        self.agent.t.op = Some(Op { call, row, tab, act: Act::Download, stage: Stage::Download, req: 0, deadline, text: None, undo: None, effect_dispatched: false });
         self.host.set_timer(super::TIMER_AGENT, TICK_MS);
         self.agent_changed();
         self.download_tick()

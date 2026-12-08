@@ -131,6 +131,7 @@ impl Browser {
         if buttons != 0 {
             gesture.held = Some(point);
         }
+        op.effect_dispatched |= gesture.next > 0;
         gesture.next += 1;
         op.req = req;
         op.deadline = Instant::now() + Duration::from_secs(4);
@@ -174,13 +175,16 @@ impl Browser {
 
     pub(in crate::browser) fn pointer_failed(&mut self, why: &str) -> bool {
         let Some(op) = &self.agent.t.op else { return false };
+        if op.effect_dispatched {
+            return self.op_lost(why);
+        }
         if let super::Act::Batch(batch) = &op.act {
             self.release_pointer(op);
             let b = (**batch).clone();
             self.agent.t.op.as_mut().expect("checked above").stage = Stage::Run;
             return self.batch_pointer_failed(b, why);
         }
-        self.op_fail(why)
+        self.op_lost(why)
     }
 
     /// Cancel a held gesture whenever a run stops, is paused, or loses the page.

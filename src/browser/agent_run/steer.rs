@@ -213,6 +213,9 @@ impl Browser {
         if text.is_empty() {
             return;
         }
+        if self.agent.t.finalizing.is_some() {
+            self.finish_summary(Err(crate::agent::types::ProviderError::Cancelled));
+        }
         if !self.agent.busy() {
             let tab = self.active;
             return self.agent_start(text, tab, Vec::new(), false);
@@ -250,11 +253,8 @@ impl Browser {
         if matches!(op.act, Act::Screenshot) {
             self.page_eval(op.tab, "overlayRestore", json!({}));
         }
-        let summary = match op.act {
-            Act::Batch(mut batch) if batch.next > 0 => batch.cut_short(why.trim_end_matches('.').into()),
-            _ => why.into(),
-        };
-        self.finish_call(&op.call.id, op.row, Outcome::Skipped(summary));
+        let outcome = op.interrupted(why);
+        self.finish_call(&op.call.id, op.row, outcome);
     }
 
     /// The rest of the turn is dropped and the model asked again (see `AgentUi::drop_turn`).
@@ -550,7 +550,7 @@ mod tests {
 
     #[test]
     fn only_reads_and_steps_that_havent_acted_are_cut() {
-        let op = |act: Act, stage: Stage| tools::Op { call: call("x", "click"), row: 1, tab: 1, act, stage, req: 0, deadline: Instant::now(), text: None, undo: None };
+        let op = |act: Act, stage: Stage| tools::Op { call: call("x", "click"), row: 1, tab: 1, act, stage, req: 0, deadline: Instant::now(), text: None, undo: None, effect_dispatched: false };
         let touch = || Act::Touch { name: "click".into(), input: json!({}), approved: None, relocated: false };
         assert!(op(Act::Read, Stage::Run).can_cut());
         assert!(op(Act::Screenshot, Stage::Hide(json!({}))).can_cut());

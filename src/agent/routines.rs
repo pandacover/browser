@@ -587,6 +587,7 @@ pub enum Outcome {
     /// "Only when something's new", and nothing was.
     Quiet,
     Failed(String),
+    Partial(String),
     Stopped,
     /// Unanswered for `ATTENTION_SECS`.
     Skipped,
@@ -837,6 +838,7 @@ impl Routines {
             Outcome::Quiet => NOTHING_NEW.into(),
             Outcome::Failed(why) if why.is_empty() => "Didn't finish".into(),
             Outcome::Failed(why) => format!("Didn't finish: {}", policy::short(&why, 80)),
+            Outcome::Partial(why) => format!("Partially completed: {}", policy::short(&why, 80)),
             Outcome::Stopped => "Stopped".into(),
             Outcome::Skipped => SKIPPED.into(),
         };

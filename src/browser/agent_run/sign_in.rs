@@ -308,6 +308,10 @@ pub(in crate::browser) struct Fill {
 }
 
 impl Fill {
+    pub(in crate::browser) fn may_have_written(&self) -> bool {
+        matches!(self.phase, Phase::Insert(_) | Phase::Script(_) | Phase::Click)
+    }
+
     fn has(&self, f: Field) -> bool {
         self.slots.iter().any(|s| s.field == f)
     }
@@ -881,7 +885,7 @@ mod tests {
         chat.history.push(Item::ToolResults(vec![ToolResult { call_id: "c1".into(), output: ToolOutput::Text(text), is_error: false }]));
         let dir = std::env::temp_dir().join(format!("browser-test-sign-in-{}-{}", std::process::id(), crate::agent::chats::new_id()));
         let store = crate::agent::chats::ChatStore::new(dir.clone());
-        store.save(&chat, 1);
+        store.save(&chat, 1).unwrap();
         let mut bodies = vec![
             crate::agent::anthropic::body("m", "", "", &[], &chat.history).to_string(),
             crate::agent::openai::body("m", "", &[], &chat.history).to_string(),

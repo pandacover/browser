@@ -292,7 +292,7 @@ impl Browser {
         } else {
             self.agent.add_row(RowKind::Note, "Cancelled.", "");
         }
-        self.finish_run();
+        self.finish_run(super::End::Stopped, why);
     }
 
     /// Retry these on an output's card.

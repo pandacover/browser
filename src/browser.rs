@@ -724,7 +724,11 @@ pub fn shutdown() {
                 let _ = browser.save_session();
                 let _ = session::save_library(&mut browser.library);
                 browser.agent.save_chats(true);
-                browser.agent.shutdown();
+                if let Err(error) = browser.agent.shutdown() {
+                    let message = format!("Some chat changes couldn't be saved. {error}");
+                    log(&message);
+                    browser.host.notify("Chat save failed", &message, 0);
+                }
                 browser.updater.apply(false);
                 browser.close_all();
             }

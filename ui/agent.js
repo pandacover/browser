@@ -216,7 +216,7 @@ function reconcile(box, blocks) {
 
 // ------------------------------------------------------------------ transcript
 
-const STEP_ICON = { run: I.spinner, done: I.check, fail: I.warn, declined: I.x, skipped: I.skip };
+const STEP_ICON = { run: I.spinner, done: I.check, fail: I.warn, unknown: I.warn, declined: I.x, skipped: I.skip };
 
 function stepHtml(r) {
   const undo = r.undo ? `<button class="undo" data-undo="${r.id}">Undo</button>` : "";
@@ -1151,6 +1151,12 @@ function renderPanel() {
   $("#notes").hidden = !notes;
   const view = setup || sites || tools || outside || folders || routines || vault || memory || notes;
   $("#transcript").hidden = view;
+  const status = s.runOutcome;
+  const showStatus = !view && s.phase === "idle" && status && status.status !== "completed";
+  $("#run-status").hidden = !showStatus;
+  $("#run-status").textContent = showStatus ? status.label + (status.unknownEffects ? " ? Some action effects are unknown" : "") : "";
+  $("#chat-error").hidden = !s.chatError;
+  $("#chat-error").textContent = s.chatError || "";
   // A worker (09) is read-only: no composer, a way back to its task instead.
   const worker = !view && s.worker;
   $("#composer").hidden = view || !!worker;
@@ -1525,7 +1531,7 @@ function renderDock() {
     const takeOver = `<button class="dock-link" data-act="takeOver" title="Pause the agent and use its tab yourself">Take over</button>`;
     html = `<div class="dock"><div class="dock-bar"><span class="node busy">${I.spinner}</span><span class="dock-what shim">${esc(step)}</span>${where}<span class="vr"></span>${takeOver}${stop}${openChat}</div></div>`;
   } else {
-    html = `<div class="dock"><div class="dock-bar"><span class="node ok">${I.check}</span><span class="dock-what">${esc(s.dockText || "Done.")}</span>${where}<span class="vr"></span>${showMe}${openChat}</div></div>`;
+    html = `<div class="dock"><div class="dock-bar"><span class="node ok">${s.runOutcome && s.runOutcome.status !== "completed" ? I.warn : I.check}</span><span class="dock-what">${esc(s.dockText || "Done.")}</span>${where}<span class="vr"></span>${showMe}${openChat}</div></div>`;
   }
   const dock = $("#dock");
   if (dock._html === html) return;
@@ -1872,12 +1878,13 @@ function taskState(t) {
     case "paused": return "Paused";
     case "waiting": return "Waiting to start";
     case "stopped": return "Stopped";
+    case "partial": return "Partially completed";
     case "failed": return "Didn't finish";
     default: return t.ended == null ? "Done" : `Done · ${ago(t.ended)}`;
   }
 }
 
-const TASK_ICON = { run: I.spinner, needs: I.hand, paused: I.pause, waiting: I.history, done: I.check, stopped: I.skip, failed: I.warn };
+const TASK_ICON = { run: I.spinner, needs: I.hand, paused: I.pause, waiting: I.history, done: I.check, partial: I.warn, stopped: I.skip, failed: I.warn };
 const running = (t) => ["run", "needs", "paused", "waiting"].includes(t.state);
 
 /** The title's menu: the tasks of this run (pick one to show it, Stop a running one), New
