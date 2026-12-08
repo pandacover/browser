@@ -384,22 +384,31 @@ impl Library {
         if limit == 0 {
             return Vec::new();
         }
-        // At the history cap, the visits are often already in latest-first order.
-        // A small shortlist avoids constructing a set of every bookmark in that case.
-        if self.history.is_sorted_by(|a, b| a.last >= b.last) {
-            let shortlist = &self.history[..self.history.len().min(limit.saturating_mul(4))];
-            let mut urls: HashSet<&str> = shortlist.iter().map(|v| v.page.url.as_str()).collect();
-            for bookmark in &self.bookmarks {
-                urls.remove(bookmark.url.as_str());
-            }
-            let recent: Vec<_> = shortlist.iter().filter(|v| urls.contains(v.page.url.as_str())).take(limit).collect();
+        let by_recency = |(i, a): &(usize, &Visit), (j, b): &(usize, &Visit)| b.last.cmp(&a.last).then(i.cmp(j));
+        let sorted = self.history.is_sorted_by(|a, b| a.last >= b.last);
+        // Probe a bounded set of recent visits before indexing the whole bookmark list.
+        // This is usually enough to fill the empty omnibox.
+        const PROBE_VISITS: usize = 20;
+        if limit <= PROBE_VISITS {
+            let shortlist: Vec<_> = if sorted {
+                self.history.iter().take(PROBE_VISITS).collect()
+            } else {
+                let mut ranked: Vec<_> = self.history.iter().enumerate().collect();
+                keep_top(&mut ranked, PROBE_VISITS, by_recency);
+                ranked.into_iter().map(|(_, visit)| visit).collect()
+            };
+            let recent: Vec<_> = shortlist.iter().copied().filter(|v| !self.is_bookmarked(&v.page.url)).take(limit).collect();
             if recent.len() == limit || shortlist.len() == self.history.len() {
                 return recent;
             }
         }
         let bookmarks: HashSet<&str> = self.bookmarks.iter().map(|p| p.url.as_str()).collect();
-        let mut recent: Vec<_> = self.history.iter().enumerate().filter(|(_, v)| !bookmarks.contains(v.page.url.as_str())).collect();
-        keep_top(&mut recent, limit, |(i, a), (j, b)| b.last.cmp(&a.last).then(i.cmp(j)));
+        let available = self.history.iter().filter(|v| !bookmarks.contains(v.page.url.as_str()));
+        if sorted {
+            return available.take(limit).collect();
+        }
+        let mut recent: Vec<_> = available.enumerate().collect();
+        keep_top(&mut recent, limit, by_recency);
         recent.into_iter().map(|(_, v)| v).collect()
     }
 
@@ -620,7 +629,7 @@ mod tests {
     #[test]
     fn recent_visits_skip_all_bookmarks_and_keep_history_order_for_ties() {
         let mut lib = Library::default();
-        for i in 0..16 {
+        for i in 0..24 {
             let page = page(&format!("https://example.com/{i}"), "Docs");
             lib.bookmarks.push(page.clone());
             lib.history.push(Visit { page, visits: 1, last: NOW });

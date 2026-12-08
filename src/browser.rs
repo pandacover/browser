@@ -2133,7 +2133,13 @@ impl Browser {
     /// Open a today tab in the current space: right after `opener` (the tab whose link opened
     /// it) when that's a today tab too, otherwise at the top of today.
     fn open_tab(&mut self, url: String, activate: bool, opener: Option<TabId>) -> TabId {
-        let profile = self.profile_for(Opened::User, None);
+        let profile = if self.env_ready {
+            self.profile_for(Opened::User, None)
+        } else {
+            // WebView2 can only report profile support once its environment is ready.
+            // Keep the saved default until ensure_webview can validate it.
+            self.profiles.existing(self.current_space().and_then(|space| space.profile))
+        };
         self.open_tab_in(url, activate, opener, profile)
     }
 

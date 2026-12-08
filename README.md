@@ -47,7 +47,7 @@ items such as Easels or Boosts stay in Arc.
 
 ```powershell
 cargo run                                # restores your last session (or opens a new tab)
-cargo run -- example.com github.com      # opens these URLs as tabs instead
+cargo run -- example.com github.com      # restores your workspace and opens these URLs
 cargo build --release                    # small exe, see target dir below
 ```
 
@@ -414,10 +414,13 @@ profile for new tabs, saved profiles (id, name, colour, macOS data store id), th
 split, the sidebar width and shown/hidden state, and the window's place are saved every 2 seconds
 when they change (and on exit) to `session.json` in the profile folder. Sessions saved by earlier
 builds (one list of tabs) still load, and sessions from before profiles open every tab in the main profile.
+If a session or library snapshot is damaged, Browser can restore the last usable backup and retain
+the damaged file for recovery.
 Tabs in temporary profiles aren't saved; a tab whose saved profile is gone isn't restored.
 On Windows each saved profile's site data is in a WebView2 profile folder `p-<id>` in the profile folder;
-temporary profiles (`t-<id>`) are InPrivate and kept in memory only. On the next start they come back. Restored tabs stay asleep, with no webview,
-until you first open them. Passing URLs on the command line skips the restore.
+temporary profiles (`t-<id>`) are InPrivate and kept in memory only. Restored tabs stay asleep,
+with no webview, until you first open them. Command-line URLs open in the restored session. If Browser is
+already open with the same profile directory, it opens those URLs in the running window.
 
 The profile lives in `%LOCALAPPDATA%\Browser\User Data` on Windows and
 `~/Library/Application Support/Browser/User Data` on macOS (override with `BROWSER_USER_DATA`).
@@ -460,9 +463,8 @@ bookmarks and session. What's different:
 - **Engine:** pages render with WebKit, so sites behave as in Safari. Two-finger swipes go
   back and forward. Downloads go straight to ~/Downloads.
 - **Not on macOS (WebKit doesn't offer them here):** freezing idle background tabs and memory
-  targets (WebKit throttles hidden pages itself), the speaker icon and muting, noticing a
-  crashed page, saving passwords, closing a tab from `window.close()`, and Ctrl+F / print /
-  zoom shortcuts. A page's full screen video opens in WebKit's own full screen window.
+  targets (WebKit throttles hidden pages itself), the speaker icon and muting, saving passwords,
+  and Ctrl+F / print / zoom shortcuts. A page's full screen video opens in WebKit's own full screen window.
 - Favicons come from the page's `<link rel="icon">` (or `/favicon.ico`), read after each load.
 
 ## Shortcuts
@@ -527,6 +529,10 @@ $env:BROWSER_USER_DATA="$env:TEMP\browser-test"
 cargo run -- https://example.com
 node tests/e2e.mjs        # in a second terminal
 ```
+
+`node tests/browser-reliability.mjs <path-to-browser-executable>` checks session recovery and
+URL forwarding with temporary profiles. On Windows it also checks Arc import, native popups,
+and WebView2 process and renderer recovery.
 
 `ui.mjs` also checks the sidebar as it looks on macOS, and the macOS bridge (`ui/mac-host.js`)
 driving the real sidebar and command bar pages. On a Mac, `cargo test` runs the macOS module's
