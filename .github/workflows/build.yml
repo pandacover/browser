@@ -60,13 +60,81 @@ jobs:
       - name: Test
         run: cargo test --release --locked --target ${{ matrix.target }}
 
-      # A release build reads ui/ from a folder next to it, so ship them together.
-      - name: Package
+      - name: Stage portable build
+        id: package
         shell: bash
         run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" dist/
-          cp -R ui dist/ui
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          mkdir -p dist/portable
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" dist/portable/
+          cp -R ui dist/portable/ui
+
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          choco install nsis --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe'
+          $payload = (Resolve-Path 'dist/portable').Path
+          $output = Join-Path (Resolve-Path 'dist').Path "browser-$env:VERSION-windows-x64-setup.exe"
+          & $nsis "/DVERSION=$env:VERSION" "/DPAYLOAD=$payload" "/DOUTPUT=$output" 'windows/installer.nsi'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Windows setup and in-place installation
+        if: runner.os == 'Windows'
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          $installer = (Resolve-Path "dist/browser-$env:VERSION-windows-x64-setup.exe").Path
+          $install = Join-Path $env:LOCALAPPDATA 'Programs/Browser'
+          foreach ($attempt in 1..2) {
+            $setup = Start-Process -FilePath $installer -ArgumentList '/S' -PassThru -Wait -WindowStyle Hidden
+            if ($setup.ExitCode -ne 0) { throw "Setup exited with code $($setup.ExitCode)" }
+            if (!(Test-Path "$install/browser.exe") -or !(Test-Path "$install/ui/chrome.html")) {
+              throw 'Missing files after installing Browser'
+            }
+            if ((Get-Content "$install/version" -Raw) -ne $env:VERSION) {
+              throw 'Installed version does not match the release'
+            }
+          }
+
+      - name: Build macOS installer and update bundle
+        if: runner.os == 'macOS'
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+        run: bash macos/package.sh "$VERSION" dist/portable dist
+
+      - name: Verify macOS bundle replacement
+        if: runner.os == 'macOS'
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+        shell: bash
+        run: |
+          test_root="$RUNNER_TEMP/browser-update-test"
+          export BROWSER_USER_DATA="$test_root/profile"
+          stage="$BROWSER_USER_DATA/Updates/.browser-update-ci"
+          installed="$HOME/Applications/Browser Update CI.app"
+          mkdir -p "$stage" "$(dirname "$installed")" "$test_root/next"
+          ditto -x -k "dist/browser-$VERSION-macos-arm64.zip" "$test_root"
+          mv "$test_root/Browser.app" "$installed"
+          candidate="$test_root/next/Browser.app"
+          ditto "$installed" "$candidate"
+          next="${VERSION%.*}.$(( ${VERSION##*.} + 1 ))"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $next" "$candidate/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $next" "$candidate/Contents/Info.plist"
+          codesign --force --sign - "$candidate"
+          ditto -c -k --keepParent "$candidate" "$stage/Browser.zip"
+          cp "$installed/Contents/MacOS/browser" "$stage/browser"
+          touch "$stage/browser-exit.lock"
+          digest=$(shasum -a 256 "$stage/Browser.zip" | cut -d' ' -f1)
+          bytes=$(stat -f%z "$stage/Browser.zip")
+          "$stage/browser" --apply-browser-update "$installed" "$next" "$digest" "$bytes" quit
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$installed/Contents/Info.plist")" == "$next" ]]
+          [[ -f "$installed/Contents/Resources/ui/chrome.html" ]]
 
       - uses: actions/upload-artifact@v4
         with:
@@ -125,13 +193,19 @@ jobs:
           cd artifacts
           windows="browser-$VERSION-windows-x64"
           mac="browser-$VERSION-macos-arm64"
-          mv browser-windows-x64 "$windows"
-          mv browser-macos-arm64 "$mac"
+          setup="$windows-setup.exe"
+          dmg="$mac.dmg"
+          update="$mac.zip"
+          mv browser-windows-x64/portable "$windows"
+          mv browser-windows-x64/"$setup" .
+          mv browser-macos-arm64/portable "$mac"
+          mv browser-macos-arm64/"$dmg" browser-macos-arm64/"$update" .
           chmod +x "$mac/browser"
           zip -qr "$windows.zip" "$windows"
           tar -czf "$mac.tar.gz" "$mac"
-          sha256sum "$windows.zip" "$mac.tar.gz" > SHA256SUMS.txt
-          assets=("$windows.zip" "$mac.tar.gz" SHA256SUMS.txt)
+          assets=("$setup" "$dmg" "$update" "$windows.zip" "$mac.tar.gz")
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          assets+=(SHA256SUMS.txt)
           if [[ "$RESUME_DRAFT" == true ]]; then
             gh release upload "v$VERSION" "${assets[@]}" --clobber
             gh release edit "v$VERSION" --draft=false

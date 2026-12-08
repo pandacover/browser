@@ -7,8 +7,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());
     }
-    // macOS: the Info.plist (the reasons asked for before using the microphone and speech
-    // recognition) goes into the binary itself, as there's no app bundle yet.
+    // Keep the microphone and speech usage strings available in portable macOS builds too.
     println!("cargo:rerun-if-changed=macos/Info.plist");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let plist = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("macos").join("Info.plist");

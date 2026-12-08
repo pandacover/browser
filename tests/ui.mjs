@@ -987,6 +987,38 @@ await check("Archive button: its count, and Archived for a moment after auto-arc
   await deliver(ui, baseState);
 });
 
+await check("updates: manual check, download progress and a confirmed restart", async () => {
+  const update = { current: "0.3.0", next: "0.3.1", notes: "Split view fixes", percent: 0 };
+  const show = (status, extra) => deliver(ui, { ...baseState, update: { ...update, status, ...extra } });
+  await show("idle");
+  await ui.click("#space-selector");
+  await clickMenu("Updates…");
+  await ui.click("#updates-action");
+  eq(await lastSent(ui, "checkUpdate"), { cmd: "checkUpdate" });
+  await show("checking");
+  eq(await ui.locator("#updates-summary").textContent(), "Checking for updates…");
+  await ui.click("#updates-close");
+
+  await show("available");
+  await ui.click("#update-row");
+  eq(await lastSent(ui, "downloadUpdate"), { cmd: "downloadUpdate" });
+  await show("downloading", { percent: 57 });
+  eq(await ui.locator("#update-label").textContent(), "Downloading 57%");
+  eq(await ui.locator("#update-row").getAttribute("aria-busy"), "true");
+  await show("ready", { percent: 100 });
+  await ui.click("#update-row");
+  eq(await ui.locator("#updates-title").textContent(), "Restart to install 0.3.1?");
+  await ui.click("#updates-close");
+  eq(await lastSent(ui, "restartForUpdate"), undefined);
+  await ui.click("#update-row");
+  await ui.click("#updates-action");
+  eq(await lastSent(ui, "restartForUpdate"), { cmd: "restartForUpdate" });
+  await show("installing");
+  eq(await ui.locator("#update-label").textContent(), "Restarting…");
+  await ui.click("#updates-close");
+  await deliver(ui, baseState);
+});
+
 // ------------------------------------------------------------------ card toolbar
 const bar1 = await newPage("toolbar.html", 1000, 52);
 const toolbarState = {

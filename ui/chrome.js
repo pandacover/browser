@@ -25,6 +25,11 @@ const agentGroup = $("#agent-group");
 const agentTabsEl = $("#agent-tabs");
 const agentToggle = $("#agent-toggle");
 const menu = $("#menu");
+const updateControl = $("#update-control");
+const updateRow = $("#update-row");
+const updatesDialog = $("#updates");
+const updateAction = $("#updates-action");
+let confirmUpdate = false;
 
 // Must match SPACE_COLORS in src/browser.rs.
 const SPACE_COLORS = ["#5b6cf0", "#e5484d", "#30a46c", "#f08c2e", "#8e4ec6", "#0d9fb8", "#d6409f", "#71717a"];
@@ -119,7 +124,107 @@ function render() {
   renderSpaces();
   renderTabs();
   renderAgentGroup();
+  renderUpdate();
 }
+
+const updateIcons = {
+  available: '<svg viewBox="0 0 16 16"><path d="M8 2v8m-3-3 3 3 3-3M3 11v2h10v-2"/></svg>',
+  downloading: '<svg viewBox="0 0 16 16"><circle class="update-track" cx="8" cy="8" r="6"/><circle class="update-progress" cx="8" cy="8" r="6" pathLength="100" transform="rotate(-90 8 8)"/></svg>',
+  ready: '<svg viewBox="0 0 16 16"><path d="M13 7a5 5 0 1 0-.7 4.5M13 3v4H9"/></svg>',
+};
+
+function renderUpdate() {
+  const update = state.update;
+  if (!update) {
+    updateControl.hidden = true;
+    return;
+  }
+  const { status, next, percent, error, current, checked, unavailable, notes } = update;
+  const label = {
+    idle: error ? "Update failed" : "",
+    available: `Browser ${next} is out`,
+    downloading: `Downloading ${percent}%`,
+    ready: "Update ready",
+    installing: "Restarting…",
+  }[status];
+  const detail = {
+    idle: "Browser update details",
+    available: `Download Browser ${next}`,
+    downloading: `Downloading Browser ${next} (${percent}%)`,
+    ready: `Restart to install Browser ${next}`,
+    installing: `Installing Browser ${next}`,
+  }[status];
+  updateControl.hidden = !label;
+  if (label) {
+    const icon = status === "installing" || status === "idle" ? "ready" : status;
+    const iconEl = $("#update-icon");
+    if (iconEl.dataset.icon !== icon) {
+      iconEl.dataset.icon = icon;
+      iconEl.innerHTML = updateIcons[icon];
+    }
+    iconEl.style.setProperty("--update-percent", percent);
+    setText($("#update-label"), label);
+    setText($("#update-detail"), detail);
+    setText($("#update-notes"), notes || "");
+    setText($("#update-help"), error || (status === "ready" ? "Also installs when you quit." : ""));
+    updateRow.setAttribute("aria-label", detail);
+    updateRow.setAttribute("aria-disabled", String(status === "installing" || status === "downloading"));
+    updateRow.setAttribute("aria-busy", String(status === "installing" || status === "downloading"));
+  }
+
+  if (status !== "ready") confirmUpdate = false;
+  const summary = {
+    unsupported: unavailable,
+    idle: error ? "" : checked ? "Browser is up to date." : "",
+    checking: "Checking for updates…",
+    available: `Browser ${next} is available.`,
+    downloading: `Downloading Browser ${next} (${percent}%)…`,
+    ready: confirmUpdate ? "Browser will reopen with your saved tabs. Running tasks will stop." : "Restart now, or the update installs when you quit.",
+    installing: "Installing the update…",
+  }[status];
+  const action = {
+    idle: "Check for updates",
+    available: "Download",
+    ready: confirmUpdate ? "Restart" : "Restart to update",
+  }[status];
+  setText($("#updates-title"), confirmUpdate ? `Restart to install ${next}?` : "Browser updates");
+  setText($("#updates-version"), `Browser ${current}`);
+  setText($("#updates-summary"), summary || "");
+  setText($("#updates-notes"), notes || "");
+  $("#updates-notes").hidden = !notes || confirmUpdate;
+  setText($("#updates-error"), error || "");
+  $("#updates-error").hidden = !error;
+  setText($("#updates-close"), confirmUpdate ? "Cancel" : "Close");
+  setText(updateAction, action || "");
+  updateAction.hidden = !action;
+}
+
+function openUpdates(confirmRestart = false) {
+  confirmUpdate = confirmRestart;
+  renderUpdate();
+  if (!updatesDialog.open) updatesDialog.showModal();
+  $("#updates-close").focus();
+}
+
+updateRow.addEventListener("click", () => {
+  if (state.update?.status === "available") {
+    send("downloadUpdate");
+  } else if (state.update?.status === "ready") {
+    openUpdates(true);
+  } else if (state.update?.status === "idle" && state.update.error) {
+    openUpdates();
+  }
+});
+updateAction.addEventListener("click", () => {
+  switch (state.update?.status) {
+    case "idle": send("checkUpdate"); break;
+    case "available": send("downloadUpdate"); break;
+    case "ready":
+      if (confirmUpdate) send("restartForUpdate");
+      else openUpdates(true);
+      break;
+  }
+});
 
 function renderArchive() {
   const count = state.archiveCount;
@@ -786,6 +891,7 @@ function openSpaceSelector() {
   // Profiles (16): this space's default, and managing them.
   const at = { x: r.left, y: r.bottom + 4 };
   if (space && profilesOn()) items.push("-", spaceProfileItem(space, at, spaceSelector), { label: "Profiles…", icon: ICONS.profile, run: () => openProfilesMenu(at, spaceSelector) });
+  if (state.update) items.push("-", { label: "Updates…", icon: updateIcons.ready, run: () => openUpdates() });
   openMenu(at, items, spaceSelector);
   // Centred under the selector (openMenu keeps it inside the sidebar).
   const width = menu.getBoundingClientRect().width;

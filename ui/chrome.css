@@ -449,6 +449,65 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
 
 /* ------------------------------------------------------------------ footer: archive, spaces */
 
+#update-control { position: relative; margin-bottom: 5px; }
+#update-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: var(--r-s);
+  color: var(--text-soft);
+  font-size: var(--t-s);
+  text-align: left;
+}
+#update-row:not([aria-disabled="true"]):hover { background: var(--hover); color: var(--text); }
+#update-icon { display: grid; place-items: center; }
+.update-track { opacity: .25; }
+.update-progress { stroke-dasharray: var(--update-percent) 100; }
+
+#update-popover {
+  display: none;
+  position: absolute;
+  bottom: calc(100% + 6px);
+  inset-inline: 0;
+  z-index: 4;
+  padding: 10px;
+  border-radius: var(--r);
+  background: var(--raised);
+  box-shadow: var(--float-shadow);
+  font-size: var(--t-xs);
+  color: var(--text-soft);
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+#update-row:is(:hover, :focus-visible) + #update-popover { display: block; }
+#update-popover p { margin: 5px 0 0; color: var(--muted); white-space: pre-line; }
+#update-popover p:empty { display: none; }
+#update-notes { display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
+
+#updates {
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: var(--r-l);
+  width: calc(100% - 20px);
+  max-width: 340px;
+  padding: 14px;
+  box-shadow: var(--float-shadow);
+}
+#updates::backdrop { background: rgb(0 0 0 / .24); }
+#updates h2 { font-size: var(--t); margin: 0 0 6px; }
+#updates p { font-size: var(--t-xs); margin: 0 0 8px; color: var(--muted); overflow-wrap: anywhere; }
+#updates-summary:empty { display: none; }
+#updates-notes { white-space: pre-wrap; max-height: 130px; overflow: auto; }
+#updates #updates-error { color: var(--close-hover); }
+.update-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-top: 12px; }
+.update-actions button { padding: 5px 8px; border-radius: var(--r-s); font-size: var(--t-xs); }
+.update-actions button:hover { background: var(--hover); }
+#updates-action { background: var(--ink); color: var(--on-ink); }
+
 #footer {
   flex: none;
   display: flex;
