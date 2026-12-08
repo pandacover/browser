@@ -23,7 +23,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{AgentTab, AgentUi, Ask, Phase, steer};
+use super::{AgentTab, AgentUi, Ask, Phase, metrics::RunMetrics, steer};
 use crate::{
     agent::{
         Chat, RowKind, StepState,
@@ -199,6 +199,7 @@ pub(in crate::browser) struct Task {
     pub checkpoint: usize,
     /// The last run's steps and seconds, for "5 steps · 24 s".
     pub last_run: Option<(u32, u64)>,
+    pub(super) metrics: RunMetrics,
     pub live_text: String,
     pub live_note: String,
     pub live_tool: String,
@@ -267,6 +268,7 @@ impl Task {
             outcome: String::new(),
             checkpoint: 0,
             last_run: None,
+            metrics: RunMetrics::default(),
             live_text: String::new(),
             live_note: String::new(),
             live_tool: String::new(),

@@ -2,10 +2,9 @@
 //! (the ChatGPT route refuses `truncation`; Anthropic does it server-side and only falls back
 //! to this). `Chat::history` is never edited: the request is built from a trimmed copy.
 //!
-//! Once the conversation passes `START` estimated tokens, old page reads and screenshots are
-//! replaced by a one-line note; the last few of each stay. Only a result's output changes:
-//! every call keeps its one result with the same id, and assistant turns (thinking, encrypted
-//! reasoning, tool calls) go back exactly as they came.
+//! Each large result has a size limit. Once the original conversation passes `START` estimated
+//! tokens, older large results become short previews and older images lose their pixels. Every
+//! call keeps its result in place, and assistant blocks go back unchanged.
 //!
 //! The cut moves in steps of `STEP` tokens, not with every request, so what's sent stays the
 //! same from one request to the next (the provider's prompt cache keeps working) until the
@@ -19,9 +18,13 @@ use super::types::{Item, ToolOutput, ToolResult};
 pub const START: usize = 80_000;
 /// How far the conversation grows before the cut moves again.
 pub const STEP: usize = 20_000;
-/// The most recent reads and screenshots that always stay.
-const KEEP_READS: usize = 3;
+/// The large results and images kept near each cut.
+const KEEP_RESULTS: usize = 3;
 const KEEP_SHOTS: usize = 2;
+/// Limits in UTF-8 bytes. Small results retain their full text, including ordinary errors.
+const LARGE_RESULT: usize = 2_048;
+const RECENT_RESULT: usize = 48_000;
+const OLD_PREVIEW: usize = 480;
 /// A screenshot, counted as a picture of a window costs, not by its base64 length.
 const SHOT_TOKENS: usize = 1_600;
 
@@ -52,113 +55,160 @@ fn tokens(item: &Item) -> usize {
 
 /// Which tool each call went to, from the assistant turns (Anthropic `tool_use` blocks, OpenAI
 /// `function_call` items). Read from the history itself, so it works for a chat loaded from disk.
-fn tool_names(history: &[Item]) -> HashMap<&str, &str> {
-    let mut names = HashMap::new();
-    for item in history {
-        if let Item::Assistant(raw) = item {
-            for b in raw.as_array().into_iter().flatten() {
-                let id = match b["type"].as_str() {
-                    Some("tool_use") => b["id"].as_str(),
-                    Some("function_call") => b["call_id"].as_str(),
-                    _ => None,
-                };
-                if let (Some(id), Some(name)) = (id, b["name"].as_str()) {
-                    names.insert(id, name);
+fn tool_names(history: &[Item]) -> HashMap<(usize, usize), &str> {
+    let mut calls = HashMap::new();
+    let mut results = HashMap::new();
+    for (i, item) in history.iter().enumerate() {
+        match item {
+            Item::Assistant(raw) => {
+                for b in raw.as_array().into_iter().flatten() {
+                    let id = match b["type"].as_str() {
+                        Some("tool_use") => b["id"].as_str(),
+                        Some("function_call") => b["call_id"].as_str(),
+                        _ => None,
+                    };
+                    if let (Some(id), Some(name)) = (id, b["name"].as_str()) {
+                        calls.insert(id, name);
+                    }
                 }
             }
+            Item::ToolResults(batch) => {
+                for (j, result) in batch.iter().enumerate() {
+                    if let Some(name) = calls.remove(result.call_id.as_str()) {
+                        results.insert((i, j), name);
+                    }
+                }
+            }
+            Item::User(_) => {}
         }
     }
-    names
+    results
 }
 
 /// Where the cut is: results in `history[..cut]` may be trimmed. It's after the entry that took
 /// the conversation past the last step it has reached (`START`, `START + STEP`, ...), so it only
 /// moves when the conversation grows by another step.
 fn cut(history: &[Item], start: usize, step: usize) -> usize {
+    let step = step.max(1);
     let mut total = 0;
     let mut next = start;
     let mut cut = 0;
     for (i, item) in history.iter().enumerate() {
         total += tokens(item);
-        while total >= next {
+        if total >= next {
             cut = i + 1;
-            next += step;
+            next = total.saturating_add(step - (total - next) % step);
         }
     }
     cut
 }
 
-/// The title from a `<page ... title="…">` block, unescaped.
-fn page_title(text: &str) -> Option<String> {
-    // Quotes in the title are escaped, so the first quote after it ends it (a `>` may be in it).
-    let start = text.find("<page ")?;
-    let line = text[start..].lines().next()?;
-    let rest = &line[line.find(" title=\"")? + 8..];
-    let title = &rest[..rest.find('"')?];
-    Some(title.replace("&quot;", "\"").replace("&lt;", "<").replace("&amp;", "&"))
+fn prefix(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max.min(text.len()))]
 }
 
-fn read_note(text: &str) -> String {
-    match page_title(text).filter(|t| !t.trim().is_empty()) {
-        Some(t) => format!("[Read of “{t}” — removed to save space. Read again if you need it.]"),
-        None => "[A page read — removed to save space. Read again if you need it.]".into(),
+/// The browser's page header carries its URL and escaped title on the same line.
+fn page_attr(text: &str, attr: &str) -> Option<String> {
+    let line = text.lines().take(2).find(|line| line.starts_with("<page "))?;
+    let (_, rest) = line.split_once(attr)?;
+    let (value, _) = rest.split_once('"')?;
+    let value = prefix(value, 240);
+    Some(value.replace("&quot;", "\"").replace("&lt;", "<").replace("&amp;", "&"))
+}
+
+fn excerpt(text: &str, bytes: usize) -> String {
+    let half = bytes / 2;
+    let head = prefix(text, half);
+    let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(half))..];
+    format!("{head}\n[… {} bytes omitted …]\n{tail}", text.len() - head.len() - tail.len())
+}
+
+fn compact_text(text: &str, tool: Option<&str>, bytes: usize) -> String {
+    let mut out = match tool {
+        Some(tool) if is_read(tool) || matches!(tool, "read_file" | "list_files") => {
+            let title = page_attr(text, " title=\"").filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "page".into());
+            let url = page_attr(text, " url=\"").map(|url| format!(" {url}")).unwrap_or_default();
+            format!("[Read of “{title}”{url} — compacted. Read again for the full result.]")
+        }
+        Some(tool) => format!("[Result from {} — compacted.]", prefix(tool, 100)),
+        None => "[Tool result — compacted.]".into(),
+    };
+    out.push('\n');
+    out.push_str(&excerpt(text, bytes));
+    // The MCP adapter emits resource references as standalone lines, including for resources
+    // embedded deep inside the result. Keep a bounded set beyond the head and tail excerpt.
+    if text.starts_with("<tool-result ") {
+        let references: Vec<_> = text.lines()
+            .filter(|line| line.starts_with("[resource: ") && line.ends_with(']') && line.len() <= 240 && !out.contains(line))
+            .take(3)
+            .collect();
+        if !references.is_empty() {
+            let at = out.rfind("\n</tool-result>").unwrap_or(out.len());
+            out.insert_str(at, &format!("\n{}", references.join("\n")));
+        }
     }
+    out
 }
 
 /// The conversation as it should be sent.
 pub fn trimmed(history: &[Item]) -> Cow<'_, [Item]> {
-    trimmed_at(history, START, STEP, KEEP_READS)
+    trimmed_at(history, START, STEP, KEEP_RESULTS)
 }
 
-/// Trimming that starts at `start` tokens, moves every `step` and keeps the last `keep_reads`
-/// reads (the live tests trim small conversations this way, to keep their requests small).
-pub fn trimmed_at(history: &[Item], start: usize, step: usize, keep_reads: usize) -> Cow<'_, [Item]> {
+/// The cut depends only on original history. Appends within a stage leave every prior result
+/// unchanged, including its preview and whether it still has its full text.
+pub fn trimmed_at(history: &[Item], start: usize, step: usize, keep_results: usize) -> Cow<'_, [Item]> {
     let cut = cut(history, start, step);
-    if cut == 0 {
-        return Cow::Borrowed(history);
-    }
-    let names = tool_names(history);
-    // The reads and screenshots before the cut, newest first: all but the last few go.
-    let mut reads = 0;
+    let mut large = 0;
     let mut shots = 0;
-    let mut drop: Vec<(usize, usize)> = Vec::new();
-    for (i, item) in history[..cut].iter().enumerate().rev() {
+    let mut edits = Vec::new();
+    let mut names = None;
+    for (i, item) in history.iter().enumerate().rev() {
         let Item::ToolResults(results) = item else { continue };
         for (j, r) in results.iter().enumerate().rev() {
-            if r.is_error {
-                continue;
-            }
-            match &r.output {
-                ToolOutput::Image { .. } => {
+            let (text, limit, removed_image) = match &r.output {
+                ToolOutput::Image { note, .. } if i < cut => {
                     shots += 1;
-                    if shots > KEEP_SHOTS {
-                        drop.push((i, j));
+                    if shots <= KEEP_SHOTS {
+                        continue;
                     }
+                    (note, OLD_PREVIEW, true)
                 }
-                ToolOutput::Text(_) if names.get(r.call_id.as_str()).is_some_and(|n| is_read(n)) => {
-                    reads += 1;
-                    if reads > keep_reads {
-                        drop.push((i, j));
-                    }
+                ToolOutput::Text(t) if i < cut && t.len() >= LARGE_RESULT => {
+                    large += 1;
+                    (t, if large > keep_results { OLD_PREVIEW } else { RECENT_RESULT }, false)
                 }
-                ToolOutput::Text(_) => {}
-            }
+                ToolOutput::Text(t) => (t, RECENT_RESULT, false),
+                ToolOutput::Image { .. } => continue,
+            };
+            let replacement = if removed_image && !text.starts_with("<tool-result ") {
+                SHOT_REMOVED.into()
+            } else if removed_image && text.len() <= limit {
+                format!("[Tool image removed.]\n{text}")
+            } else if text.len() > limit {
+                let names = names.get_or_insert_with(|| tool_names(history));
+                compact_text(text, names.get(&(i, j)).copied(), limit)
+            } else {
+                continue;
+            };
+            edits.push((i, j, replacement));
         }
     }
-    if drop.is_empty() {
+    if edits.is_empty() {
         return Cow::Borrowed(history);
     }
-    let mut out = history.to_vec();
-    for (i, j) in drop {
-        if let Item::ToolResults(results) = &mut out[i] {
-            let r: &mut ToolResult = &mut results[j];
-            r.output = ToolOutput::Text(match &r.output {
-                ToolOutput::Text(t) => read_note(t),
-                ToolOutput::Image { .. } => SHOT_REMOVED.into(),
-            });
-        }
-    }
-    Cow::Owned(out)
+    // Build the copy without allocating the payloads that are about to be replaced.
+    Cow::Owned(history.iter().enumerate().map(|(i, item)| match item {
+        Item::ToolResults(results) => Item::ToolResults(results.iter().enumerate().map(|(j, result)| {
+            if edits.last().is_some_and(|(ei, ej, _)| (*ei, *ej) == (i, j)) {
+                let (_, _, text) = edits.pop().unwrap();
+                ToolResult { call_id: result.call_id.clone(), output: ToolOutput::Text(text), is_error: result.is_error }
+            } else {
+                result.clone()
+            }
+        }).collect()),
+        _ => item.clone(),
+    }).collect())
 }
 
 #[cfg(test)]
@@ -239,6 +289,61 @@ mod tests {
     }
 
     #[test]
+    fn file_and_connector_results_share_the_page_context_budget() {
+        for name in ["read_file", "connector_search"] {
+            let mut history = Vec::new();
+            for i in 0..24 {
+                history.extend(openai_call(&format!("r{i}"), name, text("x".repeat(20_000))));
+            }
+            let bytes: usize = trimmed(&history).iter().filter_map(|item| match item {
+                Item::ToolResults(results) => Some(results.iter().map(|result| match &result.output {
+                    ToolOutput::Text(text) => text.len(),
+                    _ => 0,
+                }).sum::<usize>()),
+                _ => None,
+            }).sum();
+            assert!(bytes < 100_000, "{name}: {bytes} bytes transmitted");
+        }
+    }
+
+    #[test]
+    fn a_large_recent_result_is_bounded_and_has_a_stable_utf8_preview() {
+        let payload = format!(
+            "<tool-result server=\"Local\" tool=\"search\">\n{}\n[resource: note paper://paper/6]\n{}\n</tool-result>",
+            "雪".repeat(20_000),
+            "🍀".repeat(15_000),
+        );
+        let mut h = openai_call("one", "search", text(&payload)).to_vec();
+        let first = trimmed(&h).into_owned();
+        let ToolOutput::Text(preview) = output(&first, "one") else { panic!() };
+        assert!(preview.len() < RECENT_RESULT + 200);
+        assert!(preview.contains("<tool-result server=\"Local\""));
+        assert!(preview.contains("[resource: note paper://paper/6]\n</tool-result>"));
+        assert_eq!(output(&h, "one"), text(payload));
+        // Legacy call IDs may reappear on another appended turn without changing the prefix.
+        h.extend(openai_call("one", "read_page", text("small")));
+        assert_eq!(&trimmed(&h)[..first.len()], &first);
+    }
+
+    #[test]
+    fn legacy_results_need_no_size_or_tool_metadata_in_saved_chats() {
+        use crate::agent::{Chat, chats, types::Provider};
+        let mut chat = Chat::new(5, Provider::ChatGpt, "m".into());
+        chat.history.extend(openai_call("file", "read_file", text("x".repeat(100_000))));
+        // An old result whose call metadata is absent still gets the per-result limit.
+        chat.history.push(Item::ToolResults(vec![ToolResult::error("other", "z".repeat(60_000))]));
+        let saved = chats::chat_to_json(&chat, &mut |_, _| String::new());
+        let legacy = chats::chat_from_json(&saved, |_| None).unwrap();
+        let history = trimmed(&legacy.history);
+        assert_eq!(history[0], chat.history[0]);
+        let ToolOutput::Text(note) = output(&history, "other") else { panic!() };
+        assert!(note.starts_with("[Tool result — compacted.]"));
+        let Item::ToolResults(results) = &history[2] else { panic!() };
+        assert!(results[0].is_error);
+        assert_eq!(results[0].call_id, "other");
+    }
+
+    #[test]
     fn old_reads_and_screenshots_go_the_last_ones_stay() {
         for call in [anthropic_call as fn(&str, &str, ToolOutput) -> [Item; 2], openai_call] {
             let h = long(call);
@@ -255,7 +360,7 @@ mod tests {
             assert_eq!(output(&t, "s6"), shot());
             assert_eq!(output(&t, "s9"), shot());
             let ToolOutput::Text(note) = output(&t, "r2") else { panic!() };
-            assert_eq!(note, "[Read of “Inbox 2” — removed to save space. Read again if you need it.]");
+            assert!(note.starts_with("[Read of “Inbox 2” https://mail.example/ — compacted."));
         }
     }
 
@@ -281,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn errors_and_other_tools_stay() {
+    fn large_results_of_any_tool_are_budgeted_but_small_errors_stay() {
         let mut h = long(anthropic_call);
         // A big result from a tool that isn't a read, and a failed read, early on.
         h.insert(1, Item::Assistant(json!([{ "type": "tool_use", "id": "b1", "name": "get_browser_state", "input": {} }, { "type": "tool_use", "id": "e1", "name": "read_page", "input": {} }])));
@@ -290,7 +395,7 @@ mod tests {
             ToolResult::error("e1", "The page couldn't run that."),
         ]));
         let t = trimmed(&h);
-        assert_eq!(output(&t, "b1"), output(&h, "b1"));
+        assert!(removed(&t, "b1"));
         assert_eq!(output(&t, "e1"), text("The page couldn't run that."));
         assert!(removed(&t, "r0"));
     }
@@ -331,6 +436,6 @@ mod tests {
         let mut h = long(anthropic_call);
         h.splice(1..1, anthropic_call("q", "read_page", text(page("Tom & \"Jerry\" <3>", 40_000))));
         let ToolOutput::Text(note) = output(&trimmed(&h), "q") else { panic!() };
-        assert_eq!(note, "[Read of “Tom & \"Jerry\" <3>” — removed to save space. Read again if you need it.]");
+        assert!(note.starts_with("[Read of “Tom & \"Jerry\" <3>” https://mail.example/ — compacted."));
     }
 }

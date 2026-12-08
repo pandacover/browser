@@ -251,7 +251,7 @@ the columns Model, Range, Warranty.";
         println!("output turn {attempt}: calls {:?}, text {:?}", turn.calls.iter().map(|c| &c.name).collect::<Vec<_>>(), turn.text);
         let out_call = turn.calls.iter().find(|c| c.name == "research_output").unwrap_or_else(|| panic!("no research_output: {turn:?}")).clone();
         history.push(Item::Assistant(turn.raw.clone()));
-        match research::parse_output(out_call.input.as_ref().unwrap(), r.sources.len()) {
+        match research::parse_output(out_call.input.as_ref().unwrap(), &r) {
             Ok(out) => {
                 println!("{}", out.markdown(&r));
                 let research::Body::Table { rows, .. } = &out.body else { panic!("asked for a table: {out:?}") };

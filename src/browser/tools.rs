@@ -356,6 +356,7 @@ impl Browser {
     /// Start a tool call. Returns true while it's still going (on the page, or asking the user);
     /// otherwise its result is in.
     pub(super) fn start_call(&mut self, call: ToolCall, row: u64) -> bool {
+        self.measure_tool_start();
         let input = match &call.input {
             Ok(v) => v.clone(),
             Err(raw) => {
@@ -369,7 +370,7 @@ impl Browser {
             return going;
         }
         self.offer_google(&input);
-        // Research (20): read only, plan first, and its two tools.
+        // Research (20): read only, plan first, and its evidence tools.
         if let Some(going) = self.start_research_call(&call, row, &input) {
             return going;
         }
@@ -476,6 +477,7 @@ impl Browser {
     /// The user said yes: run it (a page action looks at its target again first, since the
     /// page may have changed while the question was up).
     pub(super) fn run_approved(&mut self, call: ToolCall, row: u64, approval: Approval) -> bool {
+        self.measure_tool_start();
         if let Some(message) = screen_refusal(&call.name).filter(|_| self.agent.t.background) {
             self.finish_call(&call.id, row, Outcome::Failed(message.into()));
             return false;

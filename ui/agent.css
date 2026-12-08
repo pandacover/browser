@@ -181,14 +181,16 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .oc-table th { color: var(--muted); font-weight: 500; white-space: nowrap; }
 .oc-table tr:last-child td { border-bottom: 0; }
 .oc-table .cv { color: var(--text); }
-.oc-table .cn { display: block; color: var(--muted); font-style: italic; }
+.oc-table .cn, .oc-doc .cn { display: block; color: var(--muted); font-style: italic; }
 .cites { margin-left: 3px; white-space: nowrap; }
 .cite { min-width: 16px; height: 16px; margin: 0 1px; padding: 0 4px; border-radius: 4px; background: var(--field); color: var(--text-soft); font-size: 10.5px; font-weight: 600; vertical-align: 1px; transition: background-color 120ms, color 120ms; }
 .cite:hover { background: var(--hover); color: var(--text); }
 .oc-doc { color: var(--text); font-size: var(--t-s); line-height: 1.5; }
 .oc-doc p { margin: 0 0 6px; }
+.oc-coverage { margin: 0; color: var(--text-soft); font-size: var(--t-s); line-height: 1.5; }
 .oc-sources summary { color: var(--muted); font-size: var(--t-xs); font-weight: 500; cursor: default; }
 .oc-sources ol { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px; }
+.oc-evidence ol { flex-direction: column; gap: 6px; color: var(--text-soft); font-size: var(--t-xs); line-height: 1.45; overflow-wrap: anywhere; }
 .oc-sources .cite { height: 20px; font-size: var(--t-xs); font-weight: 500; }
 .oc-unreach { padding: 8px 10px; border-radius: var(--r); background: var(--field); color: var(--text-soft); font-size: var(--t-s); line-height: 1.45; }
 .oc-unreach p { margin: 0; }

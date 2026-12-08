@@ -25,6 +25,7 @@ mod tasks;
 pub(super) mod sign_in;
 
 mod fanout;
+mod metrics;
 
 mod research;
 mod routines;
@@ -682,6 +683,7 @@ impl AgentUi {
         self.grants.uploads.clear();
         self.t.chat_dirty = false;
         self.t.last_run = None;
+        self.t.metrics = metrics::RunMetrics::default();
         self.t.ended = None;
         self.t.end = End::Done;
         self.t.outcome.clear();
@@ -890,6 +892,7 @@ impl AgentUi {
 
     /// A task (one message and everything it led to) ended: what was allowed for it ends too.
     fn end_task(&mut self) {
+        self.t.metrics.end(Instant::now());
         self.grants.task_sites.clear();
         self.vault.end_task();
     }
@@ -904,6 +907,7 @@ impl AgentUi {
             if let Some(t) = self.tasks.last_mut() {
                 // It keeps what it showed.
                 t.last_run = self.t.last_run;
+                t.metrics = std::mem::take(&mut self.t.metrics);
                 t.ended = self.t.ended;
                 t.end = self.t.end;
                 t.outcome = std::mem::take(&mut self.t.outcome);
@@ -1370,6 +1374,9 @@ impl Browser {
         state["task"]["routine"] = json!(a.routines.list.by_chat(a.t.chat.id).map(|r| r.id.clone()));
         state["tasks"] = self.tasks_json();
         state["tasksSeq"] = json!(a.tasks_seq);
+        if a.t.last_run.is_some() {
+            state["runMetrics"] = a.t.metrics.local_json(Instant::now());
+        }
         // Only while "Sign-ins the agent can use" is open; never a secret.
         state["vault"] = self.vault_json();
         // The Send menu's "Run with a separate sign-in" (16): only where profiles work.
@@ -2089,6 +2096,7 @@ impl Browser {
         self.agent.t.note.clear();
         self.agent.t.started = Some(Instant::now());
         self.agent.t.last_run = None;
+        self.agent.t.metrics = metrics::RunMetrics::default();
         self.agent.t.ended = None;
         self.agent.t.end = End::Done;
         self.agent.t.told = None;
@@ -2139,6 +2147,7 @@ impl Browser {
         a.t.live_text.clear();
         a.t.live_note.clear();
         a.t.live_tool.clear();
+        a.t.metrics.request(&body, Instant::now());
         let job = Job { run: a.t.run, provider, model, body: body.to_string(), auth, cancel: a.t.cancel.clone() };
         worker::spawn(job, post_from_worker);
         self.host.set_timer(TIMER_AGENT, TICK_MS);
@@ -2183,7 +2192,10 @@ impl Browser {
                 self.agent.dirty = true;
             }
             WorkerEvent::Live { .. } => {}
-            WorkerEvent::Turn { run, result } if run == self.agent.t.run && self.agent.t.phase == Phase::Thinking => self.on_turn(result),
+            WorkerEvent::Turn { run, result } if run == self.agent.t.run && self.agent.t.phase == Phase::Thinking => {
+                self.agent.t.metrics.provider_done(Instant::now());
+                self.on_turn(result);
+            }
             WorkerEvent::Turn { .. } => {}
             WorkerEvent::ChatGptChanged => {
                 let current = worker::chatgpt_tokens();
@@ -2421,6 +2433,7 @@ impl Browser {
 
     /// A call has its result: record it for the model and show it on its row.
     pub(super) fn finish_call(&mut self, call_id: &str, row: u64, outcome: Outcome) {
+        self.agent.t.metrics.tool_done(Instant::now());
         // The first time the agent acts on a site this chat, its notes go with the result.
         let site = self.agent.t.tab.and_then(|t| self.tab(t)).and_then(|t| policy::parse_url(&t.url).and_then(|u| memory::valid_host(&u.host)));
         let a = &mut self.agent;
@@ -2480,6 +2493,7 @@ impl Browser {
 
     /// Ask the user before a call runs. Returns true (the call waits).
     pub(super) fn agent_ask(&mut self, call: ToolCall, row: u64, approval: Approval, tab: Option<TabId>) -> bool {
+        self.agent.t.metrics.tool_done(Instant::now());
         let ask = Ask { call, row, approval, tab };
         let question = self.ask_json(&ask)["title"].as_str().unwrap_or_default().to_string();
         // An unattended run's question waits the same way, and its routine needs attention.
@@ -2488,6 +2502,10 @@ impl Browser {
         // Questions never answer themselves, background or not: the user is told, and it waits.
         self.notify_task(Told::Needs(row));
         true
+    }
+
+    pub(super) fn measure_tool_start(&mut self) {
+        self.agent.t.metrics.tool_start(Instant::now());
     }
 
     fn approve(&mut self, id: u64, answer: Answer) {

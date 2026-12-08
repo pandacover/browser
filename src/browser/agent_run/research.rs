@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// Tools a research task may use before its plan is started: they read nothing from the web.
-const PLAN_FREE: &[&str] = &["research_plan", "research_output", "read_file", "list_files", "get_browser_state"];
+const PLAN_FREE: &[&str] = &["research_plan", "research_output", "research_evidence", "read_file", "list_files", "get_browser_state"];
 
 /// Today, for claims' "seen".
 pub(in crate::browser) fn today() -> String {
@@ -131,9 +131,12 @@ impl AgentUi {
             r.add(ReaderEnd { url: s.item.url.as_deref(), result: &result, pages }, &today);
         }
         let digest = r.digest(f.items.len(), f.ok_count());
-        let mut line = format!("{} claims from {} sources", r.claims.len(), r.sources.len());
+        let mut line = format!("{} claims from {} sources", r.claims.iter().filter(|c| c.evidence.is_some()).count(), r.sources.len());
         if !r.unreachable.is_empty() {
             line.push_str(&format!(" · {} couldn't be read", r.unreachable.len()));
+        }
+        if r.unverified() > 0 {
+            line.push_str(&format!(" · {} unverified", r.unverified()));
         }
         self.t.chat.research = Some(r);
         (digest, line)
@@ -142,12 +145,12 @@ impl AgentUi {
     /// `research_output`: check it against the sources read, write its file, and keep its card.
     pub(in crate::browser) fn write_output(&mut self, input: &Value, places: &Places) -> Result<Written, String> {
         let r = self.t.chat.research.as_ref().ok_or("This isn't a research chat.")?;
-        let out = research::parse_output(input, r.sources.len())?;
+        let out = research::parse_output(input, r)?;
         let md = out.markdown(r);
         let saved = files::save(places, &out.title, "md", Some(&md), None)?;
         let mut card = out.card(r);
         card["csv"] = json!(out.csv_rows(r));
-        Ok(Written { saved, card, line: out.line(r), summary: out.summary })
+        Ok(Written { saved, card, line: out.line(r), summary: out.summary(r) })
     }
 
     /// The card for the output on this row (`file`: the chat file it opens).
@@ -226,6 +229,15 @@ impl Browser {
                 }
                 Some(self.agent_ask(call.clone(), row, Approval::Research, None))
             }
+            "research_evidence" => {
+                let result = self.agent.t.chat.research.as_ref().unwrap().evidence_page(input);
+                let outcome = match result {
+                    Ok(text) => Outcome::Ok(Done { output: ToolOutput::Text(text), text: None, detail: String::new(), undo: None }),
+                    Err(err) => Outcome::Failed(err),
+                };
+                self.finish_call(&call.id, row, outcome);
+                Some(false)
+            }
             "research_output" => {
                 let written = self.agent.write_output(input, &self.places());
                 match written {
@@ -236,7 +248,7 @@ impl Browser {
                             self.agent.keep_output(fr, file, w.card);
                         }
                         let text = format!(
-                            "Saved as {} ({}). The user sees it as a card with every cell linked to its source. Now tell them the summary in a few sentences, and what couldn't be read; don't repeat the table. Summary: {}",
+                            "Saved as {} ({}). The card links supported entries to the captured passages. Briefly tell the user that the file is ready and mention the coverage gaps below. Keep factual findings in the cited file. {}",
                             w.saved.shown, w.line, w.summary
                         );
                         let done = Done { output: ToolOutput::Text(text), text: Some(format!("Wrote “{}”", w.saved.name)), detail: w.line, undo: None };
@@ -374,7 +386,7 @@ mod tests {
         for tool in ["read_page", "navigate", "open_tab", "run_in_parallel", "search_history"] {
             assert_eq!(a.research_gate(tool), Some(research::PLAN_FIRST), "{tool} before Start");
         }
-        for tool in ["research_plan", "research_output", "read_file"] {
+        for tool in ["research_plan", "research_output", "research_evidence", "read_file"] {
             assert_eq!(a.research_gate(tool), None, "{tool}");
         }
         plan(&mut a);
@@ -519,7 +531,7 @@ mod tests {
             ],
         );
         let (digest, line) = a.research_round(&f);
-        assert_eq!(line, "2 claims from 2 sources · 2 couldn't be read");
+        assert_eq!(line, "2 claims from 2 sources · 2 couldn't be read · 1 unverified");
         let r = a.t.chat.research.as_ref().unwrap();
         assert_eq!(r.sources.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), ["https://reviews.example/x", "https://maker.example/x"], "the review once");
         assert_eq!(r.dropped, 1, "the warranty's page was never read");
@@ -575,8 +587,8 @@ mod tests {
             a,
             "",
             vec![
-                (found(json!([claim("Model X", "range", "80 km", "up to 80 km", "https://reviews.example/x")]), json!([{ "url": "https://news.example/p", "why": "Needs a sign-in" }])), vec![("https://reviews.example/x", "up to 80 km", false)]),
-                (found(json!([claim("Model X", "warranty", "5 years", "five-year", "https://maker.example/x")]), json!([])), vec![("https://maker.example/x", "five-year warranty", false)]),
+                (found(json!([claim("Model X", "range", "80 km", "Model X: up to 80 km", "https://reviews.example/x")]), json!([{ "url": "https://news.example/p", "why": "Needs a sign-in" }])), vec![("https://reviews.example/x", "Model X: up to 80 km", false)]),
+                (found(json!([claim("Model X", "warranty", "5 years", "Model X: 5 years of warranty", "https://maker.example/x")]), json!([])), vec![("https://maker.example/x", "Model X: 5 years of warranty", false)]),
                 (Some(Err("The page didn't load.".into())), vec![]),
             ],
         );
@@ -586,13 +598,12 @@ mod tests {
     fn table() -> Value {
         json!({
             "title": "E-bike comparison",
-            "summary": "Model X goes 80 km with 5 years of warranty.",
             "kind": "table",
             "columns": ["Model", "Range", "Warranty"],
             "rows": [[
-                { "value": "Model X", "sources": [1, 2] },
-                { "value": "80 km", "sources": [1] },
-                { "value": "5 years", "sources": [2], "note": null },
+                { "value": "Model X", "evidence": ["E1", "E2"] },
+                { "value": "80 km", "evidence": ["E1"] },
+                { "value": "5 years", "evidence": ["E2"], "note": null },
             ]],
         })
     }
@@ -606,13 +617,14 @@ mod tests {
         assert_eq!(w.saved.name, "E-bike comparison.md");
         assert_eq!(w.line, "table, 1 row, 2 sources");
         let md = std::fs::read_to_string(&w.saved.path).unwrap();
-        assert!(md.contains("| Model X [[1]](https://reviews.example/x) [[2]](https://maker.example/x) | 80 km [[1]](https://reviews.example/x) |"), "{md}");
+        assert!(md.contains("| Model X [1 · E1](<https://reviews.example/x>) [2 · E2](<https://maker.example/x>) | 80 km [1 · E1](<https://reviews.example/x>) |"), "{md}");
         assert!(md.contains("- Needs sign-in: news.example <https://news.example/p>"), "{md}");
         a.keep_output(31, 7, w.card);
         let mut rows = vec![json!({ "id": 31, "kind": "file" }), json!({ "id": 32, "kind": "text" })];
         a.add_research_rows(&mut rows);
         assert_eq!(rows[0]["research"]["file"], 7);
         assert_eq!(rows[0]["research"]["rows"][0][1]["sources"][0]["url"], "https://reviews.example/x");
+        assert_eq!(rows[0]["research"]["rows"][0][1]["evidence"][0]["quote"], "Model X: up to 80 km");
         assert!(rows[1].get("research").is_none());
         // The same title again: a new file, never an overwrite.
         let again = a.write_output(&table(), &places).unwrap();
@@ -621,7 +633,8 @@ mod tests {
         // Save as CSV: the table with each row's sources.
         let (title, csv) = a.output_csv(31).unwrap();
         assert_eq!(title, "E-bike comparison");
-        assert_eq!(csv[1], ["Model X", "80 km", "5 years", "https://reviews.example/x https://maker.example/x"]);
+        assert_eq!(&csv[1][..4], ["Model X", "80 km", "5 years", "https://reviews.example/x https://maker.example/x"]);
+        assert!(csv[1][4].contains("Range: E1 <https://reviews.example/x> “Model X: up to 80 km”"));
         let _ = std::fs::remove_dir_all(&places.downloads);
     }
 
@@ -632,11 +645,13 @@ mod tests {
         assert_eq!(a.write_output(&table(), &places).err().as_deref(), Some(research::NOTHING_READ), "nothing read yet");
         researched(&mut a);
         let mut bad = table();
-        bad["rows"][0][1]["sources"] = json!([9]);
-        assert!(a.write_output(&bad, &places).unwrap_err().contains("source 9 isn't one the readers read"));
+        bad["rows"][0][1]["evidence"] = json!(["E9"]);
+        assert!(a.write_output(&bad, &places).unwrap_err().contains("unknown or unverified evidence"));
+        bad["rows"][0][1]["evidence"] = json!(["E2"]);
+        assert!(a.write_output(&bad, &places).unwrap_err().contains("different question"));
         let mut empty = table();
-        empty["rows"][0][2] = json!({ "value": "", "sources": [] });
-        assert!(a.write_output(&empty, &places).unwrap_err().contains("no source and no note"));
+        empty["rows"][0][2] = json!({ "value": "", "evidence": [] });
+        assert!(a.write_output(&empty, &places).unwrap_err().contains("empty value with a note"));
         assert!(!places.outputs().exists(), "nothing written when it doesn't check out");
     }
 

@@ -251,21 +251,26 @@ function fileChipHtml(r) {
  *  and Save as CSV. */
 function outputCardHtml(r) {
   const c = r.research;
-  const cite = (s, label) => `<button type="button" class="cite" data-link="${esc(s.url)}" title="${esc(s.site)}">${esc(label == null ? s.n : label)}</button>`;
+  const cite = (s, label) => `<button type="button" class="cite" data-link="${esc(s.url)}" title="${esc(s.quote || s.site)}">${esc(label ?? s.id ?? s.n)}</button>`;
+  const entry = (item) => {
+    const value = item.value ? `<span class="cv">${esc(item.value)}</span>` : "";
+    const cites = (item.evidence || item.sources || []).map((s) => cite(s)).join("");
+    const note = item.note ? `<span class="cn">${esc(item.note)}</span>` : "";
+    return `${value}${cites ? `<span class="cites">${cites}</span>` : ""}${note}`;
+  };
   let body = "";
   if (c.kind === "table" && Array.isArray(c.rows)) {
     const head = (c.columns || []).map((h) => `<th>${esc(h)}</th>`).join("");
-    const rows = c.rows.map((row) => `<tr>${row.map((cell) => {
-      const v = cell.value ? `<span class="cv">${esc(cell.value)}</span>` : "";
-      const cites = (cell.sources || []).map((s) => cite(s)).join("");
-      const note = cell.note ? `<span class="cn">${esc(cell.note)}</span>` : "";
-      return `<td>${v}${cites ? `<span class="cites">${cites}</span>` : ""}${note}</td>`;
-    }).join("")}</tr>`).join("");
+    const rows = c.rows.map((row) => `<tr>${row.map((cell) => `<td>${entry(cell)}</td>`).join("")}</tr>`).join("");
     body = `<div class="oc-table"><table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  } else if (Array.isArray(c.statements)) {
+    body = `<div class="oc-doc">${c.statements.map((statement) => `<p>${entry(statement)}</p>`).join("")}</div>`;
   } else {
     body = `<div class="oc-doc">${rich(c.markdown || "")}</div>`;
   }
-  const sources = (c.sources || []).length
+  const sources = c.evidence?.length
+    ? `<details class="oc-sources oc-evidence"><summary>Captured passages</summary><ol>${c.evidence.map((s) => `<li>${cite(s, `${s.id} ${s.site}`)} “${esc(s.quote)}”</li>`).join("")}</ol></details>`
+    : (c.sources || []).length
     ? `<details class="oc-sources"><summary>Sources</summary><ol>${c.sources.map((s) => `<li>${cite(s, `${s.n} ${s.site}`)}</li>`).join("")}</ol></details>`
     : "";
   const gone = c.unreachable || [];
@@ -273,9 +278,10 @@ function outputCardHtml(r) {
   const unreach = gone.length ? `<div class="oc-unreach"><p class="oc-label">Couldn't read:</p><ul>${gone.map((u) => `<li>${esc(u.label)}</li>`).join("")}</ul>${retry}</div>` : "";
   const known = (state.files || []).some((f) => f.id === c.file && f.open);
   const csv = c.kind === "table" && c.csv ? `<button type="button" class="btn-quiet" data-research-csv="${r.id}">Save as CSV</button>` : "";
+  const coverage = Array.isArray(c.evidence) ? c.coverage : "Saved before passage verification was available.";
   return `<div class="output-card" data-row="${r.id}">
     <div class="oc-head"><span class="fico">${I.file}</span><div class="oc-name"><b class="oc-title">${esc(c.title)}</b><small class="oc-line">${esc(c.line)}</small></div></div>
-    ${body}${sources}${unreach}
+    ${coverage ? `<p class="oc-coverage">${esc(coverage)}</p>` : ""}${body}${sources}${unreach}
     <div class="oc-actions"><button type="button" class="btn-quiet" data-research-open="${Number(c.file)}" ${known ? "" : "disabled"}>Open</button><button type="button" class="btn-quiet" data-research-copy="${r.id}">Copy</button>${csv}</div>
   </div>`;
 }
@@ -385,9 +391,13 @@ function renderTranscript() {
       const isFolded = !active && (folded.has(key) || (!unfolded.has(key) && !(last && running)));
       const n = group.filter((g) => g.kind === "step").length;
       const secs = lastGroup && !running && s.lastRun ? ` · ${s.lastRun.secs} s` : "";
+      const metrics = secs && s.runMetrics;
+      const stats = metrics
+        ? ` title="${metrics.modelTurns} model turns · ~${metrics.estimatedContextTokens.toLocaleString()} input tokens total · ${(metrics.providerWaitMs / 1000).toFixed(1)} s provider wait · ${(metrics.toolExecutionMs / 1000).toFixed(1)} s in tools"`
+        : "";
       const head = active
         ? `<button class="steps-head" data-fold="${key}"><span class="spin">${I.spinner}</span>Working</button>`
-        : `<button class="steps-head" data-fold="${key}">${I.check}<span class="num">${n} ${n === 1 ? "step" : "steps"}${secs}</span>${isFolded ? I.right : I.chev}</button>`;
+        : `<button class="steps-head" data-fold="${key}"${stats}>${I.check}<span class="num">${n} ${n === 1 ? "step" : "steps"}${secs}</span>${isFolded ? I.right : I.chev}</button>`;
       const body = group.map((g) => (g.kind === "file" ? (g.research ? outputCardHtml(g) : fileChipHtml(g)) : stepHtml(g))).join("");
       blocks.push({ key, html: `<div class="steps ${isFolded ? "folded" : ""}">${head}${body}</div>` });
       continue;
