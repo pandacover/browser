@@ -79,8 +79,15 @@ impl Updater {
     }
 
     pub fn snapshot(&self) -> Value {
+        let mut state = self.settings_snapshot();
+        if self.target.is_none() {
+            state["status"] = json!("unsupported");
+        }
+        state
+    }
+
+    pub fn settings_snapshot(&self) -> Value {
         let (status, percent) = match &self.status {
-            _ if self.target.is_none() => ("unsupported", 0),
             _ if self.show_check => ("checking", 0),
             Status::Idle => ("idle", 0),
             Status::Available => ("available", 0),
@@ -93,11 +100,12 @@ impl Updater {
             "next": self.release.as_ref().map(|r| &r.version),
             "notes": self.release.as_ref().map(|r| &r.notes),
             "percent": percent, "error": self.error, "unavailable": self.unavailable,
+            "canInstall": self.target.is_some(),
         })
     }
 
     pub fn check(&mut self, manual: bool) {
-        if self.target.is_none() || !matches!(self.status, Status::Idle | Status::Available) {
+        if (!manual && self.target.is_none()) || !matches!(self.status, Status::Idle | Status::Available) {
             return;
         }
         self.show_check |= manual;
@@ -118,7 +126,7 @@ impl Updater {
 
     pub fn download(&mut self) {
         let Some(release) = self.release.as_ref() else { return };
-        if self.checking || !matches!(self.status, Status::Available) {
+        if self.target.is_none() || self.checking || !matches!(self.status, Status::Available) {
             return;
         }
         self.status = Status::Downloading(0);

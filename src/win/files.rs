@@ -25,7 +25,7 @@ use windows::{
 
 use crate::{
     agent::files::DownloadState,
-    browser::{self, Download, Event, TabId},
+    browser::{self, ArcPicker, Download, Event, TabId},
 };
 
 /// Ids for downloads, unique for this run.
@@ -116,16 +116,25 @@ fn interrupt_reason(reason: i32) -> &'static str {
 /// The system's folder picker, as a sheet on the window; `Event::FolderPicked` follows (None
 /// if the user cancelled).
 pub(super) fn pick_folder(owner: HWND) {
-    let picked = unsafe { pick(owner) }.ok().flatten();
+    let picked = unsafe { pick(owner, true, "Choose a folder the agent can use", "Share folder") }.ok().flatten();
     browser::post(Event::FolderPicked(picked));
 }
 
-unsafe fn pick(owner: HWND) -> Result<Option<PathBuf>> {
+pub(super) fn pick_arc(owner: HWND, kind: ArcPicker) {
+    let picked = unsafe { pick(owner, kind == ArcPicker::Folder, kind.title(), "Import") }.ok().flatten();
+    browser::post(Event::ArcPicked(kind, picked));
+}
+
+unsafe fn pick(owner: HWND, folder: bool, title: &str, button: &str) -> Result<Option<PathBuf>> {
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-        dialog.SetTitle(w!("Choose a folder the agent can use"))?;
-        dialog.SetOkButtonLabel(w!("Share folder"))?;
+        let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM;
+        if folder {
+            options |= FOS_PICKFOLDERS;
+        }
+        dialog.SetOptions(options)?;
+        dialog.SetTitle(&HSTRING::from(title))?;
+        dialog.SetOkButtonLabel(&HSTRING::from(button))?;
         // An error here is the user cancelling.
         if dialog.Show(Some(owner)).is_err() {
             return Ok(None);

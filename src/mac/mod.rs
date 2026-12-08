@@ -83,6 +83,7 @@ pub const UI_URL: &str = "browser://ui/chrome.html";
 pub const COMMAND_URL: &str = "browser://ui/command.html";
 pub const TOOLBAR_URL: &str = "browser://ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "browser://ui/newtab.html";
+pub const SETTINGS_URL: &str = "browser://ui/settings.html";
 pub const AGENT_URL: &str = "browser://ui/agent.html";
 /// macOS resizes the window from its edges itself, over the webviews.
 pub const TOP_RESIZE_DIP: i32 = 0;
@@ -296,6 +297,7 @@ pub fn run_window_actions(actions: Vec<WindowAction>) {
             WindowAction::Close => request_quit(),
             WindowAction::Drag => drag_window(&ns_window_of(&window)),
             WindowAction::PickFolder => files::pick_folder(),
+            WindowAction::PickArc(kind) => files::pick_arc(kind),
             WindowAction::OpenFile(path) => files::open(&path),
             WindowAction::RevealFile(path) => files::reveal(&path),
         }
@@ -391,6 +393,7 @@ fn build_menu() -> muda::Result<Menu> {
         true,
         &[
             &PredefinedMenuItem::about(None, None),
+            &item("browserSettings", "Settings…", cmd, Code::Comma),
             &sep(),
             &PredefinedMenuItem::services(None),
             &sep(),
@@ -501,6 +504,7 @@ fn menu_command(id: &str) -> Option<Command> {
         "editAddress" => EditAddress,
         "closeTab" => CloseTab,
         "toggleSidebar" => ToggleSidebar,
+        "browserSettings" => Settings,
         "toggleSplit" => ToggleSplit,
         "toggleAgent" => ToggleAgent,
         "askSelection" => AskSelection,
@@ -952,8 +956,11 @@ impl Host {
             // the selection pill's page script, whose messages are untrusted (the page can post
             // them too).
             .with_ipc_handler(move |request: Request<String>| {
-                if request.uri().to_string() == NEW_TAB_URL {
+                let source = request.uri().to_string();
+                if source == NEW_TAB_URL {
                     browser::post(Event::NewTabMessage(id, request.into_body()));
+                } else if source == SETTINGS_URL {
+                    browser::post(Event::SettingsMessage(id, request.into_body()));
                 } else if request.body() == USER_INPUT_MESSAGE {
                     browser::post(Event::TabUserInput(id));
                 } else if let Some(rest) = request.body().strip_prefix(ENTRY_MESSAGE).filter(|r| r.len() <= MAX_ENTRY_MESSAGE) {

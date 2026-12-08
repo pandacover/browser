@@ -17,7 +17,7 @@ use objc2_foundation::{NSArray, NSString, NSURL};
 
 use crate::{
     agent::files::DownloadState,
-    browser::{self, Download, Event, TabId},
+    browser::{self, ArcPicker, Download, Event, TabId},
 };
 
 static NEXT_DOWNLOAD: AtomicU64 = AtomicU64::new(1);
@@ -64,16 +64,27 @@ pub(super) fn download_completed(tab: TabId, url: String, path: Option<PathBuf>,
 /// The system's folder picker (a modal panel); `Event::FolderPicked` follows (None if the
 /// user cancelled).
 pub(super) fn pick_folder() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+    browser::post(Event::FolderPicked(pick(true, "Choose a folder the agent can use", "Share folder")));
+}
+
+pub(super) fn pick_arc(kind: ArcPicker) {
+    browser::post(Event::ArcPicked(kind, pick(kind == ArcPicker::Folder, kind.title(), "Import")));
+}
+
+fn pick(folder: bool, title: &str, button: &str) -> Option<PathBuf> {
+    let mtm = MainThreadMarker::new()?;
     let panel = NSOpenPanel::openPanel(mtm);
-    panel.setCanChooseDirectories(true);
-    panel.setCanChooseFiles(false);
+    panel.setCanChooseDirectories(folder);
+    panel.setCanChooseFiles(!folder);
     panel.setAllowsMultipleSelection(false);
-    panel.setCanCreateDirectories(true);
-    panel.setMessage(Some(&NSString::from_str("Choose a folder the agent can use")));
-    panel.setPrompt(Some(&NSString::from_str("Share folder")));
-    let picked = if panel.runModal() == NSModalResponseOK { panel.URL().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())) } else { None };
-    browser::post(Event::FolderPicked(picked));
+    panel.setCanCreateDirectories(folder && button == "Share folder");
+    panel.setMessage(Some(&NSString::from_str(title)));
+    panel.setPrompt(Some(&NSString::from_str(button)));
+    if panel.runModal() == NSModalResponseOK {
+        panel.URL().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string()))
+    } else {
+        None
+    }
 }
 
 fn file_url(path: &Path) -> objc2::rc::Retained<NSURL> {

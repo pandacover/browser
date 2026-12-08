@@ -891,7 +891,8 @@ function openSpaceSelector() {
   // Profiles (16): this space's default, and managing them.
   const at = { x: r.left, y: r.bottom + 4 };
   if (space && profilesOn()) items.push("-", spaceProfileItem(space, at, spaceSelector), { label: "Profiles…", icon: ICONS.profile, run: () => openProfilesMenu(at, spaceSelector) });
-  if (state.update) items.push("-", { label: "Updates…", icon: updateIcons.ready, run: () => openUpdates() });
+  items.push("-", { label: "Settings…", hint: shortcut("Ctrl+,"), run: () => send("openBrowserSettings") });
+  if (state.update) items.push({ label: "Updates…", icon: updateIcons.ready, run: () => openUpdates() });
   openMenu(at, items, spaceSelector);
   // Centred under the selector (openMenu keeps it inside the sidebar).
   const width = menu.getBoundingClientRect().width;
