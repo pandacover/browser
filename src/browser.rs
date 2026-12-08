@@ -197,6 +197,36 @@ pub fn rounded_corners(pane: usize, split: bool, fullscreen: bool) -> Corners {
 }
 
 pub type TabId = u32;
+
+thread_local! {
+    static NEXT_TAB_ID: Cell<TabId> = const { Cell::new(1) };
+    static NEXT_TAB_VIEW: Cell<u64> = const { Cell::new(1) };
+}
+
+pub(crate) fn next_tab_id() -> TabId {
+    NEXT_TAB_ID.with(|id| id.replace(id.get() + 1))
+}
+
+/// Identifies one native view, even when its tab moves to another profile or is restored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabViewId {
+    pub tab: TabId,
+    serial: u64,
+}
+
+impl TabViewId {
+    pub fn new(tab: TabId) -> Self {
+        Self { tab, serial: NEXT_TAB_VIEW.with(|id| id.replace(id.get() + 1)) }
+    }
+
+    pub fn event(self, event: Event) -> Event {
+        Event::FromTabView(self, Box::new(event))
+    }
+
+    pub fn post(self, event: Event) {
+        post(self.event(event));
+    }
+}
 type SpaceId = u32;
 pub type TimerId = usize;
 
@@ -233,13 +263,17 @@ pub struct PageState {
     pub favicon: Option<String>,
 }
 
-/// Not every engine reports everything: WebKit (macOS) has no crash, `window.close()`, full
-/// screen or suspend events here, and tab pages there can't send the frame signal.
+/// WebKit tabs do not report full screen, suspend or the frame signal.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub enum Event {
-    EnvironmentReady(Result<platform::Env, String>),
-    UiViewReady(Surface, Result<View, String>),
-    TabViewReady(TabId, Result<View, String>),
+    EnvironmentReady(u64, Result<platform::Env, String>),
+    #[cfg(windows)]
+    BrowserProcessExited(u64),
+    UiViewReady(u64, Surface, Result<View, String>),
+    FromUiView(u64, Box<Event>),
+    UiRendererExited(Surface),
+    TabViewReady(TabViewId, Result<View, String>),
+    FromTabView(TabViewId, Box<Event>),
     UiMessage(Surface, String),
     TabUpdated(TabId),
     TabNavigating(TabId, String),
@@ -250,8 +284,10 @@ pub enum Event {
     /// A page posted FRAME_MESSAGE + nonce.
     TabFramed(String),
     OpenInNewTab(String),
-    /// A page asked for a new window (a popup, a target=_blank link): a tab in its profile.
-    PopupFromTab(TabId, String),
+    #[cfg(windows)]
+    PopupRequested(TabViewId, String, platform::PopupRequest),
+    #[cfg(target_os = "macos")]
+    PopupReady(TabViewId, TabViewId, String, Result<View, String>),
     /// A profile's site data was cleared ("Sign out of everything"): reload its tabs.
     ProfileCleared(ProfileId),
     TabCloseRequested(TabId),
@@ -314,6 +350,9 @@ pub enum Surface {
     /// The agent's dock: a small card over the page while it works with the panel closed.
     AgentDock,
 }
+
+const UI_SURFACES: [Surface; 6] =
+    [Surface::Sidebar, Surface::CommandBar, Surface::Toolbar(0), Surface::Toolbar(1), Surface::Agent, Surface::AgentDock];
 
 impl Surface {
     pub fn url(self) -> &'static str {
@@ -619,6 +658,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         host,
         palette,
         env_ready: false,
+        env_generation: 1,
         ui: None,
         ui_ready: false,
         ui_dirty: true,
@@ -639,7 +679,6 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         toolbar_bounds: [Rect::default(); 2],
         tabs: Vec::new(),
         active: None,
-        next_id: 1,
         spaces: Vec::new(),
         space: 0,
         next_space_id: 1,
@@ -714,7 +753,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
     browser.routines_start();
     BROWSER.with(|b| *b.borrow_mut() = Some(browser));
 
-    platform::start_environment()?;
+    platform::start_environment(1)?;
     Ok(maximized)
 }
 
@@ -771,11 +810,17 @@ struct Tab {
     view: Option<View>,
     /// The webview is being created.
     creating: bool,
+    view_id: Option<TabViewId>,
+    #[cfg(windows)]
+    popup: Option<(TabViewId, platform::PopupRequest)>,
     /// URL to load once the webview exists.
     pending_url: Option<String>,
     /// Bounds last given to the webview.
     bounds: Rect,
     url: String,
+    /// An explicit navigation can go to about:blank, which is also a new controller's
+    /// placeholder source until the requested page starts loading.
+    navigating_to_blank: bool,
     title: String,
     favicon: String,
     loading: bool,
@@ -820,9 +865,13 @@ impl Tab {
             id,
             view: None,
             creating: false,
+            view_id: None,
+            #[cfg(windows)]
+            popup: None,
             pending_url: Some(url.clone()),
             bounds: Rect::default(),
             url,
+            navigating_to_blank: false,
             title,
             favicon,
             loading: false,
@@ -856,7 +905,62 @@ impl Tab {
 
     /// A pinned tab whose page isn't loaded (no webview).
     fn unloaded(&self) -> bool {
-        self.pin.is_some() && self.view.is_none() && !self.creating
+        self.pin.is_some() && self.view.is_none() && !self.creating && !self.crashed
+    }
+
+    fn accepts_view(&self, key: TabViewId) -> bool {
+        self.view_id == Some(key) && self.view_profile == self.profile
+    }
+
+    fn begin_view(&mut self, key: TabViewId, pane: usize) {
+        self.view_id = Some(key);
+        self.view_profile = self.profile;
+        self.creating = true;
+        self.loading = true;
+        self.pane = pane;
+    }
+
+    fn reset_view(&mut self) {
+        self.view_id = None;
+        self.creating = false;
+        self.view_profile = None;
+        self.navigating_to_blank = false;
+        self.can_back = false;
+        self.can_forward = false;
+        self.audible = false;
+        self.muted = false;
+        self.suspended = false;
+        self.suspending = false;
+        self.parked = false;
+        self.bounds = Rect::default();
+        #[cfg(windows)]
+        self.popup.take();
+    }
+
+    fn fail_view(&mut self) {
+        self.reset_view();
+        self.crashed = true;
+        self.loading = false;
+    }
+
+    fn load_url(&self) -> &str {
+        self.pending_url.as_deref().unwrap_or(&self.url)
+    }
+
+    fn update_source(&mut self, url: String) {
+        if !url.is_empty() && (url != "about:blank" || self.url.starts_with("about:blank") || self.navigating_to_blank) {
+            self.url = url;
+        }
+    }
+
+    fn prepare_retry(&mut self) {
+        self.pending_url = Some(self.load_url().to_owned());
+        self.crashed = false;
+        self.loading = true;
+    }
+
+    fn view_error(&self) -> Option<&'static str> {
+        self.crashed.then(|| if self.view.is_some() { "Page stopped responding" } else { "Could not open page" })
     }
 }
 
@@ -934,6 +1038,7 @@ pub struct Browser {
     palette: Palette,
     /// The webview engine has started; webviews can be created.
     env_ready: bool,
+    env_generation: u64,
     ui: Option<View>,
     ui_ready: bool,
     ui_dirty: bool,
@@ -962,7 +1067,6 @@ pub struct Browser {
     /// Every space's tabs. Within a space, pinned and today tabs each keep this order.
     tabs: Vec<Tab>,
     active: Option<TabId>,
-    next_id: TabId,
     spaces: Vec<Space>,
     /// The space showing in the sidebar.
     space: SpaceId,
@@ -1021,17 +1125,13 @@ pub struct Browser {
 impl Browser {
     fn handle(&mut self, event: Event) {
         match event {
-            Event::EnvironmentReady(Ok(env)) => {
+            Event::EnvironmentReady(generation, _) if generation != self.env_generation => {}
+            Event::EnvironmentReady(_, Ok(env)) => {
                 self.host.set_env(env);
                 self.env_ready = true;
-                self.create_ui_view(Surface::Sidebar);
-                self.create_ui_view(Surface::CommandBar);
-                // Both cards' toolbars, the second one too: it's ready (and drawn at its
-                // size) by the time a split first shows.
-                self.create_ui_view(Surface::Toolbar(0));
-                self.create_ui_view(Surface::Toolbar(1));
-                self.create_ui_view(Surface::Agent);
-                self.create_ui_view(Surface::AgentDock);
+                for surface in UI_SURFACES {
+                    self.create_ui_view(surface);
+                }
                 let visible = self.visible_tabs();
                 let wanted: Vec<TabId> =
                     self.tabs.iter().filter(|t| !t.suspended || visible.contains(&t.id)).map(|t| t.id).collect();
@@ -1039,23 +1139,31 @@ impl Browser {
                     self.ensure_webview(id);
                 }
             }
-            Event::EnvironmentReady(Err(e)) => fatal(&e),
-            Event::UiViewReady(surface, Ok(view)) => {
+            Event::EnvironmentReady(_, Err(e)) => fatal(&e),
+            #[cfg(windows)]
+            Event::BrowserProcessExited(generation) => {
+                if generation == self.env_generation && self.env_ready {
+                    self.recover_browser_process();
+                }
+            }
+            Event::UiViewReady(generation, _, _) if generation != self.env_generation => {}
+            Event::UiViewReady(_, surface, Ok(view)) => {
                 if let Err(e) = self.setup_ui(surface, view) {
                     fatal(&format!("Could not create the browser UI: {e}"));
                 }
             }
-            Event::UiViewReady(_, Err(e)) => fatal(&format!("Could not create the browser UI: {e}")),
-            Event::TabViewReady(id, Ok(view)) => {
-                if let Err(e) = self.setup_tab(id, view) {
-                    log(&format!("tab {id}: setup failed: {e}"));
+            Event::UiViewReady(_, _, Err(e)) => fatal(&format!("Could not create the browser UI: {e}")),
+            Event::FromUiView(generation, event) => {
+                if generation == self.env_generation && self.env_ready {
+                    self.handle(*event);
                 }
             }
-            Event::TabViewReady(id, Err(e)) => {
-                if let Some(tab) = self.tab_mut(id) {
-                    tab.creating = false;
+            Event::UiRendererExited(surface) => self.recover_ui_renderer(surface),
+            Event::TabViewReady(key, result) => self.tab_view_ready(key, result),
+            Event::FromTabView(key, event) => {
+                if self.tab(key.tab).is_some_and(|t| t.accepts_view(key) && t.view.is_some()) {
+                    self.handle(*event);
                 }
-                log(&format!("tab {id}: webview failed: {e}"));
             }
             Event::UiMessage(Surface::Sidebar, msg) => self.on_ui_message(&msg),
             Event::UiMessage(Surface::CommandBar, msg) => self.on_command_message(&msg),
@@ -1080,9 +1188,16 @@ impl Browser {
             Event::Voice(input) => self.on_voice_input(input),
             Event::TabUpdated(id) => self.refresh_tab(id),
             Event::TabNavigating(id, uri) => {
-                if let Some(tab) = self.tab_mut(id) {
+                let recovered = self.tab_mut(id).and_then(|tab| {
                     tab.loading = true;
-                    tab.crashed = false;
+                    tab.navigating_to_blank = uri == "about:blank";
+                    std::mem::take(&mut tab.crashed).then(|| tab.view.clone()).flatten()
+                });
+                if let Some(view) = recovered
+                    && !self.minimized
+                    && self.visible_tabs().contains(&id)
+                {
+                    view.set_visible(true);
                 }
                 self.on_tab_navigating_for_agent(id);
                 // Until the new page says otherwise, assume the web's default white
@@ -1098,8 +1213,10 @@ impl Browser {
                 self.on_tab_loaded_for_agent(id);
                 self.read_tab_background(id);
                 // Engines without a favicon API (WebKit) ask the page for its icon instead.
-                if let (Some(script), Some(view)) = (platform::FAVICON_SCRIPT, self.tab(id).and_then(|t| t.view.clone())) {
-                    view.eval_with_result(script, id, Event::TabFavicon);
+                if let (Some(script), Some((key, view))) =
+                    (platform::FAVICON_SCRIPT, self.tab(id).and_then(|t| Some((t.view_id?, t.view.clone()?))))
+                {
+                    view.eval_with_result(script, id, move |id, json| key.event(Event::TabFavicon(id, json)));
                 }
                 self.refresh_tab(id);
             }
@@ -1129,14 +1246,10 @@ impl Browser {
             Event::OpenInNewTab(url) => {
                 self.open_tab(url, true, self.active);
             }
-            Event::PopupFromTab(id, url) => {
-                let opener = self.tab(id).map(|t| t.profile);
-                let profile = match opener {
-                    Some(p) => self.profile_for(Opened::Popup(p), None),
-                    None => self.profile_for(Opened::User, None),
-                };
-                self.open_tab_in(url, true, Some(id).filter(|_| opener.is_some()).or(self.active), profile);
-            }
+            #[cfg(windows)]
+            Event::PopupRequested(opener, url, request) => self.open_native_popup(opener, url, request),
+            #[cfg(target_os = "macos")]
+            Event::PopupReady(opener, child, url, result) => self.adopt_native_popup(opener, child, url, result),
             Event::ProfileCleared(profile) => self.reload_profile_tabs(profile),
             // A click into the other side of a split makes that side the active tab.
             Event::TabFocused(id) => {
@@ -1151,7 +1264,7 @@ impl Browser {
             Event::TabSuspended(id, ok) => {
                 if let Some(tab) = self.tab_mut(id) {
                     tab.suspending = false;
-                    tab.suspended = ok;
+                    tab.suspended = ok && !tab.crashed;
                     if !ok {
                         // Page refused (e.g. playing audio); try again after another idle period.
                         tab.last_active = Instant::now();
@@ -1159,14 +1272,7 @@ impl Browser {
                 }
                 self.ui_dirty = true;
             }
-            Event::TabCrashed(id) => {
-                if let Some(tab) = self.tab_mut(id) {
-                    tab.crashed = true;
-                    tab.loading = false;
-                    tab.title = "Page crashed – press F5 to reload".into();
-                }
-                self.ui_dirty = true;
-            }
+            Event::TabCrashed(id) => self.tab_renderer_exited(id),
             Event::Command(cmd) => self.run(cmd),
             Event::CommandBarDeactivated => {
                 // Ignore the deactivation we cause ourselves when closing it.
@@ -1194,13 +1300,13 @@ impl Browser {
         if !self.env_ready {
             return;
         }
-        if let Err(e) = self.host.create_ui_view(surface, &self.ui_dir, self.surface_color(surface)) {
+        if let Err(e) = self.host.create_ui_view(self.env_generation, surface, &self.ui_dir, self.surface_color(surface)) {
             fatal(&format!("Could not create the browser UI: {e}"));
         }
     }
 
     fn setup_ui(&mut self, surface: Surface, view: View) -> Result<(), String> {
-        view.configure_ui(surface, &self.ui_dir, self.surface_color(surface))?;
+        view.configure_ui(self.env_generation, surface, &self.ui_dir, self.surface_color(surface))?;
         view.navigate(surface.url())?;
         // They all stay visible (rendering) for good: hiding a webview drops its picture,
         // and showing it again flashes an empty frame.
@@ -1227,6 +1333,45 @@ impl Browser {
         }
         self.layout();
         Ok(())
+    }
+
+    fn recover_ui_renderer(&mut self, surface: Surface) {
+        if surface == Surface::CommandBar {
+            self.close_command_bar(false);
+        }
+        let views = [&self.ui, &self.command, &self.toolbars[0], &self.toolbars[1], &self.agent.views[0], &self.agent.views[1]];
+        if let Some(view) = UI_SURFACES.iter().zip(views).find_map(|(s, v)| (*s == surface).then_some(v.as_ref()).flatten()) {
+            view.reload();
+        }
+    }
+
+    #[cfg(windows)]
+    fn recover_browser_process(&mut self) {
+        log("WebView2 browser process exited; rebuilding browser views");
+        self.env_ready = false;
+        self.env_generation += 1;
+        self.finish_swap();
+        if self.hide_pending.is_some() {
+            self.finish_hide();
+        }
+        for outgoing in self.closing.drain(..) {
+            outgoing.view.close();
+        }
+        self.reset_ui();
+        self.close_ui();
+        for tab in &mut self.tabs {
+            let suspended = tab.suspended || (tab.view.is_none() && !tab.creating);
+            if let Some(view) = tab.view.take() {
+                view.close();
+                tab.crashed = false;
+            }
+            tab.reset_view();
+            tab.suspended = suspended;
+        }
+        self.set_fullscreen(false);
+        if let Err(e) = platform::start_environment(self.env_generation) {
+            fatal(&e);
+        }
     }
 
     fn on_ui_message(&mut self, raw: &str) {
@@ -1413,13 +1558,25 @@ impl Browser {
 
     /// Ctrl+Shift+F5 in any of the UI pages: load them all again from `ui/`.
     fn reload_ui(&mut self) {
+        self.reset_ui();
+        for view in [&self.ui, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
+            view.reload();
+        }
+    }
+
+    fn reset_ui(&mut self) {
         self.close_command_bar(false);
         self.ui_ready = false;
         self.command_ready = false;
         self.toolbar_ready = [false; 2];
         self.agent.ready = [false; 2];
-        for view in [&self.ui, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
-            view.reload();
+    }
+
+    fn close_ui(&mut self) {
+        for slot in [&mut self.ui, &mut self.command].into_iter().chain(&mut self.toolbars).chain(&mut self.agent.views) {
+            if let Some(view) = slot.take() {
+                view.close();
+            }
         }
     }
 
@@ -1519,6 +1676,7 @@ impl Browser {
             "tab": tab.map(|t| json!({
                 "url": if t.url == NEW_TAB_URL { "" } else { t.url.as_str() },
                 "loading": t.loading,
+                "error": t.view_error(),
                 "canBack": t.can_back,
                 "canForward": t.can_forward,
                 "newTab": t.url == NEW_TAB_URL || t.url.is_empty(),
@@ -1781,7 +1939,7 @@ impl Browser {
         let tab_update = |t: &Tab, previous: Option<&Value>| {
             let side = self.split.filter(|s| s.has(t.id)).map(|s| if s.left == t.id { "left" } else { "right" });
             let strings = [
-                ("title", Some(t.title.as_str())),
+                ("title", Some(t.view_error().unwrap_or(&t.title))),
                 ("url", Some(if t.url == NEW_TAB_URL { "" } else { t.url.as_str() })),
                 ("favicon", Some(t.favicon.as_str())),
                 ("group", t.group.as_deref()),
@@ -1910,8 +2068,7 @@ impl Browser {
     // ---------------------------------------------------------------- tabs
 
     fn add_tab(&mut self, url: String, title: String, favicon: String, asleep: bool) -> TabId {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = next_tab_id();
         self.tabs.push(Tab::new(id, url, title, favicon, asleep, self.space));
         self.ui_dirty = true;
         id
@@ -1926,24 +2083,75 @@ impl Browser {
 
     /// `open_tab` in profile `profile` (16).
     fn open_tab_in(&mut self, url: String, activate: bool, opener: Option<TabId>, profile: Option<ProfileId>) -> TabId {
-        let space = self.space;
+        let id = next_tab_id();
+        self.insert_today_tab(id, url, self.space, opener, profile);
+        self.ensure_webview(id);
+        if activate {
+            self.activate(id);
+        }
+        id
+    }
+
+    fn insert_today_tab(&mut self, id: TabId, url: String, space: SpaceId, opener: Option<TabId>, profile: Option<ProfileId>) {
         let after = opener.and_then(|o| self.tabs.iter().position(|t| t.id == o && t.space == space && t.pin.is_none()));
         let pos = match after {
             Some(i) => i + 1,
             None => self.tabs.iter().position(|t| t.space == space && t.pin.is_none()).unwrap_or(self.tabs.len()),
         };
         let background = if url.starts_with(UI_ORIGIN) { self.palette.page } else { WHITE };
-        let id = self.add_tab(url, String::new(), String::new(), false);
-        let mut tab = self.tabs.pop().expect("just added");
+        let mut tab = Tab::new(id, url, String::new(), String::new(), false, space);
         tab.loading = true;
         tab.background = background;
         tab.profile = profile;
         self.tabs.insert(pos.min(self.tabs.len()), tab);
+        self.ui_dirty = true;
+    }
+
+    fn popup_context(&mut self, opener: TabViewId) -> Option<(SpaceId, Option<ProfileId>)> {
+        let tab = self.tab(opener.tab).filter(|t| t.accepts_view(opener) && t.view.is_some())?;
+        let (space, profile) = (tab.space, tab.profile);
+        Some((space, self.profile_for(Opened::Popup(profile), Some(space))))
+    }
+
+    #[cfg(windows)]
+    fn open_native_popup(&mut self, opener: TabViewId, url: String, request: platform::PopupRequest) {
+        let Some((space, profile)) = self.popup_context(opener) else { return };
+        let id = next_tab_id();
+        self.insert_today_tab(id, url, space, Some(opener.tab), profile);
+        self.tab_mut(id).expect("just inserted").popup = Some((opener, request));
         self.ensure_webview(id);
-        if activate {
-            self.activate(id);
+        self.activate(id);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn adopt_native_popup(&mut self, opener: TabViewId, key: TabViewId, url: String, result: Result<View, String>) {
+        let Some((space, profile)) = self.popup_context(opener) else { return };
+        self.insert_today_tab(key.tab, url, space, Some(opener.tab), profile);
+        let pane = self.pane_index(key.tab);
+        let tab = self.tab_mut(key.tab).expect("just inserted");
+        tab.begin_view(key, pane);
+        tab.pending_url = None; // WebKit owns the first navigation of its popup.
+        tab.loading = tab.url != "about:blank";
+        let result = result.and_then(|view| {
+            self.host.move_to_pane(&view, pane)?;
+            Ok(view)
+        });
+        self.tab_view_ready(key, result);
+        self.activate(key.tab);
+    }
+
+    fn tab_view_ready(&mut self, key: TabViewId, result: Result<View, String>) {
+        let Some(tab) = self.tab(key.tab).filter(|t| t.creating && t.view_id == Some(key)) else { return };
+        if !tab.accepts_view(key) {
+            // A profile move superseded this request while the controller was starting.
+            drop(result);
+            self.tab_mut(key.tab).expect("checked above").reset_view();
+            self.ensure_webview(key.tab);
+            return;
         }
-        id
+        if let Err(e) = result.and_then(|view| self.setup_tab(key, view)) {
+            self.tab_view_failed(key.tab, &e);
+        }
     }
 
     /// Bring back the last session. Its tabs stay asleep (no webview) until they're first shown.
@@ -1996,12 +2204,11 @@ impl Browser {
         }
         let pane = self.pane_index(id);
         let Some(tab) = self.tab_mut(id) else { return };
-        if tab.view.is_some() || tab.creating {
+        if tab.view.is_some() || tab.creating || tab.crashed {
             return;
         }
-        tab.creating = true;
-        tab.pane = pane;
-        tab.view_profile = tab.profile;
+        let key = TabViewId::new(id);
+        tab.begin_view(key, pane);
         let (background, profile) = (tab.background, tab.profile);
         let store = self.profiles.store(profile);
         // Where profiles don't work (macOS 13, an old WebView2 runtime) a tab can't be in one;
@@ -2016,36 +2223,21 @@ impl Browser {
         } else {
             store
         };
-        if let Err(e) = self.host.create_tab_view(id, pane, &self.ui_dir, background, &store) {
-            log(&format!("tab {id}: creating its webview failed: {e}"));
-            if let Some(tab) = self.tab_mut(id) {
-                tab.creating = false;
-            }
+        if let Err(e) = self.host.create_tab_view(key, pane, &self.ui_dir, background, &store) {
+            self.tab_view_failed(id, &e);
         }
     }
 
-    fn setup_tab(&mut self, id: TabId, view: View) -> Result<(), String> {
-        let Some(tab) = self.tab(id) else {
-            // Closed before its webview finished starting.
-            view.close();
-            return Ok(());
-        };
-        if tab.view_profile != tab.profile {
-            // Moved to another profile while this webview was starting: start again there.
-            view.close();
-            if let Some(tab) = self.tab_mut(id) {
-                tab.creating = false;
-            }
-            self.ensure_webview(id);
-            return Ok(());
-        }
+    fn setup_tab(&mut self, key: TabViewId, view: View) -> Result<(), String> {
+        let id = key.tab;
+        let tab = self.tab(id).expect("checked by tab_view_ready");
         view.set_background(tab.background);
         // A split may have started or ended while the webview was starting.
         let pane = self.pane_index(id);
         if pane != tab.pane {
             self.host.move_to_pane(&view, pane)?;
         }
-        view.configure_tab(id, &self.ui_dir)?;
+        view.configure_tab(key, &self.ui_dir)?;
         // Agent tabs start muted (WebKit can't mute: a no-op on macOS).
         if tab.owner.is_some() {
             view.toggle_mute();
@@ -2059,20 +2251,67 @@ impl Browser {
             view.set_memory_target(false);
         }
 
+        #[cfg(windows)]
+        let popup = self.tab_mut(id).expect("checked above").popup.take();
+        #[cfg(windows)]
+        if let Some((opener, request)) = popup {
+            if self.popup_context(opener).is_none() {
+                return Err("the popup's opener was closed or replaced".into());
+            }
+            // WebView2 starts the requested navigation when this deferral completes.
+            request.attach(&view)?;
+        } else {
+            view.navigate(self.tab(id).expect("checked above").load_url())?;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(url) = self.tab(id).expect("checked above").pending_url.as_deref() {
+            view.navigate(url)?;
+        }
+
         let tab = self.tab_mut(id).expect("checked above");
-        let url = tab.pending_url.take().unwrap_or_else(|| NEW_TAB_URL.into());
+        tab.pending_url = None;
         tab.creating = false;
         tab.pane = pane;
         tab.bounds = bounds;
-        tab.view = Some(view.clone());
-        if let Err(e) = view.navigate(&url) {
-            log(&format!("tab {id}: navigate to {url} failed: {e}"));
+        tab.view = Some(view);
+        if tab.url == "about:blank" {
+            tab.loading = false;
         }
-        if self.active == Some(id) && url != NEW_TAB_URL {
+        let focus = tab.url != NEW_TAB_URL;
+        if self.active == Some(id) && focus {
             self.focus_content();
         }
         self.ui_dirty = true;
         Ok(())
+    }
+
+    fn tab_view_failed(&mut self, id: TabId, error: &str) {
+        log(&format!("tab {id}: webview failed: {error}"));
+        if let Some(tab) = self.tab_mut(id) {
+            tab.fail_view();
+        }
+        if self.active == Some(id) && !self.minimized {
+            self.focus_content();
+        }
+        self.ui_dirty = true;
+    }
+
+    fn tab_renderer_exited(&mut self, id: TabId) {
+        let Some(tab) = self.tab_mut(id) else { return };
+        tab.crashed = true;
+        tab.loading = false;
+        tab.audible = false;
+        tab.suspending = false;
+        if let Some(view) = &tab.view {
+            view.set_visible(false);
+        }
+        if self.active == Some(id) {
+            self.set_fullscreen(false);
+            if !self.minimized {
+                self.focus_content();
+            }
+        }
+        self.ui_dirty = true;
     }
 
     /// Show a tab, switching to its space.
@@ -2209,7 +2448,7 @@ impl Browser {
             tab.last_used = secs;
             tab.suspended = false;
             if let Some(v) = &tab.view {
-                v.set_visible(!minimized); // also resumes a suspended page
+                v.set_visible(!minimized && !tab.crashed); // also resumes a suspended page
                 v.set_memory_target(true);
             }
         }
@@ -2338,19 +2577,13 @@ impl Browser {
         let old = tab.view.take().map(|v| (v, tab.pane, tab.bounds));
         self.agent_tab_gone(id);
         let Some(tab) = self.tab_mut(id) else { return };
+        tab.reset_view();
         tab.pending_url = Some(pin.url.clone());
         tab.url = pin.url;
         tab.title = pin.title;
         tab.favicon = pin.favicon;
         tab.loading = false;
-        tab.can_back = false;
-        tab.can_forward = false;
         tab.crashed = false;
-        tab.audible = false;
-        tab.muted = false;
-        tab.suspended = false;
-        tab.suspending = false;
-        tab.bounds = Rect::default();
         tab.background = WHITE;
         if let Some((v, pane, bounds)) = old {
             self.close_view(id, v, pane, bounds, &before);
@@ -2686,6 +2919,7 @@ impl Browser {
 
     fn navigate_active(&mut self, url: String) {
         let Some(id) = self.active else { return };
+        let minimized = self.minimized;
         let Some(tab) = self.tab_mut(id) else { return };
         match &tab.view {
             Some(view) => {
@@ -2693,19 +2927,69 @@ impl Browser {
                     log(&format!("navigate to {url} failed: {e}"));
                     return;
                 }
+                let recovered = std::mem::take(&mut tab.crashed);
+                if recovered {
+                    view.set_visible(!minimized);
+                }
                 view.focus();
+                self.ui_dirty |= recovered;
             }
-            None => tab.pending_url = Some(url),
+            None => {
+                tab.url = url.clone();
+                tab.pending_url = Some(url);
+                tab.crashed = false;
+                tab.loading = true;
+                #[cfg(windows)]
+                tab.popup.take();
+                self.ensure_webview(id);
+                self.ui_dirty = true;
+            }
         }
+    }
+
+    fn reload_active(&mut self) {
+        let Some(id) = self.active else { return };
+        let minimized = self.minimized;
+        let Some(tab) = self.tab_mut(id) else { return };
+        if let Some(view) = &tab.view {
+            if !tab.crashed {
+                view.reload();
+                return;
+            }
+            // Reloading in place preserves the view's native history and popup relationship.
+            view.resume();
+            if view.try_reload().is_ok() {
+                view.set_visible(!minimized);
+                tab.crashed = false;
+                tab.loading = true;
+                tab.suspended = false;
+                self.ui_dirty = true;
+                self.focus_content();
+                return;
+            }
+        }
+        if tab.creating {
+            return;
+        }
+        if let Some(view) = tab.view.take() {
+            view.close();
+            tab.reset_view();
+        }
+        tab.prepare_retry();
+        self.ensure_webview(id);
+        self.ui_dirty = true;
     }
 
     /// Pull the latest URL, title, history state, sound and favicon from a tab's webview.
     fn refresh_tab(&mut self, id: TabId) {
         let Some(tab) = self.tab_mut(id) else { return };
+        if tab.crashed {
+            return;
+        }
         let Some(view) = tab.view.clone() else { return };
         let s = view.state();
         if let Some(url) = s.url {
-            tab.url = url;
+            tab.update_source(url);
         }
         if let Some(title) = s.title.filter(|_| !tab.crashed) {
             tab.title = title;
@@ -2746,8 +3030,8 @@ impl Browser {
     }
 
     fn read_tab_background(&self, id: TabId) {
-        let Some(view) = self.tab(id).and_then(|t| t.view.clone()) else { return };
-        view.eval_with_result(BACKGROUND_SCRIPT, id, Event::TabBackground);
+        let Some((key, view)) = self.tab(id).and_then(|t| Some((t.view_id?, t.view.as_ref()?))) else { return };
+        view.eval_with_result(BACKGROUND_SCRIPT, id, move |id, css| key.event(Event::TabBackground(id, css)));
     }
 
     fn set_tab_background(&mut self, id: TabId, color: Rgb) {
@@ -2809,11 +3093,7 @@ impl Browser {
                     self.switch_space(space);
                 }
             }
-            Command::Reload => {
-                if let Some(view) = self.active_view() {
-                    view.reload();
-                }
-            }
+            Command::Reload => self.reload_active(),
             Command::Back => {
                 if let Some(view) = self.active_view() {
                     view.back();
@@ -2875,6 +3155,12 @@ impl Browser {
             return;
         }
         let Some(tab) = self.active.and_then(|id| self.tab(id)) else { return };
+        if tab.crashed {
+            if let Some(toolbar) = &self.toolbars[self.pane_index(tab.id)] {
+                toolbar.focus();
+            }
+            return;
+        }
         let (id, view) = (tab.id, tab.view.clone());
         if let Some(v) = view {
             // Not the user clicking into the page (see `on_tab_focused_for_agent`).
@@ -3160,7 +3446,7 @@ impl Browser {
             }
             // Hidden webviews stop rendering, which saves CPU and battery while minimized.
             for id in self.visible_tabs() {
-                if let Some(v) = self.tab(id).and_then(|t| t.view.as_ref()) {
+                if let Some(v) = self.tab(id).filter(|t| !t.crashed).and_then(|t| t.view.as_ref()) {
                     v.set_visible(!minimized);
                 }
             }
@@ -3339,8 +3625,10 @@ impl Browser {
         keep.extend(self.agent.held_tabs());
         for id in suspendable(&self.tabs, now, self.suspend_after, &keep) {
             let Some(tab) = self.tab_mut(id) else { continue };
-            let Some(v) = &tab.view else { continue };
-            tab.suspending = v.try_suspend(id);
+            let (Some(v), Some(key)) = (&tab.view, tab.view_id) else { continue };
+            if !tab.crashed {
+                tab.suspending = v.try_suspend(key);
+            }
         }
     }
 
@@ -3455,7 +3743,7 @@ impl Browser {
         Ok(())
     }
 
-    fn close_all(self) {
+    fn close_all(mut self) {
         for r in self.retiring.iter().chain(&self.closing).filter(|r| r.close) {
             r.view.close();
         }
@@ -3464,9 +3752,7 @@ impl Browser {
                 v.close();
             }
         }
-        for v in [&self.ui, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
-            v.close();
-        }
+        self.close_ui();
     }
 
     // ---------------------------------------------------------------- helpers
@@ -3500,8 +3786,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        Rect, Space, Split, Tab, TabId, agent_run::AGENT_TAB_LINGER, expired_agent_tabs, forget_profile, idle_tabs, park_changes, parse_rgb,
-        profiles::Profiles, rounded_corners, saved_tabs, session_value, sidebar_order_matches, suspendable,
+        Rect, Space, Split, Tab, TabId, TabViewId, agent_run::AGENT_TAB_LINGER, expired_agent_tabs, forget_profile, idle_tabs,
+        park_changes, parse_rgb, profiles::Profiles, rounded_corners, saved_tabs, session_value, sidebar_order_matches, suspendable,
     };
     use crate::session;
 
@@ -3535,6 +3821,54 @@ mod tests {
         tabs[0].group = None;
         tabs[0].pin = Some(tabs[0].page());
         assert!(!ordered(&tabs));
+    }
+
+    #[test]
+    fn failed_tab_start_clears_creation_and_can_retry_the_pending_address() {
+        let mut tab = tabs(1, Duration::ZERO).remove(0);
+        let first = TabViewId::new(tab.id);
+        tab.pending_url = Some("https://example.com/retry".into());
+        tab.begin_view(first, 0);
+        assert!(tab.creating && tab.loading && tab.accepts_view(first));
+
+        tab.fail_view();
+        assert!(!tab.creating && !tab.loading && !tab.accepts_view(first));
+        assert_eq!(tab.view_error(), Some("Could not open page"));
+
+        tab.prepare_retry();
+        let retry = TabViewId::new(tab.id);
+        tab.begin_view(retry, 1);
+        assert!(tab.accepts_view(retry) && !tab.accepts_view(first));
+        assert_eq!(tab.load_url(), "https://example.com/retry");
+        assert_eq!(tab.view_error(), None);
+    }
+
+    #[test]
+    fn callbacks_from_a_view_in_the_previous_profile_are_stale() {
+        let mut tab = tabs(1, Duration::ZERO).remove(0);
+        let first = TabViewId::new(tab.id);
+        tab.begin_view(first, 0);
+
+        tab.profile = Some(7);
+        assert!(!tab.accepts_view(first));
+        tab.reset_view();
+        let second = TabViewId::new(tab.id);
+        tab.begin_view(second, 0);
+        assert!(tab.accepts_view(second));
+        assert!(!tab.accepts_view(first));
+    }
+
+    #[test]
+    fn controller_placeholder_cannot_replace_the_tab_address_during_startup() {
+        let mut tab = tabs(1, Duration::ZERO).remove(0);
+        tab.pending_url = None;
+        tab.update_source("about:blank".into());
+        tab.update_source(String::new());
+        assert_eq!(tab.load_url(), "https://example.com/1");
+
+        tab.navigating_to_blank = true;
+        tab.update_source("about:blank".into());
+        assert_eq!(tab.load_url(), "about:blank");
     }
 
     #[test]
