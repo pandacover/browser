@@ -13,6 +13,7 @@
 // CHROME_PATH to the executable if they aren't found. CURSOR_SHOTS=<folder> saves screenshots of the agent cursor on light and dark pages.
 
 import { createRequire } from "node:module";
+import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -98,6 +99,51 @@ const browser = WEBKIT
   ? await webkit.launch({ headless: true })
   : await chromium.launch({ headless: true, executablePath: headlessShell() });
 console.log(`engine: ${WEBKIT ? "webkit" : "chromium"} ${browser.version()}`);
+
+// Run the same 10k-row page against an optional baseline revision and the working tree.
+// PAGE_BENCH=c0707e1 node tests/agent-page.mjs
+if (process.env.PAGE_BENCH) {
+  const markup = '<main><h1>Records</h1><ol>' + Array.from({ length: 10000 }, (_, i) =>
+    `<li data-item-id="${i}">Record ${i} <a href="#record-${i}">Details</a> <button>Inspect</button></li>`
+  ).join("") + '</ol></main>';
+  const P = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+  const revisions = [["working tree", FILE]];
+  const rev = process.env.PAGE_BENCH;
+  if (rev !== "current") revisions.unshift([rev, execFileSync("git", ["show", `${rev}:ui/agent-page.js`], { encoding: "utf8" })]);
+  const times = new Map(revisions.map(([label]) => [label, {}]));
+  for (let run = 0; run < 6; run++) {
+    for (const [revision, source] of run % 2 ? [...revisions].reverse() : revisions) {
+      await P.goto("about:blank");
+      await P.setContent(markup);
+      await P.evaluate(() => document.documentElement.offsetHeight);
+      const name = NAME + run;
+      await P.evaluate(source.replaceAll("__AGENT__", name));
+      const measure = async (label, fn, args) => {
+        const [result, ms] = await P.evaluate(({ name, fn, args }) => {
+          const start = performance.now();
+          const r = window[name][fn](args);
+          return [{ ok: r.ok, next: r.next }, performance.now() - start];
+        }, { name, fn, args });
+        if (!result.ok) throw new Error(`${label} failed`);
+        if (run) (times.get(revision)[label] ??= []).push(ms);
+        return result.next;
+      };
+      const cursor = await measure("snapshot", "snapshot", { maxChars: 12000, maxElements: 100 });
+      await measure("snapshot next", "snapshot", { from: cursor, maxChars: 12000, maxElements: 100 });
+      await measure("find first", "find", { query: "Record 9999" });
+      await measure("find repeat", "find", { query: "Record 9998" });
+      await measure("find role", "find", { role: "listitem" });
+      const from = await measure("list first", "rows", { limit: 50 });
+      await measure("list next", "rows", { from, limit: 50 });
+    }
+  }
+  for (const [revision, entries] of times) {
+    console.log(revision, Object.fromEntries(Object.entries(entries).map(([k, a]) => [k, Math.round(a.sort((x, y) => x - y)[2])])));
+  }
+  await browser.close();
+  for (const { server } of servers) server.close();
+  process.exit(0);
+}
 const pageErrors = [];
 const results = new Map(); // page -> every result returned on it, for the secret sweep
 
@@ -175,7 +221,7 @@ await check("installs only window.<name>, non-enumerable, frozen, and nothing el
   const after = await js(P, () => Object.getOwnPropertyNames(window));
   eq(after.filter((k) => !before.includes(k)), [NAME], "new globals");
   const d = await js(P, (n) => { const d = Object.getOwnPropertyDescriptor(window, n); return [d.enumerable, Object.keys(window).includes(n), Object.isFrozen(d.value), d.value.version]; }, NAME);
-  eq(d, [false, false, true, 2], "[enumerable, in keys, frozen, version]");
+  eq(d, [false, false, true, 3], "[enumerable, in keys, frozen, version]");
   await P.page.context().close();
 });
 
@@ -189,8 +235,8 @@ await check("the file evaluates again and again as a top-level script, keeping t
   eq(a.elements.map((e) => e.ref), b.elements.map((e) => e.ref), "refs after re-injection");
   eq(await js(P, (n) => window.__keep === window[n], NAME), true, "same object");
   // A new version replaces it.
-  await evalScript(P, SRC.replace("var VERSION = 2;", "var VERSION = 3;"));
-  eq(await js(P, (n) => [window.__keep === window[n], window[n].version], NAME), [false, 3], "replaced by v3");
+  await evalScript(P, SRC.replace("var VERSION = 3;", "var VERSION = 4;"));
+  eq(await js(P, (n) => [window.__keep === window[n], window[n].version], NAME), [false, 4], "replaced by v4");
   await P.page.context().close();
 });
 
@@ -755,17 +801,20 @@ for (const native of WEBKIT ? [false] : [true, false]) {
     eq(batch.targets[0].name, "canvas");
     eq(batch.targets[2].name, "Label as");
     ok(batch.targets[1].targets.some((t) => t.sensitive === "password"), "batch preflight checks pointer targets");
-    await okCall(P, "pointerLocate", { ...gestures[0], token: batch.token });
+    const bound = await okCall(P, "pointerLocate", { ...gestures[0], token: batch.token, dispatch: batch.targets[0].dispatch });
     eq((await okCall(P, "settled", { token: batch.token })).fresh, undefined, "pointer preflight keeps the batch's change watch");
     ok((await call(P, "pointerLocate", { ...start, token: "stale" })).error.includes("changed during the batch"), "stale batch stops before dispatch");
+    let held = false;
     const dispatch = async (type, point, button, buttons, clickCount) => {
+      const validation = { dispatch: bound.dispatch, index: [start, middle, end].indexOf(point), held };
       if (native) {
-        if (type === "mousePressed") await okCall(P, "expect", { ms: 180 });
         await okCall(P, "cursor", { ...point, direct: true, pressed: !!buttons });
+        await okCall(P, "verifyDispatch", { ...validation, native: true });
         await P.cdp.send("Input.dispatchMouseEvent", { type, ...point, button: type === "mouseMoved" ? "none" : button, buttons, clickCount });
       } else {
-        await okCall(P, "pointerInput", { type, ...point, button, buttons, clickCount });
+        await okCall(P, "pointerInput", { ...validation, type, ...point, button, buttons, clickCount });
       }
+      held = !!buttons;
     };
     await okCall(P, "glow", { on: true });
     await dispatch("mouseMoved", start, "left", 0, 0);
@@ -1282,12 +1331,14 @@ await check("02: a list inside a same-origin frame is read through a ref inside 
 /** What Rust does for read_list with more: scroll, wait for the list to settle, take the new rows; repeat. */
 async function readMore(P, args, rounds = 12) {
   const got = [];
+  let session;
   for (let i = 0; i < rounds && got.length < (args.limit || 50); i++) {
-    const sc = await okCall(P, "rows", { ...args, phase: "scroll" });
+    const sc = await okCall(P, "rows", { ...args, session, phase: "scroll" });
+    session = sc.session;
     let t;
     for (let w = 0; w < 20; w++) {
       await P.page.waitForTimeout(120);
-      t = await okCall(P, "rows", { ...args, phase: "take" });
+      t = await okCall(P, "rows", { ...args, session, phase: "take" });
       if (!t.settling) break;
     }
     got.push(...t.rows);
@@ -1324,6 +1375,204 @@ await check("02: more on a list that only appends returns just the new rows", as
   const more = await readMore(P, { limit: 50 });
   eq(more.length, 20);
   ok(more.every((r) => r.text.startsWith("Later ")), more[0].text);
+  await P.page.context().close();
+});
+
+await check("02: recycled rows retain visible duplicates, yield new records, and expire old refs", async () => {
+  const P = await open("virtual.html?recycle");
+  const first = await okCall(P, "rows");
+  eq(first.rows.slice(0, 2).map((r) => r.text), ["Repeated item", "Repeated item"]);
+  const old = first.rows[0];
+  const more = await readMore(P, { limit: 50 }, 1);
+  eq(more.map((r) => r.text), ["Repeated item", ...Array.from({ length: 9 }, (_, i) => `Item ${22 + i}`)]);
+  ok(more.every((r) => !first.rows.some((old) => old.ref === r.ref)), "recycled nodes get new refs");
+  eq((await call(P, "locate", { ref: old.ref, control: "Open" })).ok, false);
+  eq((await call(P, "click", { ref: old.shared[0] })).ok, false);
+  eq((await okCall(P, "rows", { limit: 2 })).rows.length, 2, "a new read starts a new scan");
+  await js(P, () => {
+    const row = document.querySelector("article");
+    delete row.dataset.itemId;
+    row.firstChild.data = "";
+    row.querySelector("button").textContent = "First button-only record";
+  });
+  const [buttonOnly] = (await okCall(P, "rows", { limit: 2 })).rows;
+  await js(P, () => { document.querySelector("article button").textContent = "Another button-only record"; });
+  eq((await call(P, "click", { ref: buttonOnly.controls[0].ref })).ok, false, "button labels can identify unkeyed records");
+  await P.page.context().close();
+});
+
+await check("02: interleaved list continuations keep their own scroll and record history", async () => {
+  const P = await open("news.html");
+  await js(P, () => {
+    for (const name of ["Left", "Right"]) {
+      const section = document.createElement("section");
+      const list = document.createElement("ol");
+      list.id = name.toLowerCase() + "-records";
+      list.setAttribute("aria-label", name);
+      list.style.cssText = "max-height:40px;overflow:auto";
+      for (let i = 1; i <= 3; i++) {
+        const row = document.createElement("li");
+        row.textContent = `${name} ${i} `;
+        const button = document.createElement("button");
+        button.textContent = "Open";
+        row.append(button);
+        list.append(row);
+      }
+      section.append(list);
+      document.body.append(section);
+    }
+  });
+  const lists = await okCall(P, "find", { role: "list" });
+  const left = { within: byName(lists, "Left").ref }, right = { within: byName(lists, "Right").ref };
+  eq((await okCall(P, "rows", { ...left, limit: 1 })).rows[0].text, "Left 1");
+  eq((await okCall(P, "rows", { ...right, limit: 1 })).rows[0].text, "Right 1");
+  const l = await okCall(P, "rows", { ...left, phase: "scroll" });
+  const r = await okCall(P, "rows", { ...right, phase: "scroll" });
+  await js(P, () => {
+    const list = document.getElementById("right-records");
+    list.replaceWith(list.cloneNode(true));
+  });
+  await P.page.waitForTimeout(240);
+  eq((await okCall(P, "rows", { ...left, phase: "take", session: l.session })).rows.map((row) => row.text), ["Left 2", "Left 3"]);
+  eq((await okCall(P, "rows", { ...right, phase: "take", session: r.session })).rows.map((row) => row.text), ["Right 2", "Right 3"]);
+  await P.page.context().close();
+});
+
+await check("page actions verify the located control again after cursor travel and hover", async () => {
+  const P = await open("virtual.html?recycle");
+  const [first] = (await okCall(P, "rows")).rows;
+  const args = { ref: first.ref, control: "Open", dispatch: "click" };
+  const located = await okCall(P, "locate", args);
+  await okCall(P, "verifyDispatch", located);
+  await js(P, () => {
+    window.clicks = 0;
+    const row = document.querySelector("article");
+    row.addEventListener("click", () => window.clicks++);
+    row.querySelector("button").replaceWith(row.querySelector("button").cloneNode(true));
+  });
+  eq((await call(P, "verifyDispatch", located)).ok, false, "same-name replacement requires a new location");
+  eq((await call(P, "click", { ...args, dispatch: located.dispatch })).ok, false);
+  const fresh = await okCall(P, "locate", args);
+  await js(P, () => {
+    const row = document.querySelector("article");
+    row.querySelector("button").addEventListener("mousemove", () => { row.dataset.itemId = "recycled"; }, { once: true });
+  });
+  eq((await call(P, "click", { ...args, dispatch: fresh.dispatch })).ok, false, "hover recycles before click");
+  eq(await js(P, () => window.clicks), 0);
+  await P.page.context().close();
+});
+
+await check("page actions recheck the clicked record after a trusted hover", async () => {
+  const P = await open("virtual.html?recycle");
+  const [{ ref }] = (await okCall(P, "rows")).rows;
+  const located = await okCall(P, "locate", { ref, control: "Open", dispatch: "click" });
+  const point = { x: located.x, y: located.y };
+  const batch = await okCall(P, "locateMany", { steps: [{ do: "pointer", ...point }], watch: true });
+  await js(P, () => {
+    const row = document.querySelector("article");
+    row.addEventListener("mouseover", () => { row.dataset.itemId = "different-item"; }, { once: true });
+  });
+  await P.page.mouse.move(located.x, located.y);
+  eq(await js(P, () => document.querySelector("article").dataset.itemId), "different-item");
+  eq((await call(P, "verifyDispatch", { dispatch: located.dispatch, native: true })).ok, false);
+  eq((await call(P, "pointerLocate", { ...point, token: batch.token, dispatch: batch.targets[0].dispatch })).ok, false);
+  await P.page.context().close();
+});
+
+await check("a replacement document cannot resolve a ref or dispatch ticket from the old document", async () => {
+  const P = await open("virtual.html?recycle");
+  const [row] = (await okCall(P, "rows")).rows;
+  const located = await okCall(P, "locate", { ref: row.ref, control: "Open", dispatch: "click" });
+  await P.page.reload({ waitUntil: "load" });
+  const [fresh] = (await okCall(P, "rows")).rows;
+  ok(fresh.ref !== row.ref, "each document issues independent refs");
+  eq((await call(P, "locate", { ref: row.ref, control: "Open" })).ok, false);
+  eq((await call(P, "verifyDispatch", located)).ok, false);
+  await P.page.context().close();
+});
+
+await check("page actions reject changed focus and revalidate after a focus handler", async () => {
+  const P = await open("widgets.html");
+  const input = byName(await okCall(P, "snapshot"), "Your name");
+  await js(P, () => document.getElementById("react").focus());
+  const located = await okCall(P, "focusEditable", { dispatch: true });
+  await js(P, () => document.getElementById("react").blur());
+  eq((await call(P, "press", { key: "x", dispatch: located.dispatch })).ok, false);
+  const args = { ref: input.ref, dispatch: "type_text" };
+  const textTarget = await okCall(P, "locate", args);
+  await js(P, () => {
+    const field = document.getElementById("react");
+    field.addEventListener("focus", () => { field.name = "different-record"; }, { once: true });
+  });
+  eq((await call(P, "type", { ref: input.ref, dispatch: textTarget.dispatch, text: "new words" })).ok, false);
+  ok(await js(P, () => document.getElementById("react").value !== "new words"), "typing did not run");
+  await P.page.context().close();
+});
+
+await check("file and saved-field dispatches stay bound to the input they resolved", async () => {
+  const P = await open("upload.html");
+  const file = (await okCall(P, "snapshot")).elements.find((e) => e.type === "file");
+  const located = await okCall(P, "fileTarget", { ref: file.ref, dispatch: true });
+  await js(P, () => { document.querySelector('input[type=file]').accept = ".made-up"; });
+  eq((await call(P, "setFiles", { ref: file.ref, dispatch: located.dispatch,
+    files: [{ name: "local.txt", type: "text/plain", data: "aGk=" }] })).ok, false);
+  await P.page.context().close();
+  const S = await open("login.html");
+  const login = await okCall(S, "loginForm");
+  const focused = await okCall(S, "focusField", { ref: login.password.ref, dispatch: true });
+  await js(S, () => document.activeElement.blur());
+  eq((await call(S, "fillSecret", { ref: login.password.ref, dispatch: focused.dispatch, value: "fixture only" })).ok, false);
+  await S.page.context().close();
+});
+
+await check("find keeps cached discovery current across CSSOM, shadow attachment and text changes", async () => {
+  const P = await open("news.html");
+  await js(P, () => {
+    const host = document.createElement("div");
+    host.id = "search-host";
+    host.textContent = "Needle light";
+    document.body.append(host);
+    document.head.append(document.createElement("style"));
+  });
+  eq((await okCall(P, "find", { query: "Needle light" })).total, 1);
+  await js(P, () => {
+    document.styleSheets[document.styleSheets.length - 1].insertRule("#search-host { display:none }");
+  });
+  eq((await okCall(P, "find", { query: "Needle light" })).total, 0);
+  await js(P, () => document.styleSheets[document.styleSheets.length - 1].deleteRule(0));
+  eq((await okCall(P, "find", { query: "Needle light" })).total, 1);
+  await js(P, () => {
+    const root = document.getElementById("search-host").attachShadow({ mode: "open" });
+    root.textContent = "Needle shadow";
+  });
+  eq((await okCall(P, "find", { query: "Needle light" })).total, 0);
+  eq((await okCall(P, "find", { query: "Needle shadow" })).total, 1);
+  await js(P, () => { document.getElementById("search-host").shadowRoot.textContent = "Needle replacement"; });
+  eq((await okCall(P, "find", { query: "Needle shadow" })).total, 0);
+  eq((await okCall(P, "find", { query: "Needle replacement" })).total, 1);
+  await P.page.context().close();
+});
+
+await check("find preserves explicit and implicit control labels when caching plain button names", async () => {
+  const P = await open("news.html");
+  await js(P, () => {
+    document.body.insertAdjacentHTML("beforeend",
+      '<label>Implicit flint<button type="button">Implicit button</button></label>' +
+      '<label for="named-button">Explicit jade</label><button id="named-button" type="button">Explicit button</button>' +
+      '<button class="label-fixture" type="button">Plain amber</button>');
+  });
+  const names = async (query) => (await okCall(P, "find", { query, role: "button" })).elements.map((button) => button.name);
+  eq(await names("Implicit flint"), ["Implicit flintImplicit button"]);
+  eq(await names("Explicit jade"), ["Explicit jade"]);
+  eq(await names("Plain amber"), ["Plain amber"]);
+  await js(P, () => {
+    const button = document.querySelector(".label-fixture");
+    const label = document.createElement("label");
+    label.textContent = "New quartz";
+    button.before(label);
+    label.append(button);
+  });
+  eq(await names("New quartz"), ["New quartzPlain amber"]);
   await P.page.context().close();
 });
 

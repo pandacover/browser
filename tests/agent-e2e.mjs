@@ -1,0 +1,297 @@
+// Native Windows agent smoke test. Runs the real WebView2 browser and tool loop using only
+// a temporary profile, a local page, and scripted model responses.
+//   node tests/agent-e2e.mjs
+
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { Cdp, targets } from "./cdp.mjs";
+
+assert.equal(process.platform, "win32", "Native agent test requires Windows WebView2");
+
+function testExecutable() {
+  const result = spawnSync("cargo", ["test", "--locked", "--no-run", "--message-format=json"], {
+    windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+  });
+  if (result.error) throw result.error;
+  for (const line of result.stdout.trim().split("\n")) {
+    if (!line.startsWith("{")) continue;
+    const event = JSON.parse(line);
+    if (event.reason === "compiler-message" && event.message.rendered) process.stderr.write(event.message.rendered);
+    if (!result.status && event.reason === "compiler-artifact" && event.target.name === "browser" && event.profile.test && event.executable) {
+      return event.executable;
+    }
+  }
+  throw new Error("Cargo did not build the browser test executable");
+}
+
+async function listen(server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server.address().port;
+}
+
+function sendEvents(reply, events, end = true) {
+  reply.writeHead(200, { "Content-Type": "text/event-stream" });
+  for (const event of events) reply.write("data: " + JSON.stringify(event) + "\n\n");
+  if (end) reply.end();
+}
+
+function anthropic(reply, model, content, stop = "end_turn") {
+  const events = [{ type: "message_start", message: { model } }];
+  if (content) {
+    events.push({ type: "content_block_start", index: 0, content_block: content });
+    if (content.type === "tool_use") {
+      events.push({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(content.input) } });
+    }
+    events.push({ type: "content_block_stop", index: 0 });
+  }
+  events.push({ type: "message_delta", delta: { stop_reason: stop } }, { type: "message_stop" });
+  sendEvents(reply, events);
+}
+
+const tool = (id, name, input) => ({ type: "tool_use", id, name, input });
+const words = (text) => ({ type: "text", text });
+const responseTool = (call_id, name, input) => ({ type: "function_call", call_id, name, arguments: JSON.stringify(input) });
+const complete = (reply, model, output) => sendEvents(reply, [{ type: "response.completed", response: { model, output } }]);
+const requests = [];
+const fixtureErrors = [];
+let releaseRead;
+let stalledClosed = false;
+const mayRead = new Promise((resolve) => { releaseRead = resolve; });
+
+const fixtures = createServer(async (request, reply) => {
+  try {
+    if (request.url === "/page") {
+      reply.writeHead(200, { "Content-Type": "text/html; charset=UTF-8" });
+      reply.end('<!doctype html><title>Review fixture</title><h1>Paper order 47</h1><button type="button" onclick="this.dataset.count = Number(this.dataset.count || 0) + 1">Send confirmation</button>');
+      return;
+    }
+    if (request.method !== "POST" || !["/anthropic", "/openai"].includes(request.url)) {
+      reply.writeHead(404).end();
+      return;
+    }
+    let json = "";
+    for await (const chunk of request) json += chunk;
+    const body = JSON.parse(json);
+    requests.push({ provider: request.url.slice(1), body });
+    if (request.url === "/anthropic") {
+      assert.equal(request.headers["x-api-key"], "fixture-anthropic");
+      if (requests.length === 1) {
+        await mayRead;
+        anthropic(reply, body.model, tool("read47", "read_page", {}), "tool_use");
+        return;
+      }
+      const result = body.messages.flatMap((msg) => msg.content).find((block) => block.tool_use_id === "read47");
+      assert.ok(result, "Anthropic tool result must return to Anthropic");
+      assert.match(result.content[0].text, /Paper order 47/);
+      const ref = result.content[0].text.match(/^(\S+) button [^\n]*Send confirmation/m)?.[1];
+      assert.ok(ref, "read_page must return a ref for the confirmation button");
+      const action = body.messages.flatMap((msg) => msg.content).find((block) => block.tool_use_id === "click47");
+      if (!action) {
+        anthropic(reply, body.model, tool("click47", "click", { ref }), "tool_use");
+        return;
+      }
+      assert.equal(action.is_error, false, action.content[0].text);
+      anthropic(reply, body.model, words("Confirmation clicked once."));
+      return;
+    }
+    assert.equal(request.headers.authorization, "Bearer fixture-openai");
+    const input = JSON.stringify(body.input);
+    assert.ok(!input.includes("Read paper order 47"), "The ongoing Anthropic task switched to OpenAI");
+    if (body.instructions.startsWith("Summarize the interrupted task")) {
+      assert.equal(Object.hasOwn(body, "tools"), false, "finalization must not offer tools");
+      complete(reply, body.model, [responseTool("final-extra", "search_bookmarks", { query: "should not run" })]);
+      return;
+    }
+    if (input.includes("Exercise the tool budget")) {
+      complete(reply, body.model, Array.from({ length: 101 }, (_, index) =>
+        responseTool("budget-" + index, "search_bookmarks", { query: "fixture-" + index })));
+      return;
+    }
+    if (input.includes("Exercise a changing control")) {
+      const read = body.input.find((item) => item.type === "function_call_output" && item.call_id === "changing-read");
+      const click = body.input.find((item) => item.type === "function_call_output" && item.call_id === "changing-click");
+      if (click) {
+        assert.match(click.output, /unknown/i);
+        complete(reply, body.model, [{ type: "message", content: [{ type: "output_text", text: "The action needs review." }] }]);
+      } else if (read) {
+        const ref = read.output.match(/^(\S+) button [^\n]*Send confirmation/m)?.[1];
+        assert.ok(ref);
+        complete(reply, body.model, [responseTool("changing-click", "click", { ref })]);
+      } else {
+        complete(reply, body.model, [responseTool("changing-read", "read_page", {})]);
+      }
+      return;
+    }
+    if (input.includes("Exercise a stalled request")) {
+      reply.on("close", () => { stalledClosed = true; });
+      sendEvents(reply, [{ type: "response.created", response: { model: body.model } }], false);
+      return;
+    }
+    assert.match(input, /Exercise a refusal/);
+    complete(reply, body.model, [{ type: "message", content: [{ type: "refusal" }] }]);
+  } catch (error) {
+    fixtureErrors.push(error);
+    if (!reply.headersSent) reply.writeHead(500);
+    reply.end("Fixture rejected the request");
+  }
+});
+
+const exe = testExecutable();
+const port = await listen(fixtures);
+const probe = createServer();
+const cdpPort = await listen(probe);
+await new Promise((resolve) => probe.close(resolve));
+const child = spawn(exe, ["--ignored", "--exact", "native_agent_test::scripted_host", "--nocapture"], {
+  env: {
+    ...process.env,
+    BROWSER_AGENT_E2E_PORT: String(port),
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${cdpPort}`,
+  },
+  windowsHide: true,
+  stdio: ["ignore", "inherit", "inherit"],
+});
+const exited = once(child, "exit");
+const connections = [];
+let chrome;
+
+async function waitFor(description, check, timeout = 10_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (fixtureErrors.length) throw fixtureErrors[0];
+    if (child.exitCode !== null) throw new Error("Browser test host exited early");
+    const result = await check();
+    if (result) return result;
+    await delay(50);
+  }
+  throw new Error("Timed out waiting for " + description);
+}
+
+async function connectPage(url) {
+  const target = await waitFor(url, async () => {
+    const pages = await targets(cdpPort).catch(() => []);
+    return pages.find((page) => page.url.startsWith(url));
+  });
+  const connection = await Cdp.connect(target.webSocketDebuggerUrl);
+  connections.push(connection);
+  return connection;
+}
+
+try {
+  chrome = await connectPage("https://browser.ui/chrome.html");
+  const toolbar = await connectPage("https://browser.ui/toolbar.html");
+  const page = await connectPage(`http://127.0.0.1:${port}/page`);
+  await waitFor("browser controls", async () =>
+    await chrome.eval("typeof send === 'function'") && await toolbar.eval("typeof send === 'function'"));
+  await waitFor("local page document", () => page.eval("document.querySelector('button') !== null"));
+  await toolbar.eval("send('toggleAgent'); true");
+  const agentViews = new Map();
+  const panel = await waitFor("native agent panel", async () => {
+    for (const target of (await targets(cdpPort)).filter((view) => view.url === "https://browser.ui/agent.html")) {
+      if (!agentViews.has(target.id)) {
+        const connection = await Cdp.connect(target.webSocketDebuggerUrl);
+        connections.push(connection);
+        agentViews.set(target.id, connection);
+      }
+      const connection = agentViews.get(target.id);
+      if (await connection.eval("typeof state !== 'undefined' && state?.mode === 'panel'")) return connection;
+    }
+    return false;
+  });
+  const state = () => panel.eval("state");
+  const send = (command, args = {}) => panel.eval(`send(${JSON.stringify(command)}, ${JSON.stringify(args)}); true`);
+  const task = (snapshot) => snapshot.tasks.find((item) => item.id === snapshot.task.id);
+  const awaitTask = (expected) => waitFor(`task state ${expected}`, async () => {
+    const s = await state();
+    return task(s)?.state === expected && s;
+  });
+  await waitFor("scripted Anthropic configuration", async () => (await state())?.provider?.id === "anthropic");
+
+  await send("send", { text: "Read paper order 47 and send its local confirmation." });
+  await waitFor("first model request", () => requests.length === 1);
+  await send("useProvider", { provider: "openai" });
+  await send("effort", { effort: "low" });
+  await waitFor("changed default provider", async () => (await state()).provider?.id === "openai");
+  releaseRead();
+
+  const awaitingApproval = await waitFor("approval for the button", async () => (await state()).ask);
+  assert.match(JSON.stringify(awaitingApproval), /Send confirmation/);
+  assert.equal(await page.eval("Number(document.querySelector('button').dataset.count || 0)"), 0);
+  await send("approve", { id: awaitingApproval.id, answer: "once" });
+  const completed = await awaitTask("done");
+  assert.equal(await page.eval("Number(document.querySelector('button').dataset.count)"), 1);
+  assert.equal(requests.length, 3);
+  assert.equal(completed.runMetrics.modelTurns, 3);
+  assert.ok(completed.runMetrics.estimatedContextTokens > completed.runMetrics.peakEstimatedContextTokens);
+  for (const request of requests) {
+    assert.equal(request.provider, "anthropic");
+    assert.equal(request.body.model, requests[0].body.model);
+    assert.equal(request.body.output_config.effort, requests[0].body.output_config.effort);
+  }
+  console.log("ok   native page read, sensitive approval, provider pinning, and one confirmed action");
+
+  await page.eval(`document.querySelector('button').addEventListener('mousedown', event => {
+    event.currentTarget.dataset.pressed = '1';
+    event.currentTarget.textContent = 'Another local action';
+  }, { once: true }); true`);
+  await send("newTask");
+  await send("send", { text: "Exercise a changing control" });
+  const changing = await waitFor("approval for the changing control", async () => (await state()).ask);
+  await send("approve", { id: changing.id, answer: "once" });
+  const partial = await awaitTask("partial");
+  assert.equal(partial.runOutcome.unknownEffects, 1);
+  assert.equal(await page.eval("document.querySelector('button').dataset.pressed"), "1");
+  assert.equal(await page.eval("Number(document.querySelector('button').dataset.count)"), 1);
+  console.log("ok   a control that changes after press keeps a partial outcome and is never clicked");
+
+  await send("newTask");
+  await send("send", { text: "Exercise a refusal" });
+  await awaitTask("failed");
+  assert.equal(requests.at(-1).provider, "openai");
+  console.log("ok   a provider refusal ends the native task as failed");
+
+  await send("newTask");
+  const beforeBudget = requests.length;
+  await send("send", { text: "Exercise the tool budget" });
+  const checkIn = await waitFor("tool-budget check-in", async () => (await state()).ask);
+  assert.equal(checkIn.no, "Stop here");
+  await send("approve", { id: checkIn.id, answer: "no" });
+  const summarized = await awaitTask("stopped");
+  assert.equal(requests.length - beforeBudget, 2, "one run request and one finalization request");
+  assert.equal(summarized.runMetrics.modelTurns, 2);
+  assert.match(requests.at(-1).body.instructions, /^Summarize the interrupted task/);
+  console.log("ok   check-in Stop here finalizes once and ignores a tool call from the summary");
+
+  await send("newTask");
+  await send("send", { text: "Exercise a stalled request" });
+  await waitFor("stalled model request", () => JSON.stringify(requests.at(-1)?.body.input ?? "").includes("Exercise a stalled request"));
+  await send("stop");
+  await awaitTask("stopped");
+  await waitFor("stalled socket to close", () => stalledClosed, 3500);
+  console.log("ok   Stop closes the stalled provider request and ends the native task");
+} finally {
+  releaseRead();
+  if (chrome && child.exitCode === null) {
+    await Promise.race([chrome.eval("send('close'); true").catch(() => {}), delay(1000)]);
+  }
+  for (const connection of connections) connection.close();
+  if (child.exitCode === null) {
+    await Promise.race([exited, delay(2500)]);
+    if (child.exitCode === null) child.kill();
+  }
+  await exited;
+  fixtures.closeAllConnections();
+  await new Promise((resolve) => fixtures.close(resolve));
+  if (Number.isInteger(child.pid)) {
+    const temp = resolve(tmpdir());
+    const profile = join(temp, `browser-test-profile-${child.pid}`);
+    assert.equal(dirname(profile), temp);
+    await rm(profile, { force: true, recursive: true, maxRetries: 5, retryDelay: 300 });
+  }
+}

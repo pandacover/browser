@@ -18,6 +18,9 @@ mod theme;
 mod update;
 mod voice;
 
+#[cfg(all(test, windows))]
+mod native_agent_test;
+
 #[cfg(windows)]
 #[path = "win/mod.rs"]
 mod platform;

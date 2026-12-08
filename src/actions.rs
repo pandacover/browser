@@ -97,7 +97,7 @@ pub const SPACE_COLORS: [&str; 8] = ["#5b6cf0", "#e5484d", "#30a46c", "#f08c2e",
 const TAB: Param = opt("tab_id", Ty::Int, "The tab (from get_browser_state). Leave out for the tab you're working in.");
 const TAB_REQ: Param = req("tab_id", Ty::Int, "The tab (from get_browser_state).");
 const SPACE: Param = req("space_id", Ty::Int, "The space (from get_browser_state).");
-const REF: Param = req("ref", Ty::Str, "The element's ref from read_page or find, like \"e12\".");
+const REF: Param = req("ref", Ty::Str, "The element's ref from read_page, read_list or find. Use the exact value returned.");
 const SCROLL: &[&str] = &["down", "up", "top", "bottom"];
 /// What an `act` step can do.
 pub const STEP_DOS: &[&str] = &["click", "check", "uncheck", "type", "choose", "press", "pointer"];

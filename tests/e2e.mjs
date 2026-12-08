@@ -12,48 +12,11 @@
 //
 // Needs network access (loads example.com/.org/.net).
 
+import { Cdp, targets as pageTargets } from "./cdp.mjs";
+
 const PORT = process.env.CDP_PORT || 9222;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function targets() {
-  const res = await fetch(`http://127.0.0.1:${PORT}/json`);
-  return (await res.json()).filter((t) => t.type === "page");
-}
-
-class Cdp {
-  static async connect(wsUrl) {
-    const cdp = new Cdp();
-    cdp.ws = new WebSocket(wsUrl);
-    cdp.nextId = 1;
-    cdp.pending = new Map();
-    cdp.ws.onmessage = (e) => {
-      const msg = JSON.parse(e.data);
-      const p = cdp.pending.get(msg.id);
-      if (p) {
-        cdp.pending.delete(msg.id);
-        msg.error ? p.reject(new Error(msg.error.message)) : p.resolve(msg.result);
-      }
-    };
-    await new Promise((res, rej) => {
-      cdp.ws.onopen = res;
-      cdp.ws.onerror = rej;
-    });
-    return cdp;
-  }
-  send(method, params = {}) {
-    const id = this.nextId++;
-    this.ws.send(JSON.stringify({ id, method, params }));
-    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
-  }
-  async eval(expression, userGesture = false) {
-    const r = await this.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture });
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
-    return r.result.value;
-  }
-  close() {
-    this.ws.close();
-  }
-}
+const targets = () => pageTargets(PORT);
 
 let passed = 0;
 let failed = 0;
@@ -83,7 +46,7 @@ async function waitFor(what, fn, timeout = 15000) {
   throw new Error(`timed out waiting for ${what} (last: ${JSON.stringify(last)})`);
 }
 
-const UI_PAGES = ["chrome.html", "command.html", "toolbar.html"].map((f) => `https://browser.ui/${f}`);
+const UI_PAGES = ["chrome.html", "command.html", "toolbar.html", "agent.html", "settings.html"].map((f) => `https://browser.ui/${f}`);
 const uiTarget = (await targets()).find((t) => t.url.startsWith(UI_PAGES[0]));
 const commandTarget = (await targets()).find((t) => t.url.startsWith(UI_PAGES[1]));
 // One toolbar per page card: the first card's, and the second (split view) card's.
@@ -305,11 +268,21 @@ await check("the toolbar's star bookmarks the page and shows it", async () => {
 });
 
 await check("the command bar finds pages from history", async () => {
+  const url = "https://example.com/?browserhistorycheck";
+  const before = (await state()).tabs.length;
+  await ui.eval("send('newTab'); true");
+  await waitFor("command bar open for a history visit", barOpen);
+  await submitCommand(url);
+  const visit = await waitFor("completed history visit", async () => {
+    const t = await active();
+    return t.url === url && !t.loading && t;
+  });
+  await ui.eval(`send('closeTab', { id: ${visit.id} }); true`);
+  await waitFor("history tab closed", async () => (await state()).tabs.length === before);
   await ui.eval("send('newTab'); true");
   await waitFor("command bar open", barOpen);
-  // The search from earlier is in history but not open in any tab.
-  await bar.eval("query.value = 'browser e2e test'; query.dispatchEvent(new Event('input')); true");
-  await waitFor("history result", async () => (await bar.eval("items.map(i => i.kind)")).includes("history"));
+  await bar.eval("query.value = 'browserhistorycheck'; query.dispatchEvent(new Event('input')); true");
+  await waitFor("history result", () => bar.eval(`items.some(i => i.kind === 'history' && i.url === ${JSON.stringify(url)})`));
   await bar.eval("query.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'})); true");
   await waitFor("closed", barClosed);
 });
@@ -479,20 +452,26 @@ await check("profiles keep cookies apart, and a temporary profile's are gone wit
     const cdp = await Cdp.connect(target.webSocketDebuggerUrl);
     await cdp.eval(`window.open('${url}'); true`, true);
     cdp.close();
-    return waitFor(`tab for ${url}`, async () => (await state()).tabs.find((t) => !before.includes(t.id)));
+    return waitFor(`tab for ${url}`, async () => (await state()).tabs.find((t) => !before.includes(t.id) && t.url === url && !t.loading));
   };
-  const page = async (url) => {
-    const t = await waitFor(`page ${url}`, async () => (await targets()).find((t) => t.url === url));
+  const page = async (url, previous = []) => {
+    const t = await waitFor(`page ${url}`, async () => (await targets()).find((t) => t.url === url && !previous.includes(t.id)));
     const cdp = await Cdp.connect(t.webSocketDebuggerUrl);
     await waitFor(`${url} loaded`, () => cdp.eval("document.readyState === 'complete'"));
     return cdp;
   };
+  const move = async (tab, profile, name) => {
+    const previous = (await targets()).filter((t) => t.url === tab.url).map((t) => t.id);
+    await ui.eval(`send('activate', { id: ${tab.id} }); true`);
+    await waitFor("profile tab visible", async () => (await state()).active === tab.id);
+    await ui.eval(`send('openInProfile', { id: ${tab.id}, profile: ${JSON.stringify(profile)} }); true`);
+    const moved = await waitFor("profile badge", async () => (await state()).tabs.find((t) => t.id === tab.id && t.profile && (!name || t.profile.name === name)));
+    return { profile: moved.profile, view: await page(tab.url, previous) };
+  };
   await ui.eval("send('newProfile', {name: 'E2E A'}); true");
   const a = await waitFor("profile made", async () => (await state()).profiles.find((p) => p.name === "E2E A"));
   const inA = await openFrom(opener, "https://example.org/?profileA");
-  await ui.eval(`send('openInProfile', {id: ${inA.id}, profile: ${a.id}}); true`);
-  await waitFor("badge", async () => (await state()).tabs.find((t) => t.id === inA.id)?.profile?.name === "E2E A");
-  const pageA = await page("https://example.org/?profileA");
+  const { view: pageA } = await move(inA, a.id, "E2E A");
   await pageA.eval("document.cookie = 'who=A; max-age=600'; true");
   const inMain = await openFrom(opener, "https://example.org/?main");
   const pageMain = await page("https://example.org/?main");
@@ -507,18 +486,14 @@ await check("profiles keep cookies apart, and a temporary profile's are gone wit
   if (pop.profile?.name !== "E2E A") throw new Error("popup left its profile");
   // Temporary: its tabs share it; closing the last one drops it and its cookies.
   const temp = await openFrom(opener, "https://example.org/?temp");
-  await ui.eval(`send('openInProfile', {id: ${temp.id}, profile: 'temporary'}); true`);
-  const tp = await waitFor("temporary badge", async () => (await state()).tabs.find((t) => t.id === temp.id)?.profile);
-  const pageT = await page("https://example.org/?temp");
+  const { profile: tp, view: pageT } = await move(temp, "temporary");
   if ((await pageT.eval("document.cookie")).includes("who=")) throw new Error("a temporary profile starts signed out");
   await pageT.eval("document.cookie = 'who=T; max-age=600'; true");
   for (const c of [pageA, pageA2, pageMain, pageT]) c.close();
   for (const t of [temp, pop, inA, inMain]) await ui.eval(`send('closeTab', {id: ${t.id}}); true`);
   await waitFor("temporary profile gone", async () => !(await state()).profiles.some((p) => p.id === tp.id));
   const again = await openFrom(opener, "https://example.org/?temp2");
-  await ui.eval(`send('openInProfile', {id: ${again.id}, profile: 'temporary'}); true`);
-  await waitFor("new temporary badge", async () => (await state()).tabs.find((t) => t.id === again.id)?.profile);
-  const pageT2 = await page("https://example.org/?temp2");
+  const { view: pageT2 } = await move(again, "temporary");
   if ((await pageT2.eval("document.cookie")).includes("who=T")) throw new Error("the closed temporary profile's cookie survived");
   pageT2.close();
   await ui.eval(`send('closeTab', {id: ${again.id}}); send('deleteProfile', {profile: ${a.id}}); true`);
@@ -526,9 +501,14 @@ await check("profiles keep cookies apart, and a temporary profile's are gone wit
 });
 
 await check("closed webviews are gone from the process (targets)", async () => {
-  const s = await state();
-  const pages = (await targets()).filter((t) => !UI_PAGES.some((p) => t.url.startsWith(p)));
-  if (pages.length !== s.tabs.length) throw new Error(`${pages.length} page targets for ${s.tabs.length} tabs`);
+  await waitFor("one webview per open tab", async () => {
+    const s = await state();
+    const pages = (await targets()).filter((t) => !UI_PAGES.some((p) => t.url.startsWith(p)));
+    if (pages.length !== s.tabs.filter((t) => !t.unloaded).length) {
+      throw new Error(`${pages.length} page targets for ${s.tabs.length} tabs`);
+    }
+    return true;
+  });
 });
 
 ui.close();

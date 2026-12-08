@@ -200,6 +200,10 @@ impl Assembler {
         }
     }
 
+    pub(super) fn terminal(&self) -> bool {
+        self.completed || self.incomplete.is_some() || self.error.is_some()
+    }
+
     pub fn finish(self) -> Result<Turn, ProviderError> {
         if let Some(e) = self.error {
             return Err(e);

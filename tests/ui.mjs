@@ -1850,6 +1850,20 @@ await check("agent: the transcript escapes text, folds finished steps and offers
   await page.close();
 });
 
+await check("agent: partial runs and save failures show their status", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const runOutcome = { status: "partial", label: "Partially completed", unknownEffects: 1 };
+  const chatError = "Couldn't update saved chats. The browser will retry.";
+  await deliver(page, agentState({ runOutcome, chatError }));
+  eq(await page.locator("#run-status").isVisible(), true);
+  eq(await page.locator("#run-status").textContent(), "Partially completed ? Some action effects are unknown");
+  eq(await page.locator("#chat-error").textContent(), chatError);
+  await deliver(page, agentState({ runOutcome: { status: "completed" } }));
+  eq(await page.locator("#run-status").isVisible(), false);
+  eq(await page.locator("#chat-error").isVisible(), false);
+  await page.close();
+});
+
 await check("agent: Enter sends; while it works Esc stops; a question takes Enter and Esc", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState());
@@ -3232,6 +3246,7 @@ await check("agent: a research output card shows the table with linked cells, no
   const files = [{ id: 4, name: "E-bike comparison.md", path: "C:/x/E-bike comparison.md", kind: "output", open: true }];
   await deliver(page, agentState({ chat: { id: 1, title: "E-bikes", rows: outputRows }, files }));
   eq(await page.evaluate(() => document.querySelector(".output-card .oc-title").textContent), "E-bike <i>comparison</i>");
+  eq(await page.locator(".output-card .oc-coverage").textContent(), "Saved before passage verification was available.");
   eq(await page.evaluate(() => document.querySelector(".output-card .oc-line").textContent), "table, 1 row, 2 sources");
   eq(await page.evaluate(() => [...document.querySelectorAll(".output-card th")].map((t) => t.textContent)), ["Model", "Range", "Warranty"]);
   // Each cell links to its sources; a cell without one says why.
@@ -3262,6 +3277,34 @@ await check("agent: a research output card shows the table with linked cells, no
   eq(await page.evaluate(() => [!!document.querySelector(".output-card [data-research-retry]"), !!document.querySelector(".output-card [data-research-csv]"), document.querySelector(".output-card [data-research-open]").disabled]), [false, false, true]);
   eq(await page.evaluate(() => document.querySelector(".output-card .oc-doc b").textContent), "80 km");
   eq(await page.evaluate(() => [...document.querySelectorAll(".output-card .oc-sources .cite")].map((c) => c.textContent)), ["1 reviews.example", "2 maker.example"]);
+  await page.close();
+});
+
+await check("agent: research statements link to their captured passages and show coverage gaps", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  const evidence = { id: "E4", n: 2, url: "https://maker.example/x", site: "maker.example", quote: "Up to <80 km>" };
+  const card = {
+    ...outputCard, kind: "document", markdown: null, sources: [], rows: null, csv: null, unreachable: [],
+    coverage: "Excluded 1 unverified reader claim.", evidence: [evidence],
+    statements: [
+      { value: "“Up to <80 km>”", note: "", evidence: [evidence] },
+      { value: "", note: "Warranty unverified", evidence: [] },
+    ],
+  };
+  const rows = outputRows.map((r) => r.id === 4 ? { ...r, research: card } : r);
+  await deliver(page, agentState({
+    chat: { id: 1, title: "E-bikes", rows },
+    lastRun: { steps: 2, secs: 3 },
+    runMetrics: { modelTurns: 2, estimatedContextTokens: 600, providerWaitMs: 1400, toolExecutionMs: 850 },
+  }));
+  eq(await page.locator(".output-card .oc-coverage").textContent(), "Excluded 1 unverified reader claim.");
+  eq(await page.locator(".output-card .oc-doc .cv").textContent(), "“Up to <80 km>”");
+  eq(await page.locator(".output-card .oc-doc .cn").textContent(), "Warranty unverified");
+  eq(await page.locator(".steps-head").getAttribute("title"), "2 model turns · ~600 input tokens total · 1.4 s provider wait · 0.8 s in tools");
+  await page.click(".output-card .oc-doc .cite");
+  eq((await sent(page)).pop(), { cmd: "openLink", url: "https://maker.example/x" });
+  await page.click(".output-card .oc-sources summary");
+  eq(await page.locator(".output-card .oc-sources li").textContent(), "E4 maker.example “Up to <80 km>”");
   await page.close();
 });
 

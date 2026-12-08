@@ -105,6 +105,12 @@ thread_local! {
 /// any thread; the `HWND` type itself isn't `Send`).
 static MAIN_HWND_ANY: AtomicIsize = AtomicIsize::new(0);
 
+#[cfg(test)]
+pub(crate) fn run_with_urls(mut urls: Vec<String>) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let hidden = crate::agent::routines::take_background(&mut urls);
+    run(urls, hidden)
+}
+
 pub fn run(urls: Vec<String>, hidden: bool) -> std::result::Result<(), Box<dyn std::error::Error>> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;

@@ -24,7 +24,6 @@ use super::{
 };
 use crate::{
     agent::{
-        RowKind,
         fanout::{self, Fanout, Role},
         policy::{self, Approval, Decision},
         research,
@@ -118,7 +117,14 @@ impl AgentUi {
                 let first = s.same_as.map_or(s, |j| &f.items[j]);
                 let (state, summary) = match &first.result {
                     Some(Ok(r)) => ("done", result_line(r)),
-                    Some(Err(e)) => ("fail", policy::short(e, 120)),
+                    Some(Err(e)) => {
+                        let state = match first.worker.and_then(|id| self.task(id)).map(|t| t.end) {
+                            Some(End::Partial) => "partial",
+                            Some(End::Stopped) => "stopped",
+                            _ => "fail",
+                        };
+                        (state, policy::short(e, 120))
+                    }
                     None => match first.worker.and_then(|w| self.task(w)) {
                         Some(w) if w.ask.is_some() => ("needs", "Needs your OK".to_string()),
                         Some(w) => ("run", capitalized(&w.current_step()).unwrap_or_else(|| "Working".into())),
@@ -159,10 +165,16 @@ impl AgentUi {
 
 /// How a worker that ended without `finish` did: stopped, its last error, or its last answer.
 fn worker_outcome(t: &Task) -> Result<String, String> {
-    let rows = &t.chat.rows[t.task_rows.min(t.chat.rows.len())..];
-    let failed = rows.iter().rev().find(|r| matches!(r.kind, RowKind::Error { .. })).map(|r| r.text.as_str());
-    let answer = rows.iter().rev().find(|r| r.kind == RowKind::Text).map(|r| r.text.as_str());
-    fanout::outcome(t.end == End::Stopped, failed, answer)
+    match t.end {
+        End::Completed => fanout::outcome(false, None, t.answer()),
+        _ => {
+            let mut reason = if t.end_reason.is_empty() { t.end.label().into() } else { t.end_reason.clone() };
+            if t.unknown_effects > 0 {
+                reason.push_str(" Some effects are unknown. Verify before repeating any writes.");
+            }
+            Err(reason)
+        }
+    }
 }
 
 impl Browser {
@@ -172,12 +184,22 @@ impl Browser {
         match (self.agent.role(), call.name.as_str()) {
             (Role::Worker { .. } | Role::Reader, "finish") => {
                 let result = fanout::finish_result(input);
-                self.worker_result(result);
-                let done = Done { output: ToolOutput::Text("Reported.".into()), text: None, detail: String::new(), undo: None };
-                self.finish_call(&call.id, row, Outcome::Ok(done));
+                let (end, reason) = match &result {
+                    Ok(_) => (End::Completed, String::new()),
+                    Err(why) => (End::Failed, why.clone()),
+                };
+                if self.agent.t.unknown_effects == 0 {
+                    self.worker_result(result);
+                }
+                let outcome = if end == End::Completed {
+                    Outcome::Ok(Done { output: ToolOutput::Text("Reported.".into()), text: None, detail: String::new(), undo: None })
+                } else {
+                    Outcome::Failed(reason.clone())
+                };
+                self.finish_call(&call.id, row, outcome);
                 self.agent.t.queue.clear();
                 self.agent.t.chat.close_calls("Not run: the result was already reported.");
-                self.finish_run();
+                self.finish_run(end, &reason);
                 Some(true)
             }
             (Role::Worker { may_act }, name) if !fanout::worker_may(name, may_act) => {
@@ -263,7 +285,7 @@ impl Browser {
                     f.set_result(w, worker_outcome(t));
                 }
                 None => {
-                    f.set_result(w, Err(fanout::STOPPED.into()));
+                    f.set_result(w, Err("Stopped".into()));
                 }
             }
         }
@@ -275,7 +297,7 @@ impl Browser {
             self.with_task(w, |b| b.stop_agent("Stopped."));
         }
         for (i, title, message) in starts {
-            let started = if self.agent.needs_setup() { None } else { self.start_worker(&title, message) };
+            let started = self.start_worker(&title, message);
             let Some(f) = self.agent.t.fanout.as_mut() else { return false };
             match started {
                 Some(id) => f.items[i].worker = Some(id),
@@ -297,6 +319,7 @@ impl Browser {
     /// Start one worker in the background, for the current task.
     fn start_worker(&mut self, title: &str, message: String) -> Option<TaskId> {
         let parent = &self.agent.t;
+        self.agent.auth(parent.chat.provider)?;
         let (pid, space, unattended) = (parent.id, parent.space, parent.unattended);
         let start = Start { sent: Some(message), parent: Some(pid), unattended, origin: parent.origin.clone(), separate: parent.separate, ..Start::new(title, None, Vec::new(), true) };
         let id = self.start_task(start)?;
@@ -359,6 +382,12 @@ impl Browser {
     /// `finish_run` for a worker: its result goes to its parent, and its tabs close.
     pub(in crate::browser) fn worker_ended(&mut self) {
         let result = worker_outcome(&self.agent.t);
+        let unknown = self.agent.t.unknown_effects;
+        if unknown > 0 && let Some(parent) = self.agent.t.parent.and_then(|id| self.agent.task_mut(id)) {
+            parent.unknown_effects += unknown;
+            parent.chat.unknown_effects = parent.unknown_effects;
+            parent.chat_changed();
+        }
         self.worker_result(result);
         let me = self.agent.t.id;
         let now = Instant::now();
@@ -438,7 +467,7 @@ mod tests {
     use super::*;
     use crate::{
         agent::{
-            Chat, Row, chats,
+            Chat, Row, RowKind, chats,
             fanout::{Request, Item},
             types::Provider,
         },
@@ -613,15 +642,17 @@ mod tests {
         let parent = a.t.id;
         let w = worker(&mut a, parent, "Posting 1", None);
         assert!(a.switch(w));
-        a.t.chat_dirty = true;
+        a.t.chat_changed();
         a.save_chat(true);
         assert!(a.saved.is_empty(), "workers' chats stay out of the history");
         assert!(a.switch(parent));
         a.t.chat.rows.push(Row { id: 1, kind: RowKind::User, text: "Check postings".into(), detail: String::new() });
-        a.t.chat_dirty = true;
-        a.save_chat(true);
+        a.t.chat_changed();
+        let rev = a.save_chat(true).unwrap();
+        a.await_chat_write(rev, true);
+        a.shutdown().unwrap();
         assert_eq!(a.saved.len(), 1, "the parent's is");
-        a.store.as_ref().unwrap().delete_all();
+        a.store.as_ref().unwrap().delete_all().unwrap();
     }
 
     #[test]
@@ -664,10 +695,11 @@ mod tests {
         assert_eq!(worker_outcome(a.task(w[0]).unwrap()), Ok("Salary: $150k".into()));
         let t = a.task_mut(w[1]).unwrap();
         t.chat.rows.push(row(2, RowKind::Text, "Looking…"));
-        t.chat.rows.push(row(3, RowKind::Error { link: None }, fanout::STEP_LIMIT));
+        t.end = End::Partial;
+        t.end_reason = fanout::STEP_LIMIT.into();
         assert_eq!(worker_outcome(a.task(w[1]).unwrap()), Err(fanout::STEP_LIMIT.into()));
         a.task_mut(w[2]).unwrap().end = End::Stopped;
-        assert_eq!(worker_outcome(a.task(w[2]).unwrap()), Err(fanout::STOPPED.into()));
+        assert_eq!(worker_outcome(a.task(w[2]).unwrap()), Err("Stopped".into()));
     }
 
     #[test]
@@ -690,14 +722,15 @@ mod tests {
         let user = |text: &str| Row { id: 1, kind: RowKind::User, text: text.into(), detail: String::new() };
         a.t.chat.rows.push(user("Check postings"));
         a.t.chat.running = true;
-        a.t.chat_dirty = true;
+        a.t.chat_changed();
         for &id in &w {
             let t = a.task_mut(id).unwrap();
             t.chat.running = true;
-            t.chat_dirty = true;
+            t.chat_changed();
         }
         // Quitting saves every task's chat.
         a.save_chats(true);
+        a.shutdown().unwrap();
         let mut b = agent();
         b.store = Some(ChatStore::new(dir));
         b.restore_chats();
@@ -706,7 +739,8 @@ mod tests {
         assert_eq!(b.tasks_iter().filter(|t| !t.is_empty()).count(), 1);
         assert_eq!(b.t.chat.rows.last().map(|r| &r.kind), Some(&RowKind::Resume), "the parent offers Continue");
         assert!(!b.any_busy());
-        b.store.as_ref().unwrap().delete_all();
+        b.shutdown().unwrap();
+        b.store.as_ref().unwrap().delete_all().unwrap();
     }
 
     #[test]

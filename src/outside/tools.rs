@@ -34,7 +34,7 @@ pub const EXPOSED: &[&str] = &[
 pub const RUN_TASK: &str = "run_task";
 
 /// What `run_task` says about itself.
-const RUN_TASK_DOC: &str = "Hand a whole task to the browser's own agent, which works in the user's signed-in browser and asks the user before anything risky. Returns JSON: task, outcome (done, stopped, needs_attention or failed), answer, steps, error. It runs on the provider the user chose for the browser's agent.";
+const RUN_TASK_DOC: &str = "Hand a whole task to the browser's own agent, which works in the user's signed-in browser and asks the user before anything risky. Returns JSON: task, outcome (done, partial, stopped, needs_attention or failed), answer, steps, error. It runs on the provider the user chose for the browser's agent.";
 
 pub fn exposed(name: &str) -> bool {
     name == RUN_TASK || EXPOSED.contains(&name)

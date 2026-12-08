@@ -18,7 +18,7 @@ use crate::{
     },
     browser::{
         Browser, TabId, UI_ORIGIN,
-        tools::{self, Act, Outcome, Stage},
+        tools::{self, Act, Outcome, Stage, TouchStep},
     },
 };
 
@@ -196,7 +196,10 @@ impl tools::Op {
     /// reads. A click or typing past that point finishes: cutting it could leave a half-typed
     /// field, and its result is useful. A batch (03) can be cut only before its first step acts.
     fn can_cut(&self) -> bool {
-        if matches!(self.stage, Stage::Aim { .. } | Stage::Pointer(_)) {
+        if matches!(self.stage, Stage::VerifyTouch { step: TouchStep::Pressed | TouchStep::Release, .. }) {
+            return false;
+        }
+        if matches!(self.stage, Stage::Aim { .. } | Stage::Pointer(_) | Stage::VerifyTouch { .. }) {
             return true;
         }
         match &self.act {
@@ -212,6 +215,9 @@ impl Browser {
         let text = text.trim();
         if text.is_empty() {
             return;
+        }
+        if self.agent.t.finalizing.is_some() {
+            self.finish_summary(Err(crate::agent::types::ProviderError::Cancelled));
         }
         if !self.agent.busy() {
             let tab = self.active;
@@ -250,11 +256,8 @@ impl Browser {
         if matches!(op.act, Act::Screenshot) {
             self.page_eval(op.tab, "overlayRestore", json!({}));
         }
-        let summary = match op.act {
-            Act::Batch(mut batch) if batch.next > 0 => batch.cut_short(why.trim_end_matches('.').into()),
-            _ => why.into(),
-        };
-        self.finish_call(&op.call.id, op.row, Outcome::Skipped(summary));
+        let outcome = op.interrupted(why);
+        self.finish_call(&op.call.id, op.row, outcome);
     }
 
     /// The rest of the turn is dropped and the model asked again (see `AgentUi::drop_turn`).
@@ -550,12 +553,14 @@ mod tests {
 
     #[test]
     fn only_reads_and_steps_that_havent_acted_are_cut() {
-        let op = |act: Act, stage: Stage| tools::Op { call: call("x", "click"), row: 1, tab: 1, act, stage, req: 0, deadline: Instant::now(), text: None, undo: None };
+        let op = |act: Act, stage: Stage| tools::Op { call: call("x", "click"), row: 1, tab: 1, act, stage, req: 0, deadline: Instant::now(), text: None, undo: None, effect_dispatched: false };
         let touch = || Act::Touch { name: "click".into(), input: json!({}), approved: None, relocated: false };
         assert!(op(Act::Read, Stage::Run).can_cut());
         assert!(op(Act::Screenshot, Stage::Hide(json!({}))).can_cut());
         assert!(op(touch(), Stage::Locate).can_cut(), "still looking at its target");
         assert!(!op(touch(), Stage::Touch(json!({}))).can_cut(), "clicking");
+        assert!(!op(touch(), Stage::VerifyTouch { name: "click".into(), input: Value::Null, loc: Value::Null, step: TouchStep::Release }).can_cut(),
+            "the mouse button is already down");
         assert!(!op(touch(), Stage::Settle { since: Instant::now(), summary: String::new(), url: String::new(), token: String::new() }).can_cut());
         assert!(!op(touch(), Stage::Changes { summary: String::new(), url: String::new(), detail: String::new() }).can_cut(), "it acted");
         assert!(op(Act::ReadList { input: json!({}), round: 0, taking: false, rows: Vec::new(), list: Value::Null }, Stage::Locate).can_cut(), "read_list scrolling");

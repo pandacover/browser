@@ -22,7 +22,7 @@
   "use strict";
 
   var NAME = "__AGENT__";
-  var VERSION = 2;
+  var VERSION = 3;
 
   // Words that make a button or link "sensitive": Rust asks the user before acting on these.
   // Matched case-insensitively as whole words (spaces match any whitespace), English only.
@@ -77,10 +77,11 @@
 
   var W = window, D = document;
   var MAX_REFS = 5000;
-  // prints: what each ref was (role, name, its row's text), to find it again once its node is
-  // replaced (01). watch: the one action being watched (01).
-  var state = { seq: 0, byEl: new WeakMap(), byRef: new Map(), passwords: new WeakSet(), filled: new WeakSet(), prints: new Map(), watch: null, watchSeq: 0,
-    snap: null, snapSeq: 0, returned: new WeakSet(), listWatch: null };
+  var documentId = Math.random().toString(36).slice(2);
+  var state = { seq: 0, byEl: new WeakMap(), byRef: new Map(), passwords: new WeakSet(), filled: new WeakSet(), watch: null, watchSeq: 0,
+    snap: null, snapSeq: 0, lists: new Map(), listSeq: 0, knownRows: new WeakSet(), search: null,
+    records: new Map(), recordScopes: new WeakMap(), recordSeq: 0,
+    dispatches: new Map(), dispatchSeq: 0 };
   var overlayUi = null;
   var lastScroll = -1e9; // when the page (or a box in it) last scrolled, for `moving`
 
@@ -147,10 +148,66 @@
     return n.childNodes;
   }
 
+  // Reuse only composed-tree discovery. Computed styles, geometry, names and all text
+  // screening remain live, including CSSOM edits, focus styles and active animations.
+  function searchIndex() {
+    var index = state.search;
+    if (!index) {
+      index = state.search = { nodes: new WeakMap(), names: new WeakMap(), count: 0, nameCount: 0, roots: new Set(), dirty: 0 };
+      index.changed = function (records) {
+        if (records.length) index.dirty = Math.max(index.dirty, records.some(function (r) { return r.type === "childList"; }) ? 2 : 1);
+      };
+      index.observer = new W.MutationObserver(index.changed);
+    }
+    index.changed(index.observer.takeRecords());
+    if (index.dirty === 2) {
+      index.observer.disconnect();
+      index.roots.clear();
+      index.nodes = new WeakMap();
+      index.count = 0;
+    }
+    if (index.dirty) {
+      index.names = new WeakMap();
+      index.nameCount = 0;
+      index.dirty = 0;
+    }
+    return index;
+  }
+
+  function searchKids(index, el) {
+    if (tagOf(el) === "slot") return kidsOf(el); // Manual slot assignments need no DOM mutation.
+    var shadow = el.shadowRoot, source = shadow || el, entry = index.nodes.get(el);
+    if (entry && entry.source === source) return entry.children;
+    if (index.count >= 150000) return source.childNodes;
+    var root = shadow || el.getRootNode();
+    if (!index.roots.has(root)) {
+      if (index.roots.size >= 32) return source.childNodes;
+      index.observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
+      index.roots.add(root);
+    }
+    var nodes = source.childNodes;
+    if (index.count + nodes.length + 1 > 150000) return nodes;
+    var children = Array.prototype.slice.call(nodes);
+    index.count += nodes.length + 1;
+    index.nodes.set(el, { source: source, children: children });
+    return children;
+  }
+
+  function findName(index, el) {
+    // Names of plain text leaves don't depend on computed styles. Dynamic labels, slots,
+    // controls with property-backed names and shadow content are always read live.
+    if (el.shadowRoot || el.childElementCount || tagOf(el) === "slot" || el.hasAttribute("aria-labelledby") ||
+        tagOf(el) === "input" || !index.roots.has(el.getRootNode())) return accName(el);
+    if (index.names.has(el)) return index.names.get(el);
+    var labels = labelsOf(el), name = accName(el, labels);
+    if ((!labels || !labels.length) && index.nameCount < 20000) { index.names.set(el, name); index.nameCount++; }
+    return name;
+  }
+
   // Calls fn for every element in composed-tree order, entering open shadow roots and
   // same-origin frames. fn returning false skips that element's subtree.
-  function eachEl(node, fn) {
-    var kids = kidsOf(node);
+  function eachEl(node, fn, index) {
+    var kids = index ? searchKids(index, node) : kidsOf(node);
     for (var i = 0; i < kids.length; i++) {
       var k = kids[i];
       if (k.nodeType !== 1 || (overlayUi && k === overlayUi.host)) continue;
@@ -158,8 +215,8 @@
       var t = tagOf(k);
       if (t === "iframe" || t === "frame") {
         var d = frameDoc(k);
-        if (d && d.documentElement) eachEl(d.documentElement, fn);
-      } else eachEl(k, fn);
+        if (d && d.documentElement) eachEl(d.documentElement, fn, index);
+      } else eachEl(k, fn, index);
     }
   }
 
@@ -362,13 +419,20 @@
     try { return root.getElementById ? root.getElementById(id) : root.querySelector("#" + CSS.escape(id)); } catch (e) { return null; }
   }
 
-  function accName(el) {
+  function labelsOf(el) {
+    // A control without an ID can only have a label through containment. Avoid asking the
+    // engine to resolve labels for every plain control in a large list.
+    return "labels" in el && (el.id || el.assignedSlot || el.closest("label")) ? el.labels : null;
+  }
+
+  function accName(el, labels) {
     var t = tagOf(el), name = "";
     var ids = attr(el, "aria-labelledby").trim();
     if (ids) name = ids.split(/\s+/).map(function (id) { var e = byIdNear(el, id); return e ? textOf(e) : ""; }).join(" ");
     if (!collapse(name)) name = attr(el, "aria-label");
-    if (!collapse(name) && el.labels && el.labels.length) {
-      name = Array.prototype.map.call(el.labels, function (l) { return textOf(l); }).join(" ");
+    if (!collapse(name)) {
+      if (labels === undefined) labels = labelsOf(el);
+      if (labels && labels.length) name = Array.prototype.map.call(labels, function (l) { return textOf(l); }).join(" ");
     }
     if (!collapse(name) && t === "input") {
       var ty = String(el.type).toLowerCase();
@@ -437,33 +501,124 @@
   function masks(el, s) { return hidesValue(s) || state.filled.has(el) || isCodeField(el); }
 
   // ------------------------------------------------------------------ refs
-  function refFor(el) {
+  function liveDocument(doc) {
+    while (doc && doc !== D) {
+      var frame = doc.defaultView && frameOf(doc.defaultView);
+      if (!frame || !frame.isConnected || frameDoc(frame) !== doc) return false;
+      doc = frame.ownerDocument;
+    }
+    return doc === D && W.document === D;
+  }
+
+  function destination(el) {
+    var link = matches(el, "a[href],area[href]") ? el : null;
+    return link ? String(link.href && link.href.baseVal || link.href || "") : "";
+  }
+
+  function recordIdentity(row) {
+    var keys = [], indexes = [], links = [];
+    ["data-id", "data-key", "data-item-id", "data-row-id", "data-record-id", "data-uid"].forEach(function (a) {
+      var value = attr(row, a);
+      if (value) keys.push([a, value]);
+    });
+    if (keys.length) return JSON.stringify(keys);
+    ["data-index", "data-row-index", "aria-rowindex", "aria-posinset"].forEach(function (a) {
+      var value = attr(row, a);
+      if (value) indexes.push([a, value]);
+    });
+    // A DOM id alone may belong to a recycled slot. Prefer record keys and destinations,
+    // then the record's non-control text. Ignore input values and interactive state.
+    var text = recordText(row, links);
+    return JSON.stringify([indexes, links, attr(row, "aria-label"), text]);
+  }
+
+  function recordText(row, links) {
+    var out = "", controls = [];
+    function visit(n) {
+      var raw = attr(n, "href");
+      if (links.length < 16 && raw && raw !== "#" && !/^\s*javascript:/i.test(raw)) links.push(destination(n));
+      var kids = kidsOf(n);
+      for (var i = 0; i < kids.length && out.length < 4096; i++) {
+        var k = kids[i];
+        if (k.nodeType === 3) out += k.data.slice(0, 4096 - out.length) + " ";
+        else if (k.nodeType === 1 && !SKIP_TAGS[tagOf(k)]) {
+          if (isControlNotLink(k) || k.isContentEditable) {
+            if (controls.length < 8 && !k.isContentEditable) controls.push(k);
+          } else visit(k);
+        }
+      }
+    }
+    visit(row);
+    out = collapse(out);
+    return out || controls.map(function (control) { return accName(control); }).join(" ");
+  }
+
+  // Fixed-size keys keep record history bounded even when titles and destinations are long.
+  function identityKey(identity) {
+    var a = 2166136261, b = 5381;
+    for (var i = 0; i < identity.length; i++) {
+      var n = identity.charCodeAt(i);
+      a = Math.imul(a ^ n, 16777619);
+      b = Math.imul(b, 33) ^ n;
+    }
+    return a + ":" + b;
+  }
+
+  function observation(el, remembering) {
+    var row = rowOf(el);
+    var item = row ? recordIdentity(row) : null, scope = row && up(row), record = null;
+    if (remembering && scope) {
+      var id = state.recordScopes.get(scope);
+      if (!id) { id = ++state.recordSeq; state.recordScopes.set(scope, id); }
+      var key = id + ":" + identityKey(item);
+      record = state.records.get(key);
+      var previous = record && record.node.deref();
+      if (!record || !previous || !previous.isConnected) {
+        record = { node: weak(row), ambiguous: false };
+        state.records.set(key, record);
+        if (state.records.size > MAX_REFS) state.records.delete(state.records.keys().next().value);
+      } else if (previous !== row) record.ambiguous = true;
+    }
+    return { node: weak(el), doc: weak(el.ownerDocument), tree: weak(el.getRootNode()), row: row && weak(row),
+      scope: scope && weak(scope), record: record, item: item, recordSelf: row === el, href: destination(el), field: fieldName(el) };
+  }
+
+  function fieldName(el) { return /^(input|textarea|select)$/.test(tagOf(el)) ? attr(el, "name") : ""; }
+
+  function sameObservation(o, el) {
+    if (!el || !el.isConnected || o.doc.deref() !== el.ownerDocument || o.tree.deref() !== el.getRootNode() ||
+        !liveDocument(el.ownerDocument) || o.href !== destination(el) || o.field !== fieldName(el)) return false;
+    var row = rowOf(el);
+    return o.row ? row === o.row.deref() && !!row && o.item === recordIdentity(row) : !row;
+  }
+
+  function refFor(el, role, name) {
     var r = state.byEl.get(el);
-    if (r && state.byRef.has(r)) return r;
-    r = "e" + (++state.seq);
+    var old = r && state.byRef.get(r);
+    if (old && !old.recycled && sameObservation(old, el)) return r;
+    if (old) old.recycled = true;
+    r = "e" + documentId + "_" + (++state.seq);
     state.byEl.set(el, r);
-    state.byRef.set(r, weak(el));
+    var seen = observation(el, true);
+    seen.role = seen.recordSelf ? anyRole(el) : role || anyRole(el);
+    seen.name = name === undefined ? accName(el) : name;
+    state.byRef.set(r, seen);
     if (state.byRef.size > MAX_REFS) pruneRefs();
     return r;
   }
 
   function pruneRefs() {
-    state.byRef.forEach(function (w, r) { var e = w.deref(); if (!e || !e.isConnected) state.byRef["delete"](r); });
-    if (state.byRef.size <= MAX_REFS * 0.9) return;
     var drop = state.byRef.size - Math.floor(MAX_REFS * 0.8);
     var it = state.byRef.keys();
-    for (var i = 0; i < drop; i++) {
-      var k = it.next().value, e = state.byRef.get(k).deref();
-      if (e) state.byEl["delete"](e);
-      state.byRef["delete"](k);
-    }
+    for (var i = 0; i < drop; i++) state.byRef.delete(it.next().value);
   }
 
   function lookup(ref) {
     if (ref == null || ref === "") return null;
     ref = String(ref);
-    var w = state.byRef.get(ref), el = w && w.deref();
-    if (!el || !el.isConnected || state.byEl.get(el) !== ref) return null;
+    var w = state.byRef.get(ref), el = w && w.node.deref();
+    if (!el || !el.isConnected || w.recycled || state.byEl.get(el) !== ref) return null;
+    if (!sameObservation(w, el)) { w.recycled = true; return null; }
     return el;
   }
 
@@ -505,7 +660,7 @@
 
   function describe(el) {
     var t = tagOf(el), role = roleOf(el), name = accName(el), sens = sensitivity(el, role, name);
-    var d = { ref: refFor(el), role: role, name: name, tag: t };
+    var d = { ref: refFor(el, role, name), role: role, name: name, tag: t };
     if (t === "input" || t === "button") d.type = String(el.type).toLowerCase();
     var v = valueOf(el);
     if (v !== undefined) d.value = masks(el, sens) ? (v ? "[hidden]" : "") : cut(v, 300);
@@ -537,46 +692,52 @@
     if (sens) d.sensitive = sens;
     var flag = screenLine(name) || (ph && screenLine(ph));
     if (flag) d.flag = flag;
-    remember(d.ref, el, role, name);
     return d;
   }
 
   // ------------------------------------------------------------------ finding a lost ref again
-  var ROW_SEL = "tr,[role=row],li,[role=listitem],[role=option],article";
+  var ROW_SEL = "tr,[role=row],li,[role=listitem],[role=option],[role=treeitem],article,[data-item-id],[data-row-id],[data-record-id]";
   var ROW_TEXT = 80;
-  function rowOf(el) { return el && el.closest ? el.closest(ROW_SEL) : null; }
-  function rowText(row) { return row ? cut(collapse(String(row.textContent || "").slice(0, 600)), ROW_TEXT) : ""; }
-
-  function remember(ref, el, role, name) {
-    state.prints["delete"](ref);
-    state.prints.set(ref, { role: role, name: name, row: rowText(rowOf(el)) });
-    if (state.prints.size > MAX_REFS) {
-      var it = state.prints.keys();
-      for (var i = state.prints.size - Math.floor(MAX_REFS * 0.9); i > 0; i--) state.prints["delete"](it.next().value);
-    }
+  function rowOf(el) {
+    for (var n = el; n; n = up(n)) if (state.knownRows.has(n) || matches(n, ROW_SEL)) return n;
+    return null;
   }
+  function rowText(row) { return row ? cut(collapse(String(row.textContent || "").slice(0, 600)), ROW_TEXT) : ""; }
 
   // A short description of an element for results that point at it (a dialog's controls).
   function brief(el) {
-    var role = roleOf(el), name = accName(el), d = { ref: refFor(el), role: role, name: name };
+    var role = roleOf(el), name = accName(el), d = { ref: refFor(el, role, name), role: role, name: name };
     var t = tagOf(el);
     if (t === "a" || t === "area") {
       var href = typeof el.href === "string" ? el.href : el.href && el.href.baseVal;
       if (href) d.href = /^\s*javascript:/i.test(href) ? "javascript:" : cut(href, 300);
     }
-    remember(d.ref, el, role, name);
+    var flag = screenLine(name);
+    if (flag) d.flag = flag;
     return d;
   }
 
   // Elements on the page now that look like the one a ref was: same role and name, and the
   // same row text if it was in a row (another row's "Archive" button is not the same button).
   function twins(print, except) {
-    var els = collect({ maxChars: 0, text: false, elements: true }).els, out = [];
+    var doc = print.doc.deref(), tree = print.tree.deref(), out = [];
+    if (print.recycled || print.record && print.record.ambiguous || !tree || !liveDocument(doc)) return out;
+    var scope = print.scope && print.scope.deref(), root = scope && scope.isConnected ? scope : tree.host || doc.body;
+    var els = [];
+    if (print.recordSelf) {
+      if (root === scope) els = Array.prototype.slice.call(scope.children);
+      else eachEl(root, function (el) { if (matches(el, ROW_SEL)) els.push(el); });
+    } else {
+      els = collect({ maxChars: 0, text: false, elements: true, root: root }).els;
+    }
     for (var i = 0; i < els.length && out.length < 3; i++) {
       var el = els[i];
-      if (el === except || roleOf(el) !== print.role || accName(el) !== print.name) continue;
-      var row = rowText(rowOf(el));
-      if (print.row && row !== print.row) continue;
+      if (el === except || !el.isConnected || el.getRootNode() !== tree || (print.recordSelf ? anyRole(el) : roleOf(el)) !== print.role ||
+          accName(el) !== print.name || destination(el) !== print.href || fieldName(el) !== print.field) continue;
+      var record = print.recordSelf ? el : rowOf(el);
+      if ((record ? recordIdentity(record) : null) !== print.item) continue;
+      if (print.recordSelf) state.knownRows.add(el);
+      var row = rowText(record);
       var d = brief(el);
       if (row) d.row = row;
       out.push(d);
@@ -754,7 +915,7 @@
 
   // Fails for a ref that's gone or hidden, naming its likely replacements when there are any.
   function lost(ref, el, withTwins, without) {
-    var p = state.prints.get(String(ref)), c = p ? twins(p, el) : [];
+    var p = state.byRef.get(String(ref)), c = p ? twins(p, el) : [];
     if (c.length) fail(withTwins, { candidates: c });
     fail(without);
   }
@@ -763,12 +924,23 @@
   // marks), or null. `near` limits the work to stretches touching those [start, end] ranges.
   function screenText(text, c, near) {
     var ranges = (c && c.ranges) || [], zws = (c && c.zw) || [], flags = [];
-    var segs = segments(text).filter(function (g) { return !near || overlaps(near, g.s, g.e); });
-    var info = segs.map(function (g) {
+    var segs = segments(text), selected = [], at = 0, rangeAt = 0, zwAt = 0;
+    for (var i = 0; i < segs.length; i++) {
+      var g = segs[i];
+      while (near && at < near.length && near[at][1] <= g.s) at++;
+      if (!near || at < near.length && near[at][0] < g.e) selected.push(g);
+    }
+    var info = selected.map(function (g) {
       var raw = text.slice(g.s, g.e);
-      var labels = ranges.filter(function (r) { return r[0] === "label" && r[1] < g.e && r[2] > g.s; }).map(function (r) { return [r[1] - g.s, r[2] - g.s]; });
-      var hits = hitsIn(raw, mentions(raw, g.s, ranges), labels);
-      var zw = zws.some(function (p) { return p >= g.s && p < g.e; });
+      while (rangeAt < ranges.length && ranges[rangeAt][2] <= g.s) rangeAt++;
+      var end = rangeAt, labels = [];
+      while (end < ranges.length && ranges[end][1] < g.e) {
+        var r = ranges[end++];
+        if (r[0] === "label") labels.push([r[1] - g.s, r[2] - g.s]);
+      }
+      var hits = hitsIn(raw, mentions(raw, g.s, ranges.slice(rangeAt, end)), labels);
+      while (zwAt < zws.length && zws[zwAt] < g.s) zwAt++;
+      var zw = zwAt < zws.length && zws[zwAt] < g.e;
       return { g: g, hits: hits, zw: zw, verdict: judge(hits, zw, encodedText(raw)) };
     });
     var add = function (s, e, reason) {
@@ -812,9 +984,15 @@
   }
 
   // One short string on its own (an element's name, a placeholder): the reason, or "".
+  var screenedLines = new Map();
   function screenLine(s) {
     s = collapse(s);
-    return s ? judge(hitsIn(s, [], []), false, encodedText(s)).reason : "";
+    if (!s) return "";
+    if (screenedLines.has(s)) return screenedLines.get(s);
+    var reason = judge(hitsIn(s, [], []), false, encodedText(s)).reason;
+    screenedLines.set(s, reason);
+    if (screenedLines.size > 256) screenedLines.delete(screenedLines.keys().next().value);
+    return reason;
   }
 
   // Instructions found in text a person can't see, and text spelled in tag characters.
@@ -916,10 +1094,10 @@
   // A collect pass's memory of the colour behind each element (null when it can't be known:
   // background images and gradients, filters, blending).
   function Inks() { this.memo = new Map(); }
-  Inks.prototype.behind = function (el) {
+  Inks.prototype.behind = function (el, cs) {
     if (!el) return this.canvas(D);
     if (this.memo.has(el)) return this.memo.get(el);
-    var s = styleOf(el), res;
+    var s = cs || styleOf(el), res;
     if ((s.backgroundImage && s.backgroundImage !== "none") || (s.filter && s.filter !== "none") || (s.mixBlendMode && s.mixBlendMode !== "normal")) res = null;
     else {
       var c = rgba(s.backgroundColor);
@@ -949,7 +1127,7 @@
     if (!c) return false;
     if (c[3] < 0.1) return true;
     if ((cs.textShadow && cs.textShadow !== "none") || parseFloat(cs.webkitTextStrokeWidth) > 0) return false;
-    var bg = this.behind(el);
+    var bg = this.behind(el, cs);
     if (!bg) return false;
     var ink = over(c, bg);
     if (Math.max(Math.abs(ink[0] - bg[0]), Math.abs(ink[1] - bg[1]), Math.abs(ink[2] - bg[2])) > 20) return false;
@@ -977,7 +1155,7 @@
     // a box that clips its content).
     var TOP = { hide: "", act: false, code: false, clipped: false };
     function visitKids(el, cs, vis, st) {
-      var kids = kidsOf(el), ink = null;
+      var kids = o.index ? searchKids(o.index, el) : kidsOf(el), ink = null;
       for (var i = 0; i < kids.length; i++) {
         var k = kids[i];
         if (k.nodeType === 3) {
@@ -987,7 +1165,7 @@
             if (ink === null) ink = inks.hidden(el, cs);
             if (ink) hide = st.act ? "label" : "hidden";
           }
-          if (hide === "hidden") hidden.text(k.data);
+          if (hide === "hidden") { if (!o.index) hidden.text(k.data); }
           else out.text(k.data, hide === "label" ? "label" : st.code ? "code" : "");
         } else if (k.nodeType === 1) visit(k, st);
       }
@@ -1002,17 +1180,18 @@
       if (overlayUi && el === overlayUi.host) return;
       var t = tagOf(el);
       if (SKIP_TAGS[t] || attr(el, "aria-hidden") === "true") return;
-      var cs = styleOf(el), disp = cs.display, r = null;
+      var cs = styleOf(el), disp = cs.display, r = null, rects = null;
       if (disp === "none" || cs.contentVisibility === "hidden") return hiddenFiles(el);
       if (disp !== "contents") {
-        var rects = el.getClientRects();
+        rects = el.getClientRects();
         if (!rects.length) return hiddenFiles(el);
-        r = el.getBoundingClientRect();
+        r = rects.length === 1 ? rects[0] : el.getBoundingClientRect();
         if ((r.width === 0 || r.height === 0) && /hidden|clip/.test(cs.overflowX + " " + cs.overflowY)) return hiddenFiles(el);
       }
       var vis = cs.visibility === "visible";
       var interactive = disp !== "contents" && isInteractive(el, t, cs);
-      if (o.elements && ((vis && interactive && hasArea(el)) || (!vis && disp !== "contents" && isFileInput(el)))) { els.push(el); offs.push(out.len); }
+      if (o.elements && ((vis && interactive && rects && Array.prototype.some.call(rects, function (rect) { return rect.width > 0 && rect.height > 0; })) ||
+          (!vis && disp !== "contents" && isFileInput(el)))) { els.push(el); offs.push(out.len); }
       if (!o.text && !o.elements) return;
       if (o.text) {
         var act = st.act || interactive || t === "label";
@@ -1024,7 +1203,7 @@
       var dest = st.hide === "hidden" ? hidden : out;
       var block = BLOCK_RE.test(disp), spaced = !block && /^(inline-|table-cell)/.test(disp);
       if (block || t === "br" || t === "hr") dest.nl = true; else if (spaced) dest.space = true;
-      if (o.text && vis) {
+      if (o.text && vis && (dest !== hidden || !o.index)) {
         var level = /^h[1-6]$/.test(t) ? +t.charAt(1) : roleAttr(el) === "heading" ? int(attr(el, "aria-level"), 2, 1, 6) : 0;
         if (level) dest.prefix(new Array(level + 1).join("#") + " ");
         else if (t === "li" || roleAttr(el) === "listitem") dest.prefix("- ");
@@ -1110,8 +1289,9 @@
       t0 = +m[2]; e0 = +m[3];
       snap = state.snap;
       if (snap && snap.observer) snap.observer.takeRecords().forEach(function () { snap.mutations++; });
-      if (!snap || snap.id !== m[1] || snap.mutations > SNAP_CHANGED || (snap.root && !lookup(snap.root))) {
-        var ref = snap && snap.id === m[1] && snap.root && lookup(snap.root) ? snap.root : a.within;
+      if (snap && snap.id === m[1] && snap.root) target({ ref: snap.root });
+      if (!snap || snap.id !== m[1] || snap.mutations > SNAP_CHANGED) {
+        var ref = snap && snap.id === m[1] && snap.root ? snap.root : a.within;
         snap = takeSnap(within({ within: ref }), ref == null ? "" : String(ref));
         changed = true;
       }
@@ -1160,8 +1340,9 @@
     var q = collapse(a.query), role = collapse(a.role).toLowerCase();
     if (!q && !role) fail(ERR.emptyQuery);
     var limit = int(a.limit, 20, 1, 200), ql = q.toLowerCase(), root = within(a);
-    var c = collect({ maxChars: 1000000, text: !!q, elements: true, root: root });
-    var text = c.text, lower = text.toLowerCase(), found = [], total = 0, at = [];
+    var structural = role && !INTERACTIVE_ROLES[role] && role !== "clickable", index = searchIndex();
+    var c = q || !structural ? collect({ maxChars: 1000000, text: !!q, elements: !structural, root: root, index: index }) : null;
+    var text = c ? c.text : "", lower = text.toLowerCase(), found = [], total = 0, at = [];
     if (q) {
       for (var i = lower.indexOf(ql); i >= 0; i = lower.indexOf(ql, i + ql.length)) {
         total++;
@@ -1183,17 +1364,17 @@
       });
     }
     // Controls come from the walk above; other roles (rows, lists, regions) from every element.
-    var pool = c.els;
-    if (role && !INTERACTIVE_ROLES[role] && role !== "clickable") {
+    var pool = c ? c.els : [];
+    if (structural) {
       pool = [];
-      eachEl(root || D.documentElement, function (el) { if (anyRole(el) === role && shown(el)) pool.push(el); });
+      eachEl(root || D.documentElement, function (el) { if (anyRole(el) === role && shown(el)) pool.push(el); }, index);
       if (root && anyRole(root) === role) pool.unshift(root);
     }
     var elements = [], count = 0;
     for (var j = 0; j < pool.length; j++) {
       var el = pool[j];
       if (role && anyRole(el) !== role) continue;
-      if (q && accName(el).toLowerCase().indexOf(ql) < 0) continue;
+      if (q && findName(index, el).toLowerCase().indexOf(ql) < 0) continue;
       count++;
       if (elements.length < limit) {
         var d = describe(el);
@@ -1215,6 +1396,7 @@
   var CONTROL_SEL = "a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=switch],[role=menuitem],[role=option],[role=tab],[role=radio],[contenteditable=true],[tabindex]";
   var CHECKABLE = { checkbox: 1, "switch": 1, radio: 1, menuitemcheckbox: 1 };
   var LIST_MAX = 100, LIST_ROUNDS_MS = 1500, LIST_QUIET_MS = 200;
+  var LIST_SESSIONS = 6, LIST_HISTORY = 10000;
 
   function isHeaderRow(r) {
     var cells = r.children;
@@ -1223,10 +1405,10 @@
     return true;
   }
 
-  function scoreList(box) {
-    if (box.nodeType !== 1 || box.childElementCount < 2 && tagOf(box) !== "table") return null;
+  function listPlan(box, minRows) {
+    if (box.nodeType !== 1 || box.childElementCount < minRows && tagOf(box) !== "table") return null;
     var kids = tagOf(box) === "table" ? box.rows : box.children;
-    if (!kids || kids.length < 2) return null;
+    if (!kids || kids.length < minRows) return null;
     var counts = {}, best = "", n = 0, i, k;
     for (i = 0; i < kids.length; i++) {
       k = kids[i];
@@ -1235,20 +1417,31 @@
       counts[sg] = (counts[sg] || 0) + 1;
       if (counts[sg] > n) { n = counts[sg]; best = sg; }
     }
-    if (n < 2) return null;
-    var rows = [], header = null;
+    if (n < minRows) return null;
+    var candidates = [], header = null;
     for (i = 0; i < kids.length; i++) {
       k = kids[i];
       if (tagOf(k) + "|" + roleAttr(k) !== best) continue;
       if (isHeaderRow(k)) { header = header || k; continue; }
-      if (!collapse(k.textContent) || !(k.querySelector(CONTROL_SEL) || isInteractive(k, tagOf(k), styleOf(k))) || !shown(k)) continue;
-      rows.push(k);
+      if (collapse(k.textContent)) candidates.push({ row: k, controls: !!k.querySelector(CONTROL_SEL) });
     }
-    if (rows.length < 2) return null;
+    return { candidates: candidates, header: header };
+  }
+
+  function scoreList(box, continuing, plan) {
+    var minRows = continuing ? 1 : 2;
+    plan = plan || listPlan(box, minRows);
+    if (!plan) return null;
+    var rows = [];
+    plan.candidates.forEach(function (item) {
+      var k = item.row;
+      if ((item.controls || isInteractive(k, tagOf(k), styleOf(k))) && shown(k)) rows.push(k);
+    });
+    if (rows.length < minRows) return null;
     var parent = tagOf(box) === "tbody" ? box.parentElement || box : box, r0 = rows[0];
     var bonus = (LIST_BONUS[roleAttr(box)] || LIST_BONUS[roleAttr(parent)] || LIST_TAG_BONUS[tagOf(box)] || 0) +
       (/^(row|listitem|option|article|treeitem)$/.test(roleAttr(r0)) || /^(tr|li|article)$/.test(tagOf(r0)) ? 2 : 0);
-    return { box: box, rows: rows, header: header, score: rows.length * (2 + bonus) };
+    return { box: box, rows: rows, header: plan.header, plan: plan, score: rows.length * (2 + bonus) };
   }
 
   function mainRegion() {
@@ -1257,8 +1450,8 @@
   }
 
   // The list `within` is in (or holds), or the page's main list.
-  function findList(a) {
-    var start = within(a), best = null;
+  function findList(start) {
+    var best = null;
     function consider(box) { var s = scoreList(box); if (s && (!best || s.score > best.score)) best = s; }
     if (start) {
       for (var e = start; e; e = up(e)) consider(e);
@@ -1270,6 +1463,50 @@
     }
     if (!best) fail(ERR.noList);
     return best;
+  }
+
+  function listSession(a) {
+    var scope = String(a.within || ""), session = state.lists.get(scope);
+    if (a.session && (!session || session.id !== a.session)) fail(ERR.badCursor);
+    if (!session || !a.phase && !a.from) {
+      var chosen = findList(within(a));
+      session = { id: documentId + "l" + (++state.listSeq), box: chosen.box, seen: new Map(), chosen: chosen,
+        boxId: attr(chosen.box, "id"), tree: chosen.box.getRootNode() };
+      if (chosen.plan.candidates.length <= 20000) {
+        session.plan = chosen.plan;
+        session.observer = new W.MutationObserver(function () { session.plan = null; });
+        session.observer.observe(session.box, { subtree: true, childList: true, characterData: true, attributes: true });
+      }
+      var old = state.lists.get(scope);
+      if (old) closeListSession(old);
+    }
+    if (!session.box.isConnected && session.boxId && liveDocument(session.box.ownerDocument)) {
+      var replacement = session.tree.getElementById ? session.tree.getElementById(session.boxId) : null;
+      if (replacement && tagOf(replacement) === tagOf(session.box) && roleAttr(replacement) === roleAttr(session.box)) {
+        if (session.observer) {
+          session.observer.disconnect();
+          session.observer.observe(replacement, { subtree: true, childList: true, characterData: true, attributes: true });
+        }
+        session.box = replacement;
+        session.plan = null;
+      }
+    }
+    if (session.box.isConnected && liveDocument(session.box.ownerDocument)) {
+      state.lists.delete(scope);
+      state.lists.set(scope, session);
+      if (state.lists.size > LIST_SESSIONS) {
+        var key = state.lists.keys().next().value, retired = state.lists.get(key);
+        closeListSession(retired);
+        state.lists.delete(key);
+      }
+      return session;
+    }
+    fail(ERR.noList);
+  }
+
+  function closeListSession(session) {
+    if (session.observer) session.observer.disconnect();
+    if (session.watch && session.watch.observer) session.watch.observer.disconnect();
   }
 
   function lastOf(list) { return list && list.length ? list[list.length - 1] : null; }
@@ -1342,11 +1579,11 @@
 
   // The rows as results: own controls (a checkbox first, then the main link, then the rest; at
   // most 6), and refs for the controls every row has, in the order of the list's `common`.
-  function rowsOut(infos, sample, all) {
+  function rowsOut(infos, sample) {
     var common = [];
     if (sample.length >= 2) {
       sample[0].controls.forEach(function (d) {
-        if (CHECKABLE[d.role] || d.role === "link" || common.some(function (c) { return key(c) === key(d); })) return;
+        if (d.flag || CHECKABLE[d.role] || d.role === "link" || common.some(function (c) { return key(c) === key(d); })) return;
         if (sample.every(function (r) { return r.controls.some(function (x) { return key(x) === key(d); }); })) common.push({ role: d.role, name: d.name });
       });
     }
@@ -1357,8 +1594,7 @@
       var rest = own.filter(function (d) { return !CHECKABLE[d.role] && d !== link; });
       var ordered = checks.concat(link ? [link] : [], rest).slice(0, 6);
       var shared = commonKeys.map(function (k) { var d = info.controls.filter(function (x) { return key(x) === k; })[0]; return d ? d.ref : null; });
-      state.returned.add(info.row);
-      var r = { i: all.indexOf(info.row), ref: refFor(info.row), text: cut(rowParts(info.row).join(" · "), 200), controls: ordered, shared: shared };
+      var r = { i: info.index, ref: refFor(info.row), text: cut(rowParts(info.row).join(" · "), 200), controls: ordered, shared: shared };
       // A row whose text looks like instructions to an AI (11): Rust shows a placeholder.
       var flag = screenLine(r.text);
       if (flag) { r.flag = flag; r.flagged = r.text; r.text = ""; }
@@ -1382,34 +1618,64 @@
   // new rows; "take" returns rows not returned before, once the list has been quiet for a
   // moment (Rust waits in between: the page script can't).
   function rows(a) {
-    var L = findList(a), limit = int(a.limit, 50, 1, LIST_MAX);
+    var session = listSession(a), limit = int(a.limit, 50, 1, LIST_MAX);
     if (a.phase === "scroll") {
-      var sc = scrollBox(L.box) || pickScroller(L.box), y0 = scrollState(sc).y;
-      scrollTo(sc, y0 + (sc.page ? W.innerHeight : sc.el.clientHeight));
-      var lw = state.listWatch;
+      var sc = scrollBox(session.box) || pickScroller(session.box), y0 = scrollState(sc).y;
+      var lw = session.watch;
       if (lw && lw.observer) lw.observer.disconnect();
-      lw = state.listWatch = { at: now(), last: now(), observer: null };
+      lw = session.watch = { at: now(), last: now(), observer: null };
       try {
-        lw.observer = new (winOf(L.box).MutationObserver)(function () { lw.last = now(); });
-        lw.observer.observe(L.box.ownerDocument, { subtree: true, childList: true });
+        lw.observer = new (winOf(session.box).MutationObserver)(function () { lw.last = now(); });
+        var opts = { subtree: true, childList: true, characterData: true, attributes: true };
+        lw.observer.observe(session.box.ownerDocument, opts);
+        var tree = session.box.getRootNode();
+        if (tree !== session.box.ownerDocument) lw.observer.observe(tree, opts);
       } catch (e) {}
+      scrollTo(sc, y0 + (sc.page ? W.innerHeight : sc.el.clientHeight));
       var st = scrollState(sc);
-      return { ok: true, scrolled: st.y > y0, atBottom: st.atBottom };
+      return { ok: true, session: session.id, scrolled: st.y > y0, atBottom: st.atBottom };
     }
     if (a.phase === "take") {
-      var w = state.listWatch, t = now();
-      if (w && t - w.last < LIST_QUIET_MS && t - w.at < LIST_ROUNDS_MS) return { ok: true, settling: true };
-      if (w && w.observer) w.observer.disconnect();
-      state.listWatch = null;
-      var fresh = L.rows.filter(function (r) { return !state.returned.has(r); }).slice(0, limit).map(rowInfo);
-      var o = rowsOut(fresh, fresh.length >= 2 ? fresh : L.rows.slice(0, 50).map(rowInfo), L.rows);
-      return { ok: true, list: listHeader(L, o.common), rows: o.rows };
+      var w = session.watch, t = now();
+      if (!w) fail(ERR.badCursor);
+      if (w.observer && w.observer.takeRecords().length) w.last = t;
+      if (t - w.last < LIST_QUIET_MS && t - w.at < LIST_ROUNDS_MS) return { ok: true, settling: true };
+      if (w.observer) w.observer.disconnect();
+      session.watch = null;
     }
+    // A continuation belongs to the chosen container. Re-evaluate its live rows instead
+    // of walking the rest of the document and potentially switching to a different list.
+    var L = session.chosen;
+    session.chosen = null;
+    if (session.observer && session.observer.takeRecords().length) session.plan = null;
+    if (!L || a.phase) L = scoreList(session.box, true, session.plan);
+    if (!L) fail(ERR.noList);
+    if (session.observer && L.plan.candidates.length <= 20000) session.plan = L.plan;
     var from = int(a.from, 0, 0, 1e9);
-    var infos = L.rows.slice(from, from + limit).map(rowInfo);
-    var out = rowsOut(infos, infos.length >= 2 ? infos : L.rows.slice(0, 50).map(rowInfo), L.rows);
+    var counts = new Map(), infos = [], take = a.phase === "take";
+    for (var i = 0; i < L.rows.length && infos.length < limit; i++) {
+      var row = L.rows[i];
+      state.knownRows.add(row);
+      var item = identityKey(recordIdentity(row)), n = (counts.get(item) || 0) + 1;
+      counts.set(item, n);
+      if (counts.size > LIST_HISTORY) counts.delete(counts.keys().next().value);
+      var seen = session.seen.get(item) || 0;
+      if (take ? n <= seen : i < from) continue;
+      var info = rowInfo(row);
+      info.index = i;
+      infos.push(info);
+      if (n > seen) {
+        session.seen.delete(item);
+        session.seen.set(item, n);
+        if (session.seen.size > LIST_HISTORY) session.seen.delete(session.seen.keys().next().value);
+      }
+    }
+    var sample = infos;
+    if (sample.length < 2) sample = L.rows.slice(0, 50).map(function (row) { state.knownRows.add(row); return rowInfo(row); });
+    var out = rowsOut(infos, sample);
     var res = { ok: true, list: listHeader(L, out.common), rows: out.rows };
-    if (from + limit < L.rows.length) res.next = from + limit;
+    if (take) res.session = session.id;
+    else if (from + limit < L.rows.length) res.next = from + limit;
     return res;
   }
 
@@ -1463,25 +1729,31 @@
   }
 
   // The full pointer sequence a mouse click makes, at the element's centre.
-  function pointerClick(el) {
+  function pointerClick(el, bound) {
     var p = aim(el), doc = el.ownerDocument;
+    var observed = captureTarget(el), action = bound && bound !== el ? captureTarget(bound) : null;
+    function send(type, ctor, init) {
+      validateTarget(observed, el);
+      if (action) validateTarget(action, bound);
+      return fire(el, type, ctor, mouseInit(el, p, init));
+    }
     var ok = true;
-    fire(el, "pointerover", "PointerEvent", mouseInit(el, p, {}));
-    fire(el, "pointerenter", "PointerEvent", mouseInit(el, p, { bubbles: false, cancelable: false }));
-    fire(el, "mouseover", "MouseEvent", mouseInit(el, p, {}));
-    fire(el, "mouseenter", "MouseEvent", mouseInit(el, p, { bubbles: false, cancelable: false }));
-    fire(el, "pointermove", "PointerEvent", mouseInit(el, p, { detail: 0 }));
-    fire(el, "mousemove", "MouseEvent", mouseInit(el, p, { detail: 0 }));
-    var compat = fire(el, "pointerdown", "PointerEvent", mouseInit(el, p, { buttons: 1, pressure: 0.5 }));
-    var focus = compat ? fire(el, "mousedown", "MouseEvent", mouseInit(el, p, { buttons: 1 })) : true;
+    send("pointerover", "PointerEvent", {});
+    send("pointerenter", "PointerEvent", { bubbles: false, cancelable: false });
+    send("mouseover", "MouseEvent", {});
+    send("mouseenter", "MouseEvent", { bubbles: false, cancelable: false });
+    send("pointermove", "PointerEvent", { detail: 0 });
+    send("mousemove", "MouseEvent", { detail: 0 });
+    var compat = send("pointerdown", "PointerEvent", { buttons: 1, pressure: 0.5 });
+    var focus = compat ? send("mousedown", "MouseEvent", { buttons: 1 }) : true;
     if (focus && el.isConnected) {
       var f = focusableAncestor(el);
       if (f) { try { f.focus({ preventScroll: true }); } catch (e) { f.focus(); } }
       else if (doc.activeElement && doc.activeElement !== doc.body && doc.activeElement.blur) doc.activeElement.blur();
     }
-    fire(el, "pointerup", "PointerEvent", mouseInit(el, p, {}));
-    if (compat) fire(el, "mouseup", "MouseEvent", mouseInit(el, p, {}));
-    var w = watchSubmit(doc, function () { return fire(el, "click", "MouseEvent", mouseInit(el, p, {})); });
+    send("pointerup", "PointerEvent", {});
+    if (compat) send("mouseup", "MouseEvent", {});
+    var w = watchSubmit(doc, function () { return send("click", "MouseEvent", {}); });
     ok = w.result;
     return { clicked: ok, submitted: w.submitted, navigates: w.proceeds || (ok && willNavigate(el)) };
   }
@@ -1523,7 +1795,9 @@
   // Sets a field's value the way typing would: through the native setter (so frameworks that
   // shadow `value`, like React, see a change), with beforeinput, input and change events.
   function setFieldValue(el, next, inputType, data) {
+    var observed = captureTarget(el);
     if (!inputEvent(el, "beforeinput", inputType, data, true)) return false;
+    validateTarget(observed, el);
     var max = el.maxLength;
     if (max > 0 && next.length > max) next = next.slice(0, max);
     nativeSetter(el, "value").call(el, next);
@@ -1544,7 +1818,9 @@
     var doc = el.ownerDocument, ok = false;
     try { ok = doc.execCommand(text ? "insertText" : "delete", false, text); } catch (e) {}
     if (ok) return;
+    var observed = captureTarget(el);
     if (!inputEvent(el, "beforeinput", "insertText", text, true)) return;
+    validateTarget(observed, el);
     var sel = winOf(el).getSelection();
     if (!sel.rangeCount) selectContents(el, true);
     var range = sel.getRangeAt(0);
@@ -1732,11 +2008,17 @@
   // keydown, keypress and keyup, plus what the browser would do with the key. With noDefault
   // the key's default action is left out (Enter to submit a textarea shouldn't add a line).
   function pressKey(el, k, noDefault) {
-    var info = {};
+    var info = {}, observed = captureTarget(el);
     var notCanceled = keyEvent(el, "keydown", k, 0);
     var printable = (k.name === "char" || k.name === "Enter" || k.name === "Space") && !k.mods.ctrlKey && !k.mods.metaKey;
-    if (notCanceled && printable) notCanceled = keyEvent(el, "keypress", k, k.name === "Enter" ? 13 : k.key.charCodeAt(0));
-    if (notCanceled && !noDefault) keyDefault(el, k, info);
+    if (notCanceled && printable) {
+      validateTarget(observed, el);
+      notCanceled = keyEvent(el, "keypress", k, k.name === "Enter" ? 13 : k.key.charCodeAt(0));
+    }
+    if (notCanceled && !noDefault) {
+      validateTarget(observed, el);
+      keyDefault(el, k, info);
+    }
     var after = deepActive() || el;
     keyEvent(after.isConnected ? after : el, "keyup", k, 0);
     info.handled = !notCanceled;
@@ -1750,6 +2032,96 @@
     if (shown(el)) return el;
     var labels = el.labels ? Array.prototype.filter.call(el.labels, shown) : [];
     return checkedOf(el) !== undefined && labels.length ? labels[0] : null;
+  }
+
+  var TARGET_CHANGED = "The action target changed. Read the page again.";
+
+  function actionState(el) {
+    var role = roleOf(el), name = accName(el), form = formOf(el);
+    var link = el.closest && el.closest("a[href],area[href]");
+    return JSON.stringify([role, isTextEntry(el) ? "" : name, sensitivity(el, role, name),
+      tagOf(el), attr(el, "type"), attr(el, "name"), attr(el, "formaction"), form && form.action,
+      form && form.method, form && form.target, attr(el, "formmethod"), attr(el, "formtarget"),
+      link && destination(link), isDisabled(el), !!el.readOnly, !!fileInputFor(el)]);
+  }
+
+  function actionAncestors(el) {
+    var list = [];
+    for (var node = up(el); node; node = up(node)) {
+      var role = roleOf(node);
+      if (INTERACTIVE_ROLES[role] || isActionable(node, role) || fileInputFor(node)) {
+        list.push([weak(node), actionState(node)]);
+      }
+    }
+    return list;
+  }
+
+  function captureTarget(el, ancestors) {
+    var o = observation(el);
+    var form = formOf(el), control = labelControl(el);
+    o.form = form && weak(form);
+    o.control = control && weak(control);
+    o.action = actionState(el);
+    if (ancestors) o.ancestors = actionAncestors(el);
+    return o;
+  }
+
+  function validateTarget(o, el) {
+    if (o.node.deref() !== el || !sameObservation(o, el) || o.action !== actionState(el) ||
+        (o.form && o.form.deref()) !== formOf(el) || (o.control && o.control.deref()) !== labelControl(el)) fail(TARGET_CHANGED);
+    if (o.ancestors) {
+      var current = actionAncestors(el);
+      if (current.length !== o.ancestors.length || current.some(function (item, i) {
+        return item[0].deref() !== o.ancestors[i][0].deref() || item[1] !== o.ancestors[i][1];
+      })) fail(TARGET_CHANGED);
+    }
+    return el;
+  }
+
+  function keepDispatch(data) {
+    var id = documentId + "a" + (++state.dispatchSeq);
+    state.dispatches.set(id, data);
+    if (state.dispatches.size > 64) state.dispatches.delete(state.dispatches.keys().next().value);
+    return id;
+  }
+
+  function dispatchFor(id) {
+    var d = state.dispatches.get(id);
+    if (!d) fail(TARGET_CHANGED);
+    return d;
+  }
+
+  function verifyDispatch(a) {
+    var d = dispatchFor(a.dispatch);
+    if (d.points) {
+      if (a.held) {
+        var owner = d.points[0].target;
+        validateTarget(owner, owner.node.deref());
+      }
+      var points = a.index == null ? d.points : [d.points[a.index]];
+      points.forEach(function (point) { if (!point) fail(TARGET_CHANGED); validateTarget(point.target, pointerHit(point)); });
+    } else {
+      var el = d.focused ? deepActive() || D.body || D.documentElement : target(d.args);
+      if (a.ref != null && (d.focused ? lookup(a.ref) !== el :
+          String(a.ref) !== String(d.args.ref) || String(a.control || "") !== String(d.args.control || ""))) fail(TARGET_CHANGED);
+      validateTarget(d.target, el);
+      if (d.hit) {
+        var hit = hitTarget(el);
+        validateTarget(d.hit, hit);
+        if (d.point) {
+          var at = hitTest(d.point.x, d.point.y);
+          if (!at || !(contains(hit, at) || contains(el, at))) fail(TARGET_CHANGED);
+          if (d.point.target) validateTarget(d.point.target, at);
+        }
+      }
+      if (d.edit && editableTarget(el) !== d.edit.node.deref()) fail(TARGET_CHANGED);
+      if (d.edit) validateTarget(d.edit, d.edit.node.deref());
+      if (d.file && (!isFileInput(el) || !!el.multiple !== d.file.multiple || attr(el, "accept") !== d.file.accept)) fail(TARGET_CHANGED);
+    }
+    if (a.native) expect({ ms: 180 });
+    var res = { ok: true }, checked = el && checkedOf(el);
+    if (checked !== undefined) res.checked = checked;
+    return res;
   }
 
   function locate(a) {
@@ -1778,6 +2150,18 @@
     if (over) res.obscured = over;
     if (wasMoving) res.moving = true;
     if (a.watch) res.token = startWatch(el);
+    if (a.dispatch) {
+      var edit = a.dispatch === "type_text" ? editableTarget(el) : null;
+      var checksPoint = /^(click|check|uncheck)$/.test(a.dispatch), at = checksPoint && hitTest(res.x, res.y);
+      if (edit) {
+        var editRole = roleOf(edit), editName = accName(edit), editSens = sensitivity(edit, editRole, editName);
+        if (editSens) res.sensitive = editSens;
+        res.editable = isEditable(edit);
+      }
+      res.dispatch = keepDispatch({ args: { ref: a.ref, control: a.control }, target: captureTarget(el),
+        hit: captureTarget(hitEl), point: checksPoint ? { x: res.x, y: res.y, target: at && captureTarget(at, true) } : null,
+        edit: edit && captureTarget(edit) });
+    }
     return res;
   }
 
@@ -1816,15 +2200,24 @@
 
   function pointerLocate(a) {
     if (a.token && (!state.watch || state.watch.token !== a.token)) fail("The page changed during the batch.");
+    if (a.dispatch) verifyDispatch(a);
     var hit = pointerHit(a), result = pointerTargets(a, hit);
     if (!a.token) result.token = startWatch(hit);
+    result.dispatch = a.dispatch || keepPointerDispatch(a);
     return result;
+  }
+
+  function keepPointerDispatch(a) {
+    return keepDispatch({ points: [{ x: a.x, y: a.y }].concat(a.path || []).map(function (p) {
+      return { x: p.x, y: p.y, target: captureTarget(pointerHit(p), true) };
+    }) });
   }
 
   // WebKit's page-event fallback. Native WebView2 input goes through its own hit testing.
   var pointerOwner = null;
   function pointerInput(a) {
     var phase = a.type, right = a.button === "right";
+    if (a.dispatch && phase !== "cancel") verifyDispatch(a);
     var hit = phase === "cancel" ? pointerOwner : pointerHit(a);
     if (!hit) return { ok: true };
     var target = pointerOwner && tagOf(pointerOwner) === "canvas" ? pointerOwner : hit;
@@ -1841,8 +2234,10 @@
       fire(target, "mouseup", "MouseEvent", args);
     } else {
       var suffix = down ? "down" : move ? "move" : "up";
+      var observed = a.dispatch && captureTarget(target, true);
       var compat = fire(target, "pointer" + suffix, "PointerEvent", args);
       if (compat || !down) {
+        if (observed) validateTarget(observed, target);
         var allowDefault = fire(target, "mouse" + suffix, "MouseEvent", mouseInit(target, pos, { button: move ? 0 : button, buttons: args.buttons }));
         if (down && !right && allowDefault) {
           var focus = focusableAncestor(hit);
@@ -1853,6 +2248,7 @@
         var clicked = pointerOwner === hit;
         pointerOwner = null;
         if (a.clickCount && (clicked || right)) {
+          if (a.dispatch) verifyDispatch(a);
           fire(hit, right ? "contextmenu" : "click", "MouseEvent", mouseInit(hit, pos, { button: button }));
         }
       }
@@ -1879,6 +2275,7 @@
       try {
         if (st.do === "pointer") {
           var hit = pointerHit(st), pointer = pointerTargets(st, hit);
+          pointer.dispatch = keepPointerDispatch(st);
           if (!first) first = hit;
           return pointer;
         }
@@ -1922,6 +2319,7 @@
   // Set a checkbox, switch or radio button to a state, the way a click would. Already that
   // way: skipped.
   function setChecked(a) {
+    if (a.dispatch) verifyDispatch(a);
     var el = target(a);
     if (tagOf(el) === "label" && el.control) el = el.control;
     var want = !!a.checked, was = checkedOf(el);
@@ -1931,7 +2329,7 @@
     var hitEl = hitTarget(el);
     if (!hitEl) lost(a.ref, el, ERR.hiddenTwin, ERR.notVisible);
     scrollIntoView(hitEl);
-    pointerClick(hitEl);
+    pointerClick(hitEl, el);
     if (!el.isConnected) {
       // Sites re-render a row when it's selected: look at the box that took its place.
       var twin = resolve(a.ref, a.control);
@@ -1948,7 +2346,7 @@
   function resolve(ref, control) {
     var el = lookup(ref);
     if (!el) {
-      var p = state.prints.get(String(ref)), c = p ? twins(p, null) : [];
+      var p = state.byRef.get(String(ref)), c = p ? twins(p, null) : [];
       el = c.length === 1 ? lookup(c[0].ref) : null;
     }
     if (el && control) { try { el = controlIn(el, String(control)); } catch (e) { el = null; } }
@@ -1970,6 +2368,7 @@
   }
 
   function click(a) {
+    if (a.dispatch) verifyDispatch(a);
     var el = target(a);
     var fi = fileInputFor(el);
     if (fi) fail(pickerError(fi));
@@ -1996,6 +2395,7 @@
   function editingHostOrField(e) { return tagOf(e) === "input" || tagOf(e) === "textarea" || editingHost(e); }
 
   function type(a) {
+    if (a.dispatch) verifyDispatch(a);
     var raw = target(a), fi = fileInputFor(raw);
     if (fi) fail(pickerError(fi));
     var el = editableTarget(raw);
@@ -2004,8 +2404,10 @@
     if (isDisabled(el)) fail(ERR.disabled);
     if (el.readOnly) fail(ERR.readOnly);
     var text = a.text == null ? "" : String(a.text), clear = a.clear !== false;
+    var observed = captureTarget(el);
     try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
     if (!inView(el)) scrollIntoView(el);
+    validateTarget(observed, el);
     if (el.isContentEditable) {
       var host = el;
       while (up(host) && up(host).isContentEditable) host = up(host);
@@ -2017,6 +2419,7 @@
     }
     var res = { ok: true };
     if (a.submit) {
+      validateTarget(observed, el);
       var info = pressKey(el, parseKey("Enter"), tagOf(el) === "textarea");
       res.submitted = !!info.submitted;
       if (info.navigates) res.mayNavigate = true;
@@ -2034,11 +2437,14 @@
   }
 
   function press(a) {
+    if (a.dispatch) verifyDispatch(a);
     var k = parseKey(a.key);
     var el = a.ref != null && a.ref !== "" ? target(a) : deepActive() || D.body || D.documentElement;
     if (isPasswordField(el)) fail(ERR.passwordTouch);
     if (a.ref != null && a.ref !== "" && D.activeElement !== el) {
+      var observed = captureTarget(el);
       try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
+      validateTarget(observed, el);
     }
     var info = pressKey(el, k);
     var res = { ok: true, key: k.key === " " ? "Space" : k.key, handled: info.handled };
@@ -2076,6 +2482,7 @@
   }
 
   function select(a) {
+    if (a.dispatch) verifyDispatch(a);
     var el = target(a);
     if (tagOf(el) !== "select") fail(ERR.notSelect);
     if (isDisabled(el)) fail(ERR.disabled);
@@ -2087,7 +2494,10 @@
     for (i = 0; i < opts.length && !opt && want; i++) if (norm(opts[i].label).indexOf(want) >= 0) opt = opts[i];
     if (!opt) fail(ERR.noOption, { options: opts.slice(0, 30).map(function (o) { return cut(collapse(o.label), 80); }) });
     if (opt.disabled) fail(ERR.optionDisabled);
+    var observed = captureTarget(el), choice = opt.value, label = opt.label;
     try { el.focus({ preventScroll: true }); } catch (e) {}
+    validateTarget(observed, el);
+    if (el.options[opt.index] !== opt || opt.value !== choice || opt.label !== label || opt.disabled) fail(TARGET_CHANGED);
     if (el.multiple) opt.selected = true;
     else nativeSetter(el, "selectedIndex").call(el, opt.index);
     fire(el, "input", "Event", { bubbles: true, composed: true });
@@ -2156,6 +2566,7 @@
       if (sens) res.sensitive = sens;
     }
     if (token) res.token = token;
+    if (a.dispatch) res.dispatch = keepDispatch({ focused: true, target: captureTarget(el || D.body || D.documentElement) });
     return res;
   }
 
@@ -2169,8 +2580,13 @@
   function fileInputFor(el) {
     if (!el || el.nodeType !== 1) return null;
     if (isFileInput(el)) return el;
+    var control = labelControl(el);
+    return isFileInput(control) ? control : null;
+  }
+
+  function labelControl(el) {
     var label = tagOf(el) === "label" ? el : el.closest ? el.closest("label") : null;
-    return label && isFileInput(label.control) ? label.control : null;
+    return label && label.control || null;
   }
 
   // ...or the one file input inside it (a drop zone).
@@ -2223,11 +2639,14 @@
     var res = { ok: true, ref: refFor(fi), name: accName(fi) || accName(el), multiple: !!fi.multiple, accept: cut(attr(fi, "accept"), 200), shown: shown(fi), count: fi.files ? fi.files.length : 0 };
     var at = res.shown ? fi : shown(el) ? el : null;
     if (at) { var p = aim(at); res.x = round(p.x); res.y = round(p.y); }
+    if (a.dispatch) res.dispatch = keepDispatch({ args: { ref: res.ref }, target: captureTarget(fi),
+      file: { multiple: res.multiple, accept: attr(fi, "accept") } });
     return res;
   }
 
   // For the DevTools protocol (Windows): the input itself, for DOM.setFileInputFiles.
-  function fileInputNode(ref) {
+  function fileInputNode(ref, dispatch) {
+    if (dispatch && !api.verifyDispatch({ dispatch: dispatch }).ok) return null;
     var el = lookup(ref);
     return (el && (fileInputFor(el) || soleFileInput(el))) || null;
   }
@@ -2237,6 +2656,7 @@
   // Where there's no DevTools protocol (macOS): files built from their bytes (base64) and put
   // into the input with a DataTransfer, then the input and change events a choice fires.
   function setFiles(a) {
+    if (a.dispatch) verifyDispatch(a);
     var fi = uploadTarget(target(a)), list = Array.isArray(a.files) ? a.files : [];
     if (!list.length) fail(ERR.noFiles);
     if (list.length > 1 && !fi.multiple) fail(ERR.oneFile);
@@ -2928,13 +3348,23 @@
   function focusField(a) {
     var el = secretTarget(a, true);
     if (!shown(el)) fail(ERR.notVisible);
+    var observed = captureTarget(el);
     var frames = [];
     for (var fe = frameOf(winOf(el)); fe; fe = frameOf(winOf(fe))) frames.unshift(fe);
     frames.forEach(function (f) { try { f.focus(); } catch (e) {} });
+    validateTarget(observed, el);
     el.focus();
+    validateTarget(observed, el);
+    if (deepActive() !== el) fail(TARGET_CHANGED);
     state.filled.add(el);
     if (tagOf(el) !== "select" && el.value !== "" && !setFieldValue(el, "", "deleteContentBackward", null)) fail(SECRET_ERR.refused);
-    return { ok: true };
+    var res = { ok: true };
+    if (a.dispatch) {
+      validateTarget(observed, el);
+      if (deepActive() !== el) fail(TARGET_CHANGED);
+      res.dispatch = keepDispatch({ focused: true, target: observed });
+    }
+    return res;
   }
 
   // fieldState({ref}): {ok, length}: how much the field holds, never what.
@@ -2964,6 +3394,7 @@
 
   // fillSecret({ref, value}): sets the field as typing or picking would. Errors never carry the value.
   function fillSecret(a) {
+    if (a.dispatch) verifyDispatch(a);
     var el = secretTarget(a, true), value = a.value == null ? "" : String(a.value);
     try {
       if (tagOf(el) === "select") {
@@ -3010,6 +3441,7 @@
     locate: entry(locate),
     pointerLocate: entry(pointerLocate),
     pointerInput: entry(pointerInput),
+    verifyDispatch: entry(verifyDispatch),
     click: entry(click),
     type: entry(type),
     press: entry(press),

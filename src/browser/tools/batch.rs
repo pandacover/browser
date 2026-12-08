@@ -29,6 +29,7 @@ pub(in crate::browser) enum StepResult {
     Ran,
     Skipped(String),
     Failed(String),
+    Unknown,
     NotRun,
 }
 
@@ -84,8 +85,17 @@ impl Batch {
         self.next += 1;
     }
 
-    /// The summary when the batch was cut short (`why`), with the steps left marked as not run.
-    pub fn cut_short(&mut self, why: String) -> String {
+    /// Preserve the completed steps and distinguish an interrupted dispatch from later steps.
+    pub fn cut_short(&mut self, why: String, dispatched: bool) -> String {
+        if dispatched {
+            if self.settling.is_some_and(|(_, verifying)| verifying.is_some()) {
+                if let Some(last) = self.results.last_mut() {
+                    *last = StepResult::Unknown;
+                }
+            } else if self.settling.is_none() && self.next < self.steps.len() {
+                self.record(StepResult::Unknown);
+            }
+        }
         self.ended.get_or_insert(why);
         self.results.resize(self.steps.len(), StepResult::NotRun);
         batch_summary(&self.steps, &self.results, &self.url, self.ended.as_deref())
@@ -208,6 +218,9 @@ pub(in crate::browser) fn batch_summary(steps: &[Value], results: &[StepResult],
     if failed.len() > FAILURES_NAMED {
         text.push_str(&format!(" {} more failed.", failed.len() - FAILURES_NAMED));
     }
+    for (i, _) in results.iter().enumerate().filter(|(_, r)| **r == StepResult::Unknown) {
+        text.push_str(&format!(" Step {} was dispatched and its effect is unknown.", i + 1));
+    }
     let first = results.iter().position(|r| *r == StepResult::NotRun);
     let last = results.iter().rposition(|r| *r == StepResult::NotRun);
     if let (Some(a), Some(b)) = (first, last) {
@@ -311,6 +324,9 @@ impl Browser {
             self.batch_set(b);
             return self.op_script("settled", args, Stage::Run);
         }
+        if let Some(op) = &mut self.agent.t.op {
+            op.effect_dispatched = false;
+        }
         let url = self.tab(tab).map(|t| t.url.clone()).unwrap_or_default();
         if b.ended.is_none() && url != b.url {
             b.ended = Some(format!("The page changed after step {}", b.next));
@@ -322,11 +338,18 @@ impl Browser {
         self.ui_dirty = true;
         let mut step = b.steps[b.next].clone();
         step["token"] = json!(b.token);
+        if step["do"] == "pointer" {
+            step["dispatch"] = b.targets[b.next]["dispatch"].clone();
+        }
         self.batch_set(b);
         match step["do"].as_str() {
-            Some("press") => self.op_script("focusEditable", json!({}), Stage::Locate),
+            Some("press") => self.op_script("focusEditable", json!({ "dispatch": true }), Stage::Locate),
             Some("pointer") => self.op_eval(&self.live_page_call("pointerLocate", &step), Stage::Locate),
-            _ => self.op_script("locate", ref_args(&step["ref"]), Stage::Locate),
+            _ => {
+                let mut args = ref_args(&step["ref"]);
+                args["dispatch"] = json!(tool_of(step["do"].as_str().unwrap_or_default()));
+                self.op_script("locate", args, Stage::Locate)
+            }
         }
     }
 
@@ -335,6 +358,20 @@ impl Browser {
         match stage {
             Stage::Locate if b.targets.is_empty() => self.batch_located(b, v),
             Stage::Locate => self.batch_touch(b, v),
+            Stage::VerifyTouch { name, input, loc, step } => {
+                if !super::touch_verified_result(step, &v) {
+                    if self.agent.t.op.as_ref().is_some_and(|op| op.effect_dispatched) {
+                        return self.op_lost(&page_error(&v));
+                    }
+                    self.batch_touched(b, &json!({ "ok": false, "error": page_error(&v) }))
+                } else if matches!(step, super::TouchStep::BeforeHover | super::TouchStep::Dispatch)
+                    && matches!(name.as_str(), "check" | "uncheck") && v["checked"] == json!(name == "check")
+                {
+                    self.batch_touched(b, &json!({ "ok": true, "skipped": true }))
+                } else {
+                    self.touch_verified(&name, &input, loc, step)
+                }
+            }
             Stage::Touch(_) => self.batch_touched(b, &v),
             Stage::Run => self.batch_settled(b, v),
             stage => {
@@ -569,6 +606,9 @@ impl Browser {
 
     /// The page stopped answering mid-batch: say what ran.
     pub(super) fn batch_timeout(&mut self, mut b: Batch) -> bool {
+        if let Some(op) = &self.agent.t.op {
+            self.release_pointer(op);
+        }
         b.settling = None;
         b.ended.get_or_insert_with(|| format!("The page stopped answering at step {}", b.next + 1));
         self.batch_finish(b, false)
@@ -680,7 +720,10 @@ mod tests {
         let mut b = Batch::new(&json!({ "steps": [step("check", "e1"), step("check", "e2"), step("check", "e3")] }), None);
         b.url = "https://mail.google.com/mail/u/0/".into();
         b.record(StepResult::Ran);
-        assert_eq!(b.cut_short("Stopped by the user after step 1".into()), "Ran 1 of 3 steps on mail.google.com: checked 1 (e1). Stopped by the user after step 1; steps 2–3 didn't run.");
+        let interrupted = b.clone().cut_short("Stopped by the user".into(), true);
+        assert!(interrupted.contains("Step 2 was dispatched and its effect is unknown."));
+        assert!(interrupted.contains("step 3 didn't run."));
+        assert_eq!(b.cut_short("Stopped by the user after step 1".into(), false), "Ran 1 of 3 steps on mail.google.com: checked 1 (e1). Stopped by the user after step 1; steps 2–3 didn't run.");
         let b = Batch::new(&json!({ "steps": [step("check", "e1")], "keep_going": true }), None);
         assert!(b.keep_going && !b.stopped());
     }

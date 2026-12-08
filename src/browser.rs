@@ -793,7 +793,9 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
     }
     browser.host.set_timer(TIMER_SUSPEND, SUSPEND_CHECK_MS);
     browser.host.set_timer(TIMER_SESSION, SESSION_SAVE_MS);
-    browser.host.set_timer(TIMER_UPDATE, 8000);
+    if !cfg!(test) {
+        browser.host.set_timer(TIMER_UPDATE, 8000);
+    }
     browser.routines_start();
     BROWSER.with(|b| *b.borrow_mut() = Some(browser));
 
@@ -815,7 +817,11 @@ pub fn shutdown() {
             if let Some(mut browser) = guard.take() {
                 let saved = browser.flush_storage().is_ok();
                 browser.agent.save_chats(true);
-                browser.agent.shutdown();
+                if let Err(error) = browser.agent.shutdown() {
+                    let message = format!("Some chat changes couldn't be saved. {error}");
+                    log(&message);
+                    browser.host.notify("Chat save failed", &message, 0);
+                }
                 if saved {
                     browser.updater.apply(false);
                 }

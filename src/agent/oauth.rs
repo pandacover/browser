@@ -412,12 +412,12 @@ const TERMINAL: [&str; 6] =
     ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"];
 
 pub fn refresh(t: &Tokens) -> Result<Tokens, RefreshError> {
-    let (status, body) = http::post_form(TOKEN_URL, &[
+    let (status, body) = http::post_form_with_timeout(TOKEN_URL, &[
         ("grant_type", "refresh_token"),
         ("client_id", &t.client_id),
         ("refresh_token", &t.refresh),
         ("resource", RESOURCE),
-    ])
+    ], Some(Duration::from_secs(60)))
     .map_err(RefreshError::Failed)?;
     refreshed(t, status, &body)
 }

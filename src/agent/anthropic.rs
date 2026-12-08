@@ -307,6 +307,10 @@ impl Assembler {
         live
     }
 
+    pub(super) fn terminal(&self) -> bool {
+        self.finished || self.error.is_some()
+    }
+
     pub fn finish(self) -> Result<Turn, ProviderError> {
         if let Some(e) = self.error {
             return Err(e);

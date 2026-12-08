@@ -28,15 +28,10 @@ use crate::actions;
 
 static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// What the browser does with worker events, minus the panel: refreshed tokens are saved, as
-/// the browser would.
+/// Record worker events without opening the panel.
 fn post(ev: WorkerEvent) {
     let line = match ev {
-        WorkerEvent::Tokens(t) => {
-            creds::save(creds::CHATGPT, &t.to_json()).expect("save refreshed tokens");
-            "tokens refreshed and saved".to_string()
-        }
-        WorkerEvent::SignedOut => "signed out".into(),
+        WorkerEvent::ChatGptChanged => "ChatGPT sign-in changed".into(),
         WorkerEvent::Live { live, .. } => format!("live {live:?}"),
         _ => return,
     };
@@ -44,7 +39,7 @@ fn post(ev: WorkerEvent) {
 }
 
 fn chatgpt() -> Option<Tokens> {
-    creds::load(creds::CHATGPT).and_then(|t| Tokens::from_json(&t))
+    worker::chatgpt_tokens()
 }
 
 fn send(provider: Provider, model: &str, auth: Auth, history: &[Item]) -> Result<Turn, ProviderError> {
@@ -256,7 +251,7 @@ the columns Model, Range, Warranty.";
         println!("output turn {attempt}: calls {:?}, text {:?}", turn.calls.iter().map(|c| &c.name).collect::<Vec<_>>(), turn.text);
         let out_call = turn.calls.iter().find(|c| c.name == "research_output").unwrap_or_else(|| panic!("no research_output: {turn:?}")).clone();
         history.push(Item::Assistant(turn.raw.clone()));
-        match research::parse_output(out_call.input.as_ref().unwrap(), r.sources.len()) {
+        match research::parse_output(out_call.input.as_ref().unwrap(), &r) {
             Ok(out) => {
                 println!("{}", out.markdown(&r));
                 let research::Body::Table { rows, .. } = &out.body else { panic!("asked for a table: {out:?}") };
@@ -605,7 +600,7 @@ fn live_chatgpt_long_conversation() {
     let mut chat = super::Chat::new(chats::new_id(), Provider::ChatGpt, model.clone());
     chat.history = history;
     chat.rows.push(super::Row { id: 1, kind: super::RowKind::User, text: "test".into(), detail: String::new() });
-    store.save(&chat, chats::now());
+    store.save(&chat, chats::now()).unwrap();
     let mut back = store.load(chat.id).expect("reload");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(back.history, chat.history);

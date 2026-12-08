@@ -102,6 +102,45 @@ pub enum Stop {
     Other(String),
 }
 
+/// The terminal outcome shared by interactive tasks, unattended runs, and local callers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RunOutcome {
+    Completed,
+    Partial,
+    Stopped,
+    Failed,
+}
+
+impl RunOutcome {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Partial => "partial",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "completed" | "done" => Some(Self::Completed),
+            "partial" => Some(Self::Partial),
+            "stopped" => Some(Self::Stopped),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "Completed",
+            Self::Partial => "Partially completed",
+            Self::Stopped => "Stopped",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
 /// One finished model turn.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Turn {

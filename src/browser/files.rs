@@ -230,8 +230,7 @@ impl Browser {
         target["files"] = json!(files.iter().map(|p| files::plain(p).display().to_string()).collect::<Vec<_>>());
         target["names"] = json!(names);
         // The input itself, as a remote object (Windows); macOS has no DevTools protocol.
-        let r = target["ref"].as_str().unwrap_or_default().to_string();
-        let expr = format!("{}\n;window.{}.fileInputNode({})", self.page_script(), self.agent.script_id, json!(r));
+        let expr = format!("{}\n;window.{}.fileInputNode({}, {})", self.page_script(), self.agent.script_id, target["ref"], target["dispatch"]);
         let params = json!({ "expression": expr, "objectGroup": "agent-upload", "returnByValue": false, "silent": true });
         let req = self.agent.next_request();
         if view.cdp("Runtime.evaluate", &params.to_string(), req) {
@@ -264,8 +263,18 @@ impl Browser {
                 let Some(object) = value["result"]["objectId"].as_str().filter(|_| value["result"]["subtype"] == "node") else {
                     return self.upload_by_script(target);
                 };
+                let mut target = target;
+                target["object"] = json!(object);
+                let args = json!({ "dispatch": target["dispatch"] });
+                self.op_script("verifyDispatch", args, Stage::Upload(UploadStep::Target, target))
+            }
+            UploadStep::Target => {
                 let Some(view) = view else { return self.op_fail("The tab isn't loaded.") };
-                let params = json!({ "files": target["files"], "objectId": object });
+                if value["ok"] != true {
+                    view.cdp("Runtime.releaseObjectGroup", &json!({ "objectGroup": "agent-upload" }).to_string(), 0);
+                    return self.op_fail(&super::tools::page_error(&value));
+                }
+                let params = json!({ "files": target["files"], "objectId": target["object"] });
                 let req = self.agent.next_request();
                 view.cdp("DOM.setFileInputFiles", &params.to_string(), req);
                 self.op_wait(req, Stage::Upload(UploadStep::Set, target))
@@ -320,7 +329,7 @@ impl Browser {
                 Err(e) => return self.op_fail(&format!("Couldn't read {name}: {e}")),
             }
         }
-        let args = json!({ "ref": target["ref"], "files": list });
+        let args = json!({ "ref": target["ref"], "dispatch": target["dispatch"], "files": list });
         self.op_script("setFiles", args, Stage::Upload(UploadStep::Script, target))
     }
 
@@ -349,7 +358,7 @@ impl Browser {
         };
         let ms = input["ms"].as_u64().unwrap_or(DOWNLOAD_WAIT).min(DOWNLOAD_WAIT_MAX);
         let deadline = Instant::now() + Duration::from_millis(ms);
-        self.agent.t.op = Some(Op { call, row, tab, act: Act::Download, stage: Stage::Download, req: 0, deadline, text: None, undo: None });
+        self.agent.t.op = Some(Op { call, row, tab, act: Act::Download, stage: Stage::Download, req: 0, deadline, text: None, undo: None, effect_dispatched: false });
         self.host.set_timer(super::TIMER_AGENT, TICK_MS);
         self.agent_changed();
         self.download_tick()

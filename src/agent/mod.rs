@@ -267,6 +267,7 @@ pub enum StepState {
     Done,
     Failed,
     Declined,
+    Unknown,
     /// Not run, or cut short: the user changed the task or started using the tab (07).
     Skipped,
 }
@@ -306,6 +307,7 @@ impl Row {
                     StepState::Done => "done",
                     StepState::Failed => "fail",
                     StepState::Declined => "declined",
+                    StepState::Unknown => "unknown",
                     StepState::Skipped => "skipped",
                 });
                 v["undo"] = json!(undo);
@@ -337,6 +339,8 @@ impl Row {
                     Some("run") => StepState::Running,
                     Some("fail") => StepState::Failed,
                     Some("declined") => StepState::Declined,
+                    Some("unknown") => StepState::Unknown,
+                    Some("skipped") => StepState::Skipped,
                     _ => StepState::Done,
                 },
                 undo: false,
@@ -356,6 +360,8 @@ pub struct Chat {
     pub id: u64,
     pub provider: Provider,
     pub model: String,
+    /// The last run's effort, saved so Continue can resume with the same settings.
+    pub effort: Option<String>,
     pub title: String,
     pub history: Vec<Item>,
     pub rows: Vec<Row>,
@@ -364,6 +370,14 @@ pub struct Chat {
     pub results: Vec<ToolResult>,
     /// A task is running in it (saved, so a chat the browser closed mid-task shows that).
     pub running: bool,
+    /// Terminal status of the last run. Older chats have no such record.
+    pub terminal: Option<(types::RunOutcome, String)>,
+    /// Row for each started call in the current turn, for interrupted-chat recovery.
+    pub call_rows: std::collections::HashMap<String, u64>,
+    /// Calls in the saved turn that could change state. Absent in older snapshots.
+    pub effect_candidates: Option<HashSet<String>>,
+    /// Number of calls with an unresolved effect in the last run.
+    pub unknown_effects: usize,
     /// The provider refused server-side trimming: the history is trimmed here (`trim.rs`).
     pub trim_here: bool,
     /// Site notes already given in this chat, by name (05).
@@ -383,12 +397,17 @@ impl Chat {
             id,
             provider,
             model,
+            effort: None,
             title: String::new(),
             history: Vec::new(),
             rows: Vec::new(),
             open_calls: Vec::new(),
             results: Vec::new(),
             running: false,
+            terminal: None,
+            call_rows: Default::default(),
+            effect_candidates: None,
+            unknown_effects: 0,
             trim_here: false,
             notes_sent: HashSet::new(),
             tools: None,
@@ -424,6 +443,8 @@ impl Chat {
             })
             .collect();
         self.results.clear();
+        self.call_rows.clear();
+        self.effect_candidates = None;
         self.history.push(Item::ToolResults(results));
     }
 }
