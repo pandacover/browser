@@ -285,7 +285,7 @@ impl Browser {
 
     /// Retry these on an output's card.
     pub(in crate::browser) fn retry_research(&mut self, row: u64) {
-        if self.agent.busy() {
+        if self.agent.busy() || !self.can_resume_model() {
             return;
         }
         if let Some(urls) = self.agent.retry_pages(row) {

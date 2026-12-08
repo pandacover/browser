@@ -253,6 +253,7 @@ fn reset_for_run(chat: &mut Chat, name: &str, provider: Provider, model: &str) {
     chat.trim_here = false;
     chat.provider = provider;
     chat.model = model.to_string();
+    chat.effort = None;
     chat.title = name.to_string();
 }
 

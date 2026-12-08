@@ -324,6 +324,7 @@ pub fn chat_to_json(chat: &Chat, store_shot: &mut dyn FnMut(&str, &str) -> Strin
         "id": chat.id,
         "provider": chat.provider.name(),
         "model": chat.model,
+        "effort": chat.effort,
         "title": chat.title,
         "running": chat.running,
         "trimHere": chat.trim_here,
@@ -342,6 +343,7 @@ pub fn chat_from_json(v: &Value, shot: impl Fn(&str) -> Option<String>) -> Optio
     let id = v["id"].as_u64()?;
     let provider = Provider::from_name(v["provider"].as_str()?)?;
     let mut chat = Chat::new(id, provider, v["model"].as_str()?.to_string());
+    chat.effort = v["effort"].as_str().filter(|e| super::EFFORTS.contains(e)).map(str::to_string);
     chat.title = v["title"].as_str().unwrap_or_default().into();
     chat.running = v["running"].as_bool().unwrap_or(false);
     chat.trim_here = v["trimHere"].as_bool().unwrap_or(false);
@@ -383,6 +385,7 @@ mod tests {
     /// screenshot, an error, encrypted reasoning, open calls and a partial result.
     fn sample(id: u64) -> Chat {
         let mut c = Chat::new(id, Provider::Anthropic, "claude-opus-5-5".into());
+        c.effort = Some("high".into());
         c.title = "Label my “emails”".into();
         c.history = vec![
             Item::User("Label my emails.\n\n<page url=\"https://mail.example/\">…</page>".into()),
@@ -444,6 +447,7 @@ mod tests {
         store.save(&c, 1000);
         let back = store.load(7).unwrap();
         same(&c, &back);
+        assert_eq!(back.effort.as_deref(), Some("high"));
         // The turns that must go back unchanged are identical once serialized.
         let (Item::Assistant(raw), Item::Assistant(before)) = (&back.history[1], &c.history[1]) else { panic!() };
         assert_eq!(raw.to_string(), before.to_string());
@@ -507,6 +511,7 @@ mod tests {
         // The first format: no version, running, trimHere, openCalls or results.
         let v = json!({ "id": 5, "provider": "chatgpt", "model": "gpt-6.2-sol", "title": "Old", "history": [{ "user": "hi" }], "rows": [{ "id": 1, "kind": "user", "text": "hi", "detail": "" }] });
         let c = chat_from_json(&v, |_| None).unwrap();
+        assert_eq!(c.effort, None);
         assert_eq!((c.provider, c.running, c.trim_here, c.history.len(), c.rows.len()), (Provider::ChatGpt, false, false, 1, 1));
         assert!(chat_from_json(&json!({ "id": 5, "provider": "nobody", "model": "m", "history": [] }), |_| None).is_none());
         assert!(chat_from_json(&json!({ "id": 5, "provider": "openai", "model": "m", "history": [{ "results": [{ "text": "no id" }] }] }), |_| None).is_none());

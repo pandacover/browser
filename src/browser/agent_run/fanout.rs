@@ -275,7 +275,7 @@ impl Browser {
             self.with_task(w, |b| b.stop_agent("Stopped."));
         }
         for (i, title, message) in starts {
-            let started = if self.agent.needs_setup() { None } else { self.start_worker(&title, message) };
+            let started = self.start_worker(&title, message);
             let Some(f) = self.agent.t.fanout.as_mut() else { return false };
             match started {
                 Some(id) => f.items[i].worker = Some(id),
@@ -297,6 +297,7 @@ impl Browser {
     /// Start one worker in the background, for the current task.
     fn start_worker(&mut self, title: &str, message: String) -> Option<TaskId> {
         let parent = &self.agent.t;
+        self.agent.auth(parent.chat.provider)?;
         let (pid, space, unattended) = (parent.id, parent.space, parent.unattended);
         let start = Start { sent: Some(message), parent: Some(pid), unattended, origin: parent.origin.clone(), separate: parent.separate, ..Start::new(title, None, Vec::new(), true) };
         let id = self.start_task(start)?;

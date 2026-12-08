@@ -356,6 +356,8 @@ pub struct Chat {
     pub id: u64,
     pub provider: Provider,
     pub model: String,
+    /// The last run's effort, saved so Continue can resume with the same settings.
+    pub effort: Option<String>,
     pub title: String,
     pub history: Vec<Item>,
     pub rows: Vec<Row>,
@@ -383,6 +385,7 @@ impl Chat {
             id,
             provider,
             model,
+            effort: None,
             title: String::new(),
             history: Vec::new(),
             rows: Vec::new(),

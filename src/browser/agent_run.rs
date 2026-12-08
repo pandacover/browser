@@ -783,7 +783,7 @@ impl AgentUi {
                 self.keys.insert(name, k);
             }
         }
-        self.tokens = creds::load(creds::CHATGPT).and_then(|t| Tokens::from_json(&t));
+        self.tokens = worker::chatgpt_tokens();
         self.google = agent::google::Session::google().summary();
         self.dirty = true;
     }
@@ -792,7 +792,7 @@ impl AgentUi {
         match p {
             Provider::Anthropic => self.keys.get(creds::ANTHROPIC_KEY).cloned().map(Auth::Key),
             Provider::OpenAi => self.keys.get(creds::OPENAI_KEY).cloned().map(Auth::Key),
-            Provider::ChatGpt => self.tokens.clone().map(Auth::ChatGpt),
+            Provider::ChatGpt => worker::chatgpt_tokens().map(Auth::ChatGpt),
         }
     }
 
@@ -826,6 +826,39 @@ impl AgentUi {
 
     fn model_label(&self, p: Provider, id: &str) -> String {
         self.models(p).into_iter().find(|(m, _)| m == id).map_or_else(|| id.to_string(), |(_, l)| l)
+    }
+
+    fn model_body(&self, role: Role) -> Value {
+        let chat = &self.t.chat;
+        let provider = chat.provider;
+        let connected = if role == Role::Main { chat.mcp_tools() } else { &[] };
+        let system = match role {
+            Role::Main | Role::Research => agent::system_prompt(provider.company(), !connected.is_empty(), connected.iter().any(|t| t.server == agent::google::ID)),
+            Role::Worker { .. } | Role::Reader => agent::fanout::worker_system(provider.company()),
+        };
+        // Research plans and cross-checks at the highest effort (20).
+        let effort = if role == Role::Research { "high" } else { chat.effort.as_deref().unwrap_or("medium") };
+        match provider {
+            Provider::Anthropic => {
+                let mut tools = agent::fanout::anthropic_tools(role);
+                tools.extend(mcp::anthropic_tools(connected));
+                if chat.trim_here {
+                    anthropic::body_trimmed_here(&chat.model, effort, &system, &tools, &chat.history)
+                } else {
+                    anthropic::body(&chat.model, effort, &system, &tools, &chat.history)
+                }
+            }
+            Provider::OpenAi | Provider::ChatGpt => {
+                let mut body = openai::body(&chat.model, &system, &agent::fanout::openai_tools(role), &chat.history);
+                if let Some(list) = body["tools"].as_array_mut() {
+                    list.extend(mcp::openai_namespaces(connected));
+                }
+                if role == Role::Research {
+                    body["reasoning"]["effort"] = json!(effort);
+                }
+                body
+            }
+        }
     }
 
     /// The answer to a site question: what it changes. Returns the message to decline the call
@@ -1532,10 +1565,17 @@ impl Browser {
                         Provider::OpenAi => creds::OPENAI_KEY,
                         Provider::ChatGpt => creds::CHATGPT,
                     };
-                    creds::delete(name);
-                    self.agent.keys.remove(name);
                     if p == Provider::ChatGpt {
+                        if self.agent.signin.as_ref().is_some_and(|s| s.purpose == SignInFor::ChatGpt) {
+                            self.cancel_sign_in();
+                        }
+                        worker::forget_chatgpt();
                         self.agent.tokens = None;
+                        self.agent.chatgpt_models.clear();
+                        self.agent.models_asked = false;
+                    } else {
+                        creds::delete(name);
+                        self.agent.keys.remove(name);
                     }
                     self.agent.dirty = true;
                 }
@@ -1809,8 +1849,8 @@ impl Browser {
         self.agent.dirty = true;
     }
 
-    fn on_sign_in(&mut self, result: Result<Tokens, String>) {
-        if self.agent.signin.as_ref().is_none_or(|s| s.purpose != SignInFor::ChatGpt) {
+    fn on_sign_in(&mut self, cancel: &Arc<AtomicBool>, result: Result<Tokens, String>) {
+        if self.agent.signin.as_ref().is_none_or(|s| s.purpose != SignInFor::ChatGpt || !Arc::ptr_eq(&s.cancel, cancel)) {
             return;
         }
         let Some(s) = self.agent.signin.take() else { return };
@@ -1821,7 +1861,7 @@ impl Browser {
             Ok(t) if !t.has_plan_scope() => {
                 self.agent.setup_error = "This ChatGPT account can't run the agent on its plan. It needs a Plus or Pro plan.".into();
             }
-            Ok(t) => match creds::save(creds::CHATGPT, &t.to_json()) {
+            Ok(t) => match worker::save_chatgpt(&t) {
                 Ok(()) => {
                     if !t.client_id.is_empty() {
                         self.agent.settings.chatgpt_client_id = Some(t.client_id.clone());
@@ -1831,6 +1871,7 @@ impl Browser {
                     self.agent.setup_error.clear();
                     self.agent.save_settings();
                     self.agent.tokens = Some(t);
+                    self.agent.chatgpt_models.clear();
                     self.agent.models_asked = false;
                     self.agent.draft_seq += 1;
                     self.ask_for_models();
@@ -1874,15 +1915,10 @@ impl Browser {
 
     /// Continue: carry on with a task the browser closed on, in its own chat (and model).
     fn continue_task(&mut self) {
-        let a = &mut self.agent;
-        if !a.t.chat.rows.iter().any(|r| r.kind == RowKind::Resume) {
+        if self.agent.busy() || !self.agent.t.chat.rows.iter().any(|r| r.kind == RowKind::Resume) || !self.can_resume_model() {
             return;
         }
-        if a.settings.provider.is_some_and(|p| p != a.t.chat.provider) {
-            a.add_row(RowKind::Error { link: None }, format!("This chat ran on {}. Switch back to it to continue.", a.t.chat.provider.company()), "");
-            return;
-        }
-        for r in &mut a.t.chat.rows {
+        for r in &mut self.agent.t.chat.rows {
             if r.kind == RowKind::Resume {
                 r.kind = RowKind::Note;
             }
@@ -1891,7 +1927,22 @@ impl Browser {
         self.agent_start_as("Continue", Some(CONTINUE_TEXT), AgentTab::FromTab(tab), Vec::new(), false);
     }
 
-    /// `sent`: what the model gets, if not what the user sees (`text`).
+    fn can_resume_model(&mut self) -> bool {
+        self.agent.ensure_creds();
+        let provider = self.agent.t.chat.provider;
+        if self.agent.auth(provider).is_some() {
+            return true;
+        }
+        self.agent.add_row(
+            RowKind::Error { link: Some(("Set up again".into(), "#setup".into())) },
+            format!("Set up {} to continue this chat.", provider.company()),
+            "",
+        );
+        self.agent_changed();
+        false
+    }
+
+    /// `sent`: what the model gets for a run that already has a chat and model.
     fn agent_start_as(&mut self, text: &str, sent: Option<&str>, entry_tab: AgentTab, context: Vec<Context>, history: bool) {
         let text = text.trim().to_string();
         if text.is_empty() {
@@ -1904,7 +1955,7 @@ impl Browser {
             return self.agent_changed();
         }
         self.agent.ensure_creds();
-        if self.agent.needs_setup() {
+        if sent.is_none() && !self.agent.busy() && self.agent.needs_setup() {
             self.agent.draft = Some(text);
             self.agent.draft_seq += 1;
             // Mentions are in the text as words; what the user started from stays attached.
@@ -1955,17 +2006,21 @@ impl Browser {
             self.agent_changed();
             return;
         }
-        let provider = self.agent.settings.provider.expect("set up");
-        let model = self.agent.settings.model_for(provider);
-        // A conversation stays on one provider and model (a continued one keeps its own model).
-        let resuming = sent.is_some() && self.agent.t.chat.provider == provider;
-        if !resuming && (self.agent.t.chat.provider != provider || self.agent.t.chat.model != model) {
-            if self.agent.t.chat.rows.is_empty() {
-                self.agent.t.chat.provider = provider;
-                self.agent.t.chat.model = model;
-            } else {
-                self.agent.new_chat(provider, model);
+        if sent.is_none() {
+            let provider = self.agent.settings.provider.expect("set up");
+            let model = self.agent.settings.model_for(provider);
+            if self.agent.t.chat.provider != provider || self.agent.t.chat.model != model {
+                if self.agent.t.chat.rows.is_empty() {
+                    self.agent.t.chat.provider = provider;
+                    self.agent.t.chat.model = model;
+                } else {
+                    self.agent.new_chat(provider, model);
+                }
             }
+        }
+        let provider = self.agent.t.chat.provider;
+        if sent.is_none() || self.agent.t.chat.effort.is_none() {
+            self.agent.t.chat.effort = Some(self.agent.settings.effort.clone());
         }
         if !self.agent.settings.told.contains(&provider) {
             self.agent.settings.told.push(provider);
@@ -2065,47 +2120,18 @@ impl Browser {
         if let Some(tab) = self.agent.t.tab {
             self.glow_after_load(tab);
         }
-        let a = &mut self.agent;
-        let Some(provider) = a.settings.provider else { return self.finish_run() };
-        let Some(auth) = a.auth(provider) else {
-            a.add_row(RowKind::Error { link: Some(("Set up".into(), "#setup".into())) }, "The agent isn't set up.", "");
-            return self.finish_run();
-        };
         // A worker (09) has its own prompt and tools, and no connected servers.
         let role = self.agent.role();
         if role == Role::Main && !self.mcp_tools_ready() {
             return;
         }
         let a = &mut self.agent;
+        let provider = a.t.chat.provider;
+        let Some(auth) = a.auth(provider) else {
+            return self.agent_error(ProviderError::Auth(format!("Set up {} to run this chat.", provider.company())));
+        };
         let model = a.t.chat.model.clone();
-        let connected = if role == Role::Main { a.t.chat.mcp_tools() } else { &[] };
-        let system = match role {
-            Role::Main | Role::Research => agent::system_prompt(provider.company(), !connected.is_empty(), connected.iter().any(|t| t.server == agent::google::ID)),
-            Role::Worker { .. } | Role::Reader => agent::fanout::worker_system(provider.company()),
-        };
-        // Research plans and cross-checks at the highest effort (20).
-        let effort = if role == Role::Research { "high" } else { a.settings.effort.as_str() };
-        let body = match provider {
-            Provider::Anthropic => {
-                let mut tools = agent::fanout::anthropic_tools(role);
-                tools.extend(mcp::anthropic_tools(connected));
-                if a.t.chat.trim_here {
-                    anthropic::body_trimmed_here(&model, effort, &system, &tools, &a.t.chat.history)
-                } else {
-                    anthropic::body(&model, effort, &system, &tools, &a.t.chat.history)
-                }
-            }
-            _ => {
-                let mut body = openai::body(&model, &system, &agent::fanout::openai_tools(role), &a.t.chat.history);
-                if let Some(list) = body["tools"].as_array_mut() {
-                    list.extend(mcp::openai_namespaces(connected));
-                }
-                if role == Role::Research {
-                    body["reasoning"]["effort"] = json!("high");
-                }
-                body
-            }
-        };
+        let body = a.model_body(role);
         a.t.run = a.new_run();
         a.t.cancel = Arc::new(AtomicBool::new(false));
         a.t.phase = Phase::Thinking;
@@ -2159,19 +2185,17 @@ impl Browser {
             WorkerEvent::Live { .. } => {}
             WorkerEvent::Turn { run, result } if run == self.agent.t.run && self.agent.t.phase == Phase::Thinking => self.on_turn(result),
             WorkerEvent::Turn { .. } => {}
-            WorkerEvent::Tokens(t) => {
-                if let Err(e) = creds::save(creds::CHATGPT, &t.to_json()) {
-                    log(&format!("couldn't save refreshed tokens: {e}"));
+            WorkerEvent::ChatGptChanged => {
+                let current = worker::chatgpt_tokens();
+                if current.is_none() && self.agent.tokens.is_some() {
+                    self.agent.setup_error = "Your ChatGPT sign-in ended. Sign in again.".into();
+                    self.agent.chatgpt_models.clear();
+                    self.agent.models_asked = false;
                 }
-                self.agent.tokens = Some(t);
-            }
-            WorkerEvent::SignedOut => {
-                creds::delete(creds::CHATGPT);
-                self.agent.tokens = None;
-                self.agent.setup_error = "Your ChatGPT sign-in ended. Sign in again.".into();
+                self.agent.tokens = current;
                 self.agent.dirty = true;
             }
-            WorkerEvent::SignIn(result) => self.on_sign_in(result),
+            WorkerEvent::SignIn { cancel, result } => self.on_sign_in(&cancel, result),
             WorkerEvent::Memory { run, result } => {
                 self.agent.memory_result(run, result);
                 self.agent_changed();
@@ -2180,8 +2204,9 @@ impl Browser {
             WorkerEvent::NotificationClicked(task) => self.on_notification_click(task),
             WorkerEvent::Verified { req, result } => self.on_verified(req, result),
             WorkerEvent::Outside(e) => self.on_outside(e),
-            WorkerEvent::Models { provider, models } => {
-                if provider == Provider::ChatGpt {
+            WorkerEvent::ChatGptModels { access, models } => {
+                let provider = Provider::ChatGpt;
+                if worker::chatgpt_tokens().is_some_and(|t| t.access == access) {
                     let current = self.agent.settings.model_for(provider);
                     if !models.iter().any(|(m, _)| *m == current) {
                         if let Some((first, _)) = models.first() {
@@ -2718,13 +2743,8 @@ impl Browser {
     /// Send the memory request for the task that just ended, if there is one to make.
     fn extract_memory(&mut self) {
         let a = &mut self.agent;
-        let Some(provider) = a.settings.provider.filter(|&p| p == a.t.chat.provider) else { return };
-        let auth = match provider {
-            Provider::Anthropic => a.keys.get(creds::ANTHROPIC_KEY).cloned().map(Auth::Key),
-            Provider::OpenAi => a.keys.get(creds::OPENAI_KEY).cloned().map(Auth::Key),
-            Provider::ChatGpt => a.tokens.clone().map(Auth::ChatGpt),
-        };
-        let Some(auth) = auth else { return };
+        let provider = a.t.chat.provider;
+        let Some(auth) = a.auth(provider) else { return };
         let Some((run, input)) = a.memory_request() else { return };
         let model = a.memory_model(provider);
         let body = match provider {
@@ -3051,6 +3071,29 @@ mod tests {
         a.grants = Grants::default();
         a.settings.mcp_servers.clear();
         a
+    }
+
+    #[test]
+    fn active_run_keeps_its_provider_model_effort_and_tool_protocol() {
+        let mut a = agent();
+        a.t.chat = Chat::new(1, Provider::Anthropic, "claude-opus-5-5".into());
+        a.t.chat.effort = Some("low".into());
+        a.t.chat.history = vec![
+            Item::User("Read the tab".into()),
+            Item::Assistant(json!([{ "type": "tool_use", "id": "toolu_1", "name": "read_page", "input": {} }])),
+            Item::ToolResults(vec![ToolResult::error("toolu_1", "The tab closed.")]),
+        ];
+        a.settings.provider = Some(Provider::OpenAi);
+        a.settings.set_model(Provider::Anthropic, "claude-sonnet-5-5");
+        a.settings.effort = "medium".into();
+
+        let body = a.model_body(Role::Main);
+        assert_eq!(body["model"], "claude-opus-5-5");
+        assert_eq!(body["output_config"]["effort"], "low");
+        assert_eq!(body["messages"][1]["content"][0]["id"], "toolu_1");
+        assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "toolu_1");
+        assert_eq!(a.model_body(Role::Reader)["output_config"]["effort"], "low");
+        assert_eq!(a.model_body(Role::Research)["output_config"]["effort"], "high");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! the browser ignores anything from a run it has moved on from.
 
 use std::sync::{
-    Arc,
+    Arc, Mutex, mpsc,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -19,14 +19,12 @@ use super::{
 pub enum WorkerEvent {
     Live { run: u64, live: Live },
     Turn { run: u64, result: Result<Turn, ProviderError> },
-    /// The ChatGPT tokens were refreshed: keep the new set.
-    Tokens(Tokens),
-    /// The ChatGPT sign-in ended for good: sign in again.
-    SignedOut,
+    /// Refresh changed the saved ChatGPT sign-in. Reload its current state.
+    ChatGptChanged,
     /// A sign-in finished.
-    SignIn(Result<Tokens, String>),
+    SignIn { cancel: Arc<AtomicBool>, result: Result<Tokens, String> },
     /// The models this account may use.
-    Models { provider: Provider, models: Vec<(String, String)> },
+    ChatGptModels { access: String, models: Vec<(String, String)> },
     /// What a task left worth remembering (`spawn_memory`), for that request's number.
     Memory { run: u64, result: Result<Turn, ProviderError> },
     /// A connected server listed its tools, answered a call, or needs or finished a sign-in.
@@ -73,15 +71,19 @@ pub fn spawn_memory(job: Job, post: Post) {
 }
 
 pub(super) fn request(job: Job, post: Post) -> Result<Turn, ProviderError> {
-    let mut tokens = match &job.auth {
-        Auth::ChatGpt(t) => Some(t.clone()),
-        Auth::Key(_) => None,
-    };
-    if let Some(t) = tokens.as_mut().filter(|t| t.needs_refresh()) {
-        *t = refresh(t, post)?;
+    if job.cancel.load(Ordering::Relaxed) {
+        return Err(ProviderError::Cancelled);
+    }
+    if let Auth::ChatGpt(t) = &job.auth && t.needs_refresh() {
+        refresh_for_request(t, &job.cancel, post)?;
     }
     let mut retried = false;
     loop {
+        let tokens = if matches!(&job.auth, Auth::ChatGpt(_)) {
+            Some(chatgpt_tokens().ok_or_else(chatgpt_signed_out)?)
+        } else {
+            None
+        };
         let (url, headers) = match (&job.auth, &tokens) {
             (Auth::Key(key), _) if job.provider == Provider::Anthropic => (anthropic::URL, anthropic::headers(key, &job.model, &job.body)),
             (Auth::Key(key), _) => (openai::URL, openai::headers(key)),
@@ -96,9 +98,9 @@ pub(super) fn request(job: Job, post: Post) -> Result<Turn, ProviderError> {
             Ok(turn) => return Ok(turn),
             Err((status, body)) => {
                 // An access token can be revoked before it expires: refresh once and retry.
-                if status == 401 && !retried && let Some(t) = tokens.as_mut() {
+                if status == 401 && !retried && let Some(t) = tokens.as_ref() {
                     retried = true;
-                    *t = refresh(t, post)?;
+                    refresh_for_request(t, &job.cancel, post)?;
                     continue;
                 }
                 return Err(if job.provider == Provider::Anthropic {
@@ -111,25 +113,89 @@ pub(super) fn request(job: Job, post: Post) -> Result<Turn, ProviderError> {
     }
 }
 
-/// Refresh tokens work once: a second refresh with the same one is "refresh_token_reused",
-/// which ends the sign-in. So refreshes of the ChatGPT account take turns, and each first
-/// looks at the saved set: if another request (or another window) already refreshed, that
-/// newer set is used instead (`oauth::refresh_shared`).
+// Credential Manager may store tokens in several pieces. Serialize reads, saves and deletes
+// in this process, and keep the lock free while waiting for an OAuth response.
+static CHATGPT_STORE: Mutex<()> = Mutex::new(());
+
+fn load_chatgpt() -> Option<Tokens> {
+    creds::load(creds::CHATGPT).and_then(|s| Tokens::from_json(&s))
+}
+
+pub fn chatgpt_tokens() -> Option<Tokens> {
+    let _store = CHATGPT_STORE.lock().unwrap();
+    load_chatgpt()
+}
+
+pub fn save_chatgpt(tokens: &Tokens) -> Result<(), String> {
+    let _store = CHATGPT_STORE.lock().unwrap();
+    creds::save(creds::CHATGPT, &tokens.to_json())
+}
+
+pub fn forget_chatgpt() {
+    let _store = CHATGPT_STORE.lock().unwrap();
+    creds::delete(creds::CHATGPT);
+}
+
+fn chatgpt_signed_out() -> ProviderError {
+    ProviderError::Auth("Sign in with ChatGPT again.".into())
+}
+
+fn refresh_for_request(t: &Tokens, cancel: &Arc<AtomicBool>, post: Post) -> Result<(), ProviderError> {
+    let (finished, wait) = mpsc::sync_channel(1);
+    let tokens = t.clone();
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        // A refresh token can be consumed by the server. Record its replacement even when
+        // the model request that was waiting for it is stopped.
+        let _ = finished.send(refresh_if(&tokens, post, || flag.load(Ordering::Relaxed)).map(drop));
+    });
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ProviderError::Cancelled);
+        }
+        match wait.recv_timeout(http::STOP_POLL) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(ProviderError::Network("The ChatGPT refresh worker stopped.".into())),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn refresh(t: &Tokens, post: Post) -> Result<Tokens, ProviderError> {
-    let load = || creds::load(creds::CHATGPT).and_then(|s| Tokens::from_json(&s));
-    // Saved here, before anything else can refresh with the old one (the browser saves it
-    // again on `Tokens`, and logs if that fails).
-    let save = |new: &Tokens| {
-        let _ = creds::save(creds::CHATGPT, &new.to_json());
-    };
-    match oauth::refresh_shared(creds::CHATGPT, t, load, save, oauth::refresh) {
+    refresh_if(t, post, || false)
+}
+
+/// Refresh tokens can only be used once. Requests take turns and reuse a newer saved set.
+/// Forget or a new sign-in may change the credentials while the refresh is on the network.
+fn refresh_if(t: &Tokens, post: Post, cancelled: impl Fn() -> bool) -> Result<Tokens, ProviderError> {
+    let lock = oauth::refresh_lock(creds::CHATGPT);
+    let _turn = lock.lock().unwrap();
+    if cancelled() {
+        return Err(ProviderError::Cancelled);
+    }
+    let saved = chatgpt_tokens().ok_or_else(chatgpt_signed_out)?;
+    if &saved != t && !saved.needs_refresh() {
+        return Ok(saved);
+    }
+    let result = oauth::refresh(&saved);
+    let store = CHATGPT_STORE.lock().unwrap();
+    if load_chatgpt().as_ref() != Some(&saved) {
+        return Err(chatgpt_signed_out());
+    }
+    match result {
         Ok(new) => {
-            post(WorkerEvent::Tokens(new.clone()));
+            let saved = creds::save(creds::CHATGPT, &new.to_json());
+            drop(store);
+            post(WorkerEvent::ChatGptChanged);
+            saved.map_err(ProviderError::Auth)?;
             Ok(new)
         }
         Err(RefreshError::SignedOut) => {
-            post(WorkerEvent::SignedOut);
-            Err(ProviderError::Auth("Sign in with ChatGPT again.".into()))
+            creds::delete(creds::CHATGPT);
+            drop(store);
+            post(WorkerEvent::ChatGptChanged);
+            Err(chatgpt_signed_out())
         }
         // Network trouble never signs anyone out.
         Err(RefreshError::Failed(m)) => Err(ProviderError::Network(m)),
@@ -152,7 +218,7 @@ fn stream(job: &Job, url: &str, headers: &[(String, String)], post: Post) -> Res
                 post(WorkerEvent::Live { run, live: l });
             }
         }
-        true
+        if is_anthropic { !anthropic.terminal() } else { !openai.terminal() }
     })
     .map_err(ProviderError::Network)?;
     match outcome {
@@ -173,7 +239,7 @@ pub fn sign_in(client_id: Option<&str>, host_id: &str, cancel: Arc<AtomicBool>, 
     std::thread::spawn(move || {
         let result = pending.finish(&cancel);
         if !cancel.load(Ordering::Relaxed) {
-            post(WorkerEvent::SignIn(result));
+            post(WorkerEvent::SignIn { cancel, result });
         }
     });
     Ok(url)
@@ -184,7 +250,7 @@ pub fn list_models(tokens: Tokens, post: Post) {
     std::thread::spawn(move || {
         let mut t = tokens;
         if t.needs_refresh() {
-            match refresh(&t, post) {
+            match refresh_if(&t, post, || false) {
                 Ok(new) => t = new,
                 Err(_) => return,
             }
@@ -192,7 +258,7 @@ pub fn list_models(tokens: Tokens, post: Post) {
         if let Ok((200, body)) = http::get(openai::MODELS_URL, &openai::headers(&t.access)) {
             let models = openai::parse_models(&body);
             if !models.is_empty() {
-                post(WorkerEvent::Models { provider: Provider::ChatGpt, models });
+                post(WorkerEvent::ChatGptModels { access: t.access, models });
             }
         }
     });

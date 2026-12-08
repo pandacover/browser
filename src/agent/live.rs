@@ -28,15 +28,10 @@ use crate::actions;
 
 static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// What the browser does with worker events, minus the panel: refreshed tokens are saved, as
-/// the browser would.
+/// Record worker events without opening the panel.
 fn post(ev: WorkerEvent) {
     let line = match ev {
-        WorkerEvent::Tokens(t) => {
-            creds::save(creds::CHATGPT, &t.to_json()).expect("save refreshed tokens");
-            "tokens refreshed and saved".to_string()
-        }
-        WorkerEvent::SignedOut => "signed out".into(),
+        WorkerEvent::ChatGptChanged => "ChatGPT sign-in changed".into(),
         WorkerEvent::Live { live, .. } => format!("live {live:?}"),
         _ => return,
     };
@@ -44,7 +39,7 @@ fn post(ev: WorkerEvent) {
 }
 
 fn chatgpt() -> Option<Tokens> {
-    creds::load(creds::CHATGPT).and_then(|t| Tokens::from_json(&t))
+    worker::chatgpt_tokens()
 }
 
 fn send(provider: Provider, model: &str, auth: Auth, history: &[Item]) -> Result<Turn, ProviderError> {

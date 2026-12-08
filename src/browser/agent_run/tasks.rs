@@ -692,13 +692,19 @@ impl Browser {
         if text.is_empty() {
             return None;
         }
-        let Some(provider) = self.agent.settings.provider.filter(|_| !self.agent.needs_setup()) else {
+        let chat = if let Some(parent) = s.parent {
+            let parent = &self.agent.task(parent)?.chat;
+            let mut chat = Chat::new(chats::new_id(), parent.provider, parent.model.clone());
+            chat.effort = parent.effort.clone();
+            chat
+        } else if let Some(provider) = self.agent.settings.provider.filter(|_| !self.agent.needs_setup()) {
+            Chat::new(chats::new_id(), provider, self.agent.settings.model_for(provider))
+        } else {
             // Setup first; the panel opens with the text in the composer.
             self.agent_start(text, s.tab, s.context, s.history);
             return None;
         };
-        let model = self.agent.settings.model_for(provider);
-        let id = self.agent.add_task(Chat::new(chats::new_id(), provider, model));
+        let id = self.agent.add_task(chat);
         let space = self.space;
         if let Some(t) = self.agent.task_mut(id) {
             t.background = s.background;
