@@ -468,7 +468,10 @@ resize it. With the sidebar hidden, touch the window's left edge to slide it out
 
 Every push to `main` and every pull request runs `.github/workflows/build.yml` on GitHub:
 a release build and `cargo test` on Windows x64 and macOS Apple Silicon, side by side. Each
-run keeps both builds (the binary with its `ui/` folder) as downloadable artifacts.
+run keeps both builds (the binary with its `ui/` folder) as downloadable artifacts. Once both
+builds pass on `main`, the workflow publishes any new version from `Cargo.toml` as a GitHub
+release with platform archives and SHA-256 checksums. Bump the package version in `Cargo.toml`
+and update `Cargo.lock` together to publish a new release.
 
 ```powershell
 node tests/address.test.js
