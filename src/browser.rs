@@ -49,7 +49,7 @@ pub use voice_run::VoiceInput;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -622,6 +622,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         ui: None,
         ui_ready: false,
         ui_dirty: true,
+        sidebar_sent: Value::Null,
         updater: Updater::new(),
         settings: settings::State::default(),
         command: None,
@@ -853,6 +854,15 @@ impl Tab {
     }
 }
 
+/// Membership, sections and grouping have to match before individual rows can be replaced.
+fn sidebar_order_matches(tabs: &[&Tab], previous: &[Value]) -> bool {
+    tabs.len() == previous.len() && tabs.iter().zip(previous).all(|(tab, row)| {
+        row["id"].as_u64() == Some(u64::from(tab.id))
+            && row["pinned"].as_bool() == Some(tab.pin.is_some())
+            && row["group"].as_str() == tab.group.as_deref()
+    })
+}
+
 struct Space {
     id: SpaceId,
     name: String,
@@ -921,6 +931,7 @@ pub struct Browser {
     ui: Option<View>,
     ui_ready: bool,
     ui_dirty: bool,
+    sidebar_sent: Value,
     updater: Updater,
     settings: settings::State,
     /// The command bar (Ctrl+T / Ctrl+L), a separate webview floating over the page.
@@ -1222,6 +1233,7 @@ impl Browser {
             "ready" => {
                 self.ui_ready = true;
                 self.ui_dirty = true;
+                self.sidebar_sent = Value::Null;
             }
             "openCommandBar" => self.run(Command::EditAddress),
             // The sidebar's "Search tabs or ask" box.
@@ -1264,6 +1276,10 @@ impl Browser {
             }
             "moveTab" => {
                 if let (Some(id), Some(to)) = (id, msg["to"].as_u64()) {
+                    // The sidebar moved the row during the drag. Confirm the final order even
+                    // if the drop leaves the host's order unchanged.
+                    self.sidebar_sent = Value::Null;
+                    self.ui_dirty = true;
                     let pinned = msg["pinned"].as_bool();
                     match msg.get("group") {
                         Some(Value::String(group)) => self.move_tab_in_group(id, to as usize, pinned, Some(Some(group.clone()))),
@@ -1546,6 +1562,9 @@ impl Browser {
             }
             // Typed text: answer with matching bookmarks and history (or archived tabs).
             "query" => {
+                if !self.command_open {
+                    return;
+                }
                 let text = msg["text"].as_str().unwrap_or_default();
                 let reply = json!({
                     "type": "suggestions",
@@ -1705,10 +1724,8 @@ impl Browser {
         let item = |kind: &str, p: &Page, at: u64| json!({ "kind": kind, "url": p.url, "title": p.title, "favicon": p.favicon, "at": at });
         if mode != CommandMode::Archive && text.trim().is_empty() {
             // Nothing typed: a few bookmarks, then the pages visited last.
-            let mut recent: Vec<_> = self.library.history.iter().collect();
-            recent.sort_by(|a, b| b.last.cmp(&a.last));
             let bookmarks = self.library.bookmarks.iter().take(COMMAND_SUGGESTIONS / 2).map(|p| item("bookmark", p, 0));
-            let visits = recent.into_iter().filter(|v| !self.library.is_bookmarked(&v.page.url)).take(COMMAND_SUGGESTIONS / 2);
+            let visits = self.library.recent_unbookmarked(COMMAND_SUGGESTIONS / 2).into_iter();
             return bookmarks.chain(visits.map(|v| item("history", &v.page, v.last))).collect();
         }
         let found = match mode {
@@ -1737,8 +1754,7 @@ impl Browser {
         }
     }
 
-    /// Send the whole tab list to the sidebar, and each card's toolbar its tab, at most once
-    /// per batch of events. A page that isn't ready yet asks for the state when it is.
+    /// Send sidebar and toolbar updates at most once per batch of events.
     fn flush_ui_state(&mut self) {
         self.flush_agent();
         self.flush_voice();
@@ -1756,41 +1772,61 @@ impl Browser {
         let Some(view) = &self.ui else { return };
         let now = now_secs();
         // The current space only: pinned tabs, then today tabs; its agent tabs on their own.
-        let tab_json = |t: &Tab| {
-                let side = self.split.filter(|s| s.has(t.id)).map(|s| if s.left == t.id { "left" } else { "right" });
-                json!({
-                    "id": t.id,
-                    "title": t.title,
-                    "url": if t.url == NEW_TAB_URL { "" } else { t.url.as_str() },
-                    "favicon": t.favicon,
-                    "loading": t.loading,
-                    "canBack": t.can_back,
-                    "canForward": t.can_forward,
-                    "suspended": t.suspended && t.pin.is_none(),
-                    "crashed": t.crashed,
-                    "audible": t.audible,
-                    "muted": t.muted,
-                    "newTab": t.url == NEW_TAB_URL || t.url.is_empty(),
-                    "pinned": t.pin.is_some(),
-                    "group": t.group,
-                    "color": t.color,
-                    "unloaded": t.unloaded(),
-                    // A pinned tab that has wandered off its own page.
-                    "awayFromPin": t.pin.as_ref().is_some_and(|p| p.url != t.url),
-                    "split": side,
-                    // An agent tab's task (the tab menu's "Stop task").
-                    "task": t.owner,
-                    // The agent is working in it, or waiting for the user there.
-                    "agent": self.agent_tab_marker(t.id),
-                    // What the agent may do on its site (the tab menu's "Agent on this site").
-                    "agentSite": self.tab_site_level(&t.url),
-                    // Its profile's badge (16), null in the main profile.
-                    "profile": self.profiles.badge(t.profile),
-                    // How close an unpinned tab is to being archived (0 to 1), so it can fade.
-                    "aging": if t.pin.is_some() || t.owner.is_some() { 0.0 } else { aging(now, t.last_used, self.archive_after) },
-                })
+        let tab_update = |t: &Tab, previous: Option<&Value>| {
+            let side = self.split.filter(|s| s.has(t.id)).map(|s| if s.left == t.id { "left" } else { "right" });
+            let strings = [
+                ("title", Some(t.title.as_str())),
+                ("url", Some(if t.url == NEW_TAB_URL { "" } else { t.url.as_str() })),
+                ("favicon", Some(t.favicon.as_str())),
+                ("group", t.group.as_deref()),
+                ("color", t.color.as_deref()),
+                ("split", side),
+            ];
+            let flags = [
+                ("loading", t.loading),
+                ("canBack", t.can_back),
+                ("canForward", t.can_forward),
+                ("suspended", t.suspended && t.pin.is_none()),
+                ("crashed", t.crashed),
+                ("audible", t.audible),
+                ("muted", t.muted),
+                ("newTab", t.url == NEW_TAB_URL || t.url.is_empty()),
+                ("pinned", t.pin.is_some()),
+                ("unloaded", t.unloaded()),
+                // A pinned tab that has wandered off its own page.
+                ("awayFromPin", t.pin.as_ref().is_some_and(|p| p.url != t.url)),
+            ];
+            let extra = [
+                // An agent tab's task (the tab menu's "Stop task").
+                ("task", json!(t.owner)),
+                // The agent is working in it, or waiting for the user there.
+                ("agent", self.agent_tab_marker(t.id)),
+                // What the agent may do on its site (the tab menu's "Agent on this site").
+                ("agentSite", self.tab_site_level(&t.url)),
+                // Its profile's badge (16), null in the main profile.
+                ("profile", self.profiles.badge(t.profile)),
+                // How close an unpinned tab is to being archived (0 to 1), so it can fade.
+                ("aging", json!(if t.pin.is_some() || t.owner.is_some() { 0.0 } else { aging(now, t.last_used, self.archive_after) })),
+            ];
+            // Compare borrowed strings and flags before allocating keys or values for them.
+            let mut fields: serde_json::Map<_, _> = strings.into_iter()
+                .filter(|(key, value)| previous.is_none_or(|row| row[*key].as_str() != *value))
+                .map(|(key, value)| (key.to_owned(), json!(value)))
+                .chain(flags.into_iter()
+                    .filter(|(key, value)| previous.is_none_or(|row| row[*key].as_bool() != Some(*value)))
+                    .map(|(key, value)| (key.to_owned(), Value::Bool(value))))
+                .chain(extra.into_iter()
+                    .filter(|(key, value)| previous.is_none_or(|row| row[*key] != *value))
+                    .map(|(key, value)| (key.to_owned(), value)))
+                .collect();
+            if fields.is_empty() {
+                return None;
+            }
+            fields.insert("id".to_owned(), json!(t.id));
+            Some(fields)
         };
-        let tabs: Vec<Value> = self.space_order(self.space).iter().filter_map(|&id| self.tab(id)).map(tab_json).collect();
+        let tab_json = |t: &Tab| Value::Object(tab_update(t, None).expect("no previous sidebar row"));
+        let tabs = self.space_tabs(self.space);
         let group = self.agent_group(self.space);
         let agent = json!({
             "tabs": group.iter().filter_map(|&id| self.tab(id)).map(tab_json).collect::<Vec<_>>(),
@@ -1803,10 +1839,9 @@ impl Browser {
             .iter()
             .map(|s| json!({ "id": s.id, "name": s.name, "color": s.color, "profile": self.profiles.existing(s.profile) }))
             .collect();
-        let state = json!({
+        let mut state = json!({
             "type": "state",
             "active": self.active,
-            "tabs": tabs,
             "tabGroups": self.current_space().map(|s| &s.tab_groups),
             "collapsedTabGroups": self.current_space().map(|s| &s.collapsed_tab_groups),
             "agent": agent,
@@ -1830,7 +1865,30 @@ impl Browser {
             "cardLeft": 0,
             "cardTop": 0,
         });
+
+        if let Some(previous) = self.sidebar_sent["tabs"].as_array()
+            && state.as_object().is_some_and(|m| m.iter().all(|(key, value)| self.sidebar_sent[key] == *value))
+            && sidebar_order_matches(&tabs, previous)
+        {
+            let changes: Vec<_> = tabs.iter().zip(previous).enumerate()
+                .filter_map(|(i, (t, prev))| tab_update(t, Some(prev)).map(|row| (i, row)))
+                .collect();
+            // Task markers and site permissions still travel in the full sidebar state.
+            if changes.iter().all(|(_, row)| !row.contains_key("agent") && !row.contains_key("agentSite")) {
+                if !changes.is_empty() {
+                    let updates: Vec<_> = changes.iter().map(|(_, row)| row).collect();
+                    view.post_json(&json!({ "type": "tabMetadata", "space": self.space, "tabs": updates }).to_string());
+                    for (i, row) in changes {
+                        let previous = self.sidebar_sent["tabs"][i].as_object_mut().expect("sent sidebar row");
+                        previous.extend(row);
+                    }
+                }
+                return;
+            }
+        }
+        state["tabs"] = Value::Array(tabs.into_iter().map(tab_json).collect());
         view.post_json(&state.to_string());
+        self.sidebar_sent = state;
     }
 
     fn sidebar_mode(&self) -> &'static str {
@@ -2434,13 +2492,25 @@ impl Browser {
 
     /// A space's user tabs in sidebar order: pinned first, then today, grouped in each section.
     fn space_order(&self, space: SpaceId) -> Vec<TabId> {
+        self.space_tabs(space).into_iter().map(|t| t.id).collect()
+    }
+
+    fn space_tabs(&self, space: SpaceId) -> Vec<&Tab> {
         let groups = self.spaces.iter().find(|s| s.id == space).map_or(&[][..], |s| s.tab_groups.as_slice());
         let mut tabs: Vec<&Tab> = self.tabs.iter().filter(|t| t.space == space && t.owner.is_none()).collect();
-        tabs.sort_by_key(|t| {
-            let group = t.group.as_ref().and_then(|g| groups.iter().position(|name| name == g));
-            (t.pin.is_none(), group.map_or(0, |i| i + 1))
+        if groups.is_empty() {
+            tabs.sort_by_key(|t| t.pin.is_none());
+            return tabs;
+        }
+        let mut group_positions = HashMap::with_capacity(groups.len());
+        for (i, name) in groups.iter().enumerate() {
+            group_positions.entry(name.as_str()).or_insert(i + 1);
+        }
+        tabs.sort_by_cached_key(|t| {
+            let group = t.group.as_deref().and_then(|g| group_positions.get(g));
+            (t.pin.is_none(), group.copied().unwrap_or(0))
         });
-        tabs.into_iter().map(|t| t.id).collect()
+        tabs
     }
 
     /// A space's agent tabs (its Agent group), oldest first.
@@ -3425,7 +3495,7 @@ mod tests {
 
     use super::{
         Rect, Space, Split, Tab, TabId, agent_run::AGENT_TAB_LINGER, expired_agent_tabs, forget_profile, idle_tabs, park_changes, parse_rgb,
-        profiles::Profiles, rounded_corners, saved_tabs, session_value, suspendable,
+        profiles::Profiles, rounded_corners, saved_tabs, session_value, sidebar_order_matches, suspendable,
     };
     use crate::session;
 
@@ -3440,6 +3510,25 @@ mod tests {
                 t
             })
             .collect()
+    }
+
+    #[test]
+    fn sidebar_metadata_requires_the_same_ids_order_and_sections() {
+        let mut tabs = tabs(2, Duration::ZERO);
+        let previous = [
+            serde_json::json!({ "id": 1, "pinned": false, "group": null }),
+            serde_json::json!({ "id": 2, "pinned": false, "group": null }),
+        ];
+        let ordered = |tabs: &[Tab]| sidebar_order_matches(&[&tabs[0], &tabs[1]], &previous);
+        tabs[0].title = "New title".into();
+        assert!(ordered(&tabs));
+        assert!(!sidebar_order_matches(&[&tabs[1]], &previous));
+        assert!(!sidebar_order_matches(&[&tabs[1], &tabs[0]], &previous));
+        tabs[0].group = Some("Reading".into());
+        assert!(!ordered(&tabs));
+        tabs[0].group = None;
+        tabs[0].pin = Some(tabs[0].page());
+        assert!(!ordered(&tabs));
     }
 
     #[test]
