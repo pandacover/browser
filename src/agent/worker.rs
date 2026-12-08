@@ -88,6 +88,10 @@ pub(super) fn request(job: Job, post: Post) -> Result<Turn, ProviderError> {
             (Auth::ChatGpt(_), Some(t)) => (openai::URL, openai::headers(&t.access)),
             (Auth::ChatGpt(_), None) => unreachable!("tokens are set for ChatGPT"),
         };
+        #[cfg(all(test, windows))]
+        let fixture_url = crate::native_agent_test::provider_url(job.provider);
+        #[cfg(all(test, windows))]
+        let url = fixture_url.as_deref().unwrap_or(url);
         match stream(&job, url, &headers, post)? {
             Ok(turn) => return Ok(turn),
             Err((status, body)) => {

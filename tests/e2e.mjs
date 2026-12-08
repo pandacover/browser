@@ -12,48 +12,11 @@
 //
 // Needs network access (loads example.com/.org/.net).
 
+import { Cdp, targets as pageTargets } from "./cdp.mjs";
+
 const PORT = process.env.CDP_PORT || 9222;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function targets() {
-  const res = await fetch(`http://127.0.0.1:${PORT}/json`);
-  return (await res.json()).filter((t) => t.type === "page");
-}
-
-class Cdp {
-  static async connect(wsUrl) {
-    const cdp = new Cdp();
-    cdp.ws = new WebSocket(wsUrl);
-    cdp.nextId = 1;
-    cdp.pending = new Map();
-    cdp.ws.onmessage = (e) => {
-      const msg = JSON.parse(e.data);
-      const p = cdp.pending.get(msg.id);
-      if (p) {
-        cdp.pending.delete(msg.id);
-        msg.error ? p.reject(new Error(msg.error.message)) : p.resolve(msg.result);
-      }
-    };
-    await new Promise((res, rej) => {
-      cdp.ws.onopen = res;
-      cdp.ws.onerror = rej;
-    });
-    return cdp;
-  }
-  send(method, params = {}) {
-    const id = this.nextId++;
-    this.ws.send(JSON.stringify({ id, method, params }));
-    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
-  }
-  async eval(expression, userGesture = false) {
-    const r = await this.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture });
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
-    return r.result.value;
-  }
-  close() {
-    this.ws.close();
-  }
-}
+const targets = () => pageTargets(PORT);
 
 let passed = 0;
 let failed = 0;

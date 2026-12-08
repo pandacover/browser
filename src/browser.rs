@@ -707,7 +707,9 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
     browser.saved_session = browser.session_json();
     browser.host.set_timer(TIMER_SUSPEND, SUSPEND_CHECK_MS);
     browser.host.set_timer(TIMER_SESSION, SESSION_SAVE_MS);
-    browser.host.set_timer(TIMER_UPDATE, 8000);
+    if !cfg!(test) {
+        browser.host.set_timer(TIMER_UPDATE, 8000);
+    }
     browser.routines_start();
     BROWSER.with(|b| *b.borrow_mut() = Some(browser));
 

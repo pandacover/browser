@@ -769,6 +769,15 @@ impl AgentUi {
             return;
         }
         self.creds_loaded = true;
+        #[cfg(all(test, windows))]
+        if crate::native_agent_test::running() {
+            self.keys.insert(creds::ANTHROPIC_KEY, "fixture-anthropic".into());
+            self.keys.insert(creds::OPENAI_KEY, "fixture-openai".into());
+            self.settings.provider = Some(Provider::Anthropic);
+            self.settings.memory = false;
+            self.dirty = true;
+            return;
+        }
         for name in [creds::ANTHROPIC_KEY, creds::OPENAI_KEY] {
             if let Some(k) = creds::load(name) {
                 self.keys.insert(name, k);

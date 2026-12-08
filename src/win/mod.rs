@@ -105,6 +105,10 @@ thread_local! {
 static MAIN_HWND_ANY: AtomicIsize = AtomicIsize::new(0);
 
 pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    run_with_urls(std::env::args().skip(1).collect())
+}
+
+pub(crate) fn run_with_urls(mut urls: Vec<String>) -> std::result::Result<(), Box<dyn std::error::Error>> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -161,7 +165,6 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         );
         apply_to_window(hwnd, &palette);
 
-        let mut urls: Vec<String> = std::env::args().skip(1).collect();
         // Started at login so routines can run: no window until the user opens it (19).
         let hidden = crate::agent::routines::take_background(&mut urls);
         let host = Host::new(hwnd, &palette)?;
