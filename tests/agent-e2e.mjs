@@ -90,7 +90,7 @@ const fixtures = createServer(async (request, reply) => {
       const result = body.messages.flatMap((msg) => msg.content).find((block) => block.tool_use_id === "read47");
       assert.ok(result, "Anthropic tool result must return to Anthropic");
       assert.match(result.content[0].text, /Paper order 47/);
-      const ref = result.content[0].text.match(/(e\d+) button [^\n]*Send confirmation/)?.[1];
+      const ref = result.content[0].text.match(/^(\S+) button [^\n]*Send confirmation/m)?.[1];
       assert.ok(ref, "read_page must return a ref for the confirmation button");
       const action = body.messages.flatMap((msg) => msg.content).find((block) => block.tool_use_id === "click47");
       if (!action) {
@@ -121,7 +121,7 @@ const fixtures = createServer(async (request, reply) => {
         assert.match(click.output, /unknown/i);
         complete(reply, body.model, [{ type: "message", content: [{ type: "output_text", text: "The action needs review." }] }]);
       } else if (read) {
-        const ref = read.output.match(/(e\d+) button [^\n]*Send confirmation/)?.[1];
+        const ref = read.output.match(/^(\S+) button [^\n]*Send confirmation/m)?.[1];
         assert.ok(ref);
         complete(reply, body.model, [responseTool("changing-click", "click", { ref })]);
       } else {
