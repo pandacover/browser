@@ -299,7 +299,7 @@ pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String
         "fill_card" => pair("Filling the card".into(), "Filled the card".into()),
         "list_sign_ins" => pair("Looking at saved sign-ins".into(), "Looked at saved sign-ins".into()),
         other => {
-            if let Some(p) = agent::fanout::phrases(other, input) {
+            if let Some(p) = agent::fanout::phrases(other, input).or_else(|| agent::research::phrases(other, input)) {
                 return p;
             }
             // A connected server's tool: "Linear · Creating issue".
@@ -351,6 +351,10 @@ impl Browser {
             }
         };
         self.offer_google(&input);
+        // Research (20): read only, plan first, and its two tools.
+        if let Some(going) = self.start_research_call(&call, row, &input) {
+            return going;
+        }
         // Sub-agents (09): run_in_parallel, a worker's finish, and what a worker may use.
         if let Some(going) = self.start_fanout_call(&call, row, &input) {
             return going;
@@ -464,6 +468,9 @@ impl Browser {
         }
         if super::agent_run::sign_in::vault_tool(&call.name) {
             return self.begin_vault_call(call, row, &input, Some(approval));
+        }
+        if let Some(going) = self.run_approved_research(&call, row) {
+            return going;
         }
         if let Some(going) = self.run_approved_fanout(&call, row) {
             return going;
@@ -1609,6 +1616,10 @@ impl Browser {
             flagged.insert(0, Flagged { reason, place: Place::Title, text: title.to_string() });
         }
         let mut body = String::new();
+        if let Some(note) = blocked_note(v) {
+            body.push_str(&note);
+            body.push('\n');
+        }
         if v["changed"] == true {
             body.push_str("[The page changed since the last part; some of this may repeat.]
 ");
@@ -1645,6 +1656,10 @@ impl Browser {
     /// shown to the user.
     fn read_on(&mut self, url: &str, body: &str, flagged: Vec<Flagged>) {
         self.agent.t.watch.reads.record(&policy::origin_of(url), body);
+        // A research reader's claims are checked against what it read (20).
+        if self.agent.role() == agent::fanout::Role::Reader {
+            self.agent.t.pages.record(url, body, !flagged.is_empty());
+        }
         if !flagged.is_empty() {
             self.flag_note(url, &flagged);
         }
@@ -1972,6 +1987,17 @@ pub(super) fn valid_cursor(c: &str) -> bool {
     matches!(parts.as_slice(), [id, t, e] if id.len() > 1 && id.starts_with('s') && id[1..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) && num(t) && num(e))
 }
 
+/// A page the page script found it can't read (a paywall or a sign-in wall, 20): a line for the
+/// model, so it reports the page instead of guessing.
+pub(super) fn blocked_note(v: &Value) -> Option<String> {
+    let what = match v["blocked"].as_str()? {
+        "paywall" => "looks paywalled (little text, a paywall showing)",
+        "sign-in" => "needs a sign-in (little text, a password field)",
+        _ => return None,
+    };
+    Some(format!("[The browser: this page {what}. Report it as unreachable rather than guessing what it says.]"))
+}
+
 /// The lines after a read's elements: which part this is and how to get the next (02).
 pub(super) fn part_note(v: &Value) -> String {
     let mut out = Vec::new();
@@ -2280,6 +2306,22 @@ fn screenshot_params(metrics: &Value) -> Value {
             "scale": scale,
         },
     })
+}
+
+#[cfg(test)]
+mod blocked_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_the_script_calls_blocked_says_so_to_the_model() {
+        assert_eq!(
+            blocked_note(&json!({ "blocked": "paywall" })).as_deref(),
+            Some("[The browser: this page looks paywalled (little text, a paywall showing). Report it as unreachable rather than guessing what it says.]")
+        );
+        assert!(blocked_note(&json!({ "blocked": "sign-in" })).unwrap().contains("needs a sign-in"));
+        assert_eq!(blocked_note(&json!({ "blocked": "<b>x</b>" })), None, "only the script's own words");
+        assert_eq!(blocked_note(&json!({})), None);
+    }
 }
 
 #[cfg(test)]

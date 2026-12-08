@@ -31,6 +31,7 @@ use crate::{
         chats,
         fanout::Fanout,
         policy::{self, Grants},
+        research::{self, Research},
         screen::Watch,
         types::ToolCall,
     },
@@ -198,6 +199,8 @@ pub(in crate::browser) struct Task {
     pub fanouts: HashMap<u64, Value>,
     /// Why the target of its question on screen is sensitive ("purchase"…), for a worker's batch.
     pub sensitive: Option<String>,
+    /// A research reader's pages (20), to check its claims against.
+    pub pages: research::Pages,
 }
 
 impl Task {
@@ -248,6 +251,7 @@ impl Task {
             fanout: None,
             fanouts: HashMap::new(),
             sensitive: None,
+            pages: research::Pages::default(),
         }
     }
 
@@ -588,11 +592,13 @@ pub(in crate::browser) struct Start {
     pub origin: Origin,
     pub parent: Option<TaskId>,
     pub unattended: bool,
+    /// A research task (20): research's tools, plan first, read only.
+    pub research: bool,
 }
 
 impl Start {
     pub fn new(text: &str, tab: Option<TabId>, context: Vec<Context>, background: bool) -> Start {
-        Start { text: text.to_string(), sent: None, tab, context, history: false, background, origin: Origin::User, parent: None, unattended: false }
+        Start { text: text.to_string(), sent: None, tab, context, history: false, background, origin: Origin::User, parent: None, unattended: false, research: false }
     }
 }
 
@@ -638,6 +644,9 @@ impl Browser {
             t.parent = s.parent;
             t.unattended = s.unattended;
             t.space = space;
+            if s.research {
+                t.chat.research = Some(Research::default());
+            }
         }
         self.with_task(id, |b| b.agent_start_as(text, s.sent.as_deref(), s.tab, s.context, s.history));
         if self.agent.task(id).is_none_or(Task::is_empty) {

@@ -137,6 +137,160 @@ three pages, one worker each: https://example.com/a, https://example.com/b, http
     }
 }
 
+/// As the browser sends a research task's request (20) or a reader's: research's tools, the
+/// highest effort for the task, the worker prompt for a reader.
+fn send_role(provider: Provider, model: &str, auth: Auth, history: &[Item], role: Role) -> Result<Turn, ProviderError> {
+    let system = match role {
+        Role::Worker { .. } | Role::Reader => fanout::worker_system(provider.company()),
+        _ => system_prompt(provider.company(), false, false),
+    };
+    let effort = if role == Role::Research { "high" } else { "low" };
+    let body = match provider {
+        Provider::Anthropic => anthropic::body(model, effort, &system, &fanout::anthropic_tools(role), history),
+        _ => {
+            let mut body = openai::body(model, &system, &fanout::openai_tools(role), history);
+            if role == Role::Research {
+                body["reasoning"]["effort"] = serde_json::json!("high");
+            }
+            body
+        }
+    };
+    send_body(provider, model, auth, body)
+}
+
+/// The fixture pages a small research reads: three makers' pages, one with a paywall.
+fn research_page(url: &str) -> Option<&'static str> {
+    match url.trim_end_matches('/') {
+        "https://bikes-a.example/model-a" => Some("Model A by Alpha Bikes. Range: up to 70 km on one charge. Warranty: 2 years on frame and battery. Weight 23 kg."),
+        "https://bikes-b.example/model-b" => Some("Model B from Beta Cycles. Range: 95 km (tested on flat roads). Warranty: 5 years on the frame, 2 on the battery."),
+        "https://bikes-c.example/model-c" => Some("Model C, Gamma. Range: 60 km. Warranty: 3 years."),
+        _ => None,
+    }
+}
+
+/// Research end to end (20): the task plans (research_plan) for three pages; on Start each reader
+/// (research's reader prompt and tools) reads its fixture page and reports claims; the claims are
+/// checked against what it read; the task writes a table (research_output) whose every cell cites
+/// one of the three pages or says why it's empty.
+fn research_conversation(provider: Provider, model: &str, auth: &dyn Fn() -> Auth) {
+    use super::research::{self, Pages, ReaderEnd, Research};
+    let ask = "This is a test of the browser's research mode. Compare the range and warranty of three e-bikes, using only these \
+three pages: https://bikes-a.example/model-a, https://bikes-b.example/model-b and https://bikes-c.example/model-c. A table with \
+the columns Model, Range, Warranty.";
+    let mut history = vec![Item::User(format!("{ask}\n\n{}", research::brief()))];
+    let turn = send_role(provider, model, auth(), &history, Role::Research).unwrap_or_else(|e| panic!("plan turn: {e:?}"));
+    println!("plan turn: calls {:?}", turn.calls.iter().map(|c| &c.name).collect::<Vec<_>>());
+    let call = turn.calls.iter().find(|c| c.name == "research_plan").unwrap_or_else(|| panic!("no research_plan: {turn:?}")).clone();
+    assert!(turn.calls.iter().all(|c| c.name == "research_plan"), "the plan comes alone: {:?}", turn.calls);
+    let plan = research::parse_plan(call.input.as_ref().unwrap()).unwrap_or_else(|e| panic!("its plan: {e}"));
+    println!("plan: {plan:?}");
+    history.push(Item::Assistant(turn.raw.clone()));
+    // Start: one reader per source.
+    let mut r = Research::default();
+    let today = "2026-12-07";
+    let items = plan.items();
+    let mut ok = 0;
+    for (i, item) in items.iter().enumerate() {
+        let mut reader = vec![Item::User(fanout::worker_message(&research::reader_instruction(today), item, &["claims".into(), "unreachable".into()]))];
+        let mut pages = Pages::default();
+        let mut result = None;
+        let mut at = item.url.clone().unwrap_or_default();
+        for step in 0..8 {
+            let turn = send_role(provider, model, auth(), &reader, Role::Reader).unwrap_or_else(|e| panic!("reader {i} turn {step}: {e:?}"));
+            println!("reader {i} turn {step}: calls {:?}", turn.calls.iter().map(|c| &c.name).collect::<Vec<_>>());
+            assert!(turn.calls.iter().all(|c| research::reader_may(&c.name)), "a tool readers don't have: {:?}", turn.calls);
+            reader.push(Item::Assistant(turn.raw.clone()));
+            if let Some(fin) = turn.calls.iter().find(|c| c.name == "finish") {
+                result = Some(fanout::finish_result(fin.input.as_ref().unwrap()));
+                break;
+            }
+            if turn.calls.is_empty() {
+                result = Some(fanout::outcome(false, None, Some(&turn.text)));
+                break;
+            }
+            let results = turn
+                .calls
+                .iter()
+                .map(|c| {
+                    let input = c.input.clone().unwrap_or_default();
+                    if let Some(u) = input["url"].as_str() {
+                        at = u.to_string();
+                    }
+                    let text = match research_page(&at) {
+                        Some(page) if matches!(c.name.as_str(), "read_page" | "find" | "read_list") => {
+                            pages.record(&at, page, false);
+                            page_block(&at, "Specs", page)
+                        }
+                        Some(_) => format!("Tab 9: {at} loaded."),
+                        None => "That page doesn't exist.".to_string(),
+                    };
+                    ToolResult { call_id: c.id.clone(), output: ToolOutput::Text(text), is_error: false }
+                })
+                .collect();
+            reader.push(Item::ToolResults(results));
+        }
+        let result = result.unwrap_or_else(|| panic!("reader {i} never finished"));
+        println!("reader {i}: {result:?}");
+        ok += usize::from(result.is_ok());
+        let kept = r.add(ReaderEnd { url: item.url.as_deref(), result: &result, pages: &pages }, today);
+        assert!(kept > 0, "reader {i} reported no claim its page backs: {result:?}");
+    }
+    r.rounds = 1;
+    let digest = r.digest(items.len(), ok);
+    println!("digest: {digest}");
+    let mut results: Vec<ToolResult> = turn.calls.iter().map(|c| ToolResult::error(&c.id, "Not run.")).collect();
+    for x in results.iter_mut().filter(|x| x.call_id == call.id) {
+        *x = ToolResult { call_id: call.id.clone(), output: ToolOutput::Text(digest.clone()), is_error: false };
+    }
+    history.push(Item::ToolResults(results));
+    // The output, checked as research_output is: a bad one is sent back once with why.
+    for attempt in 0..2 {
+        let turn = send_role(provider, model, auth(), &history, Role::Research).unwrap_or_else(|e| panic!("output turn: {e:?}"));
+        println!("output turn {attempt}: calls {:?}, text {:?}", turn.calls.iter().map(|c| &c.name).collect::<Vec<_>>(), turn.text);
+        let out_call = turn.calls.iter().find(|c| c.name == "research_output").unwrap_or_else(|| panic!("no research_output: {turn:?}")).clone();
+        history.push(Item::Assistant(turn.raw.clone()));
+        match research::parse_output(out_call.input.as_ref().unwrap(), r.sources.len()) {
+            Ok(out) => {
+                println!("{}", out.markdown(&r));
+                let research::Body::Table { rows, .. } = &out.body else { panic!("asked for a table: {out:?}") };
+                assert!(rows.len() >= 3, "a row per bike: {rows:?}");
+                for cell in rows.iter().flatten() {
+                    for n in &cell.sources {
+                        assert!(research_page(&r.sources[n - 1].url).is_some(), "cites a page that wasn't one of the three: {cell:?}");
+                    }
+                }
+                return;
+            }
+            Err(e) => {
+                println!("refused: {e}");
+                let mut results: Vec<ToolResult> = turn.calls.iter().map(|c| ToolResult::error(&c.id, "Not run.")).collect();
+                for x in results.iter_mut().filter(|x| x.call_id == out_call.id) {
+                    *x = ToolResult::error(&out_call.id, e.clone());
+                }
+                history.push(Item::ToolResults(results));
+            }
+        }
+    }
+    panic!("no valid output after two tries");
+}
+
+#[test]
+#[ignore]
+fn live_research_small() {
+    for (provider, model, auth) in providers() {
+        println!("--- {provider:?} {model}");
+        research_conversation(provider, &model, &*auth);
+    }
+}
+
+#[test]
+#[ignore]
+fn live_chatgpt_research_small() {
+    let Some(_) = chatgpt() else { return println!("no ChatGPT sign-in saved; skipped") };
+    let model = std::env::var("LIVE_MODEL").unwrap_or_else(|_| super::default_model(Provider::ChatGpt).into());
+    research_conversation(Provider::ChatGpt, &model, &|| Auth::ChatGpt(chatgpt().unwrap()));
+}
+
 fn send_body(provider: Provider, model: &str, auth: Auth, body: Value) -> Result<Turn, ProviderError> {
     let job = Job { run: 1, provider, model: model.into(), body: body.to_string(), auth, cancel: Arc::new(AtomicBool::new(false)) };
     worker::request(job, post)

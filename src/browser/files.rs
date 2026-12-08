@@ -146,7 +146,7 @@ impl Browser {
     }
 
     /// A file in this chat (shown in the outputs strip), with its chip under the steps.
-    fn add_chat_file(&mut self, path: PathBuf, name: String, bytes: u64, download: Option<DownloadRec>) -> u64 {
+    pub(super) fn add_chat_file(&mut self, path: PathBuf, name: String, bytes: u64, download: Option<DownloadRec>) -> u64 {
         let id = next_file_id();
         let shown = files::shown(&self.places(), &path);
         self.agent.t.chat.files.push(ChatFile { id, path, name: name.clone(), shown: shown.clone(), bytes, download });

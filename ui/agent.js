@@ -129,6 +129,8 @@ let lastTasksSeq = null; // the host asks to show the task list by bumping tasks
 let foldersView = false; // Files the agent can use is open, over the chat
 let historyOn = null; // the Recent history chip for this message (null: the setting decides)
 let historyNote = false; // its one-line explanation is showing
+let researchNext = false; // Research (20) chosen for the next message
+const RESEARCH_SUB = "Reads many sources in parallel and returns a cited table. Slower; uses more of your plan or key.";
 let vaultSent = ""; // the Sign-ins form whose values went to the host; its answer clears it (or says why not)
 let sheet = null; // {kind:"form", id?, focus} | {kind:"manage", paste}
 let voice = null; // the last dictation message
@@ -224,8 +226,57 @@ function fileChipHtml(r) {
   return `<button class="file-chip" data-file="${Number(r.file)}" ${known ? "" : "disabled"}><span class="fico">${I.file}</span><span class="ft"><span class="fname">${esc(r.text)}</span><small>${esc(r.detail)}</small></span></button>`;
 }
 
+/** Research's output (20): the table with every cell linked to its sources (or saying why it's
+ *  empty), or the document; its sources; what couldn't be read, with Retry these; and Open, Copy
+ *  and Save as CSV. */
+function outputCardHtml(r) {
+  const c = r.research;
+  const cite = (s, label) => `<button type="button" class="cite" data-link="${esc(s.url)}" title="${esc(s.site)}">${esc(label == null ? s.n : label)}</button>`;
+  let body = "";
+  if (c.kind === "table" && Array.isArray(c.rows)) {
+    const head = (c.columns || []).map((h) => `<th>${esc(h)}</th>`).join("");
+    const rows = c.rows.map((row) => `<tr>${row.map((cell) => {
+      const v = cell.value ? `<span class="cv">${esc(cell.value)}</span>` : "";
+      const cites = (cell.sources || []).map((s) => cite(s)).join("");
+      const note = cell.note ? `<span class="cn">${esc(cell.note)}</span>` : "";
+      return `<td>${v}${cites ? `<span class="cites">${cites}</span>` : ""}${note}</td>`;
+    }).join("")}</tr>`).join("");
+    body = `<div class="oc-table"><table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  } else {
+    body = `<div class="oc-doc">${rich(c.markdown || "")}</div>`;
+  }
+  const sources = (c.sources || []).length
+    ? `<details class="oc-sources"><summary>Sources</summary><ol>${c.sources.map((s) => `<li>${cite(s, `${s.n} ${s.site}`)}</li>`).join("")}</ol></details>`
+    : "";
+  const gone = c.unreachable || [];
+  const retry = gone.some((u) => u.retry) ? `<p>Sign in where needed and press <button type="button" class="link" data-research-retry="${r.id}">Retry these</button></p>` : "";
+  const unreach = gone.length ? `<div class="oc-unreach"><p class="oc-label">Couldn't read:</p><ul>${gone.map((u) => `<li>${esc(u.label)}</li>`).join("")}</ul>${retry}</div>` : "";
+  const known = (state.files || []).some((f) => f.id === c.file && f.open);
+  const csv = c.kind === "table" && c.csv ? `<button type="button" class="btn-quiet" data-research-csv="${r.id}">Save as CSV</button>` : "";
+  return `<div class="output-card" data-row="${r.id}">
+    <div class="oc-head"><span class="fico">${I.file}</span><div class="oc-name"><b class="oc-title">${esc(c.title)}</b><small class="oc-line">${esc(c.line)}</small></div></div>
+    ${body}${sources}${unreach}
+    <div class="oc-actions"><button type="button" class="btn-quiet" data-research-open="${Number(c.file)}" ${known ? "" : "disabled"}>Open</button><button type="button" class="btn-quiet" data-research-copy="${r.id}">Copy</button>${csv}</div>
+  </div>`;
+}
+
+/** Research's plan (20): what it will read, where, and roughly how long and how much. */
+function planHtml(a) {
+  const buttons = (a.buttons || []).map((b, i) => (i === 0
+    ? `<button class="btn-primary" data-answer="${esc(b.answer)}">${esc(b.label)}<kbd>${MAC ? "↵" : "Enter"}</kbd></button>`
+    : `<button class="btn-quiet" data-answer="${esc(b.answer)}">${esc(b.label)}</button>`)).join("");
+  return `<div class="ask plan" data-ask="${a.id}">
+    <div class="ask-head"><span class="ico">${I.read}</span><div><h3>${esc(a.title)}</h3></div></div>
+    <dl class="plan-lines"><dt>Questions</dt><dd>${esc(a.questions)}</dd><dt>Sources</dt><dd>${esc(a.sources)}</dd><dt>Output</dt><dd>${esc(a.output)}</dd></dl>
+    ${a.items && a.items.length ? `<ul class="items">${a.items.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
+    <p class="plan-est">${esc(a.estimate)}</p>
+    <div class="actions">${buttons}<button class="btn-quiet" data-answer="no">${esc(a.no)}<kbd>Esc</kbd></button></div>
+  </div>`;
+}
+
 function askHtml(a) {
   if (!a) return "";
+  if (a.kind === "plan") return planHtml(a);
   if (a.kind === "handoff") {
     const done = (a.buttons && a.buttons[0]) || { answer: "once", label: "Done" };
     // The user does a step in the page: no "No", Stop ends the task (Esc too).
@@ -296,7 +347,7 @@ function renderTranscript() {
       const head = active
         ? `<button class="steps-head" data-fold="${key}"><span class="spin">${I.spinner}</span>Working</button>`
         : `<button class="steps-head" data-fold="${key}">${I.check}<span class="num">${n} ${n === 1 ? "step" : "steps"}${secs}</span>${isFolded ? I.right : I.chev}</button>`;
-      const body = group.map((g) => (g.kind === "file" ? fileChipHtml(g) : stepHtml(g))).join("");
+      const body = group.map((g) => (g.kind === "file" ? (g.research ? outputCardHtml(g) : fileChipHtml(g)) : stepHtml(g))).join("");
       blocks.push({ key, html: `<div class="steps ${isFolded ? "folded" : ""}">${head}${body}</div>` });
       continue;
     }
@@ -324,7 +375,7 @@ function renderTranscript() {
       const end = r.undone ? `<span class="undone">Undone</span>` : `<button class="link" data-mem-undo="${r.memoryId}">Undo</button>`;
       blocks.push({ key, html: `<div class="memory-row ${r.undone ? "is-undone" : ""}">${I.note}<span class="t">${esc(r.text)}</span>${end}</div>` });
     }
-    else if (r.kind === "file") blocks.push({ key, html: `<div class="files-alone">${fileChipHtml(r)}</div>` });
+    else if (r.kind === "file") blocks.push({ key, html: `<div class="files-alone">${r.research ? outputCardHtml(r) : fileChipHtml(r)}</div>` });
     else if (r.kind === "error") {
       const link = r.link ? `<button class="link" data-link="${esc(r.link.url)}">${esc(r.link.label)}</button>` : "";
       blocks.push({ key, html: `<div class="msg-error">${I.warn}<div class="body">${esc(r.text)}${link ? `<br>${link}` : ""}</div></div>` });
@@ -1028,6 +1079,12 @@ function submit(now = false, background = false) {
   if (mentions.length) extra.mentions = mentions;
   if (historyChipOn()) extra.history = true;
   if (background) extra.background = true;
+  if (researchNext) {
+    // Research (20) runs as a task of its own; it goes with this message only.
+    extra.research = true;
+    researchNext = false;
+    if (state) renderAttached();
+  }
   send(now && !background && state && state.phase !== "idle" ? "sendNow" : "send", extra);
   composer.clear();
   historyOn = null;
@@ -1041,7 +1098,8 @@ function submit(now = false, background = false) {
 /** What the user started from on a page (a selection, a link…): chips with a remove button. */
 function renderAttached() {
   const list = state.attached || [];
-  const html = list.map((a) => `<span class="ctx attached-chip" data-kind="${esc(a.kind)}"><span>${esc(a.label)}</span><button type="button" class="ctx-x" data-detach="${a.id}" aria-label="Remove">${I.x}</button></span>`).join("");
+  const research = researchNext ? `<span class="ctx attached-chip research-chip"><span>Research</span><button type="button" class="ctx-x" data-research-off="" aria-label="Don't research">${I.x}</button></span>` : "";
+  const html = research + list.map((a) => `<span class="ctx attached-chip" data-kind="${esc(a.kind)}"><span>${esc(a.label)}</span><button type="button" class="ctx-x" data-detach="${a.id}" aria-label="Remove">${I.x}</button></span>`).join("");
   const box = $("#attached");
   if (box._html !== html) {
     box.innerHTML = html;
@@ -1366,6 +1424,11 @@ function modelMenu() {
     items.push("-", { heading: "Effort" });
     for (const e of s.efforts) items.push({ label: e[0].toUpperCase() + e.slice(1), on: e === s.effort, run: () => send("effort", { effort: e }) });
   }
+  // Research (20): for the next message only.
+  items.push("-", { label: "Research", sub: RESEARCH_SUB, on: researchNext, icon: I.read, run: () => {
+    researchNext = !researchNext;
+    renderAttached();
+  } });
   items.push("-", { label: "Use recent history automatically", on: !!s.historyAuto, icon: I.history, run: () => send("historyAuto", { on: !s.historyAuto }) });
   items.push("-", { label: "Site permissions…", icon: I.shield, run: () => {
     closeVault();
@@ -1596,6 +1659,21 @@ document.addEventListener("click", (e) => {
     if (row) openPromptForm({ text: row.text });
   } else if (d.pact) promptAction(d.pact, el);
   else if (d.detach) send("detach", { id: Number(d.detach) });
+  else if (d.researchOff != null) {
+    researchNext = false;
+    renderAttached();
+  } else if (d.researchRetry) send("researchRetry", { row: Number(d.researchRetry) });
+  else if (d.researchCsv) send("researchCsv", { row: Number(d.researchCsv) });
+  else if (d.researchOpen) send("openFile", { id: Number(d.researchOpen) });
+  else if (d.researchCopy) {
+    const row = state.chat.rows.find((r) => r.id === Number(d.researchCopy));
+    if (row && row.research) copyText(row.research.copy || "").then((ok) => {
+      if (ok && el.isConnected) {
+        el.textContent = "Copied";
+        setTimeout(() => { if (el.isConnected) el.textContent = "Copy"; }, 1500);
+      }
+    });
+  }
   else if (d.suggest) {
     const text = (state.suggest || [])[Number(d.suggest)];
     if (text) {

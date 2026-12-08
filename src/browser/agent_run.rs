@@ -26,6 +26,8 @@ pub(super) mod sign_in;
 
 mod fanout;
 
+mod research;
+
 pub(super) use tasks::{AGENT_TAB_LINGER, MAX_AGENT_TABS, Start, TOO_MANY_TABS, Task, TaskId, screen_refusal};
 use tasks::{End, MAX_RUNNING_TASKS, Told, WAITING_NOTE};
 
@@ -122,6 +124,8 @@ pub(super) enum Answer {
     Never,
     /// A worker's sensitive target: allowed for every worker of its batch (09).
     Batch,
+    /// Change on a research plan (20): the plan goes into the composer to edit.
+    Change,
 }
 
 impl Answer {
@@ -134,6 +138,7 @@ impl Answer {
             Some("always") => Answer::Always,
             Some("never") => Answer::Never,
             Some("batch") => Answer::Batch,
+            Some("change") => Answer::Change,
             Some(_) => Answer::No,
             None if msg["yes"] == true => Answer::Always,
             None => Answer::No,
@@ -141,7 +146,7 @@ impl Answer {
     }
 
     fn yes(self) -> bool {
-        !matches!(self, Answer::No | Answer::Never)
+        !matches!(self, Answer::No | Answer::Never | Answer::Change)
     }
 }
 
@@ -797,7 +802,7 @@ impl AgentUi {
     /// with, or None to run it; settings need saving if `rules` changed.
     fn answer_site(&mut self, origin: &str, answer: Answer) -> Option<String> {
         match answer {
-            Answer::No => Some(NO.into()),
+            Answer::No | Answer::Change => Some(NO.into()),
             Answer::Once | Answer::Batch => None,
             Answer::Task => {
                 self.grants.task_sites.insert(origin.to_string());
@@ -1142,6 +1147,7 @@ impl Browser {
                     String::new(),
                 )
             }
+            Approval::Research => return self.agent.plan_card(ask),
             Approval::Fanout { count, sites } => (
                 agent::fanout::ask_title(*count, sites),
                 format!("Each opens a background tab and works on one item, {} at a time.", agent::fanout::PARALLEL),
@@ -1202,6 +1208,7 @@ impl Browser {
         });
         let mut rows: Vec<Value> = a.t.chat.rows.iter().map(Row::to_json).collect();
         self.add_fanout_rows(&mut rows);
+        self.agent.add_research_rows(&mut rows);
         let (files, folders) = self.files_json();
         let mut state = json!({
             "type": "state",
@@ -1312,7 +1319,10 @@ impl Browser {
                 context.extend(Context::mentions(&msg["mentions"]));
                 let history = msg["history"].as_bool().unwrap_or(false);
                 self.agent.suggest.clear();
-                if msg["background"] == true {
+                if msg["research"] == true {
+                    // Research (20): a background task of its own, which the panel shows.
+                    self.start_research(&text("text"), tab, context, history);
+                } else if msg["background"] == true {
                     // Run in background: a task of its own; the panel stays where it is.
                     self.start_task(Start { history, ..Start::new(&text("text"), tab, context, true) });
                 } else {
@@ -1330,6 +1340,16 @@ impl Browser {
                 }
             }
             "stopAll" => self.stop_all(),
+            "researchRetry" => {
+                if let Some(row) = msg["row"].as_u64() {
+                    self.retry_research(row);
+                }
+            }
+            "researchCsv" => {
+                if let Some(row) = msg["row"].as_u64() {
+                    self.research_csv(row);
+                }
+            }
             "panelFocus" if i == 0 => self.agent.panel_focus = msg["on"] == true,
             "openTasks" => {
                 self.agent.tasks_seq += 1;
@@ -1864,11 +1884,22 @@ impl Browser {
         hosts.extend(policy::hosts_in(&text));
         hosts.extend(extra.hosts);
         // A worker's message is its item: no memory (09).
-        let message = if worker { sent.unwrap_or(&text).to_string() } else { self.agent.compose(sent.unwrap_or(&text), &here, &hosts) };
+        let mut message = if worker { sent.unwrap_or(&text).to_string() } else { self.agent.compose(sent.unwrap_or(&text), &here, &hosts) };
+        // Research (20): each message needs its own Start; the first carries the brief.
+        let research_first = !self.agent.t.chat.history.iter().any(|i| matches!(i, Item::User(_)));
+        if let Some(r) = self.agent.t.chat.research.as_mut().filter(|_| !worker) {
+            r.new_message();
+            message.push_str("\n\n");
+            message.push_str(if research_first { agent::research::brief() } else { agent::research::REMINDER });
+        }
         self.agent.t.checkpoint = self.agent.t.chat.history.len();
         self.agent.t.chat.history.push(Item::User(message));
         self.agent.t.chat.running = true;
         self.agent.t.budget = Budget::default();
+        if self.agent.researching() {
+            // Research takes more steps before it checks in (06).
+            self.agent.t.budget.granted = budget::CHECK_IN * 2;
+        }
         self.agent.t.calls.clear();
         self.agent.t.note.clear();
         self.agent.t.started = Some(Instant::now());
@@ -1911,23 +1942,28 @@ impl Browser {
         let model = a.t.chat.model.clone();
         let connected = if role == Role::Main { a.t.chat.mcp_tools() } else { &[] };
         let system = match role {
-            Role::Main => agent::system_prompt(provider.company(), !connected.is_empty(), connected.iter().any(|t| t.server == agent::google::ID)),
-            Role::Worker { .. } => agent::fanout::worker_system(provider.company()),
+            Role::Main | Role::Research => agent::system_prompt(provider.company(), !connected.is_empty(), connected.iter().any(|t| t.server == agent::google::ID)),
+            Role::Worker { .. } | Role::Reader => agent::fanout::worker_system(provider.company()),
         };
+        // Research plans and cross-checks at the highest effort (20).
+        let effort = if role == Role::Research { "high" } else { a.settings.effort.as_str() };
         let body = match provider {
             Provider::Anthropic => {
                 let mut tools = agent::fanout::anthropic_tools(role);
                 tools.extend(mcp::anthropic_tools(connected));
                 if a.t.chat.trim_here {
-                    anthropic::body_trimmed_here(&model, &a.settings.effort, &system, &tools, &a.t.chat.history)
+                    anthropic::body_trimmed_here(&model, effort, &system, &tools, &a.t.chat.history)
                 } else {
-                    anthropic::body(&model, &a.settings.effort, &system, &tools, &a.t.chat.history)
+                    anthropic::body(&model, effort, &system, &tools, &a.t.chat.history)
                 }
             }
             _ => {
                 let mut body = openai::body(&model, &system, &agent::fanout::openai_tools(role), &a.t.chat.history);
                 if let Some(list) = body["tools"].as_array_mut() {
                     list.extend(mcp::openai_namespaces(connected));
+                }
+                if role == Role::Research {
+                    body["reasoning"]["effort"] = json!("high");
                 }
                 body
             }
@@ -1974,7 +2010,7 @@ impl Browser {
                     Live::Tool(name) => {
                         let connected = mcp::find(self.agent.t.chat.mcp_tools(), &name).map(|t| format!("{} · {}", t.server_name, t.title));
                         let label = connected.unwrap_or_else(|| {
-                            agent::fanout::label(&name).or(actions::find(&name).map(|a| a.label)).unwrap_or(name.as_str()).to_string()
+                            agent::fanout::label(&name).or(agent::research::label(&name)).or(actions::find(&name).map(|a| a.label)).unwrap_or(name.as_str()).to_string()
                         });
                         self.agent.t.live_tool = label;
                         self.ui_dirty = true;
@@ -2301,6 +2337,9 @@ impl Browser {
             self.agent.t.chat.close_calls(STOP_HERE);
             self.push_pending();
             return self.send_request();
+        }
+        if !answer.yes() && ask.approval == Approval::Research {
+            return self.plan_declined(ask, answer);
         }
         if answer.yes() && matches!(ask.approval, Approval::Handoff { .. }) {
             self.handoff_done(ask);

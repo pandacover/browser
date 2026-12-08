@@ -1,6 +1,6 @@
 # 20. Deep research
 
-Status: Proposed · Phase 4 · Size M · Depends on: 09, 14
+Status: Built (see "As built" at the end) · Phase 4 · Size M · Depends on: 09, 14
 
 ## Problem
 
@@ -141,3 +141,85 @@ research doesn't need.
   when the plan names them? Default: only when named, since it widens what is sent to the
   provider.
 - Is a document output worth it in the first version, or only tables?
+
+## As built
+
+**Where it lives.**
+
+- `src/agent/research.rs` holds the parts with no browser in them:
+  - the read-only rule (`refusal`, `reader_may`, `main_may`) and the reader tool list;
+  - `research_plan` / `research_output` for both providers, plus the brief and the reminder;
+  - plan parsing, the estimate, and checking claims against the pages read (`Pages`, `Research::add`);
+  - conflicts, the digest, and output validation, Markdown and CSV.
+- `src/browser/agent_run/research.rs` holds the browser side:
+  - starting the task, the plan card and Start / Change / Cancel;
+  - the reading rounds, writing the output file, the output card, Retry these and Save as CSV.
+- 09's `Role` gains `Research` (the research conversation) and `Reader` (its workers).
+  - `Fanout` gains `readers` and the pages each reader read.
+  - Tools stay fixed per conversation, so a research question is always its own background
+    task (08) with `Chat.research` set, never a flag on an existing chat.
+- Shared contract: `policy::Approval::Research` is the plan card. The panel's answers gain
+  `change`. `Start.research` and `Chat.research` are saved with the chat.
+
+**Changes from the design above.**
+
+- **Start reads at once.** Start runs the first round of readers itself, using the approved
+  plan's items. The model doesn't have to call `run_in_parallel` for round 1. A second round
+  is the model's `run_in_parallel` call, and a third is refused ("at most 2 rounds").
+  - Before the plan is approved, only `research_plan`, `research_output` and local reads are
+    allowed.
+- **Readers' tools** are `read_page`, `read_list`, `find`, `scroll`, `wait_for`, `open_tab`,
+  `navigate`, `back`, `search_history`, `search_bookmarks` and `finish`, which is 09's
+  read-only set plus history and bookmarks.
+  - Readers take no screenshots, on either platform.
+  - The read-only rule holds twice: the tools aren't offered, and a call is refused when it
+    runs.
+- **No MCP tools** in research conversations.
+- **Citations must match what was read.**
+  - The browser keeps the text of every page each reader read, along with whether injection
+    screening flagged it.
+  - A claim whose URL the reader never read is dropped. So is a claim from a flagged page,
+    which is listed as "Hidden instructions" and can't be retried.
+  - A quote that isn't on the page is cleared.
+- **Sources and conflicts.**
+  - Sources are de-duplicated across readers by address and numbered.
+  - Two different values for the same question and subject are a conflict. The model is
+    told about it, and the cell must carry a note.
+  - `research_output` is refused (the model may fix it) when:
+    - a cell has neither a source nor a note;
+    - a source number is out of range;
+    - a document cites nothing.
+- **Unreachable pages.**
+  - The page script adds `blocked: "paywall" | "sign-in"` only when the main text is short.
+    A sign-in wall is a visible password field. A paywall is ld+json
+    `isAccessibleForFree: false` or a visible paywall element.
+  - `read_page` turns the hint into a line for the model.
+  - HTTP 401/403/402 isn't used, because the navigation result doesn't carry a status code.
+  - "Couldn't read" is listed on the output card. **Retry these** skips the plan card,
+    because those addresses were already approved.
+- **Estimate.**
+  - The multiple is against a fixed "normal message" size, not the user's own average,
+    which isn't recorded.
+  - Prices are only in the table for the Claude 5 family. Other key models show the multiple
+    without an amount, and so does the ChatGPT plan.
+- **Effort and steps.**
+  - Effort is `"high"` for every turn of the research conversation, not only the plan and
+    final turns.
+  - The step budget is doubled for research tasks.
+- **Follow-ups.** A follow-up in the research chat may rewrite the output without a new plan.
+  Reading more needs a new plan.
+- **Live test.**
+  - `live_research_small` and `live_chatgpt_research_small` hand fixture page text to the
+    readers as tool results; they don't serve pages over HTTP.
+  - Each test checks that the plan is a `research_plan` call and that `research_output` passes
+    validation.
+  - Each test checks that every cell cites one of the three fixture pages.
+
+**macOS.** The macOS build is the same; nothing in research needs screenshots or DevTools. It
+is compiled for `aarch64-apple-darwin` but has not been run.
+
+**Open questions, as built.**
+
+- Readers use agent tabs, which share the profile with every other task, the same as 09's
+  workers. The plan card lists every site before anything is read.
+- Both table and document outputs are built.

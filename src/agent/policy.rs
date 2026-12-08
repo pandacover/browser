@@ -182,6 +182,9 @@ pub enum Approval {
     Card { origin: String, card: String, id: String },
     /// Run more than a few workers at once (spec 09): "Run 20 workers on greenhouse.io?"
     Fanout { count: usize, sites: Vec<String> },
+    /// Start a research plan (spec 20): the card shows its questions, sources, output, time and
+    /// cost (the plan itself is the task's, `Research::plan`). Start, Change or Cancel.
+    Research,
 }
 
 #[derive(Clone, Debug, PartialEq)]
