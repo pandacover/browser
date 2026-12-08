@@ -257,6 +257,32 @@ impl Library {
         found.into_iter().map(|(_, s)| s).collect()
     }
 
+    /// History from the last `days` days that shares words with a message (not every word,
+    /// as `search` needs: a sentence rarely matches whole). Short and common words don't count.
+    /// Most matching words first, then the most recent.
+    pub fn recent_matching(&self, text: &str, now: u64, days: u64, limit: usize) -> Vec<&Visit> {
+        let words: Vec<String> = words(text)
+            .into_iter()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+            .filter(|w| w.chars().count() >= 3 && !STOP_WORDS.contains(&w.as_str()))
+            .collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let mut found: Vec<(usize, &Visit)> = self
+            .history
+            .iter()
+            .filter(|e| now.saturating_sub(e.last) < days * DAY)
+            .filter_map(|e| {
+                let hay = format!("{} {}", e.page.title.to_lowercase(), bare(&e.page.url).to_lowercase());
+                let n = words.iter().filter(|w| hay.contains(w.as_str())).count();
+                (n > 0).then_some((n, e))
+            })
+            .collect();
+        found.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.last.cmp(&a.1.last)));
+        found.into_iter().take(limit).map(|(_, e)| e).collect()
+    }
+
     /// Archived tabs matching `query` (all of them when it's empty), newest first.
     pub fn search_archive(&self, query: &str, limit: usize) -> Vec<Suggestion> {
         let words = words(query);
@@ -268,6 +294,13 @@ impl Library {
             .collect()
     }
 }
+
+/// Words too common to say what a message is about.
+const STOP_WORDS: [&str; 40] = [
+    "the", "and", "for", "you", "your", "with", "about", "from", "that", "this", "what", "which", "was", "were", "are",
+    "have", "has", "had", "can", "could", "would", "should", "find", "read", "show", "tell", "page", "pages", "one",
+    "all", "any", "how", "why", "when", "where", "who", "did", "does", "into", "out",
+];
 
 fn words(query: &str) -> Vec<String> {
     query.split_whitespace().map(str::to_lowercase).collect()
@@ -451,5 +484,21 @@ mod tests {
     fn huge_favicons_are_dropped() {
         let big = "x".repeat(MAX_FAVICON_LEN + 1);
         assert_eq!(Page::new("https://a.example/", "", &big).favicon, "");
+    }
+    #[test]
+    fn recent_pages_matching_a_message() {
+        let mut lib = Library::default();
+        lib.record_visit(page("https://energy.example/solar", "Solar panels: what to know"), NOW - DAY);
+        lib.record_visit(page("https://energy.example/solar-roof", "Solar roof tiles"), NOW - 2 * DAY);
+        lib.record_visit(page("https://old.example/solar-panels", "Solar panels in 2019"), NOW - 8 * DAY);
+        lib.record_visit(page("https://news.example/", "The news"), NOW - 3600);
+        lib.record_visit(page("https://about.example/", "About the yesterday article"), NOW - 3600);
+        let found = lib.recent_matching("the article I read yesterday about solar panels", NOW, 7, 20);
+        let urls: Vec<&str> = found.iter().map(|v| v.page.url.as_str()).collect();
+        // Most words first (then the newest); only the last 7 days; little words ("the", "about", "I") don't count.
+        assert_eq!(urls, ["https://about.example/", "https://energy.example/solar", "https://energy.example/solar-roof"]);
+        assert!(lib.recent_matching("the and of", NOW, 7, 20).is_empty());
+        assert!(lib.recent_matching("", NOW, 7, 20).is_empty());
+        assert_eq!(lib.recent_matching("solar", NOW, 7, 1).len(), 1);
     }
 }

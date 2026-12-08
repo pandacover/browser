@@ -1,109 +1,69 @@
 /* Toolbar across the top of a page card (one per card; two in split view). Fills its own
-   webview: a compact 30 px strip (TOOLBAR_HEIGHT_DIP in src/browser.rs).
-   --bar must match Palette::toolbar in src/theme.rs (the webview's background before it draws). */
-
-:root {
-  --bar: #f7f7f9;
-  --text: #1d1d22;
-  --text-soft: #3b3b44;
-  --muted: #74747f;
-  --hover: rgba(20, 20, 40, 0.055);
-  --pressed: rgba(20, 20, 40, 0.09);
-  --field: rgba(20, 20, 40, 0.05);
-  --field-hover: rgba(20, 20, 40, 0.075);
-  --divider: rgba(20, 20, 40, 0.08);
-  /* The line under the toolbar: the window's color (--strip in chrome.css), the same as the
-     seam between split cards, so every edge of a card reads alike. */
-  --edge: #e8e8ec;
-  --accent: #4b5bd6;
-  --close-hover: #c42b1c;
-  /* The current space's color (set from the host's state). */
-  --space: var(--accent);
-  color-scheme: light;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bar: #222226;
-    --text: #ececef;
-    --text-soft: #c9c9d0;
-    --muted: #8d8d97;
-    --hover: rgba(255, 255, 255, 0.05);
-    --pressed: rgba(255, 255, 255, 0.085);
-    --field: rgba(255, 255, 255, 0.055);
-    --field-hover: rgba(255, 255, 255, 0.08);
-    --divider: rgba(255, 255, 255, 0.07);
-    --edge: #18181b;
-    --accent: #8c9bff;
-    color-scheme: dark;
-  }
-}
-
-* { box-sizing: border-box; }
+   webview: a 52 px strip (TOOLBAR_HEIGHT_DIP in src/browser.rs) with a 1 px line at the bottom.
+   --bar (tokens.css) must match Palette::toolbar in src/theme.rs (the webview's background
+   before it draws). */
 
 html, body {
-  margin: 0;
   height: 100%;
   overflow: hidden;
   background: var(--bar);
-  color: var(--text);
-  font: 12.5px/16px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  -webkit-font-smoothing: antialiased;
-  user-select: none;
-  -webkit-user-select: none;
 }
 
-button {
-  font: inherit;
-  color: inherit;
-  border: 0;
-  background: none;
-  padding: 0;
-  outline: none;
-}
-
-svg {
-  width: 15px;
-  height: 15px;
+/* Toolbar buttons: 32 px, radius 10. */
+.tb {
   flex: none;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.5;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.icon-button {
-  flex: none;
+  height: 32px;
+  min-width: 32px;
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 24px;
-  border-radius: 6px;
-  color: var(--muted);
-  transition: background-color 120ms ease, color 120ms ease;
+  border-radius: var(--r);
+  color: var(--text-soft);
+  transition: background-color 120ms, color 120ms, box-shadow 120ms;
 }
-.icon-button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
-.icon-button:active:not(:disabled) { background: var(--pressed); }
-.icon-button:disabled { opacity: 0.35; }
+.tb:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.tb:active:not(:disabled) { background: var(--pressed); }
+.tb:disabled { color: var(--faint); }
+
+/* Labelled buttons are outlined. */
+.tb.word {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 12px 0 10px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.tb.word:hover:not(:disabled) { background: var(--field); }
+.tb.word:active:not(:disabled) { background: var(--field-hover); }
+
+.sep {
+  flex: none;
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: var(--line);
+}
 
 /* ------------------------------------------------------------------ the bar */
 
 #toolbar {
+  position: relative;
   height: 100%;
   display: flex;
   align-items: center;
-  gap: 1px;
-  padding: 0 4px;
+  gap: 4px;
+  padding: 0 10px;
   /* The line between the toolbar and the page. */
-  box-shadow: inset 0 -1px 0 var(--edge);
+  box-shadow: inset 0 -1px 0 var(--line-soft);
   app-region: drag;
 }
 #toolbar button { app-region: no-drag; }
 
-/* Only the first card's toolbar has the sidebar button. Its spot (4 px in, 3 px down) is
-   copied by #peek-toggle in chrome.css. */
-#toggle-sidebar { display: none; margin-right: 3px; }
+/* Only while the sidebar is hidden or slid out (the host says so). 10 px in, 10 px down: the
+   spot of the sidebar's own toggle. */
+#toggle-sidebar { display: none; }
 body.sidebar-button #toggle-sidebar { display: grid; }
 
 #reload .stop-icon { display: none; }
@@ -115,27 +75,25 @@ body.sidebar-button #toggle-sidebar { display: grid; }
 #omnibox {
   position: relative;
   flex: 1;
-  min-width: 56px;
-  margin: 0 3px 0 5px;
+  min-width: 60px;
+  margin: 0 6px;
   app-region: no-drag;
 }
 
 #address {
   width: 100%;
-  height: 24px;
+  height: 34px;
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 0 28px 0 9px;
-  border-radius: 7px;
+  gap: 8px;
+  padding: 0 38px 0 12px;
+  border-radius: var(--r);
   background: var(--field);
   text-align: left;
   color: var(--text-soft);
-  transition: background-color 120ms ease;
+  transition: background-color 120ms;
 }
 #address:hover { background: var(--field-hover); }
-/* The other card in split view: its address is quieter. */
-body.inactive #address { color: var(--muted); }
 
 #site-icon {
   flex: none;
@@ -145,59 +103,112 @@ body.inactive #address { color: var(--muted); }
   display: grid;
   place-items: center;
 }
-#site-icon svg { width: 13px; height: 13px; stroke-width: 1.6; }
-#site-icon.insecure { color: #d9822b; }
+#site-icon svg { width: 13px; height: 13px; stroke-width: 1.7; }
+#site-icon.insecure { color: #b45309; }
 
 #address-text {
   flex: 1;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
-  mask-image: linear-gradient(to right, #000 calc(100% - 12px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
 }
-#address-text:empty::before { content: "Search or enter address"; color: var(--muted); }
+#address-host { color: var(--text); }
+/* The tab's profile (16), in its colour: "Work · mail.google.com". */
+#address-profile { color: var(--profile); font-weight: 600; }
+#address-profile:empty { display: none; }
+#address-path { color: var(--muted); }
+#address-text.empty::before { content: "Search or enter address"; color: var(--muted); }
+/* The other card in split view: its address is quieter. */
+body.inactive #address-host { color: var(--text-soft); }
 
 /* Sits inside the omnibox, at its right end; shows while the omnibox is hovered. */
 #copy-link {
   position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 22px;
-  height: 20px;
-  border-radius: 5px;
+  top: 4px;
+  right: 4px;
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+  border-radius: var(--r-s);
+  color: var(--muted);
   opacity: 0;
-  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+  transition: opacity 120ms, background-color 120ms, color 120ms;
 }
-#copy-link svg { width: 13px; height: 13px; }
+#copy-link svg { width: 14px; height: 14px; }
 #omnibox:hover #copy-link:not(:disabled) { opacity: 1; }
-#copy-link:hover:not(:disabled) { background: var(--pressed); }
+#copy-link:hover:not(:disabled) { background: var(--pressed); color: var(--text); }
+#copy-link:disabled { visibility: hidden; }
 #copy-link .done-icon { display: none; }
 #copy-link.done { opacity: 1; color: var(--text); }
 #copy-link.done .done-icon { display: block; }
 #copy-link.done .copy-icon { display: none; }
 
-#bookmark.on { color: var(--space); }
+#bookmark.on { color: var(--text); }
 #bookmark.on svg { fill: currentColor; }
 
-/* ------------------------------------------------------------------ extensions */
+/* The page button (on pages a site skill knows). */
+#page-item[hidden] { display: none; }
+#page-item .word-label:empty { display: none; }
+#page-item.word { min-width: 0; max-width: 200px; }
+#page-item .word-label { overflow: hidden; text-overflow: ellipsis; }
 
-#extensions {
+/* In split view: the Split button reads as on. */
+#split.on { background: var(--field); }
+
+/* ------------------------------------------------------------------ agent */
+
+#agent-sep, #agent-button { display: none; }
+body.agent-button #agent-sep { display: block; }
+body.agent-button #agent-button { display: flex; }
+#agent-button { position: relative; width: 118px; justify-content: center; padding: 0 10px; }
+#agent-button .pulse { display: none; }
+#agent-button[data-agent="busy"] .pulse { display: block; }
+#agent-button[data-agent="open"],
+#agent-button[data-agent="open"]:hover { background: var(--field); }
+/* The agent needs you: a gradient border. */
+#agent-button[data-agent="attn"],
+#agent-button[data-agent="attn"]:hover {
+  box-shadow: none;
+  border: 1px solid transparent;
+  background: linear-gradient(var(--bar), var(--bar)) padding-box, var(--grad) border-box;
+}
+#agent-button[data-agent="attn"]:hover { background: linear-gradient(var(--field), var(--field)) padding-box, var(--grad) border-box; }
+
+.pulse {
   flex: none;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: 2px;
+  width: 6px;
+  height: 6px;
+  margin-left: 1px;
+  border-radius: 50%;
+  background: var(--grad);
+  animation: pulse 1.6s ease-in-out infinite;
 }
-#extensions::before {
+@keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.8); } }
+
+/* The agent is working in this card's tab. */
+#progress {
+  display: none;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+}
+body.running #progress { display: block; }
+#progress::after {
   content: "";
-  width: 1px;
-  height: 14px;
-  background: var(--divider);
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 35%;
+  border-radius: 2px;
+  background: var(--grad);
+  animation: run 1.4s var(--ease) infinite;
 }
-/* A placeholder until extensions exist: no hover or press feedback. */
-#extensions-button { cursor: default; opacity: 0.6; }
-#extensions-button:hover,
-#extensions-button:active { background: none; color: var(--muted); }
+@keyframes run { from { left: -35%; } to { left: 100%; } }
 
 /* ------------------------------------------------------------------ window buttons */
 
@@ -206,24 +217,44 @@ body.inactive #address { color: var(--muted); }
   flex: none;
   display: none;
   align-items: center;
-  gap: 1px;
-  margin-left: 2px;
+  gap: 2px;
 }
 body.window-buttons #window-controls { display: flex; }
 body.mac #window-controls { display: none; }
 #window-controls::before {
   content: "";
   width: 1px;
-  height: 14px;
-  margin-right: 4px;
-  background: var(--divider);
+  height: 18px;
+  margin: 0 6px 0 4px;
+  background: var(--line);
 }
+#window-controls .tb { min-width: 34px; color: var(--muted); }
+#window-controls .tb:hover { color: var(--text); }
 #win-max .restore-icon { display: none; }
 body.maximized #win-max .restore-icon { display: block; }
 body.maximized #win-max .max-icon { display: none; }
-#win-close:hover { background: var(--close-hover); color: #fff; }
+#win-close:hover { background: var(--close-hover) !important; color: #fff !important; }
 
-/* A narrow split card: the placeholder goes first, so the window buttons always fit. */
-@media (max-width: 360px) {
-  #extensions { display: none; }
+/* ------------------------------------------------------------------ narrow cards (split view) */
+
+/* Narrower: Split loses its word, then the less used buttons go and Agent becomes an icon,
+   so the window buttons always fit. */
+@media (max-width: 640px) {
+  #split { width: 32px; padding: 0; justify-content: center; box-shadow: none; }
+  #split .word-label { display: none; }
+  #page-item.word { width: 32px; padding: 0; justify-content: center; box-shadow: none; }
+  #page-item .word-label { display: none; }
+}
+@media (max-width: 480px) {
+  #forward, #bookmark { display: none; }
+  #agent-button { width: 32px; padding: 0; box-shadow: none; }
+  #agent-button .word-label { display: none; }
+  #agent-button .pulse { position: absolute; top: 6px; right: 6px; margin: 0; }
+  #agent-sep, #window-controls::before { margin: 0 2px; }
+}
+@media (max-width: 380px) {
+  #reload, #split { display: none; }
+  #toolbar { gap: 2px; padding: 0 6px; }
+  #omnibox { margin: 0 2px; }
+  #window-controls .tb { min-width: 30px; }
 }

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Embedded in the macOS binary by build.rs (the __TEXT,__info_plist section), so the system
+     has the reasons to show when the browser first asks for the microphone and for speech
+     recognition (voice, src/voice/mac.rs). Copy it into an app bundle when there is one. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>browser.app</string>
+	<key>CFBundleName</key>
+	<string>Browser</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>The microphone is on only while you hold ⌃Space or the microphone button, to turn what you say into text.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>What you say is turned into text on this Mac. The audio isn't sent anywhere.</string>
+</dict>
+</plist>

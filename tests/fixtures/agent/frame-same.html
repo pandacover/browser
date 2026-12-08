@@ -1,0 +1,13 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Same-origin frame</title>
+<style>body { margin: 6px; font: 13px sans-serif; } button { margin-left: 30px; }</style></head>
+<body>
+<p>Inside the frame</p>
+<input id="fi" placeholder="Frame input"> <button id="fb">Frame button</button>
+<script>
+  window.__frameClicks = 0;
+  window.__frameInputs = 0;
+  document.getElementById("fb").addEventListener("click", () => window.__frameClicks++);
+  document.getElementById("fi").addEventListener("input", () => window.__frameInputs++);
+</script>
+</body></html>

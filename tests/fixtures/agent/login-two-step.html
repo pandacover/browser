@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Sign in - Two steps</title><style>body { font: 14px/1.4 sans-serif; margin: 20px; } [hidden] { display: none !important; }</style></head>
+<body>
+  <form id="flow" action="/next">
+    <div id="step1">
+      <label>Email or phone <input id="ident" type="email" name="identifier"></label>
+      <button id="next" type="button">Next</button>
+    </div>
+    <div id="step2" hidden>
+      <p id="who"></p>
+      <label>Enter your password <input id="secret" type="password" name="Passwd"></label>
+      <button id="signin" type="submit">Sign in</button>
+    </div>
+  </form>
+<script>
+  document.getElementById("next").addEventListener("click", () => {
+    document.getElementById("who").textContent = document.getElementById("ident").value;
+    document.getElementById("step1").hidden = true;
+    document.getElementById("step2").hidden = false;
+  });
+  document.getElementById("flow").addEventListener("submit", (e) => e.preventDefault());
+</script>
+</body>
+</html>

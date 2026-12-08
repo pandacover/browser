@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::{NonNull, null_mut},
     rc::Rc,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -41,9 +41,10 @@ use objc2_app_kit::{
 use objc2_core_graphics::CGColor;
 use objc2_quartz_core::CACornerMask;
 use objc2_foundation::{
-    NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration,
-    NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+    NSDate, NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration,
+    NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSUUID,
 };
+use objc2_web_kit::WKWebsiteDataStore;
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event::{Event as LoopEvent, WindowEvent},
@@ -52,15 +53,26 @@ use tao::{
     window::{Theme, Window, WindowBuilder},
 };
 use wry::{
-    NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewExtMacOS, WryWebView,
+    NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtDarwin, WebViewExtDarwin, WebViewExtMacOS, WryWebView,
     http::{Request, Response},
     raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle},
 };
 
 use crate::{
-    browser::{self, Command, Corner, Corners, Event, PageState, Rect, Surface, TabId, TimerId, WindowAction},
+    browser::{
+        self, Command, Corner, Corners, ENTRY_MESSAGE, Event, MAX_ENTRY_MESSAGE, PageState, ProfileId, Rect, Store, Support, Surface, TabId,
+        TimerId, USER_INPUT_MESSAGE, VoiceInput, WindowAction,
+    },
     theme::{Palette, Rgb},
+    voice,
 };
+
+mod files;
+mod login;
+mod notify;
+
+pub use files::downloads_dir;
+pub use login::set_start_at_login;
 
 type Res<T> = Result<T, String>;
 
@@ -71,11 +83,14 @@ pub const UI_URL: &str = "browser://ui/chrome.html";
 pub const COMMAND_URL: &str = "browser://ui/command.html";
 pub const TOOLBAR_URL: &str = "browser://ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "browser://ui/newtab.html";
+pub const AGENT_URL: &str = "browser://ui/agent.html";
 /// macOS resizes the window from its edges itself, over the webviews.
 pub const TOP_RESIZE_DIP: i32 = 0;
 /// Not used here: it waits for a message from the page, and tab pages get no message channel
 /// on macOS (`window.ipc` only exists in the UI webviews).
 pub const PRERENDER_HIDE: bool = false;
+/// WKWebView has no way to mute a page, so agent tabs play sound (the Agent group says so).
+pub const CAN_MUTE: bool = false;
 /// Not used here either, for the same reason: the outgoing tab can't be held until the
 /// incoming one says it has drawn, because tab pages can't say so.
 pub const HOLD_OUTGOING_TABS: bool = false;
@@ -93,9 +108,10 @@ pub type Env = ();
 
 const MIN_WIDTH: f64 = 480.0;
 const MIN_HEIGHT: f64 = 320.0;
-/// The traffic lights sit in the sidebar's top row (42 points tall, see `#topbar` in
-/// ui/chrome.css), which leaves room for them on macOS.
-const TRAFFIC_LIGHTS: (f64, f64) = (14.0, 21.0);
+/// The traffic lights sit in the sidebar's top row (52 points tall, see `#topbar` in
+/// ui/chrome.css), which leaves room for them on macOS. (21 centered them in the earlier 42
+/// point row; 5 more keeps them centered. Not yet looked at on a Mac.)
+const TRAFFIC_LIGHTS: (f64, f64) = (14.0, 26.0);
 /// The sidebar must be out at least this far for the traffic lights to show over it.
 const TRAFFIC_LIGHTS_WIDTH: i32 = 80;
 const COMMAND_RADIUS: f64 = 12.0;
@@ -124,7 +140,12 @@ struct Timer {
     next: Instant,
 }
 
+/// For waking the loop from the agent's worker threads (`wake_any_thread`).
+static ANY_THREAD_PROXY: OnceLock<Mutex<EventLoopProxy<UserEvent>>> = OnceLock::new();
+
 thread_local! {
+    /// The hold-to-talk key (⌃Space) is down.
+    static TALK_KEY: Cell<bool> = const { Cell::new(false) };
     static PROXY: RefCell<Option<EventLoopProxy<UserEvent>>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<Rc<Window>>> = const { RefCell::new(None) };
     static TIMERS: RefCell<Vec<Timer>> = const { RefCell::new(Vec::new()) };
@@ -141,6 +162,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     event_loop.set_activation_policy(ActivationPolicy::Regular);
     let proxy = event_loop.create_proxy();
     PROXY.with(|p| *p.borrow_mut() = Some(proxy.clone()));
+    let _ = ANY_THREAD_PROXY.set(Mutex::new(proxy.clone()));
 
     let menu = build_menu()?;
     menu.init_for_nsapp();
@@ -172,14 +194,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let host = Host::new(window.clone(), palette)?;
     install_click_monitor();
 
-    let urls: Vec<String> = std::env::args().skip(1).collect();
+    let mut urls: Vec<String> = std::env::args().skip(1).collect();
+    // Started to run routines (19): no window until the Dock icon is clicked.
+    let hidden = crate::agent::routines::take_background(&mut urls);
     // Puts the window back where it was last time (if the session is restored).
     let maximized = browser::start(host, urls, palette)?;
     if maximized {
         window.set_maximized(true);
     }
-    window.set_visible(true);
-    window.set_focus();
+    if !hidden {
+        window.set_visible(true);
+        window.set_focus();
+    }
 
     event_loop.run(move |event, _, control_flow| {
         // The menu bar lives as long as the loop.
@@ -202,9 +228,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 WindowEvent::Focused(true) => {
                     browser::with_browser(|b| b.on_window_focus());
                 }
+                // The hold-to-talk key's release would go to whatever has focus now.
+                WindowEvent::Focused(false) => {
+                    TALK_KEY.set(false);
+                    browser::post(Event::Voice(VoiceInput::Blur));
+                }
                 WindowEvent::CloseRequested => request_quit(),
                 _ => {}
             },
+            // The Dock icon was clicked while the window was hidden (started for routines).
+            LoopEvent::Reopen { has_visible_windows: false, .. } => {
+                WINDOW.with(|w| {
+                    if let Some(w) = w.borrow().as_ref() {
+                        w.set_visible(true);
+                        w.set_focus();
+                    }
+                });
+            }
             LoopEvent::LoopDestroyed => browser::shutdown(),
             _ => {}
         }
@@ -233,6 +273,14 @@ pub fn wake() {
     });
 }
 
+/// Wake the event loop from another thread (`browser::post_from_worker`). Always sends: the
+/// main thread's `WAKE_PENDING` can't be read from here.
+pub fn wake_any_thread() {
+    if let Some(Ok(p)) = ANY_THREAD_PROXY.get().map(|p| p.lock()) {
+        let _ = p.send_event(UserEvent::Wake);
+    }
+}
+
 fn request_quit() {
     QUIT.set(true);
     wake();
@@ -247,6 +295,9 @@ pub fn run_window_actions(actions: Vec<WindowAction>) {
             WindowAction::Restore => window.set_maximized(false),
             WindowAction::Close => request_quit(),
             WindowAction::Drag => drag_window(&ns_window_of(&window)),
+            WindowAction::PickFolder => files::pick_folder(),
+            WindowAction::OpenFile(path) => files::open(&path),
+            WindowAction::RevealFile(path) => files::reveal(&path),
         }
     }
 }
@@ -381,6 +432,8 @@ fn build_menu() -> muda::Result<Menu> {
         &[
             &item("toggleSidebar", "Show or Hide Sidebar", cmd, Code::KeyS),
             &item("toggleSplit", "Split View", cmd, Code::Backslash),
+            &item("toggleAgent", "Show or Hide Agent", cmd, Code::KeyJ),
+            &item("askSelection", "Ask the Agent About the Selection", cmd | Modifiers::SHIFT, Code::KeyJ),
             &sep(),
             &item("reload", "Reload Page", cmd, Code::KeyR),
             &sep(),
@@ -449,6 +502,8 @@ fn menu_command(id: &str) -> Option<Command> {
         "closeTab" => CloseTab,
         "toggleSidebar" => ToggleSidebar,
         "toggleSplit" => ToggleSplit,
+        "toggleAgent" => ToggleAgent,
+        "askSelection" => AskSelection,
         "reload" => Reload,
         "toggleFullscreen" => ToggleFullscreen,
         "back" => Back,
@@ -623,7 +678,61 @@ fn install_click_monitor() {
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &block) };
     // Watches for as long as the app runs.
     std::mem::forget(monitor);
+
+    // Esc stops the agent while it works, wherever focus is (like the accelerator on
+    // Windows). A menu item can't do it: it would take Esc from pages all the time.
+    // Hold-to-talk (⌃Space) needs the key going up as well, which menus don't see either.
+    let keys = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+        let e = unsafe { event.as_ref() };
+        // Caps Lock and Fn don't count.
+        let held = NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option | NSEventModifierFlags::Shift;
+        let mods = e.modifierFlags() & held;
+        let plain = mods.is_empty();
+        let ty = e.r#type();
+        if ty == NSEventType::FlagsChanged {
+            if TALK_KEY.get() && !mods.contains(NSEventModifierFlags::Control) {
+                TALK_KEY.set(false);
+                browser::post(Event::Voice(VoiceInput::Key(false)));
+            }
+            return event.as_ptr();
+        }
+        if ty == NSEventType::KeyUp {
+            if e.keyCode() == SPACE_KEY_CODE && TALK_KEY.get() {
+                TALK_KEY.set(false);
+                browser::post(Event::Voice(VoiceInput::Key(false)));
+                return null_mut();
+            }
+            return event.as_ptr();
+        }
+        if e.keyCode() == SPACE_KEY_CODE && mods == NSEventModifierFlags::Control {
+            if !e.isARepeat() {
+                TALK_KEY.set(true);
+                browser::post(Event::Voice(VoiceInput::Key(true)));
+            }
+            return null_mut();
+        }
+        if e.keyCode() == ESCAPE_KEY_CODE && plain && voice::claims_escape() {
+            browser::post(Event::Voice(VoiceInput::Escape));
+            return null_mut();
+        }
+        if voice::speaking() {
+            // Any key stops the reading, and still does what it does.
+            voice::set_speaking(false);
+            browser::post(Event::Voice(VoiceInput::StopSpeaking));
+        }
+        if e.keyCode() == ESCAPE_KEY_CODE && plain && browser::agent_busy() {
+            browser::post(Event::Command(Command::StopAgent));
+            return null_mut();
+        }
+        event.as_ptr()
+    });
+    let mask = NSEventMask::KeyDown | NSEventMask::KeyUp | NSEventMask::FlagsChanged;
+    let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &keys) };
+    std::mem::forget(monitor);
 }
+
+const ESCAPE_KEY_CODE: u16 = 53;
+const SPACE_KEY_CODE: u16 = 49;
 
 fn tab_under(event: &NSEvent) -> Option<TabId> {
     let mtm = MainThreadMarker::new()?;
@@ -653,6 +762,8 @@ pub struct Host {
     /// Draws the command bar's shadow, around `command`, which clips it to rounded corners.
     command_frame: Retained<PaneView>,
     command: Retained<PaneView>,
+    /// The agent's dock, over the page while it works with the panel closed.
+    dock: Retained<PaneView>,
     /// The window's place before full screen.
     normal_placement: Cell<Option<(Rect, bool)>>,
     traffic_lights_shown: Cell<bool>,
@@ -672,6 +783,9 @@ impl Host {
         let panes = [PaneView::new(mtm, &root, true), PaneView::new(mtm, &root, true)];
         panes[1].setHidden(true);
         let sidebar = PaneView::new(mtm, &root, true);
+        let dock = PaneView::new(mtm, &root, true);
+        dock.set_radius(COMMAND_RADIUS);
+        dock.set_color(palette.panel);
         let command_frame = PaneView::new(mtm, &root, false);
         if let Some(layer) = command_frame.layer() {
             layer.setShadowOpacity(if palette.dark { 0.5 } else { 0.22 });
@@ -691,14 +805,56 @@ impl Host {
             sidebar,
             command_frame,
             command,
+            dock,
             normal_placement: Cell::new(None),
             traffic_lights_shown: Cell::new(true),
         };
         host.place_command_bar(Rect { left: 0, top: 0, right: 680, bottom: 58 }, false);
+        host.place_dock(Rect { left: 0, top: 0, right: 380, bottom: 52 }, false);
         Ok(host)
     }
 
     pub fn set_env(&mut self, _env: Env) {}
+
+    /// Profiles (16): a persistent `WKWebsiteDataStore` per saved profile
+    /// (`dataStoreForIdentifier:`, macOS 14+; wry silently falls back to the default store on
+    /// older systems, so profiles are off there). A temporary profile is wry's incognito mode,
+    /// a non-persistent store per webview: it can't be shared, so it holds one tab.
+    pub fn profile_support(&self) -> Support {
+        let on = NSProcessInfo::processInfo().operatingSystemVersion().majorVersion >= 14;
+        Support { profiles: on, shared_temporary: false }
+    }
+
+    /// "Sign out of everything": remove all of a saved profile's website data;
+    /// `Event::ProfileCleared(id)` follows. `then` runs after (deleting the store).
+    fn clear_store(&self, store: &Store, then: impl Fn() + 'static) {
+        let (Store::Saved { id: uuid, .. }, true, Some(mtm)) = (store, self.profile_support().profiles, MainThreadMarker::new()) else {
+            return;
+        };
+        unsafe {
+            let data = WKWebsiteDataStore::dataStoreForIdentifier(&NSUUID::from_bytes(*uuid), mtm);
+            let types = WKWebsiteDataStore::allWebsiteDataTypes(mtm);
+            let since = NSDate::dateWithTimeIntervalSince1970(0.0);
+            data.removeDataOfTypes_modifiedSince_completionHandler(&types, &since, &RcBlock::new(then));
+        }
+    }
+
+    pub fn clear_profile(&self, store: &Store, id: ProfileId) {
+        self.clear_store(store, move || browser::post(Event::ProfileCleared(id)));
+    }
+
+    /// Delete a saved profile's data store: cleared first, then removed (WebKit refuses while a
+    /// webview still uses it; its data is gone either way).
+    pub fn delete_profile(&self, store: &Store) {
+        let Store::Saved { id: uuid, .. } = store.clone() else { return };
+        self.clear_store(store, move || {
+            WebView::remove_data_store(&uuid, |r| {
+                if r.is_err() {
+                    browser::log("profiles: the data store is still in use; its data was cleared");
+                }
+            });
+        });
+    }
 
     pub fn create_ui_view(&self, surface: Surface, ui_dir: &str, background: Rgb) -> Res<()> {
         let (parent, script) = match surface {
@@ -706,6 +862,9 @@ impl Host {
             Surface::CommandBar => (&self.command, format!("{HOST_SHIM}\n{COMMAND_BLUR}")),
             // Along the top of its card, above the tab webviews there.
             Surface::Toolbar(pane) => (&self.panes[pane], HOST_SHIM.to_string()),
+            // Beside the page in the last card; the browser moves it with `move_to_pane`.
+            Surface::Agent => (&self.panes[0], HOST_SHIM.to_string()),
+            Surface::AgentDock => (&self.dock, HOST_SHIM.to_string()),
         };
         let dir = ui_dir.to_string();
         let (r, g, b) = background;
@@ -747,10 +906,16 @@ impl Host {
         Ok(())
     }
 
-    pub fn create_tab_view(&self, id: TabId, pane: usize, ui_dir: &str, background: Rgb) -> Res<()> {
+    /// A tab's webview, in its profile's data store (16).
+    pub fn create_tab_view(&self, id: TabId, pane: usize, ui_dir: &str, background: Rgb, store: &Store) -> Res<()> {
         let dir = ui_dir.to_string();
         let (r, g, b) = background;
-        let webview = WebViewBuilder::new()
+        let builder = match store {
+            Store::Main => WebViewBuilder::new(),
+            Store::Saved { id, .. } => WebViewBuilder::new().with_data_store_identifier(*id),
+            Store::Temporary { .. } => WebViewBuilder::new().with_incognito(true),
+        };
+        let webview = builder
             .with_bounds(wry_rect(Rect { left: 0, top: 0, right: 200, bottom: 200 }))
             .with_background_color((r, g, b, 255))
             // The built-in new tab page.
@@ -760,13 +925,28 @@ impl Host {
                 PageLoadEvent::Finished => browser::post(Event::TabLoaded(id)),
             })
             .with_document_title_changed_handler(move |_| browser::post(Event::TabUpdated(id)))
-            // Popups and target=_blank links open as tabs.
-            .with_new_window_req_handler(|url, _| {
-                browser::post(Event::OpenInNewTab(url));
+            // Only the new tab page may talk to the browser (asking the agent, opening a tile);
+            // from other pages, only the agent page script's "the user clicked or typed here" and
+            // the selection pill's page script, whose messages are untrusted (the page can post
+            // them too).
+            .with_ipc_handler(move |request: Request<String>| {
+                if request.uri().to_string() == NEW_TAB_URL {
+                    browser::post(Event::NewTabMessage(id, request.into_body()));
+                } else if request.body() == USER_INPUT_MESSAGE {
+                    browser::post(Event::TabUserInput(id));
+                } else if let Some(rest) = request.body().strip_prefix(ENTRY_MESSAGE).filter(|r| r.len() <= MAX_ENTRY_MESSAGE) {
+                    browser::post(Event::PageEntry(id, rest.to_string()));
+                }
+            })
+            // Popups and target=_blank links open as tabs, in this tab's profile (16).
+            .with_new_window_req_handler(move |url, _| {
+                browser::post(Event::PopupFromTab(id, url));
                 NewWindowResponse::Deny
             })
-            // Into ~/Downloads (without a handler WebKit downloads are cancelled).
-            .with_download_started_handler(|_, _| true)
+            // Into ~/Downloads (without a handler WebKit downloads are cancelled), reported to
+            // the browser (the agent waits on its own downloads).
+            .with_download_started_handler(move |url, path| files::download_started(id, url, path))
+            .with_download_completed_handler(move |url, path, ok| files::download_completed(id, url, path, ok))
             .with_devtools(true)
             .with_back_forward_navigation_gestures(true)
             .with_accept_first_mouse(true)
@@ -818,12 +998,37 @@ impl Host {
         self.window.set_title(title);
     }
 
+    /// The window, for a system dialog that belongs to it. Touch ID's sheet needs none.
+    pub fn window_handle(&self) -> isize {
+        0
+    }
+
     pub fn is_minimized(&self) -> bool {
         self.window.is_minimized()
     }
 
     pub fn is_maximized(&self) -> bool {
         self.window.is_maximized()
+    }
+
+    /// The user is in this window: the app is in front and the window is its key window.
+    pub fn window_active(&self) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else { return false };
+        objc2_app_kit::NSApplication::sharedApplication(mtm).isActive() && self.ns_window.isKeyWindow()
+    }
+
+    /// A system notification for agent task `task`. True if its click will come back
+    /// (`WorkerEvent::NotificationClicked`); false if the Dock icon bounced instead.
+    pub fn notify(&self, title: &str, body: &str, task: u64) -> bool {
+        notify::notify(title, body, task)
+    }
+
+    /// Bring the window forward (a notification was clicked).
+    pub fn bring_to_front(&self) {
+        // Started hidden (19): the window shows now.
+        self.window.set_visible(true);
+        self.window.set_minimized(false);
+        self.window.set_focus();
     }
 
     /// The cursor, in points from the window's top left.
@@ -934,6 +1139,15 @@ impl Host {
         self.command_frame.setFrame(ns_rect(at));
         self.command.setFrame(ns_rect(Rect { left: 0, top: 0, right: r.width(), bottom: r.height() }));
     }
+
+    /// Put the agent's dock at `r`, or out of sight (still rendering).
+    pub fn place_dock(&self, r: Rect, shown: bool) {
+        let at = if shown { r } else { Rect { left: -20000, top: -20000, right: -20000 + r.width(), bottom: -20000 + r.height() } };
+        self.dock.setFrame(ns_rect(at));
+    }
+
+    /// The dock is a view in the same window, so a click in it takes nothing from the page.
+    pub fn dock_used(&self) {}
 
     pub fn show_command_window(&self) {}
 
@@ -1154,6 +1368,22 @@ impl View {
         let _ = self.0.webview.evaluate_script_with_callback(js, move |result| browser::post(event(id, result)));
     }
 
+    /// Run a script and post `Event::Script(req, result)`, the result as JSON.
+    pub fn eval_request(&self, js: &str, req: u64) {
+        let posted = self.0.webview.evaluate_script_with_callback(js, move |result| browser::post(Event::Script(req, Ok(result))));
+        if let Err(e) = posted {
+            browser::post(Event::Script(req, Err(e.to_string())));
+        }
+    }
+
+    /// WebKit has no DevTools protocol to call; the agent clicks and types from the page script.
+    pub fn cdp(&self, _method: &str, _params: &str, _req: u64) -> bool {
+        false
+    }
+
+    /// Nothing to resume: pages are never frozen here (`try_suspend`).
+    pub fn resume(&self) {}
+
     pub fn state(&self) -> PageState {
         let wk = &self.0.wk;
         unsafe {
@@ -1196,6 +1426,8 @@ mod tests {
     #[test]
     fn menu_items_map_to_commands() {
         assert!(matches!(menu_command("newTab"), Some(Command::NewTab)));
+        assert!(matches!(menu_command("toggleAgent"), Some(Command::ToggleAgent)));
+        assert!(matches!(menu_command("askSelection"), Some(Command::AskSelection)));
         assert!(matches!(menu_command("tab:0"), Some(Command::SelectTab(0))));
         assert!(matches!(menu_command("tab:last"), Some(Command::SelectTab(usize::MAX))));
         assert!(matches!(menu_command("space:8"), Some(Command::SelectSpace(8))));

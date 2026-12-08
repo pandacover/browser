@@ -28,34 +28,65 @@
 //! drains the queue. This avoids re-entrancy problems when a webview call fires another
 //! event synchronously.
 
+mod agent_run;
+mod files;
+mod context;
+mod entry;
+mod outside;
+mod page_kind;
+mod profiles;
+mod profiles_run;
+mod tools;
+mod voice_run;
+
+pub use profiles::{ProfileId, Store, Support};
+pub(crate) use profiles::prefer_profile;
+pub use voice_run::VoiceInput;
+
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     path::PathBuf,
+    sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
 
+use agent_run::TaskId;
+use profiles::{Opened, Profiles};
+
 use crate::{
+    actions::SPACE_COLORS,
+    agent::{files::DownloadState, worker::WorkerEvent},
     library::{Library, Page},
-    platform::{self, COMMAND_URL, Host, NEW_TAB_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
+    platform::{self, AGENT_URL, COMMAND_URL, Host, NEW_TAB_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
     session,
     theme::{Palette, Rgb},
 };
 
-/// Gap around the page card, in device-independent pixels.
-pub const CARD_MARGIN_DIP: i32 = 8;
-/// Corner radius of the page card. In split view only the outer corners are rounded; the two
-/// cards meet square at the seam (`rounded_corners`).
-pub const CARD_RADIUS_DIP: i32 = 8;
+/// Gap around the page card, in device-independent pixels. None: the card sits flush against
+/// the sidebar and the window's edges.
+/// (Only the Windows frame reads it; on macOS the card has no margin to draw.)
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub const CARD_MARGIN_DIP: i32 = 0;
+/// Corner radius of the page card (none while it's flush). In split view only the outer
+/// corners would be rounded; the two cards meet square at the seam (`rounded_corners`).
+pub const CARD_RADIUS_DIP: i32 = 0;
+/// With the sidebar hidden, a strip this wide stays along the window's left edge: touching
+/// it slides the sidebar out.
+const RAIL_DIP: i32 = 6;
 /// Height of the toolbar across the top of each page card (`#toolbar` in ui/toolbar.css fills it).
-const TOOLBAR_HEIGHT_DIP: i32 = 30;
+const TOOLBAR_HEIGHT_DIP: i32 = 52;
+/// The agent panel, beside the page in the last card.
+const AGENT_PANEL_DIP: i32 = 372;
+/// The smallest size a parked agent tab lays out at (`Browser::park_bounds`).
+const PARK_MIN_DIP: (i32, i32) = (1280, 800);
 /// The seam between the two cards of a split: the window's color shows through it as a
 /// hairline, so two pages (or toolbars) of the same color don't run into each other.
 const SPLIT_DIVIDER_DIP: i32 = 1;
 /// Sidebar width in device-independent pixels; the user can drag its edge.
-const SIDEBAR_DEFAULT_DIP: i32 = 252;
+const SIDEBAR_DEFAULT_DIP: i32 = 256;
 const SIDEBAR_MIN_DIP: i32 = 200;
 const SIDEBAR_MAX_DIP: i32 = 420;
 const TIMER_SUSPEND: TimerId = 1;
@@ -70,8 +101,17 @@ const HIDE_TIMEOUT_MS: u32 = 150;
 /// Hides the outgoing tab even if the incoming one never confirmed it had drawn.
 const TIMER_SWAP: TimerId = 6;
 const SWAP_TIMEOUT_MS: u32 = 200;
+/// Checks the agent's page calls for timeouts while any are waiting.
+const TIMER_AGENT: TimerId = 7;
 /// Prefix of the message a page sends (through a script we run) once it has drawn a frame.
 pub const FRAME_MESSAGE: &str = "__browser_frame_";
+/// What the agent's page script posts when the user clicks or types in the page (07). Any page
+/// could post it too; all it can do is pause the agent in its own tab.
+pub const USER_INPUT_MESSAGE: &str = r#"{"type":"userInput"}"#;
+/// What `ui/page-entry.js` posts from a web page starts with this (the rest is JSON).
+pub const ENTRY_MESSAGE: &str = "__agent_entry:";
+/// The longest such message passed on (selections are cut at 20,000 characters).
+pub const MAX_ENTRY_MESSAGE: usize = 256 * 1024;
 const PEEK_TICK_MS: u32 = 10;
 const SESSION_SAVE_MS: u32 = 2000;
 const PRESENT_TIMEOUT_MS: u32 = 250;
@@ -98,9 +138,9 @@ const LIBRARY_SAVE_EVERY: Duration = Duration::from_secs(10);
 /// that are already open as tabs).
 const COMMAND_SUGGESTIONS: usize = 10;
 const ARCHIVE_RESULTS: usize = 40;
-/// Space colors; the sidebar offers the same list (`SPACE_COLORS` in ui/chrome.js).
-const SPACE_COLORS: [&str; 8] = ["#5b6cf0", "#e5484d", "#30a46c", "#f08c2e", "#8e4ec6", "#0d9fb8", "#d6409f", "#71717a"];
 const MAX_SPACE_NAME: usize = 40;
+/// How long the Archive button says how many tabs it just took.
+const ARCHIVED_FLASH: Duration = Duration::from_secs(6);
 const WHITE: Rgb = (255, 255, 255);
 /// Reads the page's background color, so the frame or two before a resized page is drawn
 /// again is filled with a matching color instead of a contrasting strip.
@@ -202,15 +242,52 @@ pub enum Event {
     /// A page posted FRAME_MESSAGE + nonce.
     TabFramed(String),
     OpenInNewTab(String),
+    /// A page asked for a new window (a popup, a target=_blank link): a tab in its profile.
+    PopupFromTab(TabId, String),
+    /// A profile's site data was cleared ("Sign out of everything"): reload its tabs.
+    ProfileCleared(ProfileId),
     TabCloseRequested(TabId),
     TabFullscreenChanged(TabId),
     TabSuspended(TabId, bool),
     TabCrashed(TabId),
     /// A tab's webview took keyboard focus (in split view, a click on the other side).
     TabFocused(TabId),
+    /// The user clicked or typed in a tab's page (`USER_INPUT_MESSAGE`).
+    TabUserInput(TabId),
     Command(Command),
     CommandBarDeactivated,
     Resize,
+    /// A script or DevTools call for the agent finished: its request number and result (JSON).
+    Script(u64, Result<String, String>),
+    /// The new tab page in this tab asked for something ("ask" the agent, "go" somewhere).
+    NewTabMessage(TabId, String),
+    /// `ui/page-entry.js` in a web page posted this (after ENTRY_MESSAGE): untrusted.
+    PageEntry(TabId, String),
+    /// The page's selection, for Ask (Ctrl+Shift+J), as JSON.
+    PageSelection(TabId, String),
+    /// "Ask the agent about this" in the page's context menu, on what was under the pointer
+    /// (from the engine's own event, not the page): {kind, text, url, src, alt}.
+    ContextAsk(TabId, Value),
+    /// From a worker thread (a model request, a sign-in).
+    Agent(WorkerEvent),
+    /// A download in a tab started, or ended.
+    Download(Download),
+    /// The folder the user picked to share with the agent (None: cancelled).
+    FolderPicked(Option<PathBuf>),
+    /// The hold-to-talk key, Esc or focus for dictation, or what the recognizer heard.
+    Voice(VoiceInput),
+}
+
+/// A download in a tab, as the platform reports it: once when it starts and again when it ends.
+#[derive(Clone, Debug)]
+pub struct Download {
+    /// Unique for this run of the browser.
+    pub id: u64,
+    pub tab: TabId,
+    /// Where the file is (being) saved.
+    pub path: PathBuf,
+    pub state: DownloadState,
+    pub bytes: u64,
 }
 
 /// The browser's own HTML surfaces.
@@ -220,6 +297,10 @@ pub enum Surface {
     CommandBar,
     /// The toolbar of card pane 0 or 1 (the right side of a split).
     Toolbar(usize),
+    /// The agent panel, beside the page in the last card.
+    Agent,
+    /// The agent's dock: a small card over the page while it works with the panel closed.
+    AgentDock,
 }
 
 impl Surface {
@@ -228,6 +309,7 @@ impl Surface {
             Surface::Sidebar => UI_URL,
             Surface::CommandBar => COMMAND_URL,
             Surface::Toolbar(_) => TOOLBAR_URL,
+            Surface::Agent | Surface::AgentDock => AGENT_URL,
         }
     }
 }
@@ -254,6 +336,12 @@ pub enum Command {
     ToggleSplit,
     /// Alt+1…9: 0-based index into the spaces.
     SelectSpace(usize),
+    /// Open or close the agent panel.
+    ToggleAgent,
+    /// Esc while the agent works: say no to its question, or stop it.
+    StopAgent,
+    /// Ctrl+Shift+J: ask the agent about the selection (or the page).
+    AskSelection,
 }
 
 /// Window commands from the UI. They run after the current batch of events, once `Browser`
@@ -266,6 +354,12 @@ pub enum WindowAction {
     Close,
     /// Start moving the window from where the cursor is (the sidebar's top row).
     Drag,
+    /// Ask the user for a folder to share with the agent (the system's folder picker, a modal
+    /// loop); `Event::FolderPicked` follows.
+    PickFolder,
+    /// Open a file with its app, or show it in its folder (the agent's outputs and downloads).
+    OpenFile(PathBuf),
+    RevealFile(PathBuf),
 }
 
 /// What the command bar was opened for.
@@ -293,11 +387,122 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// How far along a tab last used at `last_used` is toward being archived, from 0 (just used)
+/// to 1, in steps of a tenth so the sidebar isn't sent a new state every second.
+fn aging(now: u64, last_used: u64, archive_after: u64) -> f64 {
+    let f = now.saturating_sub(last_used) as f64 / archive_after.max(1) as f64;
+    (f.min(1.0) * 10.0).floor() / 10.0
+}
+
+// Which tabs to archive, suspend, close, park and save (spec 08's agent tabs), over plain tab
+// data so they're testable without a window. `keep` is what must stay: tabs on screen, each
+// space's shown tab, tabs a busy task holds.
+
+/// Today tabs left alone for `after` seconds go to the archive. Not pinned tabs, tabs playing
+/// sound, tabs in `keep`, or agent tabs (those close on their own, `expired_agent_tabs`).
+fn idle_tabs(tabs: &[Tab], now: u64, after: u64, keep: &[TabId]) -> Vec<TabId> {
+    tabs.iter()
+        .filter(|t| {
+            t.pin.is_none()
+                && t.owner.is_none()
+                && !t.audible
+                && !keep.contains(&t.id)
+                && now.saturating_sub(t.last_used) >= after
+        })
+        .map(|t| t.id)
+        .collect()
+}
+
+/// Tabs idle for `after` that can be frozen: not in `keep`, not frozen (or freezing) already.
+fn suspendable(tabs: &[Tab], now: Instant, after: Duration, keep: &[TabId]) -> Vec<TabId> {
+    tabs.iter()
+        .filter(|t| !keep.contains(&t.id) && !t.suspended && !t.suspending && now.duration_since(t.last_active) >= after)
+        .map(|t| t.id)
+        .collect()
+}
+
+/// Agent tabs whose time is up (`agent_until`), unless in `keep` (a task works in it again, or
+/// it's on screen).
+fn expired_agent_tabs(tabs: &[Tab], now: Instant, keep: &[TabId]) -> Vec<TabId> {
+    tabs.iter()
+        .filter(|t| t.owner.is_some() && t.agent_until.is_some_and(|u| now >= u) && !keep.contains(&t.id))
+        .map(|t| t.id)
+        .collect()
+}
+
+/// Which tabs to park (held by a task, off screen, with a webview: `has_view`) and which to let
+/// go of (parked, but no longer held or now on screen).
+fn park_changes(tabs: &[Tab], held: &[TabId], shown: &[TabId], has_view: impl Fn(&Tab) -> bool) -> (Vec<TabId>, Vec<TabId>) {
+    let park = |t: &Tab| held.contains(&t.id) && !shown.contains(&t.id) && has_view(t);
+    let on = tabs.iter().filter(|t| park(t)).map(|t| t.id).collect();
+    let off = tabs.iter().filter(|t| t.parked && !park(t)).map(|t| t.id).collect();
+    (on, off)
+}
+
+/// The tabs the session keeps: not agent tabs, not tabs in a temporary profile (16).
+fn saved_tabs<'a>(tabs: &'a [Tab], profiles: &Profiles) -> Vec<&'a Tab> {
+    let temporary = |t: &Tab| t.profile.and_then(|p| profiles.get(p)).is_some_and(|p| p.temporary);
+    tabs.iter().filter(|t| t.owner.is_none() && !temporary(t)).collect()
+}
+
+/// A saved profile is being deleted: the tabs to close first (in every space), and spaces that
+/// opened new tabs in it go back to main.
+fn forget_profile(tabs: &[Tab], spaces: &mut [Space], id: ProfileId) -> Vec<TabId> {
+    for sp in spaces.iter_mut().filter(|sp| sp.profile == Some(id)) {
+        sp.profile = None;
+    }
+    tabs.iter().filter(|t| t.profile == Some(id)).map(|t| t.id).collect()
+}
+
+/// What `session.json` keeps of the tabs, spaces, split and profiles (the window's place and
+/// the sidebar are added by `Browser::session_json`).
+fn session_value(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space: SpaceId, profiles: &Profiles) -> Value {
+    let saved: Vec<&Tab> = saved_tabs(tabs, profiles);
+    let tab_index = |id: TabId| saved.iter().position(|t| t.id == id);
+    let space_index = |id: SpaceId| spaces.iter().position(|s| s.id == id).unwrap_or(0);
+    let tabs: Vec<Value> = saved
+        .iter()
+        .map(|t| {
+            let url = t.pending_url.as_deref().filter(|_| t.view.is_none()).unwrap_or(&t.url);
+            json!({
+                "url": url,
+                "title": if t.crashed { "" } else { t.title.as_str() },
+                "favicon": t.favicon,
+                "space": space_index(t.space),
+                "pin": t.pin.as_ref().map(|p| json!({ "url": p.url, "title": p.title, "favicon": p.favicon })),
+                "lastUsed": t.last_used,
+                "profile": profiles.existing(t.profile),
+            })
+        })
+        .collect();
+    let spaces_json: Vec<Value> = spaces
+        .iter()
+        .map(|s| json!({ "name": s.name, "color": s.color, "active": s.active.and_then(tab_index), "profile": profiles.existing(s.profile) }))
+        .collect();
+    let split_pair = split.and_then(|s| Some([tab_index(s.left)?, tab_index(s.right)?]));
+    let (saved_profiles, next) = profiles.to_saved();
+    let p = session::profiles_json(&saved_profiles, next);
+    json!({
+        "version": 2,
+        "tabs": tabs,
+        "spaces": spaces_json,
+        "space": space_index(space),
+        "split": split_pair,
+        "profiles": p["profiles"],
+        "nextProfile": p["nextProfile"],
+    })
+}
+
 thread_local! {
     static QUEUE: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static BROWSER: RefCell<Option<Browser>> = const { RefCell::new(None) };
     static WINDOW_ACTIONS: RefCell<Vec<WindowAction>> = const { RefCell::new(Vec::new()) };
+    /// The agent is working (Esc stops it), readable without borrowing the browser.
+    static AGENT_BUSY: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Events from worker threads, moved into `QUEUE` when the UI thread drains it.
+static WORKER_QUEUE: Mutex<VecDeque<WorkerEvent>> = Mutex::new(VecDeque::new());
 
 /// Queue an event for the UI thread. Safe to call from any webview callback.
 pub fn post(event: Event) {
@@ -305,7 +510,27 @@ pub fn post(event: Event) {
     platform::wake();
 }
 
+/// Queue an event from a worker thread, and wake the UI thread.
+pub fn post_from_worker(event: WorkerEvent) {
+    if let Ok(mut q) = WORKER_QUEUE.lock() {
+        q.push_back(event);
+    }
+    platform::wake_any_thread();
+}
+
+pub fn agent_busy() -> bool {
+    AGENT_BUSY.get()
+}
+
 pub fn drain_events() {
+    let from_workers: Vec<WorkerEvent> = WORKER_QUEUE.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
+    if !from_workers.is_empty() {
+        QUEUE.with(|q| q.borrow_mut().extend(from_workers.into_iter().map(Event::Agent)));
+    }
+    let heard = crate::voice::drain();
+    if !heard.is_empty() {
+        QUEUE.with(|q| q.borrow_mut().extend(heard.into_iter().map(|r| Event::Voice(VoiceInput::Report(r)))));
+    }
     loop {
         let Some(event) = QUEUE.with(|q| q.borrow_mut().pop_front()) else {
             break;
@@ -408,6 +633,11 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         swap_pending: None,
         retiring_rects: [Rect::default(); 2],
         closing: Vec::new(),
+        profiles: Profiles::default(),
+        agent: agent_run::AgentUi::load(),
+        outside: outside::OutsideUi::start(),
+        voice: voice_run::VoiceUi::load(),
+        archived_flash: None,
     };
 
     let mut maximized = false;
@@ -443,6 +673,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
     browser.saved_session = browser.session_json();
     browser.host.set_timer(TIMER_SUSPEND, SUSPEND_CHECK_MS);
     browser.host.set_timer(TIMER_SESSION, SESSION_SAVE_MS);
+    browser.routines_start();
     BROWSER.with(|b| *b.borrow_mut() = Some(browser));
 
     platform::start_environment()?;
@@ -455,6 +686,8 @@ pub fn shutdown() {
             if let Some(mut browser) = guard.take() {
                 browser.save_session();
                 session::save_library(&mut browser.library);
+                browser.agent.save_chats(true);
+                browser.agent.shutdown();
                 browser.close_all();
             }
         }
@@ -522,9 +755,54 @@ struct Tab {
     pane: usize,
     /// Last URL counted as a visit in history.
     recorded_url: String,
+    /// An agent tab: opened by this background task, shown in the space's Agent group, muted,
+    /// not saved with the session. `None` for the user's tabs (and once the user keeps it).
+    owner: Option<TaskId>,
+    /// When an agent tab closes by itself: set when its task ends (`AGENT_TAB_LINGER`).
+    agent_until: Option<Instant>,
+    /// Off screen but kept rendering, outside its card (`Browser::park_agent_tabs`).
+    parked: bool,
+    /// Its profile (16): its own cookies and site storage. None: the main profile.
+    profile: Option<ProfileId>,
+    /// The profile its webview is in (or is being made in); when it differs from `profile`
+    /// the tab moved to another profile and gets a new webview.
+    view_profile: Option<ProfileId>,
 }
 
 impl Tab {
+    fn new(id: TabId, url: String, title: String, favicon: String, asleep: bool, space: SpaceId) -> Self {
+        Tab {
+            id,
+            view: None,
+            creating: false,
+            pending_url: Some(url.clone()),
+            bounds: Rect::default(),
+            url,
+            title,
+            favicon,
+            loading: false,
+            can_back: false,
+            can_forward: false,
+            crashed: false,
+            audible: false,
+            muted: false,
+            last_active: Instant::now(),
+            suspended: asleep,
+            suspending: false,
+            background: WHITE,
+            space,
+            pin: None,
+            last_used: now_secs(),
+            pane: 0,
+            recorded_url: String::new(),
+            owner: None,
+            agent_until: None,
+            parked: false,
+            profile: None,
+            view_profile: None,
+        }
+    }
+
     fn page(&self) -> Page {
         Page::new(&self.url, &self.title, &self.favicon)
     }
@@ -541,6 +819,8 @@ struct Space {
     color: String,
     /// The tab that was showing when you left this space.
     active: Option<TabId>,
+    /// The profile its new tabs open in (16). None: the main profile.
+    profile: Option<ProfileId>,
 }
 
 /// Two tabs side by side. It shows whenever one of them is the active tab.
@@ -665,6 +945,15 @@ pub struct Browser {
     retiring_rects: [Rect; 2],
     /// On-screen views of tabs that were just closed, for the next `sync_views`.
     closing: Vec<Retiring>,
+    /// Saved and temporary profiles (16).
+    profiles: Profiles,
+    /// The agent, its panel and dock.
+    agent: agent_run::AgentUi,
+    /// Other apps using the browser (21).
+    outside: outside::OutsideUi,
+    voice: voice_run::VoiceUi,
+    /// How many tabs were just archived for being left alone, and when.
+    archived_flash: Option<(usize, Instant)>,
 }
 
 impl Browser {
@@ -679,6 +968,8 @@ impl Browser {
                 // size) by the time a split first shows.
                 self.create_ui_view(Surface::Toolbar(0));
                 self.create_ui_view(Surface::Toolbar(1));
+                self.create_ui_view(Surface::Agent);
+                self.create_ui_view(Surface::AgentDock);
                 let visible = self.visible_tabs();
                 let wanted: Vec<TabId> =
                     self.tabs.iter().filter(|t| !t.suspended || visible.contains(&t.id)).map(|t| t.id).collect();
@@ -707,12 +998,23 @@ impl Browser {
             Event::UiMessage(Surface::Sidebar, msg) => self.on_ui_message(&msg),
             Event::UiMessage(Surface::CommandBar, msg) => self.on_command_message(&msg),
             Event::UiMessage(Surface::Toolbar(pane), msg) => self.on_toolbar_message(pane, &msg),
+            Event::UiMessage(surface @ (Surface::Agent | Surface::AgentDock), msg) => self.on_agent_message(surface, &msg),
+            Event::Script(req, result) => self.on_script(req, result),
+            Event::NewTabMessage(id, msg) => self.on_new_tab_message(id, &msg),
+            Event::PageEntry(id, msg) => self.on_page_entry(id, &msg),
+            Event::PageSelection(id, json) => self.on_page_selection(id, &json),
+            Event::ContextAsk(id, what) => self.on_context_ask(id, &what),
+            Event::Agent(ev) => self.on_worker(ev),
+            Event::Download(d) => self.on_download(d),
+            Event::FolderPicked(path) => self.on_folder_picked(path),
+            Event::Voice(input) => self.on_voice_input(input),
             Event::TabUpdated(id) => self.refresh_tab(id),
             Event::TabNavigating(id, uri) => {
                 if let Some(tab) = self.tab_mut(id) {
                     tab.loading = true;
                     tab.crashed = false;
                 }
+                self.on_tab_navigating_for_agent(id);
                 // Until the new page says otherwise, assume the web's default white
                 // (pages without a background are drawn on this color).
                 let color = if uri.starts_with(UI_ORIGIN) { self.palette.page } else { WHITE };
@@ -723,6 +1025,7 @@ impl Browser {
                 if let Some(tab) = self.tab_mut(id) {
                     tab.loading = false;
                 }
+                self.on_tab_loaded_for_agent(id);
                 self.read_tab_background(id);
                 // Engines without a favicon API (WebKit) ask the page for its icon instead.
                 if let (Some(script), Some(view)) = (platform::FAVICON_SCRIPT, self.tab(id).and_then(|t| t.view.clone())) {
@@ -756,8 +1059,23 @@ impl Browser {
             Event::OpenInNewTab(url) => {
                 self.open_tab(url, true, self.active);
             }
+            Event::PopupFromTab(id, url) => {
+                let opener = self.tab(id).map(|t| t.profile);
+                let profile = match opener {
+                    Some(p) => self.profile_for(Opened::Popup(p), None),
+                    None => self.profile_for(Opened::User, None),
+                };
+                self.open_tab_in(url, true, Some(id).filter(|_| opener.is_some()).or(self.active), profile);
+            }
+            Event::ProfileCleared(profile) => self.reload_profile_tabs(profile),
             // A click into the other side of a split makes that side the active tab.
-            Event::TabFocused(id) => self.activate_split_side(id),
+            Event::TabFocused(id) => {
+                self.activate_split_side(id);
+                if cfg!(windows) {
+                    self.on_tab_focused_for_agent(id);
+                }
+            }
+            Event::TabUserInput(id) => self.on_user_in_tab(id),
             Event::TabCloseRequested(id) => self.close_tab(id),
             Event::TabFullscreenChanged(id) => self.on_fullscreen_changed(id),
             Event::TabSuspended(id, ok) => {
@@ -797,6 +1115,8 @@ impl Browser {
             Surface::Sidebar => self.palette.strip,
             Surface::CommandBar => self.palette.panel,
             Surface::Toolbar(_) => self.palette.toolbar,
+            Surface::Agent => self.palette.page,
+            Surface::AgentDock => self.palette.panel,
         }
     }
 
@@ -828,6 +1148,12 @@ impl Browser {
                 self.toolbars[pane] = Some(view);
                 self.toolbar_bounds[pane] = Rect::default();
             }
+            Surface::Agent | Surface::AgentDock => {
+                let i = usize::from(surface == Surface::AgentDock);
+                self.agent.views[i] = Some(view);
+                self.agent.bounds[i] = Rect::default();
+                self.agent.pane = 0;
+            }
         }
         self.layout();
         Ok(())
@@ -845,6 +1171,18 @@ impl Browser {
                 self.ui_dirty = true;
             }
             "openCommandBar" => self.run(Command::EditAddress),
+            // The sidebar's "Search tabs or ask" box.
+            "search" => self.run(Command::NewTab),
+            "askAboutTab" => {
+                if let Some(id) = id {
+                    self.ask_about_tab(id);
+                }
+            }
+            "agentSite" => {
+                if let Some(id) = id {
+                    self.set_tab_site(id, msg["level"].as_str().and_then(crate::agent::policy::Level::from_name));
+                }
+            }
             "navigate" => {
                 if let Some(url) = msg["url"].as_str() {
                     self.navigate_active(url.to_string());
@@ -945,6 +1283,17 @@ impl Browser {
                     view.toggle_mute();
                 }
             }
+            // An agent tab's menu: keep it among today's tabs, or stop the task it belongs to.
+            "keepTab" => {
+                if let Some(id) = id {
+                    self.keep_tab(id);
+                }
+            }
+            "stopTask" => {
+                if let Some(task) = msg["task"].as_u64() {
+                    self.stop_task(task, "Stopped.");
+                }
+            }
             "focusContent" => self.focus_content(),
             "toggleSidebar" => self.run(Command::ToggleSidebar),
             "sidebarWidth" => {
@@ -960,6 +1309,10 @@ impl Browser {
             // window move from the cursor.
             "dragWindow" => self.window_action(WindowAction::Drag),
             "reloadUi" => self.reload_ui(),
+            // Profiles (16): the tab menu's Open in profile, the space menu's default, Profiles.
+            "openInProfile" | "newProfile" | "renameProfile" | "profileColor" | "clearProfile" | "deleteProfile" | "spaceProfile" => {
+                self.on_profile_message(&msg)
+            }
             other => log(&format!("unknown UI command: {other}")),
         }
     }
@@ -970,7 +1323,8 @@ impl Browser {
         self.ui_ready = false;
         self.command_ready = false;
         self.toolbar_ready = [false; 2];
-        for view in [&self.ui, &self.command].into_iter().chain(&self.toolbars).flatten() {
+        self.agent.ready = [false; 2];
+        for view in [&self.ui, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
             view.reload();
         }
     }
@@ -999,6 +1353,15 @@ impl Browser {
             "reloadUi" => return self.reload_ui(),
             // The first card's toolbar has the sidebar button; the last one, the window's.
             "toggleSidebar" => return self.run(Command::ToggleSidebar),
+            "toggleAgent" => return self.toggle_agent(),
+            "pageItem" => {
+                self.activate_pane(pane);
+                if let Some(id) = self.pane_tab(pane) {
+                    self.open_page_item(id);
+                }
+                return;
+            }
+            "toggleSplit" => return self.run(Command::ToggleSplit),
             "minimize" => return self.window_action(WindowAction::Minimize),
             "close" => return self.window_action(WindowAction::Close),
             "back" => Command::Back,
@@ -1065,15 +1428,25 @@ impl Browser {
                 "canBack": t.can_back,
                 "canForward": t.can_forward,
                 "newTab": t.url == NEW_TAB_URL || t.url.is_empty(),
+                // "Work · mail.google.com" (16).
+                "profile": self.profiles.badge(t.profile),
             })),
             "bookmarked": tab.is_some_and(|t| self.library.is_bookmarked(&t.url)),
             // The other card of a split on screen.
             "inactive": self.split_shown().is_some() && tab.map(|t| t.id) != self.active,
             "color": self.current_space().map_or("", |s| s.color.as_str()),
-            // The sidebar button sits at the left end of the first card's toolbar, and the
-            // window buttons at the right end of the last card's (the second one in split view).
-            "sidebarButton": pane == 0,
+            // The sidebar button sits at the left end of the first card's toolbar while the
+            // sidebar is hidden (docked, it's in the sidebar's own top row, at the same spot);
+            // the agent and window buttons at the right end of the last card's.
+            "sidebarButton": pane == 0 && !self.sidebar_docked,
             "windowButtons": pane == 1 || self.split_shown().is_none(),
+            "agentButton": pane == self.last_pane(),
+            "agent": self.agent_button_state(),
+            // The agent is working in this card's tab.
+            "running": tab.is_some_and(|t| self.agent.working_in(t.id).is_some()),
+            "split": self.split_shown().is_some(),
+            // The page button: {label} on pages a site skill knows (page_kind.rs).
+            "pageItem": tab.map_or(Value::Null, |t| self.page_button(t.id)),
             "sidebar": self.sidebar_mode(),
             "maximized": self.maximized,
         })
@@ -1094,6 +1467,7 @@ impl Browser {
         match msg["cmd"].as_str().unwrap_or_default() {
             "ready" => {
                 self.command_ready = true;
+                self.voice_page_ready(crate::voice::Target::CommandBar);
                 if let Some(mode) = self.command_pending.take() {
                     self.open_command_bar(mode);
                 }
@@ -1145,7 +1519,28 @@ impl Browser {
                 }
                 self.focus_content();
             }
+            "ask" => {
+                let text = msg["text"].as_str().unwrap_or_default().to_string();
+                self.close_command_bar(false);
+                // "Run in the background": a task of its own that leaves the screen alone.
+                let background = msg["background"].as_bool().unwrap_or(false);
+                self.ask_from_command_bar(&text, context::Context::mentions(&msg["mentions"]), background);
+            }
+            // The composer's / and @ menus (ui/composer.js).
+            "composerItems" | "promptUsed" => {
+                if let Some(reply) = self.on_composer_message(&msg) {
+                    if let Some(view) = &self.command {
+                        view.post_json(&reply.to_string());
+                    }
+                }
+            }
+            "runAction" => {
+                let name = msg["name"].as_str().unwrap_or_default().to_string();
+                self.close_command_bar(true);
+                self.run_palette_action(&name);
+            }
             "close" => self.close_command_bar(true),
+            "voice" | "voiceEdit" | "voiceEscape" | "openSettings" => self.on_voice_message(crate::voice::Target::CommandBar, &msg),
             other => log(&format!("unknown command bar command: {other}")),
         }
     }
@@ -1185,6 +1580,8 @@ impl Browser {
             "active": self.active,
             "tabs": tabs,
             "suggestions": self.suggestions(mode, if mode == CommandMode::Current { "" } else { &text }),
+            // "Open in profile: Work" (16) after the fixed actions.
+            "actions": tools::palette().into_iter().chain(self.profile_actions()).collect::<Vec<_>>(),
         });
         view.post_json(&message.to_string());
         self.command_open = true;
@@ -1215,6 +1612,7 @@ impl Browser {
             return;
         }
         self.command_open = false;
+        self.voice_gone(crate::voice::Target::CommandBar);
         if self.command_shown {
             self.command_shown = false;
             self.host.hide_command_window();
@@ -1232,14 +1630,20 @@ impl Browser {
     }
 
     fn suggestions(&self, mode: CommandMode, text: &str) -> Vec<Value> {
+        let item = |kind: &str, p: &Page, at: u64| json!({ "kind": kind, "url": p.url, "title": p.title, "favicon": p.favicon, "at": at });
+        if mode != CommandMode::Archive && text.trim().is_empty() {
+            // Nothing typed: a few bookmarks, then the pages visited last.
+            let mut recent: Vec<_> = self.library.history.iter().collect();
+            recent.sort_by(|a, b| b.last.cmp(&a.last));
+            let bookmarks = self.library.bookmarks.iter().take(COMMAND_SUGGESTIONS / 2).map(|p| item("bookmark", p, 0));
+            let visits = recent.into_iter().filter(|v| !self.library.is_bookmarked(&v.page.url)).take(COMMAND_SUGGESTIONS / 2);
+            return bookmarks.chain(visits.map(|v| item("history", &v.page, v.last))).collect();
+        }
         let found = match mode {
             CommandMode::Archive => self.library.search_archive(text, ARCHIVE_RESULTS),
             _ => self.library.search(text, now_secs(), COMMAND_SUGGESTIONS),
         };
-        found
-            .iter()
-            .map(|s| json!({ "kind": s.kind.name(), "url": s.page.url, "title": s.page.title, "favicon": s.page.favicon, "at": s.at }))
-            .collect()
+        found.iter().map(|s| item(s.kind.name(), &s.page, s.at)).collect()
     }
 
     /// Where the command bar goes: centered over the page card. While closed it waits out of
@@ -1264,6 +1668,9 @@ impl Browser {
     /// Send the whole tab list to the sidebar, and each card's toolbar its tab, at most once
     /// per batch of events. A page that isn't ready yet asks for the state when it is.
     fn flush_ui_state(&mut self) {
+        self.flush_agent();
+        self.flush_voice();
+        self.prune_profiles();
         if !self.ui_dirty {
             return;
         }
@@ -1275,12 +1682,9 @@ impl Browser {
             return;
         }
         let Some(view) = &self.ui else { return };
-        // The current space only: pinned tabs, then today tabs.
-        let tabs: Vec<Value> = self
-            .space_order(self.space)
-            .iter()
-            .filter_map(|&id| self.tab(id))
-            .map(|t| {
+        let now = now_secs();
+        // The current space only: pinned tabs, then today tabs; its agent tabs on their own.
+        let tab_json = |t: &Tab| {
                 let side = self.split.filter(|s| s.has(t.id)).map(|s| if s.left == t.id { "left" } else { "right" });
                 json!({
                     "id": t.id,
@@ -1300,27 +1704,54 @@ impl Browser {
                     // A pinned tab that has wandered off its own page.
                     "awayFromPin": t.pin.as_ref().is_some_and(|p| p.url != t.url),
                     "split": side,
+                    // An agent tab's task (the tab menu's "Stop task").
+                    "task": t.owner,
+                    // The agent is working in it, or waiting for the user there.
+                    "agent": self.agent_tab_marker(t.id),
+                    // What the agent may do on its site (the tab menu's "Agent on this site").
+                    "agentSite": self.tab_site_level(&t.url),
+                    // Its profile's badge (16), null in the main profile.
+                    "profile": self.profiles.badge(t.profile),
+                    // How close an unpinned tab is to being archived (0 to 1), so it can fade.
+                    "aging": if t.pin.is_some() || t.owner.is_some() { 0.0 } else { aging(now, t.last_used, self.archive_after) },
                 })
-            })
+        };
+        let tabs: Vec<Value> = self.space_order(self.space).iter().filter_map(|&id| self.tab(id)).map(tab_json).collect();
+        let group = self.agent_group(self.space);
+        let agent = json!({
+            "tabs": group.iter().filter_map(|&id| self.tab(id)).map(tab_json).collect::<Vec<_>>(),
+            // Agent tabs a task is working in now.
+            "working": group.iter().filter(|&&id| self.agent.holder(id).is_some()).count(),
+            "canMute": platform::CAN_MUTE,
+        });
+        let spaces: Vec<Value> = self
+            .spaces
+            .iter()
+            .map(|s| json!({ "id": s.id, "name": s.name, "color": s.color, "profile": self.profiles.existing(s.profile) }))
             .collect();
-        let spaces: Vec<Value> =
-            self.spaces.iter().map(|s| json!({ "id": s.id, "name": s.name, "color": s.color })).collect();
         let state = json!({
             "type": "state",
             "active": self.active,
             "tabs": tabs,
+            "agent": agent,
             "space": self.space,
             "spaces": spaces,
             "splitShown": self.split_shown().is_some(),
+            // Profiles (16): the saved and temporary ones, and what this computer can do.
+            "profiles": self.profiles_menu_json(),
+            "profileSupport": { "on": self.profile_support().profiles, "sharedTemporary": self.profile_support().shared_temporary },
             "sidebar": self.sidebar_mode(),
             "maximized": self.maximized,
             "commandBar": self.command_shown,
             "fullscreen": self.fullscreen,
+            "archiveCount": self.library.archive.len(),
+            // Tabs just archived for being left alone, said once on the Archive button.
+            "archivedFlash": self.archived_flash.map_or(0, |(n, _)| n),
             // Where the card's toolbar starts when the sidebar slides out over it, relative
             // to the sidebar (in DIPs, which are CSS pixels): the slid-out sidebar draws the
             // toolbar's sidebar button in the same spot, so it stays in view.
-            "cardLeft": CARD_MARGIN_DIP,
-            "cardTop": CARD_MARGIN_DIP - self.sidebar_top_dip(),
+            "cardLeft": 0,
+            "cardTop": 0,
         });
         view.post_json(&state.to_string());
     }
@@ -1340,31 +1771,7 @@ impl Browser {
     fn add_tab(&mut self, url: String, title: String, favicon: String, asleep: bool) -> TabId {
         let id = self.next_id;
         self.next_id += 1;
-        self.tabs.push(Tab {
-            id,
-            view: None,
-            creating: false,
-            pending_url: Some(url.clone()),
-            bounds: Rect::default(),
-            url,
-            title,
-            favicon,
-            loading: false,
-            can_back: false,
-            can_forward: false,
-            crashed: false,
-            audible: false,
-            muted: false,
-            last_active: Instant::now(),
-            suspended: asleep,
-            suspending: false,
-            background: WHITE,
-            space: self.space,
-            pin: None,
-            last_used: now_secs(),
-            pane: 0,
-            recorded_url: String::new(),
-        });
+        self.tabs.push(Tab::new(id, url, title, favicon, asleep, self.space));
         self.ui_dirty = true;
         id
     }
@@ -1372,6 +1779,12 @@ impl Browser {
     /// Open a today tab in the current space: right after `opener` (the tab whose link opened
     /// it) when that's a today tab too, otherwise at the top of today.
     fn open_tab(&mut self, url: String, activate: bool, opener: Option<TabId>) -> TabId {
+        let profile = self.profile_for(Opened::User, None);
+        self.open_tab_in(url, activate, opener, profile)
+    }
+
+    /// `open_tab` in profile `profile` (16).
+    fn open_tab_in(&mut self, url: String, activate: bool, opener: Option<TabId>, profile: Option<ProfileId>) -> TabId {
         let space = self.space;
         let after = opener.and_then(|o| self.tabs.iter().position(|t| t.id == o && t.space == space && t.pin.is_none()));
         let pos = match after {
@@ -1383,6 +1796,7 @@ impl Browser {
         let mut tab = self.tabs.pop().expect("just added");
         tab.loading = true;
         tab.background = background;
+        tab.profile = profile;
         self.tabs.insert(pos.min(self.tabs.len()), tab);
         self.ensure_webview(id);
         if activate {
@@ -1393,6 +1807,7 @@ impl Browser {
 
     /// Bring back the last session. Its tabs stay asleep (no webview) until they're first shown.
     fn restore(&mut self, s: session::Session) {
+        self.profiles = Profiles::from_saved(&s.profiles, s.next_profile);
         let spaces: Vec<SpaceId> = s.spaces.iter().map(|sp| self.add_space(sp.name.clone(), sp.color.clone())).collect();
         let now = now_secs();
         let ids: Vec<TabId> = s
@@ -1404,6 +1819,7 @@ impl Browser {
                 tab.space = spaces[t.space];
                 tab.pin = t.pin.as_ref().map(|p| Page::new(&p.url, &p.title, &p.favicon));
                 tab.last_used = if t.last_used == 0 { now } else { t.last_used };
+                tab.profile = t.profile;
                 // Coming back to it isn't a new visit.
                 tab.recorded_url = tab.url.clone();
                 id
@@ -1412,6 +1828,7 @@ impl Browser {
         for (&space, saved) in spaces.iter().zip(&s.spaces) {
             if let Some(sp) = self.space_mut(space) {
                 sp.active = saved.active.map(|i| ids[i]);
+                sp.profile = saved.profile;
             }
         }
         self.split = s.split.map(|(l, r)| Split { left: ids[l], right: ids[r] });
@@ -1438,8 +1855,22 @@ impl Browser {
         }
         tab.creating = true;
         tab.pane = pane;
-        let background = tab.background;
-        if let Err(e) = self.host.create_tab_view(id, pane, &self.ui_dir, background) {
+        tab.view_profile = tab.profile;
+        let (background, profile) = (tab.background, tab.profile);
+        let store = self.profiles.store(profile);
+        // Where profiles don't work (macOS 13, an old WebView2 runtime) a tab can't be in one;
+        // it's in main, and says so (no badge).
+        let store = if store != Store::Main && !self.profile_support().profiles {
+            log(&format!("tab {id}: profiles aren't available here; it opens in the main profile"));
+            if let Some(tab) = self.tab_mut(id) {
+                tab.profile = None;
+                tab.view_profile = None;
+            }
+            Store::Main
+        } else {
+            store
+        };
+        if let Err(e) = self.host.create_tab_view(id, pane, &self.ui_dir, background, &store) {
             log(&format!("tab {id}: creating its webview failed: {e}"));
             if let Some(tab) = self.tab_mut(id) {
                 tab.creating = false;
@@ -1453,6 +1884,15 @@ impl Browser {
             view.close();
             return Ok(());
         };
+        if tab.view_profile != tab.profile {
+            // Moved to another profile while this webview was starting: start again there.
+            view.close();
+            if let Some(tab) = self.tab_mut(id) {
+                tab.creating = false;
+            }
+            self.ensure_webview(id);
+            return Ok(());
+        }
         view.set_background(tab.background);
         // A split may have started or ended while the webview was starting.
         let pane = self.pane_index(id);
@@ -1460,6 +1900,10 @@ impl Browser {
             self.host.move_to_pane(&view, pane)?;
         }
         view.configure_tab(id, &self.ui_dir)?;
+        // Agent tabs start muted (WebKit can't mute: a no-op on macOS).
+        if tab.owner.is_some() {
+            view.toggle_mute();
+        }
 
         let visible = self.visible_tabs().contains(&id);
         let bounds = self.tab_bounds(id);
@@ -1660,8 +2104,13 @@ impl Browser {
         } else if !visible.contains(&r.id) {
             // The tab's view now, in case it was replaced meanwhile.
             if let Some(v) = self.tab(r.id).and_then(|t| t.view.as_ref()) {
-                v.set_visible(false);
-                v.set_memory_target(false);
+                if self.agent.holder(r.id).is_some() {
+                    // A task works in it: off the card but still rendering (`park_agent_tabs`).
+                    v.set_bounds(self.park_bounds(r.id));
+                } else {
+                    v.set_visible(false);
+                    v.set_memory_target(false);
+                }
             }
         }
     }
@@ -1708,6 +2157,7 @@ impl Browser {
         let order = self.space_order(self.tabs[index].space);
         let before = self.visible_tabs();
         let tab = self.tabs.remove(index);
+        self.agent_tab_gone(id);
         self.end_split_with(id);
         if by_hand && !tab.url.is_empty() && tab.url != NEW_TAB_URL {
             self.closed.push(tab.url.clone());
@@ -1740,6 +2190,8 @@ impl Browser {
         let Some(tab) = self.tab_mut(id) else { return };
         let Some(pin) = tab.pin.clone() else { return };
         let old = tab.view.take().map(|v| (v, tab.pane, tab.bounds));
+        self.agent_tab_gone(id);
+        let Some(tab) = self.tab_mut(id) else { return };
         tab.pending_url = Some(pin.url.clone());
         tab.url = pin.url;
         tab.title = pin.title;
@@ -1807,6 +2259,9 @@ impl Browser {
             return;
         };
         let mut tab = self.tabs.remove(from);
+        // An agent tab put among the user's own is theirs now ("Keep this tab").
+        tab.owner = None;
+        tab.agent_until = None;
         let pin = pinned.unwrap_or(tab.pin.is_some()) && tab.url != NEW_TAB_URL;
         if pin && tab.pin.is_none() {
             let url = if tab.view.is_some() { tab.url.clone() } else { tab.pending_url.clone().unwrap_or(tab.url.clone()) };
@@ -1817,7 +2272,7 @@ impl Browser {
         }
         let space = tab.space;
         let section: Vec<usize> =
-            self.tabs.iter().enumerate().filter(|(_, t)| t.space == space && t.pin.is_some() == pin).map(|(i, _)| i).collect();
+            self.tabs.iter().enumerate().filter(|(_, t)| t.space == space && t.owner.is_none() && t.pin.is_some() == pin).map(|(i, _)| i).collect();
         let pos = match section.get(to) {
             Some(&i) => i,
             None => section.last().map_or(self.tabs.len(), |&i| i + 1),
@@ -1830,7 +2285,9 @@ impl Browser {
     fn clear_today(&mut self) {
         let space = self.space;
         let visible = self.visible_tabs();
-        let mut ids: Vec<TabId> = self.tabs.iter().filter(|t| t.space == space && t.pin.is_none()).map(|t| t.id).collect();
+        // Agent tabs aren't today's tabs: they close when their task is done with them.
+        let mut ids: Vec<TabId> =
+            self.tabs.iter().filter(|t| t.space == space && t.pin.is_none() && t.owner.is_none()).map(|t| t.id).collect();
         // Tabs on screen go last, so the others aren't each shown on the way.
         ids.sort_by_key(|id| visible.contains(id));
         for id in ids {
@@ -1843,19 +2300,14 @@ impl Browser {
     fn archive_idle_tabs(&mut self) {
         let now = now_secs();
         let visible = self.visible_tabs();
-        let shown: Vec<TabId> = self.spaces.iter().filter_map(|s| s.active).collect();
-        let idle: Vec<TabId> = self
-            .tabs
-            .iter()
-            .filter(|t| {
-                t.pin.is_none()
-                    && !t.audible
-                    && !visible.contains(&t.id)
-                    && !shown.contains(&t.id)
-                    && now.saturating_sub(t.last_used) >= self.archive_after
-            })
-            .map(|t| t.id)
-            .collect();
+        let mut shown: Vec<TabId> = self.spaces.iter().filter_map(|s| s.active).collect();
+        shown.extend(visible);
+        // Nor are the tabs a task is working in.
+        shown.extend(self.agent.held_tabs());
+        let idle = idle_tabs(&self.tabs, now, self.archive_after, &shown);
+        if !idle.is_empty() {
+            self.archived_flash = Some((idle.len(), Instant::now()));
+        }
         for id in idle {
             self.remove_tab(id, false);
         }
@@ -1873,7 +2325,7 @@ impl Browser {
             name => name.chars().take(MAX_SPACE_NAME).collect(),
         };
         let color = if SPACE_COLORS.contains(&color.as_str()) { color } else { SPACE_COLORS[n % SPACE_COLORS.len()].to_string() };
-        self.spaces.push(Space { id, name, color, active: None });
+        self.spaces.push(Space { id, name, color, active: None, profile: None });
         if n == 0 {
             self.space = id;
         }
@@ -1881,10 +2333,17 @@ impl Browser {
         id
     }
 
-    /// A space's tabs in sidebar order: pinned first, then today.
+    /// A space's tabs in sidebar order: pinned first, then today. Not its agent tabs.
     fn space_order(&self, space: SpaceId) -> Vec<TabId> {
-        let section = |pinned: bool| self.tabs.iter().filter(move |t| t.space == space && t.pin.is_some() == pinned).map(|t| t.id);
+        let section = |pinned: bool| {
+            self.tabs.iter().filter(move |t| t.space == space && t.owner.is_none() && t.pin.is_some() == pinned).map(|t| t.id)
+        };
         section(true).chain(section(false)).collect()
+    }
+
+    /// A space's agent tabs (its Agent group), oldest first.
+    fn agent_group(&self, space: SpaceId) -> Vec<TabId> {
+        self.tabs.iter().filter(|t| t.space == space && t.owner.is_some()).map(|t| t.id).collect()
     }
 
     fn space_mut(&mut self, id: SpaceId) -> Option<&mut Space> {
@@ -2089,11 +2548,17 @@ impl Browser {
         }
         // A new address is a visit; otherwise the title or icon may have arrived since.
         let page = tab.page();
-        if tab.url != tab.recorded_url && !tab.crashed {
+        let new_visit = tab.url != tab.recorded_url && !tab.crashed;
+        if new_visit {
             tab.recorded_url = tab.url.clone();
-            self.library.record_visit(page, now_secs());
-        } else {
-            self.library.update_page(&page);
+        }
+        // The sign-in tab's addresses carry sign-in codes: never in history.
+        if !self.agent.is_signin_tab(id) {
+            if new_visit {
+                self.library.record_visit(page, now_secs());
+            } else {
+                self.library.update_page(&page);
+            }
         }
         if self.active == Some(id) {
             self.update_window_title();
@@ -2197,6 +2662,9 @@ impl Browser {
                 let on = !self.fullscreen;
                 self.set_fullscreen(on);
             }
+            Command::ToggleAgent => self.toggle_agent(),
+            Command::AskSelection => self.ask_selection(),
+            Command::StopAgent => self.agent_escape(),
         }
     }
 
@@ -2209,6 +2677,13 @@ impl Browser {
             self.close_command_bar(false);
             self.flush_ui_state();
         }
+        // Back after a notification that couldn't be clicked (a flashing taskbar button, a
+        // bouncing Dock icon): show that task.
+        if let Some(task) = self.agent.attention.take() {
+            self.on_notification_click(task);
+            self.flush_ui_state();
+            return;
+        }
         self.focus_content();
     }
 
@@ -2220,7 +2695,10 @@ impl Browser {
             return;
         }
         let Some(tab) = self.active.and_then(|id| self.tab(id)) else { return };
-        if let Some(v) = &tab.view {
+        let (id, view) = (tab.id, tab.view.clone());
+        if let Some(v) = view {
+            // Not the user clicking into the page (see `on_tab_focused_for_agent`).
+            self.note_focus_by_us(id);
             v.focus();
         }
     }
@@ -2237,9 +2715,10 @@ impl Browser {
         if self.fullscreen {
             return rc;
         }
-        let m = self.host.scale(CARD_MARGIN_DIP);
-        let left = if self.sidebar_docked { self.sidebar_width() } else { m };
-        Rect { left, top: m, right: rc.right - m, bottom: rc.bottom - m }
+        let left = if self.sidebar_docked { self.sidebar_width() } else { self.host.scale(RAIL_DIP) };
+        // Below the strip along the top that resizes the window.
+        let top = self.host.scale(self.sidebar_top_dip());
+        Rect { left, top, right: rc.right, bottom: rc.bottom }
     }
 
     /// The two card panes, in window client coordinates. The second is empty unless a split
@@ -2263,6 +2742,23 @@ impl Browser {
         ]
     }
 
+    /// The card the agent panel and the window buttons are in: the split's second card when one
+    /// shows, otherwise the only one.
+    fn last_pane(&self) -> usize {
+        usize::from(self.split_shown().is_some() && !self.fullscreen)
+    }
+
+    /// How much of the last card the agent panel takes (none while closed or in full screen).
+    fn agent_panel_width(&self) -> i32 {
+        if self.agent.open && !self.fullscreen {
+            let pane = self.pane_rects()[self.last_pane()];
+            // Leaves the page at least a little room in a narrow window.
+            self.host.scale(AGENT_PANEL_DIP).min((pane.width() - self.host.scale(200)).max(0))
+        } else {
+            0
+        }
+    }
+
     /// Height of the toolbar at the top of each card; none in full screen.
     fn toolbar_height(&self) -> i32 {
         if self.fullscreen { 0 } else { self.host.scale(TOOLBAR_HEIGHT_DIP) }
@@ -2272,11 +2768,16 @@ impl Browser {
     /// sidebar is about to hide, the page already has the wider size (the card clips it until
     /// then).
     fn tab_bounds(&self, id: TabId) -> Rect {
-        let r = self.pane_rects()[self.pane_index(id)];
+        let pane = self.pane_index(id);
+        let r = self.pane_rects()[pane];
         let top = self.toolbar_height().min(r.height().max(0));
         let mut b = Rect { left: 0, top, right: r.right - r.left, bottom: r.bottom - r.top };
+        // The agent panel takes the right side of the last card.
+        if pane == self.last_pane() {
+            b.right -= self.agent_panel_width();
+        }
         if self.hide_pending.is_some() && self.sidebar_docked && !self.fullscreen && self.split_shown().is_none() {
-            b.right += self.sidebar_width() - self.host.scale(CARD_MARGIN_DIP);
+            b.right += self.sidebar_width() - self.host.scale(RAIL_DIP);
         }
         b
     }
@@ -2428,6 +2929,7 @@ impl Browser {
             }
         }
         self.host.move_panes(rects, split_pane_change, sidebar);
+        self.place_agent();
         let size = (sidebar.width(), sidebar.height());
         if size != self.sidebar_size {
             if let Some(ui) = &self.ui {
@@ -2489,7 +2991,7 @@ impl Browser {
     /// left edge while the sidebar is hidden slides it out.
     pub fn on_mouse_move(&mut self, x: i32) {
         let hidden = !self.sidebar_docked && !self.peek && !self.fullscreen;
-        if hidden && self.peek_armed && x < self.host.scale(CARD_MARGIN_DIP) {
+        if hidden && self.peek_armed && x < self.host.scale(RAIL_DIP) {
             self.set_peek(true);
             self.flush_ui_state();
         }
@@ -2522,7 +3024,7 @@ impl Browser {
             }
         } else if !self.peek_armed {
             // Re-arm once the cursor is away from the left edge.
-            let near_edge = x < 2 * self.host.scale(CARD_MARGIN_DIP) && y >= 0 && y < rc.bottom && x >= 0;
+            let near_edge = x < 2 * self.host.scale(RAIL_DIP) && y >= 0 && y < rc.bottom && x >= 0;
             self.peek_armed = !near_edge;
         }
 
@@ -2537,7 +3039,7 @@ impl Browser {
 
     pub fn on_move(&mut self) {
         // Keeps dropdowns, tooltips and IME windows positioned correctly.
-        for v in [&self.ui, &self.command].into_iter().chain(&self.toolbars).flatten() {
+        for v in [&self.ui, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
             v.notify_parent_moved();
         }
         for id in self.visible_tabs() {
@@ -2548,6 +3050,7 @@ impl Browser {
         if self.command_shown {
             self.place_command_bar();
         }
+        self.place_agent();
     }
 
     fn update_window_title(&self) {
@@ -2602,10 +3105,16 @@ impl Browser {
             TIMER_SUSPEND => {
                 self.suspend_idle_tabs();
                 self.archive_idle_tabs();
+                self.close_finished_agent_tabs();
             }
             TIMER_PEEK => self.peek_tick(),
             TIMER_SESSION => {
+                if self.archived_flash.is_some_and(|(_, at)| at.elapsed() >= ARCHIVED_FLASH) {
+                    self.archived_flash = None;
+                    self.ui_dirty = true;
+                }
                 self.save_session();
+                self.agent.save_chats(false);
                 if self.library.dirty && self.library_saved_at.elapsed() >= LIBRARY_SAVE_EVERY {
                     session::save_library(&mut self.library);
                     self.library_saved_at = Instant::now();
@@ -2624,6 +3133,9 @@ impl Browser {
                 log("tab swap: the incoming tab never said it had drawn; taking the outgoing one away");
                 self.finish_swap();
             }
+            TIMER_AGENT => self.agent_tick(),
+            voice_run::TIMER_VOICE => self.voice_tick(),
+            agent_run::TIMER_ROUTINES => self.routines_tick(),
             _ => {}
         }
         // Called straight from the timer, outside the event queue.
@@ -2632,61 +3144,110 @@ impl Browser {
 
     fn suspend_idle_tabs(&mut self) {
         let now = Instant::now();
-        let mut visible = self.visible_tabs();
-        visible.extend(self.retiring.iter().map(|r| r.id));
-        let suspend_after = self.suspend_after;
-        for tab in &mut self.tabs {
-            let idle = now.duration_since(tab.last_active) >= suspend_after;
-            if visible.contains(&tab.id) || tab.suspended || tab.suspending || !idle {
-                continue;
-            }
+        let mut keep = self.visible_tabs();
+        keep.extend(self.retiring.iter().map(|r| r.id));
+        // A task's tabs keep running while it works in them.
+        keep.extend(self.agent.held_tabs());
+        for id in suspendable(&self.tabs, now, self.suspend_after, &keep) {
+            let Some(tab) = self.tab_mut(id) else { continue };
             let Some(v) = &tab.view else { continue };
-            tab.suspending = v.try_suspend(tab.id);
+            tab.suspending = v.try_suspend(id);
+        }
+    }
+
+    /// Agent tabs whose task ended `AGENT_TAB_LINGER` ago close quietly (unless a task works in
+    /// them again, or the user is looking at one: it goes once they look away).
+    fn close_finished_agent_tabs(&mut self) {
+        let mut keep = self.visible_tabs();
+        keep.extend(self.agent.held_tabs());
+        for id in expired_agent_tabs(&self.tabs, Instant::now(), &keep) {
+            self.remove_tab(id, false);
+        }
+    }
+
+    /// Keep tabs a task holds rendering while they're off screen: shown, but placed just
+    /// outside their card (like the closed agent panel), at least `PARK_MIN_DIP` big, at the
+    /// normal memory level. Chromium (and WebKit) then treat the page as visible, so it keeps
+    /// painting, running timers and answering screenshots. Tabs a task let go of go back to
+    /// being hidden.
+    pub(super) fn park_agent_tabs(&mut self) {
+        if self.minimized {
+            return;
+        }
+        let held = self.agent.held_tabs();
+        let mut shown = self.visible_tabs();
+        shown.extend(self.retiring.iter().map(|r| r.id));
+        let (park, unpark) = park_changes(&self.tabs, &held, &shown, |t| t.view.is_some());
+        for id in park {
+            let b = self.park_bounds(id);
+            let Some(tab) = self.tab_mut(id) else { continue };
+            let Some(v) = tab.view.clone() else { continue };
+            if tab.bounds != b {
+                v.set_bounds(b);
+                tab.bounds = b;
+            }
+            if !tab.parked {
+                tab.parked = true;
+                v.set_visible(true);
+                v.set_memory_target(true);
+            }
+        }
+        for id in unpark {
+            let on_screen = shown.contains(&id);
+            let Some(tab) = self.tab_mut(id) else { continue };
+            tab.parked = false;
+            if let Some(v) = tab.view.as_ref().filter(|_| !on_screen) {
+                v.set_visible(false);
+                v.set_memory_target(false);
+            }
+        }
+    }
+
+    /// Where a parked tab goes: just right of its card, the card's size but not smaller than
+    /// `PARK_MIN_DIP` (so pages lay out as for a real window).
+    fn park_bounds(&self, id: TabId) -> Rect {
+        let pane = self.pane_index(id);
+        let r = self.pane_rects()[pane];
+        let card = self.tab_bounds(id);
+        let (w, h) = (card.width().max(self.host.scale(PARK_MIN_DIP.0)), card.height().max(self.host.scale(PARK_MIN_DIP.1)));
+        let left = r.width().max(0) + 1;
+        Rect { left, top: card.top, right: left + w, bottom: card.top + h }
+    }
+
+    /// Open a tab for a background task: in its space's Agent group, behind the scenes, muted.
+    pub(super) fn open_agent_tab(&mut self, url: String, task: TaskId, space: SpaceId, profile: Option<ProfileId>) -> TabId {
+        let id = self.add_tab(url, String::new(), String::new(), false);
+        let tab = self.tabs.last_mut().expect("just added");
+        tab.loading = true;
+        tab.owner = Some(task);
+        tab.profile = profile;
+        tab.space = if self.spaces.iter().any(|s| s.id == space) { space } else { self.space };
+        self.ensure_webview(id);
+        id
+    }
+
+    /// "Keep this tab": an agent tab becomes one of today's tabs (top of the list).
+    fn keep_tab(&mut self, id: TabId) {
+        if self.tab(id).is_some_and(|t| t.owner.is_some()) {
+            self.move_tab(id, 0, Some(false));
         }
     }
 
     // ---------------------------------------------------------------- session
 
     fn session_json(&self) -> String {
-        let tab_index = |id: TabId| self.tabs.iter().position(|t| t.id == id);
-        let space_index = |id: SpaceId| self.spaces.iter().position(|s| s.id == id).unwrap_or(0);
-        let tabs: Vec<Value> = self
-            .tabs
-            .iter()
-            .map(|t| {
-                let url = t.pending_url.as_deref().filter(|_| t.view.is_none()).unwrap_or(&t.url);
-                json!({
-                    "url": url,
-                    "title": if t.crashed { "" } else { t.title.as_str() },
-                    "favicon": t.favicon,
-                    "space": space_index(t.space),
-                    "pin": t.pin.as_ref().map(|p| json!({ "url": p.url, "title": p.title, "favicon": p.favicon })),
-                    "lastUsed": t.last_used,
-                })
-            })
-            .collect();
-        let spaces: Vec<Value> = self
-            .spaces
-            .iter()
-            .map(|s| json!({ "name": s.name, "color": s.color, "active": s.active.and_then(tab_index) }))
-            .collect();
-        let split_pair = self.split.and_then(|s| Some([tab_index(s.left)?, tab_index(s.right)?]));
+        // Agent tabs and tabs in temporary profiles aren't saved: a task doesn't outlive the
+        // browser, and a temporary profile's sign-ins are gone with it.
+        let mut v = session_value(&self.tabs, &self.spaces, self.split, self.space, &self.profiles);
         // The window's normal (not maximized or full screen) place.
         let (r, maximized) = self.host.placement();
-        json!({
-            "version": 2,
-            "tabs": tabs,
-            "spaces": spaces,
-            "space": space_index(self.space),
-            "split": split_pair,
-            "sidebarWidth": self.sidebar_width_dip,
-            "sidebarDocked": self.sidebar_docked,
-            "window": {
-                "rect": [r.left, r.top, r.right, r.bottom],
-                "maximized": maximized || self.maximized,
-            },
-        })
-        .to_string()
+        v["sidebarWidth"] = json!(self.sidebar_width_dip);
+        v["sidebarDocked"] = json!(self.sidebar_docked);
+        v["window"] = json!({
+            "rect": [r.left, r.top, r.right, r.bottom],
+            "maximized": maximized || self.maximized,
+        });
+        v.to_string()
     }
 
     fn save_session(&mut self) {
@@ -2706,7 +3267,7 @@ impl Browser {
                 v.close();
             }
         }
-        for v in [&self.ui, &self.command].into_iter().chain(&self.toolbars).flatten() {
+        for v in [&self.ui, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
             v.close();
         }
     }
@@ -2739,7 +3300,150 @@ fn fatal(msg: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rect, parse_rgb, rounded_corners};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        Rect, Space, Split, Tab, TabId, agent_run::AGENT_TAB_LINGER, expired_agent_tabs, forget_profile, idle_tabs, park_changes, parse_rgb,
+        profiles::Profiles, rounded_corners, saved_tabs, session_value, suspendable,
+    };
+    use crate::session;
+
+    /// Tabs 1..=n in space 1, last used and active `idle` ago.
+    fn tabs(n: TabId, idle: Duration) -> Vec<Tab> {
+        let then = Instant::now() - idle;
+        (1..=n)
+            .map(|id| {
+                let mut t = Tab::new(id, format!("https://example.com/{id}"), String::new(), String::new(), false, 1);
+                t.last_active = then;
+                t.last_used = super::now_secs() - idle.as_secs();
+                t
+            })
+            .collect()
+    }
+
+    #[test]
+    fn agent_tabs_skip_the_archive_and_freezing_while_their_task_works() {
+        let hour = Duration::from_secs(3600);
+        let mut all = tabs(4, 13 * hour);
+        // 3 is an agent tab; 2 is a tab a task works in (a foreground task, the user's tab).
+        all[2].owner = Some(7);
+        let held = [2, 3];
+        let now = super::now_secs();
+        assert_eq!(idle_tabs(&all, now, 12 * 3600, &held), vec![1, 4], "agent tabs close on their own, never to the archive");
+        assert_eq!(suspendable(&all, Instant::now(), Duration::from_secs(300), &held), vec![1, 4]);
+        // Once the task is done, the user's tab is like any other; the agent tab still isn't archived.
+        assert_eq!(idle_tabs(&all, now, 12 * 3600, &[]), vec![1, 2, 4]);
+        assert_eq!(suspendable(&all, Instant::now(), Duration::from_secs(300), &[]), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn agent_tabs_close_a_while_after_their_task_ends() {
+        let mut all = tabs(3, Duration::ZERO);
+        let now = Instant::now();
+        all[0].owner = Some(1);
+        all[1].owner = Some(1);
+        assert!(expired_agent_tabs(&all, now, &[]).is_empty(), "not while the task runs (no time set)");
+        all[0].agent_until = Some(now + AGENT_TAB_LINGER);
+        all[1].agent_until = Some(now - Duration::from_secs(1));
+        assert_eq!(expired_agent_tabs(&all, now, &[]), vec![2]);
+        assert!(expired_agent_tabs(&all, now, &[2]).is_empty(), "not while it's on screen, or a task works in it again");
+        assert_eq!(expired_agent_tabs(&all, now + AGENT_TAB_LINGER, &[]), vec![1, 2]);
+        // Kept: the user's now.
+        all[1].owner = None;
+        assert!(expired_agent_tabs(&all, now, &[]).is_empty());
+    }
+
+    #[test]
+    fn agent_tabs_arent_saved_with_the_session() {
+        let mut all = tabs(4, Duration::ZERO);
+        all[1].owner = Some(3);
+        let p = Profiles::default();
+        let ids: Vec<TabId> = saved_tabs(&all, &p).iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 3, 4], "indices in session.json count only these");
+        all[1].owner = None;
+        assert_eq!(saved_tabs(&all, &p).len(), 4, "a kept tab is saved");
+    }
+
+    fn space(id: u32, active: Option<TabId>, profile: Option<u32>) -> Space {
+        Space { id, name: format!("S{id}"), color: "#5b6cf0".into(), active, profile }
+    }
+
+    #[test]
+    fn tabs_in_temporary_profiles_arent_saved() {
+        let mut p = Profiles::default();
+        let work = p.add("Work").unwrap();
+        let temp = p.add_temporary(None);
+        let mut all = tabs(4, Duration::ZERO);
+        all[0].profile = Some(work);
+        all[1].profile = Some(temp);
+        all[2].owner = Some(1);
+        let ids: Vec<TabId> = saved_tabs(&all, &p).iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 4]);
+    }
+
+    #[test]
+    fn session_round_trip_with_profiles() {
+        let mut p = Profiles::default();
+        let work = p.add("Work").unwrap();
+        let japan = p.add("Japan").unwrap();
+        let temp = p.add_temporary(Some(1));
+        let mut all = tabs(5, Duration::ZERO);
+        all[0].profile = Some(work);
+        all[1].profile = Some(temp);
+        all[3].space = 2;
+        all[3].profile = Some(japan);
+        all[4].space = 2;
+        // Space 1 opens new tabs in Work and was showing the temporary tab; space 2 in main.
+        let spaces = vec![space(1, Some(2), Some(work)), space(2, Some(4), None)];
+        let v = session_value(&all, &spaces, Some(Split { left: 1, right: 3 }), 2, &p);
+        let s = session::parse(&v.to_string()).unwrap();
+        let got: Vec<(&str, Option<u32>, usize)> = s.tabs.iter().map(|t| (t.page.url.as_str(), t.profile, t.space)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("https://example.com/1", Some(work), 0),
+                ("https://example.com/3", None, 0),
+                ("https://example.com/4", Some(japan), 1),
+                ("https://example.com/5", None, 1),
+            ],
+            "the temporary tab is left out"
+        );
+        assert_eq!(s.spaces.iter().map(|sp| (sp.active, sp.profile)).collect::<Vec<_>>(), vec![(None, Some(work)), (Some(2), None)]);
+        assert_eq!(s.split, Some((0, 1)));
+        assert_eq!(s.space, 1);
+        assert_eq!(s.profiles.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), vec!["Work", "Japan"]);
+        // And back: the same profiles, and new ids still never clash.
+        let mut back = Profiles::from_saved(&s.profiles, s.next_profile);
+        assert_eq!(back.get(work), p.get(work));
+        assert!(back.add("Later").unwrap() > temp);
+    }
+
+    #[test]
+    fn deleting_a_profile_closes_its_tabs_and_clears_space_defaults() {
+        let mut all = tabs(4, Duration::ZERO);
+        all[1].profile = Some(7);
+        all[2].profile = Some(8);
+        all[3].profile = Some(7);
+        all[3].space = 2;
+        let mut spaces = vec![space(1, None, Some(7)), space(2, None, Some(8))];
+        assert_eq!(forget_profile(&all, &mut spaces, 7), vec![2, 4], "in every space");
+        assert_eq!(spaces.iter().map(|s| s.profile).collect::<Vec<_>>(), vec![None, Some(8)]);
+    }
+
+    #[test]
+    fn held_tabs_off_screen_are_parked_and_let_go_after() {
+        let mut all = tabs(5, Duration::ZERO);
+        // Tab 5's webview is still starting: nothing to park yet.
+        let has_view = |t: &Tab| t.id != 5;
+        // 1 is on screen; 2, 3 and 5 are held by tasks.
+        assert_eq!(park_changes(&all, &[1, 2, 3, 5], &[1], has_view), (vec![2, 3], vec![]));
+        all[1].parked = true;
+        all[2].parked = true;
+        // 2's task let go of it: hidden again. 3 still parked.
+        assert_eq!(park_changes(&all, &[3], &[1], has_view), (vec![3], vec![2]));
+        // The user looked at 3: shown normally, not parked.
+        assert_eq!(park_changes(&all, &[3], &[3], has_view), (vec![], vec![2, 3]));
+    }
 
     #[test]
     fn reads_page_background_colors() {

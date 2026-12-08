@@ -1,0 +1,147 @@
+/* Shared design tokens for the browser's own pages (sidebar, toolbar, command bar, new tab).
+   Neutral greys, white surfaces, 1px borders, Inter. Radii: 6 small, 10 controls, 12 cards,
+   16 big containers, full for chips. The agent's one colour is a lavender-to-sky gradient,
+   used only where the agent is acting (its tab's ring, the progress line, "Needs you").
+   Colours the host paints before a page draws live in src/theme.rs and must match:
+   --strip (sidebar), --bar (toolbar), --page (new tab page), --raised (command bar). */
+
+/* Inter, latin subset (fonts/OFL.txt). Characters outside it (⌘ ⌃ ↵ …) fall back to the system font. */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: block;
+  src: url("fonts/Inter-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  --strip: #fafafa;
+  --page: #ffffff;
+  --bar: #ffffff;
+  --raised: #ffffff;
+  --text: #0a0a0a;
+  --text-soft: #404040;
+  --muted: #737373;
+  --faint: #a3a3a3;
+  --hover: rgba(0, 0, 0, 0.04);
+  --pressed: rgba(0, 0, 0, 0.065);
+  --field: #f5f5f5;
+  --field-hover: #efefef;
+  --line: #e5e5e5;
+  --line-strong: #d4d4d4;
+  --line-soft: #ececec;
+  --tab-active: #efefef;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 4px 14px -2px rgba(0, 0, 0, 0.07), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --float-shadow: 0 0 0 1px var(--line), 0 16px 40px -10px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.04);
+  --accent: #2563eb;
+  --close-hover: #c42b1c;
+  --ink: #000000;
+  --on-ink: #ffffff;
+  --send-off: #a3a3a3;
+  --grad: linear-gradient(120deg, #c9a6f5 0%, #9ca9f2 45%, #74c4f3 100%);
+  --grad-a: #c9a6f5;
+  --grad-b: #74c4f3;
+  --r-s: 6px;
+  --r: 10px;
+  --r-l: 12px;
+  --r-xl: 16px;
+  --t-xs: 12px;
+  --t-s: 13px;
+  --t: 14px;
+  --t-l: 22px;
+  --ui: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --display: "Inter", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --strip: #0f0f0f;
+    --page: #0a0a0a;
+    --bar: #0a0a0a;
+    --raised: #171717;
+    --text: #fafafa;
+    --text-soft: #d4d4d4;
+    --muted: #a3a3a3;
+    --faint: #6b6b6b;
+    --hover: rgba(255, 255, 255, 0.05);
+    --pressed: rgba(255, 255, 255, 0.085);
+    --field: #1a1a1a;
+    --field-hover: #212121;
+    --line: #262626;
+    --line-strong: #333333;
+    --line-soft: #1f1f1f;
+    --tab-active: #1f1f1f;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.5);
+    --shadow-md: 0 6px 18px -4px rgba(0, 0, 0, 0.6);
+    --float-shadow: 0 0 0 1px var(--line), 0 18px 44px -10px rgba(0, 0, 0, 0.8);
+    --accent: #60a5fa;
+    --ink: #fafafa;
+    --on-ink: #0a0a0a;
+    --send-off: #404040;
+    color-scheme: dark;
+  }
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  color: var(--text);
+  font: var(--t)/1.4 var(--ui);
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "cv11", "ss03";
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  background: none;
+  padding: 0;
+  outline: none;
+  cursor: default;
+}
+input, textarea { font: inherit; color: inherit; }
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+input:focus-visible, textarea:focus-visible { outline: none; }
+
+svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* A key on the keyboard: Ctrl, K, Enter. */
+kbd {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: var(--r-s);
+  background: var(--raised);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--muted);
+  font: 500 11px/1 var(--ui);
+}
+
+.num { font-variant-numeric: tabular-nums; }
+
+/* Looping agent animations: honour reduced motion. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+}

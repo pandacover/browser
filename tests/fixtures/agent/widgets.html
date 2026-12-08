@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Widgets</title>
+<style>
+  html { scroll-behavior: smooth; }
+  body { margin: 0; font: 14px/1.4 sans-serif; }
+  .row { padding: 6px 16px; }
+  #spacer { height: 2600px; }
+  #same { width: 320px; height: 110px; border: 4px solid #ccc; padding: 3px; }
+  #cross { width: 200px; height: 50px; }
+  #editor { border: 1px solid #999; min-height: 36px; padding: 4px; }
+</style>
+</head>
+<body>
+<h1>Widgets</h1>
+<fancy-card id="card"><p>Slotted text</p></fancy-card>
+<div class="row">
+  <iframe id="same" title="Same frame" src="frame-same.html"></iframe>
+  <iframe id="cross" title="Cross frame" src="__CROSS_ORIGIN__/frame-cross.html"></iframe>
+</div>
+<div class="row"><label for="react">Your name</label> <input id="react" autocomplete="off"> <span id="mirror">Hello, </span></div>
+<div class="row">
+  <label for="size">Size</label>
+  <select id="size"><option value="s">Small</option><option value="m">Medium</option><option value="l" disabled>Large</option></select>
+</div>
+<div class="row"><div id="editor" contenteditable="true" aria-label="Notes editor"><p>Old note</p></div></div>
+<form id="search" class="row"><input id="q" name="q" aria-label="Search query"> <button id="searchbtn">Search</button></form>
+<div class="row"><textarea id="ta" aria-label="Comment"></textarea></div>
+<div class="row">
+  <input type="checkbox" id="agree"><label for="agree">I agree</label>
+  <span role="button" tabindex="0" id="rb">Role button</span>
+  <div id="od" onclick="window.__odClicks++" style="cursor:pointer;display:inline-block">Clickable div</div>
+  <a id="anchor" href="#section2">Jump to section 2</a>
+</div>
+<details id="det"><summary>More options</summary><p>DETAILS-BODY</p></details>
+<div class="row">
+  <button id="h1" style="display:none">HIDDEN-BTN-DISPLAY</button>
+  <button id="h2" style="visibility:hidden">HIDDEN-BTN-VIS</button>
+  <div aria-hidden="true"><button id="h3">HIDDEN-BTN-ARIA</button></div>
+  <button hidden id="h4">HIDDEN-BTN-ATTR</button>
+  <span style="display:inline-block;width:0;height:0;overflow:hidden"><button id="h5">HIDDEN-BTN-ZERO</button></span>
+</div>
+<div id="spacer"></div>
+<h2 id="section2">Section 2</h2>
+<p class="row"><button id="bottom">Bottom button</button> <button id="removable">Removable</button></p>
+<script>
+  window.__odClicks = 0;
+  window.__bottomClicks = 0;
+  window.__searchSubmits = 0;
+  window.__events = [];
+  for (const type of ["pointerover", "pointerdown", "mousedown", "focus", "pointerup", "mouseup", "click", "beforeinput", "input", "change", "keydown", "keypress", "keyup", "submit"]) {
+    document.addEventListener(type, (e) => {
+      window.__events.push({ type, id: e.target && e.target.id || "", x: e.clientX, y: e.clientY, key: e.key, keyCode: e.keyCode, trusted: e.isTrusted });
+    }, true);
+  }
+  document.getElementById("bottom").addEventListener("click", () => window.__bottomClicks++);
+  document.getElementById("search").addEventListener("submit", (e) => { e.preventDefault(); window.__searchSubmits++; });
+
+  // An open shadow root with a slot.
+  customElements.define("fancy-card", class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: "open" });
+      const h = document.createElement("h3"); h.textContent = "Shadow title";
+      const slot = document.createElement("slot");
+      const b = document.createElement("button"); b.id = "shadowbtn"; b.textContent = "Shadow action";
+      b.addEventListener("click", () => { window.__shadowClicks = (window.__shadowClicks || 0) + 1; });
+      root.append(h, slot, b);
+    }
+  });
+
+  // A React-style controlled input: React's value tracker shadows `value` on the element, so a
+  // plain `el.value = x` followed by an input event looks like "no change" and is ignored.
+  // Only the prototype's native setter gets through.
+  (function () {
+    const input = document.getElementById("react");
+    const native = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+    let tracked = "", state = "";
+    Object.defineProperty(input, "value", {
+      configurable: true,
+      get() { return native.get.call(this); },
+      set(v) { tracked = String(v); native.set.call(this, v); },
+    });
+    const render = () => { document.getElementById("mirror").textContent = "Hello, " + state; input.value = state; };
+    input.addEventListener("input", () => {
+      const now = native.get.call(input);
+      if (now === tracked) return;
+      tracked = now;
+      state = now;
+      render();
+    });
+  })();
+</script>
+</body>
+</html>

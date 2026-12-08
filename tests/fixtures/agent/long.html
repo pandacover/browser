@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Long</title></head>
+<body>
+<h1>Long page</h1>
+<div id="box"></div>
+<script>
+  // About 300,000 characters of text, with a button every 10 paragraphs (600 in all).
+  const box = document.getElementById("box");
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < 6000; i++) {
+    const p = document.createElement("p");
+    p.textContent = `P${i} ` + "lorem ipsum dolor sit amet ".repeat(1).padEnd(44, "·");
+    frag.append(p);
+    if (i % 10 === 9) { const b = document.createElement("button"); b.textContent = "B" + (i + 1) / 10; frag.append(b); }
+  }
+  box.append(frag);
+</script>
+</body></html>

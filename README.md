@@ -2,11 +2,16 @@
 
 A lightweight browser for Windows and macOS: a small native Rust shell around the system's
 web engine, Microsoft Edge WebView2 on Windows and WebKit (Safari's engine) on macOS. Tabs live
-in a vertical sidebar written in HTML/CSS, and the page sits as a card beside it, in a
-window with no standard title bar. A toolbar across the top of the card holds the sidebar
+in a vertical sidebar written in HTML/CSS, and the page sits flush beside it, in a
+window with no standard title bar. A toolbar across the top of the page holds the sidebar
 button, back, forward, reload, the omnibox (the page's address, with copy link inside it), the
-bookmark star beside it, an extensions button (a placeholder for now) and the window buttons.
+bookmark star beside it, Split, the **Agent** button and the window buttons.
 The sidebar's title is the current space, a selector for switching spaces. (It has no product name yet; the UI deliberately shows none.)
+
+An **agent** is built in: ask it in the panel (Ctrl+J), from the command bar or on the new tab
+page, and it reads your tabs and acts in them (opens, reads, clicks, types, organizes tabs and
+spaces), asking first before anything risky. It runs on your own Anthropic or OpenAI key, or
+your ChatGPT plan. See [The agent](#the-agent).
 
 Arc-style tab handling: **spaces** (separate sets of tabs, each with a name and color),
 **pinned tabs** above a line and **today tabs** below it, today tabs left unseen for 12 hours
@@ -40,20 +45,41 @@ cargo run
 |---|---|
 | `src/main.rs` | Picks the platform and starts it |
 | `src/browser.rs` | The browser itself, the same on both systems: tabs, spaces, pinning, archiving, split view, layout and the sidebar slide, UI messaging, tab sleeping, fullscreen. Everything native goes through `platform::Host` (the window, its panes, timers) and `platform::View` (one webview) |
+| `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop); `agent_run/connections.rs`: connected MCP servers in a chat and the Tools and connections view; `agent_run/sign_in.rs`: filling saved sign-ins, codes and cards, their questions and the Sign-ins view |
+| `src/browser/entry.rs` | Ways into the agent from a page: the selection pill and its quick actions (through `ui/page-entry.js`), Ctrl+Shift+J, the page's context menu (Windows) and the toolbar's page button |
+| `src/browser/profiles.rs` | Profiles (separate sign-ins per tab): the list, name and colour rules, which profile a new tab gets, the agent's `profile` parameter (unit tested); `profiles_run.rs` connects them to tabs, the sidebar's menus, the command bar and the agent |
+| `src/browser/page_kind.rs` | What the page button knows about a page (Gmail threads for now; site skills plug in here) |
+| `src/browser/context.rs` | What a message points at besides its words (`@` mentions of tabs, spaces and bookmarks; a selection, link, image or item from a page) and the blocks the model gets for them, and the recent-history block |
+| `src/voice/` | Voice: the dictation state machine over a `Recognizer` trait (`mod.rs`, unit tested), SAPI on Windows (`win.rs`), the Speech framework and AVFAudio on macOS (`mac.rs`); `src/browser/voice_run.rs` connects it to the hotkey, the pages and the agent; `ui/dictation.js` fills the field. `macos/Info.plist` (embedded by build.rs) holds the reasons macOS shows for the microphone and speech recognition |
+| `src/outside/`, `src/browser/outside.rs` | Other apps using the browser (spec 21): the local channel (a named pipe, `channel_win.rs`; a Unix socket, `channel_unix.rs`), its line protocol, the server and the broker (approval, Allow once, rate limit), `clients.json`, the tools apps get, `browser --mcp` (an MCP server on stdio relaying to the running browser) and `browser --task`; `src/browser/outside.rs` runs apps' calls as tasks |
+| `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
+| `src/browser/files.rs` | The agent's files in the browser: saving, listing and reading files, uploading into a page's file input, the downloads it causes, the panel's outputs and shared folders |
+| `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
+| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), quick actions on selected text (`quick.rs`), Sign in with ChatGPT and other OAuth sign-ins (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), trimming long conversations (`trim.rs`), saved chats (`chats.rs`), memory (`memory.rs`), MCP servers (`mcp/`: protocol, stdio and HTTP transports, sign-in, the manager), Gmail and Calendar (`google/`: the built-in connector, its API calls, batches, quota and undo), the places it may keep and read files and the checks on paths (`files.rs`, unit tested), saved sign-ins and cards (`vault/`: exact-origin matching, when each may be used, the activity log, 6-digit codes, CSV import, Windows Hello and Touch ID; unit tested) |
 | `src/library.rs` | History, bookmarks and archived tabs, and the search over them (unit tested) |
+| `src/prompts.rs` | Saved prompts (`prompts.json`): saving, renaming, most recently used first, sharing as text |
+| `src/agent/routines.rs` | Routines (`routines.json`): schedules in local time across daylight saving and time zone moves, what's due (missed runs once, two at a time, the 15-minute floor), Needs attention, page-change checks, each routine's notes (`memory/routines/`) — no browser, unit tested; `src/browser/agent_run/routines.rs` runs them as unattended background tasks, checks pages in hidden agent tabs and answers the Routines view |
+| `src/win/login.rs`, `src/mac/login.rs` | Start at login for routines: the `Run` registry value and the notification-area icon (Windows), `SMAppService` (macOS) |
 | `src/session.rs` | Profile folder; saving and restoring spaces, tabs, the split, sidebar and window placement; where the library is kept |
 | `src/theme.rs` | Light/dark palette shared with the CSS |
 | `src/win/mod.rs` | Windows: Win32 window and message loop, WebView2 setup and events, keyboard shortcuts |
 | `src/win/frame.rs` | Windows: custom window frame (no title bar), hit-testing, the child "panes" that hold webviews, the command bar's popup window |
+| `src/win/files.rs`, `src/mac/files.rs` | Downloads in tabs, the Downloads folder, the folder picker, opening a file or showing it in its folder |
 | `src/mac/mod.rs` | macOS: the window (tao), WebKit webviews (wry), pane views, the menu bar and its shortcuts (muda), timers |
 | `build.rs`, `app.manifest` | Embeds the Windows app manifest (OS compatibility, DPI awareness, modern dialogs) |
 | `ui/chrome.html` `.css` `.js` | Sidebar: the space selector (its title), pinned and today tabs with their hover buttons, tab and space menus, space dots, archive button (its own webview, at `https://browser.ui/` on Windows and `browser://ui/` on macOS) |
-| `ui/toolbar.html` `.css` `.js` | The toolbar across the top of a page card: the sidebar button (first card), back, forward, reload, the omnibox with copy link, the bookmark star, the extensions placeholder, the window buttons (last card). One webview per card (two in split view), each showing the tab in its card |
-| `ui/command.html` `.css` `.js` | Command bar (Ctrl+T / Ctrl+L): address or search, open tabs, bookmarks and history; also the archive search |
+| `ui/toolbar.html` `.css` `.js` | The toolbar across the top of a page card: the sidebar button (first card), back, forward, reload, the omnibox with copy link, the bookmark star, Split, the Agent button and the window buttons (last card). One webview per card (two in split view), each showing the tab in its card |
+| `ui/command.html` `.css` `.js` | Command bar (Ctrl+T / Ctrl+L): address or search, ask the agent, open tabs, actions, bookmarks and history; also the archive search |
 | `ui/address.js` | Turns typed text into a URL or search |
-| `ui/newtab.html` | New tab page (a quiet clock and date) |
+| `ui/composer.js` `.css` | The composer's `/` (saved prompts) and `@` (mentions) menus and mention chips, shared by the agent panel, the command bar and the new tab page |
+| `ui/newtab.html` | New tab page: "Where to next?", one box to ask the agent or go to a site, and a few recent sites |
+| `ui/agent.html` `.css` `.js` | The agent: the panel beside the page, and the dock over the page while it works with the panel closed (one page, two modes) |
+| `ui/agent-page.js` | Injected into web pages for the agent: reads the page, finds and locates elements, types, scrolls, and draws the working highlight (the ring on what it acts on, the reading sweep, the edge glow) |
+| `ui/page-entry.js` | Injected into web pages once they load: reports the selection and draws the selection pill and the quick-action card (closed shadow root) |
+| `ui/tokens.css`, `ui/fonts/` | Shared colors, type and spacing for every UI page; Inter (OFL), bundled |
+| `ui/prototype/agent-native.html` | The design prototype the UI follows |
 | `ui/mac-host.js` | macOS: gives the UI pages the `chrome.webview` object they use on Windows, over wry's IPC |
-| `tests/` | `address.test.js` (unit), `ui.mjs` (sidebar, toolbar and command bar pages, headless, fake host), `e2e.mjs` (drives the real browser, Windows) |
+| `tests/` | `address.test.js` (unit), `ui.mjs` (sidebar, toolbar, command bar, new tab and agent pages, headless, fake host), `agent-page.mjs` (the page script against `tests/fixtures/agent/`, headless), `e2e.mjs` (drives the real browser, Windows); `fixtures/mcp/server.mjs`, a fake MCP server, and `fixtures/google/server.mjs`, a fake Gmail, Calendar and Google sign-in, for `cargo test` |
 
 ### How it fits together
 
@@ -70,20 +96,25 @@ cargo run
   `navigate, back, forward, reload, stop, newTab, closeTab, activate, moveTab {id, to, pinned?}, reopenTab, toggleMute, focusContent, reloadUi`,
   `pin, unpin, resetPin, setPinHere, clearToday, openArchive, toggleBookmark, splitWith {id}, separate, toggleSplit`,
   `switchSpace, newSpace, renameSpace, spaceColor, deleteSpace, moveToSpace {id, space}`,
-  plus `openCommandBar, toggleSidebar, sidebarWidth, minimize, maximize, close, dragWindow` for the window.
-  Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark` (plus
+  `openInProfile {id, profile: id | "main" | "temporary"}, newProfile {name, id?}, renameProfile {profile, name}, profileColor {profile, color}, clearProfile {profile}, deleteProfile {profile}, spaceProfile {space, profile}` for profiles (errors come back as `{type: "profileError", text}`),
+  plus `openCommandBar, toggleSidebar, sidebarWidth, minimize, maximize, close, dragWindow` for the window,
+  and `search` (the search row), `askAboutTab {id}` and `agentSite {id, level}` for the agent.
+  Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark, toggleSplit, toggleAgent, pageItem` (plus
   `ready, toggleSidebar, minimize, maximize, close, dragWindow, reloadUi`), and gets
-  `{type: "state", tab, bookmarked, inactive, color, sidebarButton, windowButtons, sidebar, maximized}`
+  `{type: "state", tab, bookmarked, inactive, color, sidebarButton, windowButtons, sidebar, maximized, split, agent, running, pageItem}`
   for the tab in its card. The first card's toolbar has the sidebar button and the last one's
   (the right card in split view) the window buttons. Its page commands act on that tab, which first becomes the active one (in
   split view, the other side may be active), so Ctrl+L from either card edits that card's address.
   The command bar sends `present {height}`, `height`, `query {text, seq}` (answered with
-  `{type: "suggestions", seq, items}`), `submit {url, newTab}`, `switchTab {id}`, `restore {url}` and `close`.
+  `{type: "suggestions", seq, items}`), `submit {url, newTab}`, `switchTab {id}`, `restore {url}`,
+  `ask {text, mentions?}` (to the agent), `composerItems {kind, query, seq}` and `promptUsed {id}` (its `/` and `@` menus), `runAction {name}` (one of the `actions` it was opened with) and `close`.
+  The new tab page sends `{cmd: "ask" | "go", text}` (asking may add `mentions`), `composerItems` and `promptUsed`, and gets `{type: "ntp", tiles}` and `{type: "composerItems", …}`.
+  Other web pages can only send what `ui/page-entry.js` posts (`"__agent_entry:"` + JSON: `sel`, `act`, `closed`), which is treated as untrusted: a pill's actions need its random token; and the agent page script's `{"type":"userInput"}`, which can only pause the agent in that page's own tab.
 - **Split view:** a second card pane sits right beside the first, a 1 DIP hairline apart (the window's color, so two pages or toolbars of the same color don't merge). The right-hand tab's webview is moved
   into it (on Windows, its host window is reparented with `SetParent`), and back when the split ends. A split shows whenever one of its
   tabs is the active tab; a click into the other side makes that side active (`GotFocus`), and so
   does using its toolbar. Each card has its own toolbar; the inactive side's address is dimmed.
-- **Card toolbars:** each card pane holds a compact toolbar webview along its top (30 DIP) and the tab's
+- **Card toolbars:** each card pane holds a toolbar webview along its top (52 DIP) and the tab's
   page below it, so the two never overlap. The second card's toolbar exists from the start and
   follows the split's right-hand tab even while the split isn't on screen, so it's drawn when a
   split shows.
@@ -91,14 +122,12 @@ cargo run
   snapping, shadow and rounded corners. The sidebar's top row is the title bar (`app-region: drag`),
   and so is the empty space in each card's toolbar. The window buttons are drawn by the last
   card's toolbar, at its right end.
-  The page card is a child window; the 8 px margin around it belongs
-  to the main window, which uses it for resizing, dragging, and (left edge) revealing a hidden sidebar.
-- **Card corners:** a single card has all four corners rounded (8 DIP); in split view only the corners
-  away from the seam are, so the two cards meet square (`rounded_corners` in `src/browser.rs`).
-  On Windows a window region can't anti-alias (it showed jagged pixels), so each corner is a small
-  layered, click-through child window above the cards and below the sidebar, painted in the window's
-  color outside an anti-aliased arc. They're moved in the same batch as the cards. On macOS the
-  card's layer rounds itself (`cornerRadius` with `maskedCorners`). In full screen nothing is rounded.
+  The page card is a child window that sits flush against the sidebar and the window's edges
+  (`CARD_MARGIN_DIP` and `CARD_RADIUS_DIP` are 0). With the sidebar hidden, a 6 DIP strip along
+  the left edge stays the main window's, and touching it slides the sidebar out.
+- **Card corners:** the cards are square now. The code that rounds them is kept
+  (`rounded_corners` in `src/browser.rs`; small layered corner windows on Windows, the layer's
+  `cornerRadius` on macOS) and works again if `CARD_RADIUS_DIP` is raised.
 - **No flicker:**
   - The UI webviews never stop rendering. A hidden webview drops its picture and shows an empty
     frame when it comes back, so a hidden sidebar is just moved off the left edge, and in full
@@ -134,15 +163,190 @@ cargo run
 - **Sidebar toggle (Ctrl+S)** slides, paced by `DwmFlush` so it moves on every screen refresh.
   Hiding: the page grows underneath at once and the sidebar slides away over it. Showing: the page
   makes room and the sidebar slides in. The hover-to-peek slide uses the same animation.
-  The button lives in the first card's toolbar. A slid-out sidebar covers it, so the sidebar
-  draws the same button in the same spot (the host sends where the card starts, `cardLeft` and
-  `cardTop`), and it never leaves the screen.
+  The button sits at the left end of the sidebar's top row while the sidebar is shown, and at
+  the left end of the first card's toolbar while it's hidden: the same spot both times, so
+  pressing it twice needs no mouse move. A slid-out sidebar shows its own button there too.
 - **Command bar** is a top-level popup owned by the main window, so Windows gives it real rounded
   corners and a shadow. Losing activation (clicking the page, Alt+Tab) closes it. It only takes the
   foreground if the browser already has it.
 - **UI edits don't need a rebuild:** `ui/` is served from the source folder in development. Press
   **Ctrl+Shift+F5** in the browser to reload the UI.
-  - The colors in `theme.rs` must match `--strip` (chrome.css), `--bar` (toolbar.css), `--panel` (command.css) and `--bg` (newtab.html).
+  - The colors in `theme.rs` must match the tokens in `ui/tokens.css` (`--strip`, `--page`, `--panel`, `--bar`).
+
+### The agent
+
+- **Where:** the **Agent** button (Ctrl+J / ⌘J) opens the panel beside the page, in the last card,
+  under its toolbar. Ask it there, from the command bar (type anything that isn't an address
+  and pick "Ask the agent: …"), from the new tab page, or from a tab's right-click menu ("Ask the
+  agent"), or from a page (below). With the panel closed, a small **dock** over the bottom of the page shows what it is
+  doing, its questions, and a Stop button; it goes away a few seconds after the task ends.
+- **What runs it:** the first time, the panel asks: your Anthropic key, your OpenAI key, or
+  **Continue with ChatGPT** (Sign in with ChatGPT opens a tab the agent can't see or touch, and
+  uses your Plus or Pro plan). Keys and sign-in tokens go only into Windows Credential Manager or
+  the macOS Keychain, never into the profile's files or a web page. The panel shows only the
+  last four characters. Settings (provider, model, effort, site permissions, connected servers)
+  are in `agent.json` in the profile. The model and effort are picked under the message box.
+- **What it can do:** see your tabs and spaces; open, switch, close, pin, mute and move tabs;
+  make, rename, recolor and delete spaces; split view; search history, bookmarks and the archive,
+  and reopen archived tabs; go to addresses, back and forward; read a page (its text plus
+  numbered elements), find on a page, click, type, choose options, press keys, scroll, wait, and
+  take a screenshot (Windows); save what it made as a file, read files, attach files to a page's
+  file input, and wait for a download (see Files below). Each step shows in the panel; steps that changed the
+  browser have **Undo**. Steps fold into "N steps · S s" when a task ends. Every 100 steps of
+  one message it asks whether to keep going ("Still working: 100 steps so far." Keep going /
+  Stop here); it stops at 400, or when the same step gets the same result three times in a row.
+  Stop (or Esc anywhere in the browser while it works) ends the task.
+- **Long conversations** stay small: on Anthropic the server clears old tool results and then
+  compacts the conversation (`context_management`); on OpenAI and ChatGPT, past about 80k tokens,
+  old page reads and screenshots are replaced by a one-line note (`src/agent/trim.rs`). Model
+  turns (thinking, encrypted reasoning, tool calls) always go back unchanged.
+- **How it acts on pages:** on Windows, clicks and key presses are real input (the DevTools
+  protocol's `Input.dispatch*`), aimed where `ui/agent-page.js` located the element; typing and
+  choosing options go through the page script. On macOS all of it goes through the page script.
+  A ring around the element it acts on ("Clicking · Label as") follows that element and slides
+  to the next; reading sweeps the page, and a soft glow lines the edges of the tab it works in.
+  None of it takes clicks or shows in screenshots. Pages the agent reads are fenced as
+  untrusted content in what the model sees.
+- **Steering:** a message sent while it works goes with its next request; **Send now** (the menu
+  next to Send, or Ctrl+Enter / ⌘Enter) changes course at once: the step in progress finishes (or
+  is cut short if it only reads) and the rest of that turn is skipped. A click or typing in the
+  tab it works in pauses it (scrolling, moving the mouse and selecting text don't), as does
+  **Take over** in the panel's header or the dock; **Continue** / **Hand back** lets it go on from
+  the page as it is, after it looks again. For a captcha, a sign-in or a code it asks you to do
+  the step ("The agent needs you on …") and waits for **Done**; it never sees what you typed.
+- **Text aimed at the agent** (`src/agent/screen.rs`, the patterns in `ui/agent-page.js`): text
+  a person can't see (transparent, off screen, tiny, the page's own colour) isn't read. Text,
+  titles and addresses that look like instructions to an AI ("ignore previous instructions",
+  fake system or user turns, encoded or look-alike text, fake captchas) are replaced before
+  the model reads them, and the panel says "Ignored text on example.com…" with **Show**. This
+  lowers the odds of a page steering the agent; the rules below are what hold.
+- **When it asks first** (`src/agent/policy.rs`):
+  - clicking or typing on a site with no level set: **Allow** (kept), **Only this task**, **Not
+    now**, or under More **Never on example.com**;
+  - every time for targets the page script marks as buying, paying, sending, deleting,
+    submitting or signing in;
+  - before going to an address it made up itself, unless it's a plain site address, a link it
+    read on a page, or a site you named or allowed (an address can carry data out);
+  - before anything that can't be undone (deleting a space);
+  - before typing text it read on one site (or in your history or bookmarks) into another
+    site, unless you wrote that text yourself.
+  - before uploading a file to a site, once per site in each chat ("Upload cv.pdf to jobs.example.com?").
+  Questions about sending or buying show what you asked for, and a warning if a page tried to
+  give the agent instructions earlier in the task.
+  It never types into password fields itself, and never touches the ChatGPT sign-in tab or the
+  browser's own pages. Enter answers yes to a question, Esc no (Esc on "The agent needs you"
+  stops it).
+- **Sign-ins the agent can use** (the model menu): logins you save for the agent (or import
+  from the passwords file Edge or Chrome exports), with an optional authenticator setup key for
+  6-digit codes, and cards. The agent fills them on that exact https site (`www.` too, not other
+  subdomains or look-alikes) without ever seeing them; they stay in the system's credential
+  store. Each asks every time unless you choose *Ask once per task* or *Always* (which need
+  Windows Hello or Touch ID, and *Always* lapses after 30 days unused); a card asks every time.
+  Read only and No access sites never get one. **Activity** lists every fill, refusal and no
+  for 30 days. Choose a preferred browser profile for a saved login in the Sign-ins view.
+- **Site permissions** (the model menu, or a tab's menu → Agent on this site): each site can be
+  **Can act**, **Read only** or **No access** (never read, opened or acted on; its tabs' titles
+  and paths aren't sent), or unset (ask). A site rule like `github.com` covers its subdomains;
+  `http://…` or a port makes it exact. Three switches turn off history search, opening sites
+  you didn't name, and clicking and typing anywhere.
+- **Tools and connections** (the model menu): MCP servers whose tools the agent can use next to
+  the browser's own. A remote server is a URL (2026-07-28 or 2025 Streamable HTTP), signed in to
+  in a sign-in tab (OAuth with PKCE) or with a pasted token; a local one is a command it starts
+  (stdio), with environment values. Tokens and values go to the credential store. Each server
+  and each tool has a switch. Tools a server marks read-only run on their own; others ask once
+  per chat (**Allow for this chat**, **Just this once**, **No**); ones it marks destructive ask
+  every time, and so does every tool of a server set to "Ask before every tool". A chat keeps
+  the tools it started with (at most 80). Results are fenced as untrusted data.
+- **Gmail and Calendar** (Tools and connections → Google → Connect): built in, through the
+  user's own Google Cloud OAuth client ("Desktop app"; the setup links to each step). The agent
+  then searches and reads mail, labels, archives or marks many emails in one call (each change
+  has an Undo), writes drafts, and reads and changes calendar events. Sending a draft and
+  changing events ask every time, naming who it reaches; deleting, trashing and marking spam
+  aren't offered. Disconnecting revokes the sign-in at Google. Without it, working in Gmail's
+  or Calendar's pages offers to connect.
+- **Files** (`src/agent/files.rs`, `src/browser/files.rs`): the agent saves what it made
+  (`save_file`: csv, md, txt, html or json, up to 10 MB) as new files in `Downloads/Agent/`; a
+  name in use gets " (2)", nothing is overwritten, and CSV gets a UTF-8 BOM, RFC 4180 quoting and
+  formula-looking cells made text. It reads (`read_file`) and uploads (`upload_file`) only its
+  outputs, the downloads it caused in the chat, and folders you share from the chat menu (**Files
+  the agent can use** → Add a folder…; kept as `sharedFolders` in `agent.json`). Paths are checked
+  on the real (canonical) path, so `..` and links that lead out are refused. A chat's files show
+  as chips under the steps that made them and in a strip above the message box ("2 files ·
+  listings.csv · summary.md"), each with Open (documents and pictures only) and Show in folder.
+  Clicking a file input never opens a picker: the page script stops it and tells the agent to use
+  `upload_file`. On Windows a file goes into the input through the DevTools protocol
+  (`DOM.setFileInputFiles`); on macOS the page script builds it from its bytes (up to 25 MB).
+  Downloads in the tab the agent works in, while it works, are followed to the end
+  (`wait_for_download`). `BROWSER_DOWNLOADS` overrides the Downloads folder (for tests).
+- **Chats:** the chat menu (the panel's title) starts a new chat, reopens an earlier one (20, then
+  More…) or deletes them, and sets how long they're kept (30 days by default; 7 days, forever,
+  or not at all). They're saved in `chats/` in the profile (screenshots as files beside them;
+  never keys or tokens), and the last one comes back after a restart. A task the browser closed
+  on shows "Stopped: the browser closed." with **Continue**; nothing restarts by itself.
+- **Memory:** short notes about you ("Prefers window seats.") and about you on a site, in
+  Markdown in `memory/` in the profile (`user.md`, `sites/<host>.md`, and `log.jsonl` for Undo).
+  A chat's first message carries them, never the system prompt; a site's notes also go with the
+  first step on that site. After a task, a small request on the provider's cheapest model picks
+  up anything new you said; it's screened in code (no secrets, numbers that look like accounts,
+  cards or codes, emails, or 8+ characters copied from a page the task read) and shows as
+  "Remembered: …" with **Undo**. "Remember that …" / "forget that …" works even with memory
+  off. **Memory** in the chat menu lists every note to edit or delete, turns memory off, and
+  forgets everything.
+- **The composer:** `/` at the start runs a saved prompt (its `{blanks}` selected in turn; Tab
+  moves on) or a command (`/new`); hover a message you sent to **Save as prompt**, and **Manage
+  prompts** to rename, edit, copy as text, delete or paste one (`prompts.json` in the profile).
+  `@` mentions a tab, a space or a bookmark: the agent gets its id, not a guess, and still reads
+  a mentioned page through `read_page`. **Recent history** under the box sends the titles and
+  addresses of pages from the last 7 days that match the message, for one message (or always:
+  **Use recent history automatically** in the model menu). The same `/` and `@` work in the
+  command bar and on the new tab page.
+- **Routines** (the chat menu → **Routines**): a task the agent does on a schedule (once, every N
+  minutes but at least 15, daily, weekdays, weekly) or when a page changes (checked in a hidden
+  agent tab every 15 minutes or more, optionally only the part with some words), while the
+  browser is open. Make one from **Repeat…** on a message you sent, **New routine…**, or by
+  asking ("every weekday at 9, …"): the agent can only propose one in a card (**Create**,
+  **Change**, **Cancel**). Each run is a background task in the routine's own chat with a clock
+  in the task list; "Only when something's new" folds a run that found nothing into one line
+  ("9:00 — nothing new") with no notification. A run gets only what you allowed already plus
+  sites you allowed "Always for this routine"; anything else, a long run's check-in or text
+  that looked like instructions to the agent waits as **Needs attention** (12 hours, then
+  "Skipped: needed you"). A run missed while the browser was closed or asleep runs once.
+  **Pause all routines** and **Start at login, hidden, so routines can run** are in the view
+  (on Windows also in the notification-area icon's menu).
+- **From a page:** select text and pause for a small pill above it: **Ask** (the selection
+  becomes a quoted chip in the composer), **Summarise**, **Rewrite** (in a text field),
+  **Translate** and **⋯** (**Explain**, **Don't show on this site**, **Don't show again**). The
+  quick actions answer in a card under the pill from the provider's cheapest model, with no
+  tools; **Continue in chat** carries on from there, and a rewrite can **Replace** the selected
+  text (Ctrl+Z undoes it). Ctrl+Shift+J (⇧⌘J) asks about the selection without the pill. On
+  Windows the page's right-click menu has **Ask the agent about this** (the selection, link,
+  image or page). On a Gmail thread the toolbar shows **Handle this email**, which opens the
+  agent with the thread as context and a few suggested prompts. A site set to No access gets
+  neither, and nothing picked out of its pages (or its tabs' titles and addresses) is sent.
+- **Voice:** hold Ctrl+Space (⌃Space on macOS) or the microphone button in the panel or the
+  command bar to talk; let go and the words, shown as they're heard, are sent after 2 seconds
+  (any key or a click in the box keeps them for editing). A click toggles listening on. While
+  the agent works, saying "stop" stops it; approvals still need a key or a click. Speech is
+  turned into text on this computer (SAPI's desktop recognizer on Windows, the Speech
+  framework with on-device recognition on macOS); the microphone is the app's, never a web
+  page's. The model menu turns on **Read answers aloud** and off **Send after speaking**
+  (`voice.json` in the profile).
+- **Research** (model menu) applies to the next message. Review the plan and estimate, then
+  start the read-only research in the background. The answer includes a cited table or document
+  and lists sources it couldn't read. Tables can be saved as CSV.
+- **Other apps** (off until turned on: model menu → **Let other apps use the browser…**): a
+  coding agent or a script on this computer can use the browser, with the user's approval. Set
+  one up with what the view shows, for example
+  `claude mcp add browser -- "C:\path\to\browser.exe" --mcp` for Claude Code (Codex and
+  Cursor get their config to copy). The first time an app calls, a card asks **Allow**,
+  **Allow once** or **Don't allow** (its name is unverified: any program can give one; the card
+  shows the program's path). An allowed app works as a background task named after it, in tabs
+  of its own in the Agent group, with the same questions, Undo, Stop and Esc as the agent; one
+  of the user's tabs only after **Share this tab**. It never gets `activate_tab`, uploads,
+  memory, or other tasks' tabs. `browser --task "…" [--json] [--timeout 300]` hands a whole task
+  to the agent and prints the answer (exit 0 done, 2 needs the user, 1 otherwise); `run_task`
+  does the same over MCP. Apps reach the browser only over a named pipe (Unix socket on macOS)
+  that only this user can open, never a network port; the list of apps is `clients.json`.
 
 ### Spaces, pinned tabs and the archive
 
@@ -172,10 +376,14 @@ All of it is kept in `library.json` in the profile folder, written at most every
 
 ### Session
 
-Spaces, tabs (URL, title, favicon, space, pinned page, when last seen), each space's shown tab, the
+Spaces, tabs (URL, title, favicon, space, pinned page, when last seen, profile), each space's shown tab and
+profile for new tabs, saved profiles (id, name, colour, macOS data store id), the
 split, the sidebar width and shown/hidden state, and the window's place are saved every 2 seconds
 when they change (and on exit) to `session.json` in the profile folder. Sessions saved by earlier
-builds (one list of tabs) still load. On the next start they come back. Restored tabs stay asleep, with no webview,
+builds (one list of tabs) still load, and sessions from before profiles open every tab in the main profile.
+Tabs in temporary profiles aren't saved; a tab whose saved profile is gone isn't restored.
+On Windows each saved profile's site data is in a WebView2 profile folder `p-<id>` in the profile folder;
+temporary profiles (`t-<id>`) are InPrivate and kept in memory only. On the next start they come back. Restored tabs stay asleep, with no webview,
 until you first open them. Passing URLs on the command line skips the restore.
 
 The profile lives in `%LOCALAPPDATA%\Browser\User Data` on Windows and
@@ -207,9 +415,11 @@ The same sidebar, spaces, pinned and today tabs, archive, split view, command ba
 bookmarks and session. What's different:
 
 - **Window:** the native traffic lights sit at the top left of the sidebar (the card toolbar's
-  window buttons are hidden) and hide with it. The slid-out sidebar doesn't repeat the sidebar
-  button there, since the traffic lights are in that corner. Drag the sidebar's top row (or empty space in a
-  card's toolbar) to move the window.
+  window buttons are hidden) and hide with it; the sidebar's top row starts after them, so its
+  button sits to their right. Drag the sidebar's top row (or empty space in a card's toolbar)
+  to move the window.
+- **The agent** works the same, except that it clicks, types and attaches files through the page
+  script (WebKit has no DevTools protocol here) and takes no screenshots. ⌘J opens it; keys go in the Keychain.
 - **Shortcuts are menu items** with ⌘ (see the table below), which also makes copy, paste,
   undo and select all work in pages. The sidebar's hints show ⌘ too.
 - **Full screen** (⌃⌘F) fills the screen in place. The green button still gives macOS's own
@@ -238,6 +448,10 @@ bookmarks and session. What's different:
 | F5, Ctrl+R | ⌘R | Reload |
 | Alt+Left / Alt+Right | ⌘[ / ⌘] | Back / forward |
 | Ctrl+S | ⌘S | Hide / show the sidebar |
+| Ctrl+J | ⌘J | Open / close the agent panel |
+| Esc | Esc | While the agent works: stop it (or answer "no" to its question) |
+| Ctrl+Enter | ⌘Enter | In the agent's message box while it works: Send now |
+| Ctrl+Space (hold) | ⌃Space (hold) | Talk to the agent (into the command bar when it's open, else the panel) |
 | F11 | ⌃⌘F | Full screen |
 | Ctrl+F, Ctrl+P, Ctrl+plus/minus | | Find, print, zoom (built into WebView2; not on macOS yet) |
 |  | ⌘Q, ⌘M, ⌘H | Quit, minimize, hide (macOS menus) |
@@ -254,14 +468,23 @@ resize it. With the sidebar hidden, touch the window's left edge to slide it out
 
 Every push to `main` and every pull request runs `.github/workflows/build.yml` on GitHub:
 a release build and `cargo test` on Windows x64 and macOS Apple Silicon, side by side. Each
-run keeps both builds (the binary with its `ui/` folder) as downloadable artifacts.
+run keeps both builds (the binary with its `ui/` folder) as downloadable artifacts. Once both
+builds pass on `main`, the workflow publishes any new version from `Cargo.toml` as a GitHub
+release with platform archives and SHA-256 checksums. Bump the package version in `Cargo.toml`
+and update `Cargo.lock` together to publish a new release.
 
 ```powershell
 node tests/address.test.js
-cargo test
+cargo test                 # the MCP client's and Google connector's tests run fake servers with
+                           # Node (tests/fixtures/mcp and google, on 127.0.0.1); skipped without Node
 node tests/ui.mjs          # sidebar and command bar in a headless Chromium, with a fake host
 $env:BROWSER_ENGINE="webkit"; node tests/ui.mjs   # the same in WebKit, the macOS engine
                                                   # (npx playwright install webkit first)
+node tests/agent-page.mjs  # the agent's page script on test pages (BROWSER_ENGINE=webkit too)
+
+# the agent against the real services, with the key or ChatGPT sign-in the browser saved
+# (uses your key or plan; a provider with nothing saved is skipped)
+cargo test live_ -- --ignored --nocapture --test-threads=1
 
 # end-to-end (Windows): start the browser with a debug port and a throwaway profile, then run the suite
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9222"
@@ -286,7 +509,11 @@ fullscreen checks (they take focus and briefly cover the screen).
 
 ## Not built yet
 
-- Extensions: the toolbar's extensions button is a placeholder and does nothing yet.
+- Extensions.
+- The agent: MCP servers and other tools beyond the browser's own; screenshots on macOS (WebKit
+  has no DevTools protocol here). Sign in with ChatGPT has been tested live (`live_` tests:
+  every listed model, tool calls and screenshots, token refresh); the Anthropic API and an
+  OpenAI key haven't, and the tools haven't run in a live window yet.
 - Settings page, downloads panel (WebView2's built-in download popup works), a list for managing
   bookmarks (for now: search for one, open it, press Ctrl+D), importing from other browsers.
 - Arc extras not done: folders, favorites (tiles shared by all spaces), a separate profile

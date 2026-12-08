@@ -1,5 +1,5 @@
 # Builds and tests the browser on Windows (x64, WebView2) and macOS (Apple Silicon, WebKit)
-# at the same time, and keeps each build as a downloadable artifact (the binary plus ui/).
+# at the same time. Both builds must pass before a new version on main can publish.
 name: Build
 
 on:
@@ -8,10 +8,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A newer push to the same branch cancels the run still going for the older one.
+# Cancel superseded PR runs. Let a main run finish publishing its release.
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -73,3 +73,68 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check release version
+        id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") | [.draft, .target_commitish] | @tsv")
+          case "$existing" in
+            $'false\t'*) echo "$tag is already published"; exit 0 ;;
+            $'true\t'"$GITHUB_SHA") echo "resume=true" >> "$GITHUB_OUTPUT" ;;
+            '')
+              tag_ref=$(git ls-remote --tags origin "refs/tags/$tag")
+              if [[ -n "$tag_ref" ]]; then
+                echo "Tag $tag already exists without a release" >&2
+                exit 1
+              fi
+              ;;
+            *) echo "A draft for $tag targets a different commit" >&2; exit 1 ;;
+          esac
+          echo "number=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.number != ''
+        with:
+          pattern: browser-*
+          path: artifacts
+
+      - name: Package and publish
+        if: steps.version.outputs.number != ''
+        env:
+          VERSION: ${{ steps.version.outputs.number }}
+          RESUME_DRAFT: ${{ steps.version.outputs.resume }}
+        run: |
+          cd artifacts
+          windows="browser-$VERSION-windows-x64"
+          mac="browser-$VERSION-macos-arm64"
+          mv browser-windows-x64 "$windows"
+          mv browser-macos-arm64 "$mac"
+          chmod +x "$mac/browser"
+          zip -qr "$windows.zip" "$windows"
+          tar -czf "$mac.tar.gz" "$mac"
+          sha256sum "$windows.zip" "$mac.tar.gz" > SHA256SUMS.txt
+          assets=("$windows.zip" "$mac.tar.gz" SHA256SUMS.txt)
+          if [[ "$RESUME_DRAFT" == true ]]; then
+            gh release upload "v$VERSION" "${assets[@]}" --clobber
+            gh release edit "v$VERSION" --draft=false
+          else
+            gh release create "v$VERSION" "${assets[@]}" --target "$GITHUB_SHA" --generate-notes
+          fi

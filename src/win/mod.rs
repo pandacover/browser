@@ -9,9 +9,20 @@
 //! WebView2 callbacks only queue a `browser::Event` and post `WM_APP_EVENT`; the window
 //! procedure drains the queue.
 
+mod files;
 mod frame;
+mod login;
+mod notify;
 
-use std::{cell::Cell, time::Duration};
+pub use login::set_start_at_login;
+
+pub use files::downloads_dir;
+
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicIsize, Ordering},
+    time::Duration,
+};
 
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
@@ -37,8 +48,11 @@ use windows::{
 use windows::core::{Error, Result};
 
 use crate::{
-    browser::{self, Command, Corner, Corners, Event, FRAME_MESSAGE, PageState, Rect, Surface, TabId, TimerId, WindowAction},
-    session,
+    browser::{
+        self, Command, Corner, Corners, ENTRY_MESSAGE, Event, FRAME_MESSAGE, MAX_ENTRY_MESSAGE, PageState, ProfileId, Rect, Store, Support,
+        Surface, TabId, TimerId, USER_INPUT_MESSAGE, VoiceInput, WindowAction,
+    },
+    session, voice,
     theme::{Palette, Rgb},
 };
 
@@ -59,12 +73,15 @@ pub const UI_URL: &str = "https://browser.ui/chrome.html";
 pub const COMMAND_URL: &str = "https://browser.ui/command.html";
 pub const TOOLBAR_URL: &str = "https://browser.ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "https://browser.ui/newtab.html";
+pub const AGENT_URL: &str = "https://browser.ui/agent.html";
 /// Strip along the top edge that resizes the window. Webviews start below it, because
 /// the window only sees the mouse where no webview covers it.
 pub const TOP_RESIZE_DIP: i32 = 4;
 /// Before the sidebar hides, widen the page and wait until it has drawn at that size
 /// (`Browser::prerender_hide`); otherwise WebView2 flashes its background in the new strip.
 pub const PRERENDER_HIDE: bool = true;
+/// WebView2 can mute a page (agent tabs start muted).
+pub const CAN_MUTE: bool = true;
 /// A webview that is shown again has no picture until its page draws, and WebView2 fills it
 /// with its background color meanwhile. So when one tab replaces another, the outgoing tab
 /// stays on top until the incoming one (underneath it) says it has drawn
@@ -78,7 +95,13 @@ pub type Env = ICoreWebView2Environment;
 
 thread_local! {
     static MAIN_HWND: Cell<HWND> = Cell::new(HWND::default());
+    /// The hold-to-talk key (Ctrl+Space) is down.
+    static TALK_KEY: Cell<bool> = const { Cell::new(false) };
 }
+
+/// The main window again, for waking it from worker threads (posting to a window is safe from
+/// any thread; the `HWND` type itself isn't `Send`).
+static MAIN_HWND_ANY: AtomicIsize = AtomicIsize::new(0);
 
 pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     unsafe {
@@ -120,6 +143,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             None,
         )?;
         MAIN_HWND.with(|h| h.set(hwnd));
+        MAIN_HWND_ANY.store(hwnd.0 as isize, Ordering::Release);
 
         // Size the window for the monitor's DPI (CW_USEDEFAULT ignores scaling).
         let dpi = GetDpiForWindow(hwnd) as i32;
@@ -136,12 +160,18 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         );
         apply_to_window(hwnd, &palette);
 
-        let urls: Vec<String> = std::env::args().skip(1).collect();
+        let mut urls: Vec<String> = std::env::args().skip(1).collect();
+        // Started at login so routines can run: no window until the user opens it (19).
+        let hidden = crate::agent::routines::take_background(&mut urls);
         let host = Host::new(hwnd, &palette)?;
         // Puts the window back where it was last time (if the session is restored).
         let maximized = browser::start(host, urls, palette)?;
 
-        let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWDEFAULT });
+        if hidden {
+            login::add_icon(hwnd);
+        } else {
+            let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWDEFAULT });
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -162,6 +192,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_APP_ANIMATE => {
                 browser::with_browser(|b| b.animate());
+                LRESULT(0)
+            }
+            login::WM_APP_TRAY => {
+                login::on_message(hwnd, wparam, lparam);
                 LRESULT(0)
             }
             WM_NCCALCSIZE => frame::on_nccalcsize(hwnd, wparam, lparam),
@@ -205,6 +239,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 browser::with_browser(|b| b.on_window_focus());
                 LRESULT(0)
             }
+            // Switching to another app: the hold-to-talk key's release would go there.
+            WM_ACTIVATEAPP => {
+                if wparam.0 == 0 {
+                    TALK_KEY.set(false);
+                    browser::post(Event::Voice(VoiceInput::Blur));
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_TIMER => {
                 browser::with_browser(|b| b.on_timer(wparam.0));
                 LRESULT(0)
@@ -214,6 +256,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                login::remove_icon(hwnd);
                 browser::shutdown();
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -239,6 +282,16 @@ pub fn wake() {
     }
 }
 
+/// Wake the window procedure from another thread (`browser::post_from_worker`).
+pub fn wake_any_thread() {
+    let raw = MAIN_HWND_ANY.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// Window commands from the UI. They aren't posted as messages because WebView2 can swallow
 /// posted WM_SYSCOMMANDs while it moves focus into a page.
 pub fn run_window_actions(actions: Vec<WindowAction>) {
@@ -259,6 +312,9 @@ pub fn run_window_actions(actions: Vec<WindowAction>) {
                 let lparam = ((pt.y as u16 as isize) << 16) | (pt.x as u16 as isize);
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(lparam)));
             },
+            WindowAction::PickFolder => files::pick_folder(hwnd),
+            WindowAction::OpenFile(path) => files::open(hwnd, &path),
+            WindowAction::RevealFile(path) => files::reveal(&path),
         }
     }
 }
@@ -378,6 +434,9 @@ pub struct Host {
     /// The window's color, which the corners are drawn in.
     corner_color: Rgb,
     command_popup: HWND,
+    /// The agent's dock: a small card over the page while the agent works with its panel
+    /// closed. A popup like the command bar, for the same rounded corners and shadow.
+    dock_popup: HWND,
     /// Set while in full screen: how to put the window back.
     fullscreen: Option<FullscreenRestore>,
 }
@@ -396,6 +455,7 @@ impl Host {
         let corners = [[corner()?, corner()?, corner()?, corner()?], [corner()?, corner()?, corner()?, corner()?]];
         let sidebar_pane = frame::create_pane(hwnd)?;
         let command_popup = frame::create_popup(hwnd, palette.dark)?;
+        let dock_popup = frame::create_popup(hwnd, palette.dark)?;
         Ok(Host {
             hwnd,
             env: None,
@@ -406,6 +466,7 @@ impl Host {
             corner_size: 0,
             corner_color: palette.strip,
             command_popup,
+            dock_popup,
             fullscreen: None,
         })
     }
@@ -414,9 +475,116 @@ impl Host {
         self.env = Some(env);
     }
 
-    /// Start creating a webview in `parent` (a tab's own host window, if `tab_host`); `make`
-    /// turns the result into the event to post.
-    fn create_view(&self, parent: HWND, tab_host: bool, make: impl Fn(Res<View>) -> Event + 'static) -> Res<()> {
+    /// Profiles (16): WebView2 profiles need controller options (`ICoreWebView2Environment10`,
+    /// in every current Evergreen runtime). One environment hosts them all; each profile has
+    /// its own folder under the user-data folder, and a temporary (InPrivate) one keeps its data
+    /// in memory, shared by its tabs.
+    pub fn profile_support(&self) -> Support {
+        let on = self.env.as_ref().is_some_and(|e| e.cast::<ICoreWebView2Environment10>().is_ok());
+        Support { profiles: on, shared_temporary: true }
+    }
+
+    /// Start making a controller in `parent`, in profile `store`.
+    fn start_controller(env: &Env, parent: HWND, store: &Store, handler: &ICoreWebView2CreateCoreWebView2ControllerCompletedHandler) -> Result<()> {
+        let name = match store {
+            Store::Main => return unsafe { env.CreateCoreWebView2Controller(parent, handler) },
+            Store::Saved { name, .. } | Store::Temporary { name } => name,
+        };
+        unsafe {
+            let env10 = env.cast::<ICoreWebView2Environment10>()?;
+            let options = env10.CreateCoreWebView2ControllerOptions()?;
+            options.SetProfileName(&HSTRING::from(name.as_str()))?;
+            options.SetIsInPrivateModeEnabled(matches!(store, Store::Temporary { .. }))?;
+            env10.CreateCoreWebView2ControllerWithOptions(parent, &options, handler)
+        }
+    }
+
+    /// Run `f` with profile `store`'s `ICoreWebView2Profile`, from a hidden webview made in it
+    /// for the purpose (closed by `f`'s `done`). Clearing or deleting a profile needs one, and
+    /// the profile may have no tab open.
+    fn with_profile(&self, store: &Store, f: impl FnOnce(ICoreWebView2Profile, Box<dyn FnOnce()>) + 'static) {
+        let Some(env) = &self.env else { return };
+        let Ok(host) = frame::create_tab_host(self.panes[0]) else { return };
+        let f = std::cell::RefCell::new(Some(f));
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
+            let controller = hr.and_then(|_| c.ok_or_else(|| Error::from(E_POINTER)));
+            let profile = controller.as_ref().ok().and_then(|c| unsafe { c.CoreWebView2() }.ok()).and_then(|v| {
+                v.cast::<ICoreWebView2_13>().and_then(|v13| unsafe { v13.Profile() }).ok()
+            });
+            let done: Box<dyn FnOnce()> = Box::new(move || unsafe {
+                if let Ok(c) = &controller {
+                    let _ = c.Close();
+                }
+                let _ = DestroyWindow(host);
+            });
+            match (profile, f.borrow_mut().take()) {
+                (Some(profile), Some(f)) => f(profile, done),
+                _ => {
+                    browser::log("profiles: couldn't open the profile to clear or delete it");
+                    done();
+                }
+            }
+            Ok(())
+        }));
+        if Self::start_controller(env, host, store, &handler).is_err() {
+            unsafe {
+                let _ = DestroyWindow(host);
+            }
+        }
+    }
+
+    /// "Sign out of everything": clear a profile's cookies, storage and cache
+    /// (`ICoreWebView2Profile2::ClearBrowsingDataAll`); `Event::ProfileCleared(id)` follows.
+    pub fn clear_profile(&self, store: &Store, id: ProfileId) {
+        self.with_profile(store, move |profile, done| {
+            let cleared = profile.cast::<ICoreWebView2Profile2>().and_then(|p2| {
+                let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
+                    browser::post(Event::ProfileCleared(id));
+                    Ok(())
+                }));
+                unsafe { p2.ClearBrowsingDataAll(&handler) }
+            });
+            if cleared.is_err() {
+                browser::log("profiles: this WebView2 runtime can't clear a profile's data");
+            }
+            done();
+        });
+    }
+
+    /// Delete a profile: its data is cleared, then the profile is marked for deletion
+    /// (`ICoreWebView2Profile8::Delete`), which closes its webviews and removes its folder.
+    pub fn delete_profile(&self, store: &Store) {
+        self.with_profile(store, move |profile, done| {
+            let Ok(p2) = profile.cast::<ICoreWebView2Profile2>() else {
+                done();
+                return;
+            };
+            let after = profile.clone();
+            let done = std::cell::RefCell::new(Some(done));
+            let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
+                match after.cast::<ICoreWebView2Profile8>() {
+                    // Delete closes the helper webview itself.
+                    Ok(p8) => {
+                        if unsafe { p8.Delete() }.is_err() {
+                            browser::log("profiles: deleting the profile's folder failed");
+                        }
+                    }
+                    Err(_) => browser::log("profiles: this WebView2 runtime can't delete a profile; its data was cleared"),
+                }
+                if let Some(done) = done.borrow_mut().take() {
+                    done();
+                }
+                Ok(())
+            }));
+            if unsafe { p2.ClearBrowsingDataAll(&handler) }.is_err() {
+                browser::log("profiles: clearing the profile before deleting it failed");
+            }
+        });
+    }
+
+    /// Start creating a webview in `parent` (a tab's own host window, if `tab_host`), in
+    /// profile `store`; `make` turns the result into the event to post.
+    fn create_view(&self, parent: HWND, tab_host: bool, store: &Store, make: impl Fn(Res<View>) -> Event + 'static) -> Res<()> {
         let destroy = |host: HWND| unsafe {
             let _ = DestroyWindow(host);
         };
@@ -435,7 +603,7 @@ impl Host {
             browser::post(make(view.map_err(|e| e.to_string())));
             Ok(())
         }));
-        let started = unsafe { env.CreateCoreWebView2Controller(parent, &handler) };
+        let started = Self::start_controller(env, parent, store, &handler);
         if let (Err(_), Some(host)) = (&started, host) {
             destroy(host);
         }
@@ -448,14 +616,18 @@ impl Host {
             Surface::CommandBar => self.command_popup,
             // Along the top of its card, beside (never over) the tab host windows.
             Surface::Toolbar(pane) => self.panes[pane],
+            // Beside the page in the last card (moved to the split's second card with it).
+            Surface::Agent => self.panes[0],
+            Surface::AgentDock => self.dock_popup,
         };
-        self.create_view(parent, false, move |view| Event::UiViewReady(surface, view))
+        self.create_view(parent, false, &Store::Main, move |view| Event::UiViewReady(surface, view))
     }
 
-    pub fn create_tab_view(&self, id: TabId, pane: usize, _ui_dir: &str, background: Rgb) -> Res<()> {
+    /// A tab's webview, in its profile (16).
+    pub fn create_tab_view(&self, id: TabId, pane: usize, _ui_dir: &str, background: Rgb, store: &Store) -> Res<()> {
         let host = frame::create_tab_host(self.panes[pane]).map_err(|e| e.to_string())?;
         frame::set_pane_color(host, background);
-        self.create_view(host, true, move |view| Event::TabViewReady(id, view))
+        self.create_view(host, true, store, move |view| Event::TabViewReady(id, view))
     }
 
     /// Move a tab's webview (its host window) into card pane `pane`.
@@ -504,12 +676,45 @@ impl Host {
         let _ = unsafe { SetWindowTextW(self.hwnd, &HSTRING::from(title)) };
     }
 
+    /// The window, for a system dialog that belongs to it (Windows Hello, spec 15).
+    pub fn window_handle(&self) -> isize {
+        self.hwnd.0 as isize
+    }
+
     pub fn is_minimized(&self) -> bool {
         unsafe { IsIconic(self.hwnd).as_bool() }
     }
 
     pub fn is_maximized(&self) -> bool {
         unsafe { IsZoomed(self.hwnd).as_bool() }
+    }
+
+    /// The user is in this window (it's the foreground window, or owns it, like the command bar).
+    pub fn window_active(&self) -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            !fg.is_invalid() && GetAncestor(fg, GA_ROOTOWNER) == self.hwnd
+        }
+    }
+
+    /// A system notification for agent task `task` (a toast). True if its click will come back
+    /// (`WorkerEvent::NotificationClicked`); false if the taskbar button flashed instead.
+    pub fn notify(&self, title: &str, body: &str, task: u64) -> bool {
+        notify::notify(self.hwnd, title, body, task)
+    }
+
+    /// Bring the window forward (a notification was clicked).
+    pub fn bring_to_front(&self) {
+        unsafe {
+            // Started hidden at login (19): the window shows now.
+            if !IsWindowVisible(self.hwnd).as_bool() {
+                login::open(self.hwnd);
+            }
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
     }
 
     /// The cursor, in client coordinates.
@@ -718,6 +923,39 @@ impl Host {
     pub fn command_bar_active(&self) -> bool {
         unsafe { GetActiveWindow() == self.command_popup }
     }
+
+    /// Put the agent's dock at `r` (client coordinates), or out of sight (cloaked, still
+    /// rendering).
+    pub fn place_dock(&self, r: Rect, shown: bool) {
+        let mut origin = POINT { x: r.left, y: r.top };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut origin);
+        }
+        if !shown {
+            origin = POINT { x: -20000, y: -20000 };
+        }
+        frame::set_cloaked(self.dock_popup, !shown);
+        unsafe {
+            let _ = SetWindowPos(
+                self.dock_popup,
+                None,
+                origin.x,
+                origin.y,
+                r.width(),
+                r.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
+    /// A click in the dock activated it: give activation back to the browser window.
+    pub fn dock_used(&self) {
+        unsafe {
+            if GetForegroundWindow() == self.dock_popup {
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ webviews
@@ -839,6 +1077,7 @@ impl View {
                 let _ = s4.SetIsGeneralAutofillEnabled(true);
             }
             register_tab_events(id, view)?;
+            files::register_downloads(id, view)?;
             register_accelerators(controller)?;
             let mut token = 0i64;
             controller.add_GotFocus(
@@ -956,6 +1195,39 @@ impl View {
             Ok(())
         }));
         let _ = unsafe { self.view.ExecuteScript(&HSTRING::from(js), &handler) };
+    }
+
+    /// Run a script for the agent; `Event::Script(req, …)` follows with its result as JSON, or
+    /// an error. (WebView2 doesn't wait for promises; the scripts return plain values.)
+    pub fn eval_request(&self, js: &str, req: u64) {
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, result| {
+            browser::post(Event::Script(req, hr.map(|_| result).map_err(|e| e.message())));
+            Ok(())
+        }));
+        if let Err(e) = unsafe { self.view.ExecuteScript(&HSTRING::from(js), &handler) } {
+            browser::post(Event::Script(req, Err(e.message())));
+        }
+    }
+
+    /// Call a DevTools protocol method (real, trusted input: `Input.dispatchMouseEvent`,
+    /// `Input.insertText`; screenshots: `Page.captureScreenshot`). `Event::Script(req, …)`
+    /// follows. Returns false if this engine can't (macOS).
+    pub fn cdp(&self, method: &str, params: &str, req: u64) -> bool {
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, result| {
+            browser::post(Event::Script(req, hr.map(|_| result).map_err(|e| e.message())));
+            Ok(())
+        }));
+        if let Err(e) = unsafe { self.view.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &handler) } {
+            browser::post(Event::Script(req, Err(e.message())));
+        }
+        true
+    }
+
+    /// Unfreeze a suspended page without showing it.
+    pub fn resume(&self) {
+        if let Ok(v3) = self.view.cast::<ICoreWebView2_3>() {
+            let _ = unsafe { v3.Resume() };
+        }
     }
 
     pub fn state(&self) -> PageState {
@@ -1093,14 +1365,14 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
             })),
             &mut token,
         )?;
-        // Popups and target=_blank links open as tabs.
+        // Popups and target=_blank links open as tabs, in this tab's profile (16).
         view.add_NewWindowRequested(
-            &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+            &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut uri = PWSTR::null();
                     args.Uri(&mut uri)?;
                     args.SetHandled(true)?;
-                    browser::post(Event::OpenInNewTab(take_pwstr(uri)));
+                    browser::post(Event::PopupFromTab(id, take_pwstr(uri)));
                 }
                 Ok(())
             })),
@@ -1113,22 +1385,45 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
             })),
             &mut token,
         )?;
-        // Only our own frame signal is used; anything else a page posts is ignored.
+        // Our own frame signal, the agent page script's "the user clicked or typed here", the
+        // selection pill's page script (untrusted, like anything a page posts), and the new tab
+        // page's "ask" and "go"; anything else is ignored.
         view.add_WebMessageReceived(
-            &WebMessageReceivedEventHandler::create(Box::new(|_, args| {
+            &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut msg = PWSTR::null();
-                    if args.TryGetWebMessageAsString(&mut msg).is_ok() {
-                        let msg = take_pwstr(msg);
-                        if msg.starts_with(FRAME_MESSAGE) && msg.len() < 40 {
-                            browser::post(Event::TabFramed(msg));
-                        }
+                    let text = args.TryGetWebMessageAsString(&mut msg).is_ok().then(|| take_pwstr(msg));
+                    if let Some(m) = text.as_ref().filter(|m| m.starts_with(FRAME_MESSAGE) && m.len() < 40) {
+                        browser::post(Event::TabFramed(m.clone()));
+                        return Ok(());
+                    }
+                    if text.as_deref() == Some(USER_INPUT_MESSAGE) {
+                        browser::post(Event::TabUserInput(id));
+                        return Ok(());
+                    }
+                    if let Some(rest) = text.as_ref().and_then(|m| m.strip_prefix(ENTRY_MESSAGE)).filter(|r| r.len() <= MAX_ENTRY_MESSAGE) {
+                        browser::post(Event::PageEntry(id, rest.to_string()));
+                        return Ok(());
+                    }
+                    let mut source = PWSTR::null();
+                    args.Source(&mut source)?;
+                    if take_pwstr(source) == NEW_TAB_URL {
+                        let msg = match text {
+                            Some(t) => t,
+                            None => {
+                                let mut json = PWSTR::null();
+                                args.WebMessageAsJson(&mut json)?;
+                                take_pwstr(json)
+                            }
+                        };
+                        browser::post(Event::NewTabMessage(id, msg));
                     }
                 }
                 Ok(())
             })),
             &mut token,
         )?;
+        add_ask_to_context_menu(id, view)?;
         view.add_ContainsFullScreenElementChanged(
             &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |_, _| {
                 browser::post(Event::TabFullscreenChanged(id));
@@ -1180,6 +1475,76 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
     Ok(())
 }
 
+/// "Ask the agent about this" at the top of a web page's context menu, on the selection, the
+/// link or the image under the pointer, or the page. What it's about comes from WebView2's own
+/// event, not from the page.
+unsafe fn add_ask_to_context_menu(id: TabId, view: &ICoreWebView2) -> Result<()> {
+    let (Ok(v11), Ok(env)) = (
+        view.cast::<ICoreWebView2_11>(),
+        view.cast::<ICoreWebView2_2>().and_then(|v| unsafe { v.Environment() }).and_then(|e| e.cast::<ICoreWebView2Environment9>()),
+    ) else {
+        return Ok(()); // an older runtime: no menu item
+    };
+    let mut token = 0i64;
+    unsafe {
+        v11.add_ContextMenuRequested(
+            &ContextMenuRequestedEventHandler::create(Box::new(move |sender, args| {
+                let (Some(sender), Some(args)) = (sender, args) else { return Ok(()) };
+                let mut source = PWSTR::null();
+                sender.Source(&mut source)?;
+                let source = take_pwstr(source);
+                if !(source.starts_with("https://") || source.starts_with("http://")) || source.starts_with(UI_ORIGIN) {
+                    return Ok(());
+                }
+                let what = context_target(&args.ContextMenuTarget()?)?;
+                let item = env.CreateContextMenuItem(w!("Ask the agent about this"), None::<&IStream>, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND)?;
+                let mut t = 0i64;
+                item.add_CustomItemSelected(
+                    &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                        browser::post(Event::ContextAsk(id, what.clone()));
+                        Ok(())
+                    })),
+                    &mut t,
+                )?;
+                let separator = env.CreateContextMenuItem(w!(""), None::<&IStream>, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR)?;
+                let items = args.MenuItems()?;
+                items.InsertValueAtIndex(0, &separator)?;
+                items.InsertValueAtIndex(0, &item)?;
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+}
+
+/// What the context menu was opened on: {kind: "selection", text} | {kind: "link", url, text}
+/// | {kind: "image", src, alt} | {kind: "page"}.
+fn context_target(t: &ICoreWebView2ContextMenuTarget) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let text = |get: unsafe fn(&ICoreWebView2ContextMenuTarget, *mut PWSTR) -> Result<()>| -> Result<String> {
+        let mut s = PWSTR::null();
+        unsafe { get(t, &mut s) }?;
+        Ok(take_pwstr(s))
+    };
+    let has = |get: unsafe fn(&ICoreWebView2ContextMenuTarget, *mut BOOL) -> Result<()>| -> Result<bool> {
+        let mut b = BOOL::default();
+        unsafe { get(t, &mut b) }?;
+        Ok(b.as_bool())
+    };
+    if has(ICoreWebView2ContextMenuTarget::HasSelection)? {
+        return Ok(json!({ "kind": "selection", "text": text(ICoreWebView2ContextMenuTarget::SelectionText)? }));
+    }
+    if has(ICoreWebView2ContextMenuTarget::HasLinkUri)? {
+        return Ok(json!({ "kind": "link", "url": text(ICoreWebView2ContextMenuTarget::LinkUri)?, "text": text(ICoreWebView2ContextMenuTarget::LinkText)? }));
+    }
+    let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND::default();
+    unsafe { t.Kind(&mut kind) }?;
+    if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE && has(ICoreWebView2ContextMenuTarget::HasSourceUri)? {
+        return Ok(json!({ "kind": "image", "src": text(ICoreWebView2ContextMenuTarget::SourceUri)?, "alt": "" }));
+    }
+    Ok(json!({ "kind": "page" }))
+}
+
 /// Browser keyboard shortcuts, active whether focus is in a page or in the UI.
 unsafe fn register_accelerators(controller: &ICoreWebView2Controller) -> Result<()> {
     let mut token = 0i64;
@@ -1189,13 +1554,26 @@ unsafe fn register_accelerators(controller: &ICoreWebView2Controller) -> Result<
                 let Some(args) = args else { return Ok(()) };
                 let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
                 args.KeyEventKind(&mut kind)?;
-                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
-                    && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
-                {
-                    return Ok(());
-                }
+                let down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
+                let up = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP;
                 let mut vk = 0u32;
                 args.VirtualKey(&mut vk)?;
+                let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                args.PhysicalKeyStatus(&mut status)?;
+                if let Some((input, handled)) = voice_for_key(VIRTUAL_KEY(vk as u16), down, up, status.WasKeyDown.as_bool()) {
+                    if handled {
+                        args.SetHandled(true)?;
+                    }
+                    if let Some(input) = input {
+                        browser::post(Event::Voice(input));
+                    }
+                    if handled {
+                        return Ok(());
+                    }
+                }
+                if !down {
+                    return Ok(());
+                }
                 if let Some(cmd) = command_for_key(VIRTUAL_KEY(vk as u16)) {
                     args.SetHandled(true)?;
                     browser::post(Event::Command(cmd));
@@ -1205,6 +1583,35 @@ unsafe fn register_accelerators(controller: &ICoreWebView2Controller) -> Result<
             &mut token,
         )
     }
+}
+
+/// Hold-to-talk: Ctrl+Space down (not its auto-repeat) and up (Space or Ctrl let go), Esc
+/// while dictating, and any key while an answer is read aloud. Returns what to tell the
+/// browser, and whether the key is used up (the page doesn't get it).
+fn voice_for_key(vk: VIRTUAL_KEY, down: bool, up: bool, repeat: bool) -> Option<(Option<VoiceInput>, bool)> {
+    let held = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+    let (ctrl, shift, alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
+    if down && vk == VK_SPACE && ctrl && !shift && !alt {
+        if repeat {
+            return Some((None, true));
+        }
+        TALK_KEY.set(true);
+        return Some((Some(VoiceInput::Key(true)), true));
+    }
+    if up && TALK_KEY.get() && [VK_SPACE, VK_CONTROL, VK_LCONTROL, VK_RCONTROL].contains(&vk) {
+        TALK_KEY.set(false);
+        return Some((Some(VoiceInput::Key(false)), vk == VK_SPACE));
+    }
+    if down && vk == VK_ESCAPE && !ctrl && !shift && !alt && voice::claims_escape() {
+        return Some((Some(VoiceInput::Escape), true));
+    }
+    let modifier = [VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_MENU, VK_LMENU, VK_RMENU].contains(&vk);
+    if down && !modifier && voice::speaking() {
+        // Stops the reading; the key still does what it does.
+        voice::set_speaking(false);
+        return Some((Some(VoiceInput::StopSpeaking), false));
+    }
+    None
 }
 
 fn command_for_key(vk: VIRTUAL_KEY) -> Option<Command> {
@@ -1222,6 +1629,10 @@ fn command_for_key(vk: VIRTUAL_KEY) -> Option<Command> {
         (false, false, true, VK_LEFT) => Back,
         (false, false, true, VK_RIGHT) => Forward,
         (true, false, false, VK_S) => ToggleSidebar,
+        (true, false, false, VK_J) => ToggleAgent,
+        (true, true, false, VK_J) => AskSelection,
+        // Esc stops the agent only while it's working; otherwise it's the page's.
+        (false, false, false, VK_ESCAPE) if browser::agent_busy() => StopAgent,
         (false, false, false, VK_F11) => ToggleFullscreen,
         (true, false, false, VK_D) => ToggleBookmark,
         // The key left of Enter on US keyboards (backslash).

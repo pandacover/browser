@@ -1,60 +1,17 @@
 /* Command bar. Windows draws the window's rounded corners, border and shadow; the window
-   is sized to #box. --panel must match Palette::panel in src/theme.rs. */
-
-:root {
-  --panel: #ffffff;
-  --text: #1d1d22;
-  --muted: #74747f;
-  --selected: rgba(20, 20, 40, 0.055);
-  --divider: rgba(20, 20, 40, 0.08);
-  --accent: #4b5bd6;
-  --kbd: rgba(20, 20, 40, 0.06);
-  color-scheme: light;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --panel: #26262b;
-    --text: #ececef;
-    --muted: #8d8d97;
-    --selected: rgba(255, 255, 255, 0.065);
-    --divider: rgba(255, 255, 255, 0.07);
-    --accent: #8c9bff;
-    --kbd: rgba(255, 255, 255, 0.08);
-    color-scheme: dark;
-  }
-}
-
-* { box-sizing: border-box; }
+   is sized to #box. --raised (tokens.css) must match Palette::panel in src/theme.rs. */
 
 html, body {
-  margin: 0;
   overflow: hidden;
-  background: var(--panel);
-  color: var(--text);
-  font: 14px/1.3 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  -webkit-font-smoothing: antialiased;
-  user-select: none;
-  -webkit-user-select: none;
-}
-
-svg {
-  width: 16px;
-  height: 16px;
-  flex: none;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.5;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+  background: var(--raised);
 }
 
 #form {
   height: 58px;
   display: flex;
   align-items: center;
-  gap: 13px;
-  padding: 0 20px;
+  gap: 12px;
+  padding: 0 18px;
 }
 .lead { color: var(--muted); width: 18px; height: 18px; }
 
@@ -66,32 +23,59 @@ svg {
   outline: 0;
   background: none;
   color: var(--text);
-  font: 17px "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
-  caret-color: var(--accent);
+  font: 16px var(--ui);
+  caret-color: var(--text);
   user-select: text;
   -webkit-user-select: text;
 }
-#query::placeholder { color: var(--muted); }
-#query::selection { background: color-mix(in srgb, var(--accent) 32%, transparent); }
+#query::placeholder { color: var(--faint); }
+
+/* Dictation (ui/dictation.js): what's still being heard shows grey in the ghost laid over the
+   box, whose own text goes clear meanwhile. */
+.cmd-field { flex: 1; min-width: 0; height: 100%; position: relative; display: flex; }
+.cmd-ghost { position: absolute; inset: 0; display: flex; align-items: center; overflow: hidden; white-space: pre; pointer-events: none; font: 16px var(--ui); color: var(--text); }
+.cmd-ghost .partial { color: var(--faint); }
+#query.ghosted { color: transparent; }
+#query[readonly] { caret-color: transparent; }
+.mic { width: 30px; height: 30px; flex: none; margin-right: -6px; border-radius: 50%; display: grid; place-items: center; color: var(--muted); transition: background-color 120ms, color 120ms; }
+.mic:hover { background: var(--hover); color: var(--text); }
+.mic svg { width: 16px; height: 16px; }
+.mic.on { background: var(--close-hover); color: #fff; animation: mic-pulse 1.4s var(--ease) infinite; }
+@keyframes mic-pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--close-hover) 45%, transparent); } 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--close-hover) 0%, transparent); } }
+.voice-bar { height: 30px; display: flex; align-items: center; gap: 7px; padding: 0 18px 8px 48px; margin-top: -6px; color: var(--muted); font-size: var(--t-s); white-space: nowrap; overflow: hidden; }
+.voice-bar[hidden] { display: none; }
+.voice-bar span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.voice-bar .rec { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--close-hover); }
+.voice-bar.error { color: var(--close-hover); }
+.voice-bar button { flex: none; color: var(--text); font-weight: 500; text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 2px; }
+#query::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); }
 
 #results {
   list-style: none;
   margin: 0;
   padding: 6px;
-  border-top: 1px solid var(--divider);
+  border-top: 1px solid var(--line);
 }
-#results:empty { display: none; }
+#results:empty, #results[hidden] { display: none; }
+.cmenu.inline { border-top: 1px solid var(--line); box-shadow: none; padding: 6px; }
+
+.group {
+  padding: 10px 12px 6px;
+  color: var(--muted);
+  font-size: var(--t-xs);
+  font-weight: 500;
+}
 
 .result {
-  height: 42px;
+  height: 38px;
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 0 10px 0 14px;
-  border-radius: 8px;
+  padding: 0 8px 0 12px;
+  border-radius: var(--r);
   cursor: default;
 }
-.result.selected { background: var(--selected); }
+.result.selected { background: var(--field); }
 .result .icon {
   flex: none;
   width: 16px;
@@ -100,39 +84,42 @@ svg {
   place-items: center;
   color: var(--muted);
 }
-.result .icon img { width: 16px; height: 16px; border-radius: 3px; }
-.result .text {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
+.result .icon img { width: 16px; height: 16px; border-radius: 4px; }
+.result .label {
+  flex: none;
+  max-width: 58%;
   white-space: nowrap;
   overflow: hidden;
-  mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
+  text-overflow: ellipsis;
+  color: var(--text);
+  font-weight: 500;
 }
-.result .label { flex: none; max-width: 70%; overflow: hidden; }
-.result .detail { color: var(--muted); font-size: 12.5px; overflow: hidden; }
-.result .hint {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.result .detail {
+  flex: 1;
+  min-width: 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--t-s);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.result .hint kbd {
+.result .keys { flex: none; display: flex; gap: 4px; }
+.result .hint { flex: none; color: var(--faint); font-size: var(--t-xs); }
+.result .enter-hint {
+  flex: none;
   display: none;
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: var(--kbd);
-  font: 11px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: var(--t-s);
 }
-.result.selected .hint kbd { display: inline-block; }
+.result.selected .enter-hint { display: inline-flex; }
+.result.selected .keys,
+.result.selected .hint { display: none; }
 
 /* Archive mode with nothing to show. */
 .empty {
   padding: 12px 14px;
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--t-s);
 }
