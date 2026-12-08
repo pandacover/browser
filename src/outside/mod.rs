@@ -140,6 +140,12 @@ pub(crate) mod fake {
         *,
     };
 
+    pub const CLAUDE_EXE: (&str, &str) = if cfg!(windows) {
+        (r"C:\Tools\claude.exe", "claude.exe")
+    } else {
+        ("/usr/local/bin/claude", "claude")
+    };
+
     /// What a tool call gets: Some((ok, text)) now, or None to hold it (until cancelled).
     pub type Exec = fn(&str, &Value) -> Option<(bool, String)>;
 

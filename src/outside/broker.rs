@@ -248,8 +248,9 @@ pub fn setup(exe: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outside::fake::CLAUDE_EXE;
 
-    const EXE: &str = r"C:\Tools\claude.exe";
+    const EXE: &str = CLAUDE_EXE.0;
 
     fn on() -> Broker {
         Broker::new(true, Clients::in_memory())
@@ -390,7 +391,7 @@ mod tests {
         assert_eq!(b.hello(2, "Cursor", "", r"C:\Cursor\cursor.exe", 1), Hello::Ask);
         let asks = b.to_json(EXE)["asks"].clone();
         assert_eq!((asks[0]["name"].as_str(), asks[1]["name"].as_str()), (Some("Claude Code"), Some("Cursor")));
-        assert_eq!(asks[0]["exe"], "claude.exe");
+        assert_eq!(asks[0]["exe"], CLAUDE_EXE.1);
         assert_eq!(asks[0]["path"], b.conn(1).unwrap().exe.as_str(), "the card shows where the program is");
         assert!(matches!(b.answer(2, Answer::Allow, 2), Some(Hello::Welcome(_))));
         assert_eq!(b.asking().len(), 1, "the other still waits");

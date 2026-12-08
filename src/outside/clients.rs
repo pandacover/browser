@@ -151,6 +151,7 @@ impl Clients {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outside::fake::CLAUDE_EXE;
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("browser-clients-{}-{name}", std::process::id()));
@@ -162,7 +163,7 @@ mod tests {
     #[test]
     fn an_allowed_app_is_known_by_its_name_and_program() {
         let mut c = Clients::in_memory();
-        let exe = r"C:\Tools\claude.exe";
+        let (exe, _) = CLAUDE_EXE;
         assert_eq!(c.decide("Claude Code", exe), Known::Unknown);
         let id = c.remember("Claude Code", exe, true, 100);
         assert_eq!(c.decide("Claude Code", exe), Known::Allowed(id.clone()));
@@ -195,7 +196,8 @@ mod tests {
         let path = temp("keep");
         let mut c = Clients::load(&path);
         assert!(c.list.is_empty(), "nothing there yet");
-        let id = c.remember("Claude Code", r"C:\Tools\claude.exe", true, 100);
+        let (exe, filename) = CLAUDE_EXE;
+        let id = c.remember("Claude Code", exe, true, 100);
         c.touch(&id, 250);
         c.save();
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -205,7 +207,7 @@ mod tests {
         assert_eq!((kept["first_seen"].as_u64(), kept["last_used"].as_u64(), kept["allowed"].as_bool()), (Some(100), Some(250), Some(true)));
         let again = Clients::load(&path);
         assert_eq!(again.list, c.list);
-        assert_eq!(again.to_json()[0]["exe"], "claude.exe", "the list shows the program's file name");
+        assert_eq!(again.to_json()[0]["exe"], filename, "the list shows the program's file name");
         // A broken file is an empty list, not a crash.
         std::fs::write(&path, "{nope").unwrap();
         assert!(Clients::load(&path).list.is_empty());
