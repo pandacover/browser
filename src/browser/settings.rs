@@ -7,7 +7,7 @@ use crate::library::{Archived, Library, Page, Visit};
 use super::{
     Browser, Command, Event, QUEUE, SETTINGS_URL, Space, TIMER_ARC_IMPORT, Tab, TabId, WindowAction,
     arc_import::{self, Import, Picker, Report},
-    now_secs, platform, profiles,
+    next_tab_id, now_secs, platform, profiles,
 };
 
 static IMPORTS: Mutex<VecDeque<Report>> = Mutex::new(VecDeque::new());
@@ -250,8 +250,7 @@ impl Browser {
         for _ in 0..256 {
             if let Some(staging) = &mut work.staging {
                 if let Some((page, pinned)) = staging.incoming.next() {
-                    let id = self.next_id;
-                    self.next_id += 1;
+                    let id = next_tab_id();
                     let mut tab = Tab::new(id, page.url.clone(), page.title.clone(), page.favicon.clone(), true, staging.space.id);
                     tab.recorded_url = page.url.clone();
                     tab.pin = pinned.then_some(page);
