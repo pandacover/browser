@@ -38,6 +38,7 @@ mod page_kind;
 mod profiles;
 mod profiles_run;
 mod settings;
+mod storage;
 mod tab_groups;
 mod tools;
 mod voice_run;
@@ -50,6 +51,7 @@ pub use voice_run::VoiceInput;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
     sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -110,6 +112,7 @@ const SWAP_TIMEOUT_MS: u32 = 200;
 const TIMER_AGENT: TimerId = 7;
 const TIMER_UPDATE: TimerId = 8;
 const TIMER_POINTER: TimerId = 9;
+const TIMER_ARC_IMPORT: TimerId = 10;
 const UPDATE_INTERVAL_MS: u32 = 30 * 60 * 1000;
 /// Prefix of the message a page sends (through a script we run) once it has drawn a frame.
 pub const FRAME_MESSAGE: &str = "__browser_frame_";
@@ -232,7 +235,7 @@ pub type TimerId = usize;
 
 /// A rectangle in physical pixels (Windows) or points (macOS), relative to the window's
 /// client area unless said otherwise.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -306,8 +309,11 @@ pub enum Event {
     /// The new tab page in this tab asked for something ("ask" the agent, "go" somewhere).
     NewTabMessage(TabId, String),
     SettingsMessage(TabId, String),
+    #[cfg(target_os = "macos")]
+    LaunchUrls(Vec<String>),
     ArcPicked(ArcPicker, Option<PathBuf>),
     ArcImported(arc_import::Report),
+    ArcMerged(settings::Merge),
     /// `ui/page-entry.js` in a web page posted this (after ENTRY_MESSAGE): untrusted.
     PageEntry(TabId, String),
     /// The page's selection, for Ask (Ctrl+Shift+J), as JSON.
@@ -493,9 +499,37 @@ fn park_changes(tabs: &[Tab], held: &[TabId], shown: &[TabId], has_view: impl Fn
 }
 
 /// The tabs the session keeps: not agent tabs, not tabs in a temporary profile (16).
-fn saved_tabs<'a>(tabs: &'a [Tab], profiles: &Profiles) -> Vec<&'a Tab> {
-    let temporary = |t: &Tab| t.profile.and_then(|p| profiles.get(p)).is_some_and(|p| p.temporary);
-    tabs.iter().filter(|t| t.owner.is_none() && !temporary(t)).collect()
+fn persisted_tabs<'a>(tabs: &'a [Tab], profiles: &'a Profiles) -> impl Iterator<Item = &'a Tab> {
+    tabs.iter().filter(|t| t.owner.is_none() && !t.profile.and_then(|p| profiles.get(p)).is_some_and(|p| p.temporary))
+}
+
+fn saved_url(t: &Tab) -> &str {
+    t.pending_url.as_deref().filter(|_| t.view.is_none()).unwrap_or(&t.url)
+}
+
+fn saved_title(t: &Tab) -> &str {
+    if t.crashed { "" } else { &t.title }
+}
+
+/// Check the live fields without constructing JSON, copying page strings or remapping indexes.
+fn session_hash(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space: SpaceId, profiles: &Profiles) -> DefaultHasher {
+    let mut hash = DefaultHasher::new();
+    for t in persisted_tabs(tabs, profiles) {
+        (t.id, saved_url(t), saved_title(t), &t.favicon, t.space, &t.group, &t.color, &t.pin, t.last_used, t.profile).hash(&mut hash);
+    }
+    for s in spaces {
+        (s.id, &s.name, &s.color, s.active, s.profile, &s.arc_source, &s.tab_groups, &s.collapsed_tab_groups).hash(&mut hash);
+    }
+    for p in profiles.iter().filter(|p| !p.temporary) {
+        (p.id, &p.name, &p.color, p.store).hash(&mut hash);
+    }
+    (split, space, profiles.last_id()).hash(&mut hash);
+    hash
+}
+
+#[cfg(test)]
+fn saved_tabs<'a>(tabs: &'a [Tab], profiles: &'a Profiles) -> Vec<&'a Tab> {
+    persisted_tabs(tabs, profiles).collect()
 }
 
 /// A saved profile is being deleted: the tabs to close first (in every space), and spaces that
@@ -507,49 +541,44 @@ fn forget_profile(tabs: &[Tab], spaces: &mut [Space], id: ProfileId) -> Vec<TabI
     tabs.iter().filter(|t| t.profile == Some(id)).map(|t| t.id).collect()
 }
 
-/// What `session.json` keeps of the tabs, spaces, split and profiles (the window's place and
-/// the sidebar are added by `Browser::session_json`).
+fn session_snapshot(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space: SpaceId, profiles: &Profiles) -> session::Session {
+    let saved: Vec<_> = persisted_tabs(tabs, profiles).collect();
+    let tab_indexes: HashMap<_, _> = saved.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let space_indexes: HashMap<_, _> = spaces.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+    let tab_index = |id: TabId| tab_indexes.get(&id).copied();
+    let space_index = |id: SpaceId| space_indexes.get(&id).copied().unwrap_or(0);
+    let page = |url: &str, title: &str, favicon: &str| session::SavedPage { url: url.into(), title: title.into(), favicon: favicon.into() };
+    let (saved_profiles, next_profile) = profiles.to_saved();
+    session::Session {
+        tabs: saved.into_iter().map(|t| session::SavedTab {
+            page: page(saved_url(t), saved_title(t), &t.favicon),
+            space: space_index(t.space),
+            group: t.group.clone(),
+            color: t.color.clone(),
+            pin: t.pin.as_ref().map(|p| page(&p.url, &p.title, &p.favicon)),
+            last_used: t.last_used,
+            profile: profiles.existing(t.profile),
+        }).collect(),
+        spaces: spaces.iter().map(|s| session::SavedSpace {
+            name: s.name.clone(),
+            color: s.color.clone(),
+            active: s.active.and_then(tab_index),
+            profile: profiles.existing(s.profile),
+            arc_source: s.arc_source.clone(),
+            tab_groups: s.tab_groups.clone(),
+            collapsed_tab_groups: s.collapsed_tab_groups.clone(),
+        }).collect(),
+        space: space_index(space),
+        split: split.and_then(|s| Some((tab_index(s.left)?, tab_index(s.right)?))),
+        profiles: saved_profiles,
+        next_profile,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
 fn session_value(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space: SpaceId, profiles: &Profiles) -> Value {
-    let saved: Vec<&Tab> = saved_tabs(tabs, profiles);
-    let tab_index = |id: TabId| saved.iter().position(|t| t.id == id);
-    let space_index = |id: SpaceId| spaces.iter().position(|s| s.id == id).unwrap_or(0);
-    let tabs: Vec<Value> = saved
-        .iter()
-        .map(|t| {
-            let url = t.pending_url.as_deref().filter(|_| t.view.is_none()).unwrap_or(&t.url);
-            json!({
-                "url": url,
-                "title": if t.crashed { "" } else { t.title.as_str() },
-                "favicon": t.favicon,
-                "space": space_index(t.space),
-                "group": t.group,
-                "color": t.color,
-                "pin": t.pin.as_ref().map(|p| json!({ "url": p.url, "title": p.title, "favicon": p.favicon })),
-                "lastUsed": t.last_used,
-                "profile": profiles.existing(t.profile),
-            })
-        })
-        .collect();
-    let spaces_json: Vec<Value> = spaces
-        .iter()
-        .map(|s| json!({
-            "name": s.name, "color": s.color, "active": s.active.and_then(tab_index),
-            "profile": profiles.existing(s.profile), "arcSource": s.arc_source, "tabGroups": s.tab_groups,
-            "collapsedTabGroups": s.collapsed_tab_groups,
-        }))
-        .collect();
-    let split_pair = split.and_then(|s| Some([tab_index(s.left)?, tab_index(s.right)?]));
-    let (saved_profiles, next) = profiles.to_saved();
-    let p = session::profiles_json(&saved_profiles, next);
-    json!({
-        "version": 2,
-        "tabs": tabs,
-        "spaces": spaces_json,
-        "space": space_index(space),
-        "split": split_pair,
-        "profiles": p["profiles"],
-        "nextProfile": p["nextProfile"],
-    })
+    session::serialize(&session_snapshot(tabs, spaces, split, space, profiles))
 }
 
 thread_local! {
@@ -598,6 +627,18 @@ pub fn drain_events() {
         QUEUE.with(|q| q.borrow_mut().extend(updates.drain(..).map(Event::Update)));
     }
     settings::drain_imports();
+    with_browser(|browser| {
+        for mut launch in crate::instance::drain() {
+            if !browser.recent_launches.contains(&launch.id) {
+                browser.open_forwarded_urls(std::mem::take(&mut launch.urls));
+                if browser.recent_launches.len() == 128 {
+                    browser.recent_launches.pop_front();
+                }
+                browser.recent_launches.push_back(std::mem::take(&mut launch.id));
+            }
+            launch.accept();
+        }
+    });
     let heard = crate::voice::drain();
     if !heard.is_empty() {
         QUEUE.with(|q| q.borrow_mut().extend(heard.into_iter().map(|r| Event::Voice(VoiceInput::Report(r)))));
@@ -651,7 +692,10 @@ pub fn with_browser_or_defer(f: impl FnOnce(&mut Browser) + Copy) {
 pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, String> {
     let env_secs = |name: &str| std::env::var(name).ok().and_then(|s| s.parse::<u64>().ok());
     let suspend_after = env_secs("BROWSER_SUSPEND_SECS").map(Duration::from_secs).unwrap_or(DEFAULT_SUSPEND_AFTER);
-    let mut library = session::load_library();
+    let (writer, loaded) = storage::Writer::open(session::user_data_dir()).map_err(|err| format!("Couldn’t open browser storage. {err}"))?;
+    let storage_issue = [loaded.session_issue, loaded.library_issue.clone()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let mut library = loaded.library;
+    library.dirty |= loaded.library_issue.is_some();
     library.prune(now_secs());
 
     let mut browser = Browser {
@@ -686,6 +730,10 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         closed: Vec::new(),
         library,
         library_saved_at: Instant::now(),
+        writer,
+        storage_issue,
+        storage_error: None,
+        recent_launches: VecDeque::new(),
         archive_after: env_secs("BROWSER_ARCHIVE_SECS").unwrap_or(DEFAULT_ARCHIVE_AFTER_SECS),
         fullscreen: false,
         minimized: false,
@@ -700,7 +748,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         sidebar_width_dip: SIDEBAR_DEFAULT_DIP,
         suspend_after,
         ui_dir: ui_dir(),
-        saved_session: String::new(),
+        submitted_session: None,
         hide_pending: None,
         frame_nonce: 0,
         retiring: Vec::new(),
@@ -715,7 +763,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
     };
 
     let mut maximized = false;
-    let saved = if urls.is_empty() { session::load() } else { None };
+    let saved = loaded.session;
     if let Some(s) = &saved {
         if let Some(w) = s.sidebar_width {
             browser.sidebar_width_dip = w.clamp(SIDEBAR_MIN_DIP, SIDEBAR_MAX_DIP);
@@ -728,23 +776,21 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
             }
         }
     }
-    match saved.filter(|s| !s.tabs.is_empty()) {
+    let fresh = saved.is_none();
+    match saved {
         Some(s) => browser.restore(s),
         None => {
             browser.add_space(String::new(), String::new());
-            if urls.is_empty() {
-                browser.open_tab(NEW_TAB_URL.to_string(), true, None);
-                // Start with the command bar open, ready to type where to go.
-                browser.command_pending = Some(CommandMode::Current);
-            } else {
-                let mut previous = None;
-                for (i, url) in urls.iter().enumerate() {
-                    previous = Some(browser.open_tab(normalize_cli_url(url), i == 0, previous));
-                }
-            }
         }
     }
-    browser.saved_session = browser.session_json();
+    browser.open_launch_urls(urls);
+    if browser.active.is_none() {
+        browser.open_tab(NEW_TAB_URL.to_string(), true, None);
+        if fresh {
+            // Start with the command bar open, ready to type where to go.
+            browser.command_pending = Some(CommandMode::Current);
+        }
+    }
     browser.host.set_timer(TIMER_SUSPEND, SUSPEND_CHECK_MS);
     browser.host.set_timer(TIMER_SESSION, SESSION_SAVE_MS);
     if !cfg!(test) {
@@ -754,22 +800,31 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
     BROWSER.with(|b| *b.borrow_mut() = Some(browser));
 
     platform::start_environment(1)?;
+    platform::wake();
     Ok(maximized)
+}
+
+pub fn prepare_quit() -> Result<(), String> {
+    BROWSER.with(|browser| {
+        let mut browser = browser.try_borrow_mut().map_err(|_| "Browser is busy. Try closing the window again.".to_string())?;
+        browser.as_mut().map_or(Ok(()), Browser::prepare_storage_for_quit)
+    })
 }
 
 pub fn shutdown() {
     BROWSER.with(|b| {
         if let Ok(mut guard) = b.try_borrow_mut() {
             if let Some(mut browser) = guard.take() {
-                let _ = browser.save_session();
-                let _ = session::save_library(&mut browser.library);
+                let saved = browser.flush_storage().is_ok();
                 browser.agent.save_chats(true);
                 if let Err(error) = browser.agent.shutdown() {
                     let message = format!("Some chat changes couldn't be saved. {error}");
                     log(&message);
                     browser.host.notify("Chat save failed", &message, 0);
                 }
-                browser.updater.apply(false);
+                if saved {
+                    browser.updater.apply(false);
+                }
                 browser.close_all();
             }
         }
@@ -987,7 +1042,7 @@ struct Space {
 }
 
 /// Two tabs side by side. It shows whenever one of them is the active tab.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 struct Split {
     left: TabId,
     right: TabId,
@@ -1076,6 +1131,10 @@ pub struct Browser {
     closed: Vec<String>,
     library: Library,
     library_saved_at: Instant,
+    writer: storage::Writer,
+    storage_issue: String,
+    storage_error: Option<String>,
+    recent_launches: VecDeque<String>,
     archive_after: u64,
     fullscreen: bool,
     minimized: bool,
@@ -1097,8 +1156,8 @@ pub struct Browser {
     sidebar_width_dip: i32,
     suspend_after: Duration,
     ui_dir: String,
-    /// Last session written to disk.
-    saved_session: String,
+    /// Fingerprint of the current session snapshot submitted to the writer.
+    submitted_session: Option<u64>,
     /// Hiding the sidebar is waiting for the page to draw at its wider size (the nonce of
     /// the frame message it waits for).
     hide_pending: Option<u32>,
@@ -1172,8 +1231,11 @@ impl Browser {
             Event::Script(req, result) => self.on_script(req, result),
             Event::NewTabMessage(id, msg) => self.on_new_tab_message(id, &msg),
             Event::SettingsMessage(id, msg) => self.on_settings_message(id, &msg),
+            #[cfg(target_os = "macos")]
+            Event::LaunchUrls(urls) => self.open_forwarded_urls(urls),
             Event::ArcPicked(picker, path) => self.on_arc_picked(picker, path),
             Event::ArcImported(report) => self.on_arc_imported(report),
+            Event::ArcMerged(merge) => self.on_arc_merged(merge),
             Event::PageEntry(id, msg) => self.on_page_entry(id, &msg),
             Event::PageSelection(id, json) => self.on_page_selection(id, &json),
             Event::ContextAsk(id, what) => self.on_context_ask(id, &what),
@@ -2081,6 +2143,22 @@ impl Browser {
         self.open_tab_in(url, activate, opener, profile)
     }
 
+    fn open_launch_urls(&mut self, urls: Vec<String>) {
+        let mut previous = self.active;
+        for (i, url) in urls.into_iter().enumerate() {
+            previous = Some(self.open_tab(normalize_cli_url(&url), i == 0, previous));
+        }
+    }
+
+    fn open_forwarded_urls(&mut self, urls: Vec<String>) {
+        if !urls.is_empty() {
+            self.close_command_bar(false);
+            self.open_launch_urls(urls);
+        }
+        self.host.foreground_launch();
+        self.focus_content();
+    }
+
     /// `open_tab` in profile `profile` (16).
     fn open_tab_in(&mut self, url: String, activate: bool, opener: Option<TabId>, profile: Option<ProfileId>) -> TabId {
         let id = next_tab_id();
@@ -2189,11 +2267,8 @@ impl Browser {
         self.space = spaces[s.space];
         let order = self.space_order(self.space);
         let remembered = self.current_space().and_then(|sp| sp.active).filter(|id| order.contains(id));
-        match remembered.or_else(|| order.first().copied()) {
-            Some(id) => self.activate(id),
-            None => {
-                self.open_tab(NEW_TAB_URL.to_string(), true, None);
-            }
+        if let Some(id) = remembered.or_else(|| order.first().copied()) {
+            self.activate(id);
         }
     }
 
@@ -2710,6 +2785,17 @@ impl Browser {
     // ---------------------------------------------------------------- spaces
 
     fn add_space(&mut self, name: String, color: String) -> SpaceId {
+        let space = self.new_space(name, color);
+        let id = space.id;
+        if self.spaces.is_empty() {
+            self.space = id;
+        }
+        self.spaces.push(space);
+        self.ui_dirty = true;
+        id
+    }
+
+    fn new_space(&mut self, name: String, color: String) -> Space {
         let id = self.next_space_id;
         self.next_space_id += 1;
         let n = self.spaces.len();
@@ -2719,14 +2805,9 @@ impl Browser {
             name => name.chars().take(MAX_SPACE_NAME).collect(),
         };
         let color = if SPACE_COLORS.contains(&color.as_str()) { color } else { SPACE_COLORS[n % SPACE_COLORS.len()].to_string() };
-        self.spaces.push(Space {
+        Space {
             id, name, color, tab_groups: Vec::new(), collapsed_tab_groups: Vec::new(), active: None, profile: None, arc_source: None,
-        });
-        if n == 0 {
-            self.space = id;
         }
-        self.ui_dirty = true;
-        id
     }
 
     /// A space's user tabs in sidebar order: pinned first, then today, grouped in each section.
@@ -3578,17 +3659,18 @@ impl Browser {
                 self.close_finished_agent_tabs();
             }
             TIMER_PEEK => self.peek_tick(),
+            TIMER_ARC_IMPORT => self.apply_arc_batch(),
             TIMER_SESSION => {
                 if self.archived_flash.is_some_and(|(_, at)| at.elapsed() >= ARCHIVED_FLASH) {
                     self.archived_flash = None;
                     self.ui_dirty = true;
                 }
-                let _ = self.save_session();
+                self.queue_session();
                 self.agent.save_chats(false);
                 if self.library.dirty && self.library_saved_at.elapsed() >= LIBRARY_SAVE_EVERY {
-                    let _ = session::save_library(&mut self.library);
-                    self.library_saved_at = Instant::now();
+                    self.queue_library();
                 }
+                self.refresh_storage_error();
             }
             // These three should rarely fire: each means a page never said it had drawn.
             TIMER_PRESENT => {
@@ -3719,26 +3801,51 @@ impl Browser {
 
     // ---------------------------------------------------------------- session
 
-    fn session_json(&self) -> String {
-        // Agent tabs and tabs in temporary profiles aren't saved: a task doesn't outlive the
-        // browser, and a temporary profile's sign-ins are gone with it.
-        let mut v = session_value(&self.tabs, &self.spaces, self.split, self.space, &self.profiles);
-        // The window's normal (not maximized or full screen) place.
+    fn queue_session(&mut self) {
         let (r, maximized) = self.host.placement();
-        v["sidebarWidth"] = json!(self.sidebar_width_dip);
-        v["sidebarDocked"] = json!(self.sidebar_docked);
-        v["window"] = json!({
-            "rect": [r.left, r.top, r.right, r.bottom],
-            "maximized": maximized || self.maximized,
-        });
-        v.to_string()
+        let maximized = maximized || self.maximized;
+        let mut hash = session_hash(&self.tabs, &self.spaces, self.split, self.space, &self.profiles);
+        (r, maximized, self.sidebar_width_dip, self.sidebar_docked).hash(&mut hash);
+        let revision = hash.finish();
+        if self.submitted_session == Some(revision) {
+            return;
+        }
+        let mut value = session_snapshot(&self.tabs, &self.spaces, self.split, self.space, &self.profiles);
+        value.sidebar_width = Some(self.sidebar_width_dip);
+        value.sidebar_docked = Some(self.sidebar_docked);
+        value.window = Some(([r.left, r.top, r.right, r.bottom], maximized));
+        self.writer.session(value);
+        self.submitted_session = Some(revision);
     }
 
-    fn save_session(&mut self) -> std::io::Result<()> {
-        let json = self.session_json();
-        if json != self.saved_session {
-            session::save(&json)?;
-            self.saved_session = json;
+    fn queue_library(&mut self) {
+        if self.library.dirty {
+            self.writer.library(self.library.clone());
+            self.library.dirty = false;
+            self.library_saved_at = Instant::now();
+        }
+    }
+
+    fn refresh_storage_error(&mut self) {
+        let error = self.writer.error();
+        if self.storage_error != error {
+            self.storage_error = error;
+            self.send_settings();
+        }
+    }
+
+    fn flush_storage(&mut self) -> Result<(), String> {
+        self.queue_session();
+        self.queue_library();
+        let result = self.writer.flush();
+        self.refresh_storage_error();
+        result
+    }
+
+    fn prepare_storage_for_quit(&mut self) -> Result<(), String> {
+        self.flush_storage()?;
+        if self.settings.applying_arc() {
+            return Err("Arc import is still in progress.".into());
         }
         Ok(())
     }

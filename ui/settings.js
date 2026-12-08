@@ -47,6 +47,8 @@
     }
     write("arc-status", data.arcStatus);
     write("password-status", data.passwordStatus);
+    write("storage-issue", data.storageIssue);
+    write("storage-error", data.storageError && data.storageError + " Browser will retry while it’s open.");
   }
 
   for (const button of document.querySelectorAll("[data-command]")) {

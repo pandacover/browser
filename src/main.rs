@@ -9,6 +9,7 @@
 mod actions;
 mod agent;
 mod browser;
+mod instance;
 mod library;
 mod outside;
 mod prompts;
@@ -36,9 +37,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(i32::from(!success));
     }
     // `browser --mcp` and `browser --task …` (21) talk to the running browser and exit.
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = outside::run_cli(&args) {
         std::process::exit(code);
     }
-    platform::run()
+    let hidden = agent::routines::take_background(&mut args);
+    let _primary = match instance::open(&session::user_data_dir(), &args, hidden) {
+        Ok(Some(primary)) => primary,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            platform::fatal(&format!("Couldn’t open the browser profile. {err}"));
+            return Err(err.into());
+        }
+    };
+    platform::run(args, hidden)
 }

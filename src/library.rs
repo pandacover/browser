@@ -1,7 +1,13 @@
 //! History, bookmarks and archived tabs, kept in `library.json` in the profile, and the
 //! search over them that feeds the command bar. No WebView2 or Win32 here, so it is unit tested.
 
-use std::{borrow::Cow, cmp::{Ordering, Reverse}, collections::{HashMap, HashSet}};
+use std::{
+    borrow::Cow,
+    cmp::{Ordering, Reverse},
+    collections::{HashMap, HashSet},
+    ops::{Deref, DerefMut},
+    sync::Arc,
+};
 
 use serde_json::{Value, json};
 
@@ -12,7 +18,7 @@ const MAX_ARCHIVE: usize = 500;
 const MAX_FAVICON_LEN: usize = 2048;
 const DAY: u64 = 24 * 60 * 60;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub struct Page {
     pub url: String,
     pub title: String,
@@ -26,6 +32,7 @@ impl Page {
     }
 }
 
+#[derive(Clone)]
 pub struct Visit {
     pub page: Page,
     pub visits: u32,
@@ -33,6 +40,7 @@ pub struct Visit {
     pub last: u64,
 }
 
+#[derive(Clone)]
 pub struct Archived {
     pub page: Page,
     /// When it was archived, in Unix seconds.
@@ -64,16 +72,44 @@ pub struct Suggestion {
     pub at: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Library {
     /// Unordered; search sorts what it finds.
-    pub history: Vec<Visit>,
+    pub history: Entries<Visit>,
     /// Newest first.
-    pub bookmarks: Vec<Page>,
+    pub bookmarks: Entries<Page>,
     /// Newest first.
-    pub archive: Vec<Archived>,
-    /// Changed since it was last saved.
+    pub archive: Entries<Archived>,
+    /// Changed since it was last handed to the storage writer.
     pub dirty: bool,
+}
+
+/// Space-efficient snapshots for autosave and import. Only the first mutation to a shared
+/// collection copies it. Readers keep an immutable view of the version they started with.
+#[derive(Clone)]
+pub struct Entries<T>(Arc<Vec<T>>);
+
+impl<T> Default for Entries<T> {
+    fn default() -> Self { Self(Arc::default()) }
+}
+
+impl<T> FromIterator<T> for Entries<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self { Self(Arc::new(items.into_iter().collect())) }
+}
+
+impl<T> Deref for Entries<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Vec<T> { &self.0 }
+}
+
+impl<T: Clone> DerefMut for Entries<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> { Arc::make_mut(&mut self.0) }
+}
+
+impl<'a, T> IntoIterator for &'a Entries<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
 }
 
 /// Only real web pages (and local files) go into history and the archive.
@@ -89,26 +125,41 @@ fn bare(url: &str) -> &str {
 }
 
 impl Library {
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.history.0, &other.history.0)
+            && Arc::ptr_eq(&self.bookmarks.0, &other.bookmarks.0)
+            && Arc::ptr_eq(&self.archive.0, &other.archive.0)
+    }
+
+    #[cfg(test)]
     pub fn from_json(text: &str) -> Library {
-        let Ok(v) = serde_json::from_str::<Value>(text) else { return Library::default() };
+        Self::parse(text).unwrap_or_default()
+    }
+
+    pub fn parse(text: &str) -> Option<Library> {
+        let v = serde_json::from_str::<Value>(text).ok()?;
+        let fields = ["history", "bookmarks", "archive"];
+        if !fields.iter().any(|key| v.get(key).is_some())
+            || fields.iter().any(|key| v.get(key).is_some_and(|value| !value.is_array()))
+        {
+            return None;
+        }
         let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let page = |v: &Value| Page::new(&s(&v["url"]), &s(&v["title"]), &s(&v["favicon"]));
-        let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
+        let list = |key: &str| v[key].as_array().into_iter().flatten();
         let ok = |p: &Page| recordable(&p.url);
-        Library {
+        Some(Library {
             history: list("history")
-                .iter()
                 .map(|e| Visit { page: page(e), visits: e["visits"].as_u64().unwrap_or(1) as u32, last: e["last"].as_u64().unwrap_or(0) })
                 .filter(|e| ok(&e.page))
                 .collect(),
-            bookmarks: list("bookmarks").iter().map(page).filter(ok).collect(),
+            bookmarks: list("bookmarks").map(page).filter(ok).collect(),
             archive: list("archive")
-                .iter()
                 .map(|e| Archived { page: page(e), at: e["at"].as_u64().unwrap_or(0) })
                 .filter(|e| ok(&e.page))
                 .collect(),
             dirty: false,
-        }
+        })
     }
 
     pub fn to_json(&self) -> String {
@@ -171,20 +222,24 @@ impl Library {
                 changed = true;
             }
         };
-        if let Some(e) = self.history.iter_mut().find(|e| e.page.url == page.url) {
-            update(&mut e.page);
+        let needs_update = |p: &Page| p.url == page.url
+            && ((!page.title.is_empty() && p.title != page.title) || (!page.favicon.is_empty() && p.favicon != page.favicon));
+        if let Some(i) = self.history.iter().position(|e| needs_update(&e.page)) {
+            update(&mut self.history[i].page);
         }
-        if let Some(b) = self.bookmarks.iter_mut().find(|b| b.url == page.url) {
-            update(b);
+        if let Some(i) = self.bookmarks.iter().position(needs_update) {
+            update(&mut self.bookmarks[i]);
         }
         self.dirty |= changed;
     }
 
     /// Forget history older than the limit.
     pub fn prune(&mut self, now: u64) {
-        let before = self.history.len();
-        self.history.retain(|e| now.saturating_sub(e.last) < HISTORY_WINDOW);
-        self.dirty |= self.history.len() != before;
+        let recent = |e: &Visit| now.saturating_sub(e.last) < HISTORY_WINDOW;
+        if self.history.iter().any(|e| !recent(e)) {
+            self.history.retain(recent);
+            self.dirty = true;
+        }
     }
 
     /// Merge an imported library without duplicating existing URLs or replacing local bookmarks.
@@ -195,7 +250,7 @@ impl Library {
         let count_bookmarks = new_bookmarks.len();
         if count_bookmarks != 0 {
             new_bookmarks.append(&mut self.bookmarks);
-            self.bookmarks = new_bookmarks;
+            self.bookmarks = Entries(Arc::new(new_bookmarks));
             self.dirty = true;
         }
 
@@ -285,9 +340,10 @@ impl Library {
 
     /// Take a page back out of the archive (it's open again).
     pub fn unarchive(&mut self, url: &str) {
-        let before = self.archive.len();
-        self.archive.retain(|a| a.page.url != url);
-        self.dirty |= self.archive.len() != before;
+        if self.archive.iter().any(|a| a.page.url == url) {
+            self.archive.retain(|a| a.page.url != url);
+            self.dirty = true;
+        }
     }
 
     // ------------------------------------------------------------ search
@@ -626,7 +682,7 @@ mod tests {
         assert_eq!(back.history.len(), 1);
         assert_eq!(back.history[0].page.favicon, "https://example.com/i.ico");
         assert_eq!(back.history[0].last, NOW);
-        assert_eq!(back.bookmarks, vec![page("https://b.example/", "B")]);
+        assert_eq!(back.bookmarks.as_slice(), &[page("https://b.example/", "B")]);
         assert_eq!(back.archive[0].at, NOW);
         assert!(!back.dirty);
         assert!(Library::from_json("not json").history.is_empty());
@@ -652,5 +708,30 @@ mod tests {
         assert!(lib.recent_matching("the and of", NOW, 7, 20).is_empty());
         assert!(lib.recent_matching("", NOW, 7, 20).is_empty());
         assert_eq!(lib.recent_matching("solar", NOW, 7, 1).len(), 1);
+    }
+
+    #[test]
+    fn library_snapshots_detect_edits_during_an_import() {
+        let page = |url| Page::new(url, "", "");
+        let mut live = Library::default();
+        let base = live.clone();
+        let mut merged = base.clone();
+        merged.merge_import(vec![page("https://imported.example/")], vec![], vec![], 1);
+        assert!(live.same_snapshot(&base));
+        assert!(!merged.same_snapshot(&base));
+
+        live.record_visit(page("https://opened.example/"), 1);
+        live.toggle_bookmark(page("https://bookmarked.example/"));
+        live.archive(page("https://archived.example/"), 1);
+        live.dirty = false; // Autosave cleared the dirty flag while the worker was running.
+        assert!(!live.same_snapshot(&base));
+        assert!(base.history.is_empty() && base.bookmarks.is_empty() && base.archive.is_empty());
+
+        let mut rebased = live.clone();
+        rebased.merge_import(vec![page("https://imported.example/")], vec![], vec![], 1);
+        assert!(rebased.is_bookmarked("https://imported.example/"));
+        assert!(rebased.is_bookmarked("https://bookmarked.example/"));
+        assert_eq!(rebased.history[0].page.url, "https://opened.example/");
+        assert_eq!(rebased.archive[0].page.url, "https://archived.example/");
     }
 }

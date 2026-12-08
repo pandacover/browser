@@ -1,18 +1,24 @@
-use std::{collections::VecDeque, path::PathBuf, sync::Mutex, thread};
+use std::{collections::VecDeque, path::PathBuf, sync::{Arc, Mutex}, thread, vec};
 
 use serde_json::{Value, json};
 
+use crate::library::{Archived, Library, Page, Visit};
+
 use super::{
-    Browser, Command, Event, QUEUE, SETTINGS_URL, TabId, WindowAction,
+    Browser, Command, Event, QUEUE, SETTINGS_URL, Space, TIMER_ARC_IMPORT, Tab, TabId, WindowAction,
     arc_import::{self, Import, Picker, Report},
-    now_secs, platform, profiles, session,
+    now_secs, platform, profiles,
 };
 
 static IMPORTS: Mutex<VecDeque<Report>> = Mutex::new(VecDeque::new());
+static MERGES: Mutex<VecDeque<Merge>> = Mutex::new(VecDeque::new());
 
 pub(super) fn drain_imports() {
     if let Ok(mut imports) = IMPORTS.lock() {
         QUEUE.with(|queue| queue.borrow_mut().extend(imports.drain(..).map(Event::ArcImported)));
+    }
+    if let Ok(mut merges) = MERGES.lock() {
+        QUEUE.with(|queue| queue.borrow_mut().extend(merges.drain(..).map(Event::ArcMerged)));
     }
 }
 
@@ -21,6 +27,40 @@ pub(super) struct State {
     busy: bool,
     arc: String,
     passwords: String,
+    work: Option<ArcWork>,
+}
+
+impl State {
+    pub fn applying_arc(&self) -> bool {
+        self.work.is_some()
+    }
+}
+
+struct ImportedLibrary {
+    bookmarks: Vec<Page>,
+    history: Vec<Visit>,
+    archive: Vec<Archived>,
+}
+
+pub(crate) struct Merge {
+    base: Library,
+    merged: Library,
+    counts: [usize; 3],
+}
+
+struct ArcWork {
+    inputs: Arc<ImportedLibrary>,
+    spaces: vec::IntoIter<arc_import::Space>,
+    staging: Option<StagingSpace>,
+    warnings: Vec<String>,
+    counts: [usize; 5],
+    existing: usize,
+}
+
+struct StagingSpace {
+    space: Space,
+    incoming: vec::IntoIter<(Page, bool)>,
+    tabs: Vec<Tab>,
 }
 
 impl Browser {
@@ -42,6 +82,8 @@ impl Browser {
             "importBusy": self.settings.busy,
             "arcStatus": self.settings.arc,
             "passwordStatus": self.settings.passwords,
+            "storageIssue": self.storage_issue,
+            "storageError": self.storage_error,
         })
         .to_string();
         for view in self.tabs.iter().filter(|tab| tab.url == SETTINGS_URL && tab.owner.is_none()).filter_map(|t| t.view.as_ref()) {
@@ -99,7 +141,13 @@ impl Browser {
         match cmd {
             "checkUpdate" => self.updater.check(true),
             "downloadUpdate" => self.updater.download(),
-            "restartForUpdate" if self.updater.apply(true) => self.window_action(WindowAction::Close),
+            "restartForUpdate" if self.updater.ready_to_apply() => {
+                match self.prepare_storage_for_quit() {
+                    Ok(()) if self.updater.apply(true) => self.window_action(WindowAction::Close),
+                    Err(error) => self.updater.restart_blocked(error),
+                    _ => {}
+                }
+            }
             _ => {}
         }
         self.ui_dirty = true;
@@ -127,7 +175,7 @@ impl Browser {
     pub(super) fn on_arc_imported(&mut self, report: Report) {
         self.settings.busy = false;
         match report {
-            Report::Data(Ok(data)) => self.settings.arc = self.apply_arc_import(data),
+            Report::Data(Ok(data)) => self.start_arc_import(data),
             Report::Data(Err(error)) => self.settings.arc = error,
             Report::Passwords(result) => {
                 self.settings.passwords = result
@@ -142,13 +190,97 @@ impl Browser {
         self.send_settings();
     }
 
-    fn apply_arc_import(&mut self, data: Import) -> String {
-        let mut spaces = 0;
-        let mut tabs = 0;
-        let mut existing = 0;
-        for source in data.spaces {
+    fn start_arc_import(&mut self, data: Import) {
+        self.settings.busy = true;
+        self.settings.arc = "Merging Arc data…".into();
+        self.settings.work = Some(ArcWork {
+            inputs: Arc::new(ImportedLibrary { bookmarks: data.bookmarks, history: data.history, archive: data.archive }),
+            spaces: data.spaces.into_iter(),
+            staging: None,
+            warnings: data.warnings,
+            counts: [0; 5],
+            existing: 0,
+        });
+        self.start_arc_merge();
+    }
+
+    fn start_arc_merge(&mut self) {
+        let Some(work) = &self.settings.work else { return };
+        let inputs = work.inputs.clone();
+        let base = self.library.clone();
+        let task = thread::Builder::new().name("browser-arc-merge".into()).spawn(move || {
+            let mut merged = base.clone();
+            let counts = if inputs.bookmarks.is_empty() && inputs.history.is_empty() && inputs.archive.is_empty() {
+                [0; 3]
+            } else {
+                merged.merge_import(inputs.bookmarks.clone(), inputs.history.clone(), inputs.archive.clone(), now_secs())
+            };
+            MERGES.lock().unwrap().push_back(Merge { base, merged, counts });
+            platform::wake_any_thread();
+        });
+        if let Err(err) = task {
+            self.settings.work = None;
+            self.settings.busy = false;
+            self.settings.arc = format!("Couldn’t merge Arc data. {err}");
+            self.send_settings();
+        }
+    }
+
+    pub(super) fn on_arc_merged(&mut self, mut merge: Merge) {
+        let Some(work) = &mut self.settings.work else { return };
+        // Navigation, archiving, or a bookmark action may have changed the live library.
+        // Rebase the import on that newer version before replacing it.
+        if !self.library.same_snapshot(&merge.base) {
+            self.start_arc_merge();
+            return;
+        }
+        merge.merged.dirty |= self.library.dirty;
+        self.library = merge.merged;
+        work.counts[2..].copy_from_slice(&merge.counts);
+        self.queue_library();
+        self.settings.arc = "Adding Arc spaces and tabs…".into();
+        self.send_settings();
+        self.host.set_timer(TIMER_ARC_IMPORT, 16);
+    }
+
+    /// Assemble each space in batches and publish it only once its tabs are ready. A
+    /// partially assembled space cannot be mistaken for an already imported one on restart.
+    pub(super) fn apply_arc_batch(&mut self) {
+        let Some(mut work) = self.settings.work.take() else { return };
+        for _ in 0..256 {
+            if let Some(staging) = &mut work.staging {
+                if let Some((page, pinned)) = staging.incoming.next() {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    let mut tab = Tab::new(id, page.url.clone(), page.title.clone(), page.favicon.clone(), true, staging.space.id);
+                    tab.recorded_url = page.url.clone();
+                    tab.pin = pinned.then_some(page);
+                    tab.profile = staging.space.profile;
+                    staging.tabs.push(tab);
+                    continue;
+                }
+                let Some(mut finished) = work.staging.take() else { unreachable!() };
+                if finished.space.profile != self.profiles.existing(finished.space.profile) {
+                    finished.space.profile = None;
+                    for tab in &mut finished.tabs {
+                        tab.profile = None;
+                    }
+                }
+                finished.space.active = finished.tabs.first().map(|t| t.id);
+                work.counts[0] += 1;
+                work.counts[1] += finished.tabs.len();
+                self.spaces.push(finished.space);
+                self.tabs.append(&mut finished.tabs);
+                self.ui_dirty = true;
+                platform::wake();
+                continue;
+            }
+            let Some(source) = work.spaces.next() else {
+                self.finish_arc_import(work);
+                return;
+            };
             if self.spaces.iter().any(|space| space.arc_source.as_deref() == Some(&source.source)) {
-                existing += 1;
+                work.existing += 1;
                 continue;
             }
             let profile = source.profile.and_then(|name| {
@@ -159,54 +291,40 @@ impl Browser {
                 let existing = self.profiles.iter().find(|p| !p.temporary && p.name == name).map(|p| p.id);
                 existing.or_else(|| self.profiles.add(&name).ok())
             });
-            let space = self.add_space(source.name, source.color);
-            let mut first = None;
-            for (page, pinned) in source.tabs {
-                let id = self.add_tab(page.url.clone(), page.title.clone(), page.favicon.clone(), true);
-                let tab = self.tabs.last_mut().expect("just added");
-                tab.space = space;
-                tab.recorded_url = page.url.clone();
-                tab.pin = pinned.then_some(page);
-                tab.profile = profile;
-                first.get_or_insert(id);
-                tabs += 1;
-            }
-            if let Some(sp) = self.space_mut(space) {
-                sp.active = first;
-                sp.arc_source = Some(source.source);
-                sp.profile = profile;
-            }
-            spaces += 1;
+            let mut space = self.new_space(source.name, source.color);
+            space.arc_source = Some(source.source);
+            space.profile = profile;
+            work.staging = Some(StagingSpace { space, incoming: source.tabs.into_iter(), tabs: Vec::new() });
         }
-        let [bookmarks, history, archived] = self.library.merge_import(data.bookmarks, data.history, data.archive, now_secs());
-        let library_saved = session::save_library(&mut self.library);
-        let session_saved = self.save_session();
-        self.ui_dirty = true;
-        let counts = [
-            (spaces, "space", "spaces"),
-            (tabs, "tab", "tabs"),
-            (bookmarks, "bookmark", "bookmarks"),
-            (history, "history entry", "history entries"),
-            (archived, "archived tab", "archived tabs"),
+        self.settings.work = Some(work);
+    }
+
+    fn finish_arc_import(&mut self, work: ArcWork) {
+        self.host.kill_timer(TIMER_ARC_IMPORT);
+        self.settings.busy = false;
+        self.queue_session();
+        let labels = [
+            ("space", "spaces"),
+            ("tab", "tabs"),
+            ("bookmark", "bookmarks"),
+            ("history entry", "history entries"),
+            ("archived tab", "archived tabs"),
         ];
-        let added: Vec<_> = counts
-            .into_iter()
-            .filter(|(n, _, _)| *n > 0)
-            .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
+        let added: Vec<_> = work.counts.into_iter().zip(labels)
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, (one, many))| format!("{n} {}", if n == 1 { one } else { many }))
             .collect();
-        let mut summary =
-            if added.is_empty() { "No new Arc data was added.".to_string() } else { format!("Imported {}.", added.join(", ")) };
-        if existing > 0 {
-            summary.push_str(&format!(" Kept {existing} previously imported {}.", if existing == 1 { "space" } else { "spaces" }));
+        let mut summary = if added.is_empty() { "No new Arc data was added.".to_string() } else { format!("Imported {}.", added.join(", ")) };
+        if work.existing > 0 {
+            let noun = if work.existing == 1 { "space" } else { "spaces" };
+            summary.push_str(&format!(" Kept {} previously imported {noun}.", work.existing));
         }
-        for warning in data.warnings {
+        for warning in work.warnings {
             summary.push(' ');
             summary.push_str(&warning);
         }
-        if library_saved.is_err() || session_saved.is_err() {
-            summary.push_str(" Some imported data is still waiting to be saved. Browser will retry while it’s open.");
-        }
-        summary
+        self.settings.arc = summary;
+        self.send_settings();
     }
 }
 

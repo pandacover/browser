@@ -131,6 +131,10 @@ impl Profiles {
         (saved, self.next)
     }
 
+    pub(super) fn last_id(&self) -> ProfileId {
+        self.next
+    }
+
     fn next_id(&mut self) -> ProfileId {
         self.next = self.next.max(self.list.iter().map(|p| p.id).max().unwrap_or(0)) + 1;
         self.next
