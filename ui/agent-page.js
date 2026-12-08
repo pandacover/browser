@@ -22,7 +22,7 @@
   "use strict";
 
   var NAME = "__AGENT__";
-  var VERSION = 1;
+  var VERSION = 2;
 
   // Words that make a button or link "sensitive": Rust asks the user before acting on these.
   // Matched case-insensitively as whole words (spaces match any whitespace), English only.
@@ -81,7 +81,7 @@
   // replaced (01). watch: the one action being watched (01).
   var state = { seq: 0, byEl: new WeakMap(), byRef: new Map(), passwords: new WeakSet(), filled: new WeakSet(), prints: new Map(), watch: null, watchSeq: 0,
     snap: null, snapSeq: 0, returned: new WeakSet(), listWatch: null };
-  var overlayUi = null; // the highlight's overlay, once drawn
+  var overlayUi = null;
   var lastScroll = -1e9; // when the page (or a box in it) last scrolled, for `moving`
 
   // ------------------------------------------------------------------ small helpers
@@ -1781,6 +1781,86 @@
     return res;
   }
 
+  function pointerHit(p) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || p.x < 0 || p.y < 0 || p.x >= W.innerWidth || p.y >= W.innerHeight) {
+      fail("A pointer point is outside the viewport. Take a fresh screenshot.");
+    }
+    var hit = hitTest(p.x, p.y);
+    if (!hit || /^(iframe|frame)$/.test(tagOf(hit))) fail("The agent can't inspect the page at that point.");
+    return hit;
+  }
+
+  // Inspect the elements the gesture names using the same target rules as a ref-based click.
+  function pointerTargets(a, hit) {
+    var points = [{ x: a.x, y: a.y }].concat(a.path || []);
+    var targets = [], seen = new Set();
+    for (var i = 0; i < points.length; i++) {
+      var item = i === 0 ? hit : pointerHit(points[i]), named = false;
+      for (var e = item; e && e.nodeType === 1 && !seen.has(e); e = up(e)) {
+        seen.add(e);
+        var input = fileInputFor(e);
+        if (input) fail(pickerError(input));
+        var role = roleOf(e), tag = tagOf(e);
+        if (!INTERACTIVE_ROLES[role] && role !== "clickable" && !isActionable(e, role) && !/^(input|textarea|select)$/.test(tag)) continue;
+        var name = accName(e), sensitive = sensitivity(e, role, name);
+        if (sensitive || (!named && (INTERACTIVE_ROLES[role] || role === "clickable"))) {
+          targets.push({ name: cut(name || tagOf(e), 80), sensitive: sensitive });
+          named = true;
+        }
+      }
+    }
+    armPicker();
+    var name = targets.length ? targets[0].name : tagOf(hit) === "canvas" ? "canvas" : "";
+    return { ok: true, name: name, targets: targets };
+  }
+
+  function pointerLocate(a) {
+    if (a.token && (!state.watch || state.watch.token !== a.token)) fail("The page changed during the batch.");
+    var hit = pointerHit(a), result = pointerTargets(a, hit);
+    if (!a.token) result.token = startWatch(hit);
+    return result;
+  }
+
+  // WebKit's page-event fallback. Native WebView2 input goes through its own hit testing.
+  var pointerOwner = null;
+  function pointerInput(a) {
+    var phase = a.type, right = a.button === "right";
+    var hit = phase === "cancel" ? pointerOwner : pointerHit(a);
+    if (!hit) return { ok: true };
+    var target = pointerOwner && tagOf(pointerOwner) === "canvas" ? pointerOwner : hit;
+    var offset = frameOffset(winOf(target));
+    var pos = { lx: a.x - offset.x, ly: a.y - offset.y };
+    var button = right ? 2 : 0, mask = right ? 2 : 1;
+    var down = phase === "mousePressed", move = phase === "mouseMoved";
+    var held = down || (move && a.buttons !== 0);
+    var args = mouseInit(target, pos, { button: move ? -1 : button, buttons: held ? mask : 0, pressure: held ? 0.5 : 0 });
+    if (down) pointerOwner = hit;
+    if (phase === "cancel") {
+      pointerOwner = null;
+      fire(target, "pointercancel", "PointerEvent", args);
+      fire(target, "mouseup", "MouseEvent", args);
+    } else {
+      var suffix = down ? "down" : move ? "move" : "up";
+      var compat = fire(target, "pointer" + suffix, "PointerEvent", args);
+      if (compat || !down) {
+        var allowDefault = fire(target, "mouse" + suffix, "MouseEvent", mouseInit(target, pos, { button: move ? 0 : button, buttons: args.buttons }));
+        if (down && !right && allowDefault) {
+          var focus = focusableAncestor(hit);
+          if (focus) { try { focus.focus({ preventScroll: true }); } catch (e) { focus.focus(); } }
+        }
+      }
+      if (!down && !move) {
+        var clicked = pointerOwner === hit;
+        pointerOwner = null;
+        if (a.clickCount && (clicked || right)) {
+          fire(hit, right ? "contextmenu" : "click", "MouseEvent", mouseInit(hit, pos, { button: button }));
+        }
+      }
+    }
+    if (phase !== "cancel") cursor({ x: a.x, y: a.y, direct: true, pressed: held });
+    return { ok: true };
+  }
+
   // What covers an element at point p, if something else does.
   function coveredBy(el, p) {
     var hit = hitTest(p.x, p.y);
@@ -1797,6 +1877,11 @@
     var targets = steps.map(function (st) {
       st = st && typeof st === "object" ? st : {};
       try {
+        if (st.do === "pointer") {
+          var hit = pointerHit(st), pointer = pointerTargets(st, hit);
+          if (!first) first = hit;
+          return pointer;
+        }
         var el, d;
         if (st.ref == null || st.ref === "") {
           el = deepActive();
@@ -2369,111 +2454,54 @@
     return res;
   }
 
-  // ------------------------------------------------------------------ the working highlight
-  // What the agent is doing, drawn over the page: a ring around the element it acts on, with a
-  // label, that follows the element and slides to the next one; the reading sweep; find's
-  // outlines; batch ✓ badges; and a glow along the page's edges while the agent works in this
-  // tab. All of it lives in one fixed host with a closed shadow root and pointer-events: none
-  // (real clicks and elementFromPoint pass through), is left out of what the agent reads, and
-  // never covers anything opaquely. Every entry point is fire-and-forget for Rust.
+  // ------------------------------------------------------------------ the agent cursor
+  // Coordinates are in the top viewport. The cursor tip is the input point.
   var HOST_STYLE = [
     ["all", "initial"], ["display", "block"], ["position", "fixed"], ["left", "0"], ["top", "0"], ["width", "0"], ["height", "0"],
     ["margin", "0"], ["padding", "0"], ["border", "0"], ["overflow", "visible"], ["z-index", "2147483647"],
     ["pointer-events", "none"], ["visibility", "visible"], ["opacity", "1"], ["transform", "none"], ["filter", "none"],
   ];
-  var RING_MS = { slide: 280, fade: 200, fadeReduced: 120, pulse: 300, idle: 1500, safety: 4000, glow: 30000, sweep: 600, sweepReduced: 400, flash: 1200 };
-  var MAX_FLASH = 20, MAX_BADGES = 500, LABEL_CHARS = 40;
-  var VERBS = { click: "Clicking", type: "Typing", choose: "Choosing", key: "Pressing", fail: "Couldn't click", paused: "Paused · you’re using this tab" };
-  var FAILED = { click: "Couldn't click", type: "Couldn't type", choose: "Couldn't choose", key: "Couldn't press", fail: "Couldn't click" };
-  var EASE = "cubic-bezier(0.2, 0.8, 0.2, 1)";
-  var ACCENT = "linear-gradient(120deg, #9a7ef0, #4c9ff0)";
-  var AMBER = "linear-gradient(120deg, #f2b45a, #e0892c)";
-  var FONT = "600 12px/1 Inter, \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, -apple-system, sans-serif";
-  var PILL = "  height: 22px; display: inline-flex; align-items: center; padding: 0 9px; border-radius: 11px; white-space: nowrap;" +
-    " background: linear-gradient(120deg, #d9c0fa, #b4bdf6 50%, #a3d8f8); color: #0a0a0a; font: " + FONT + "; letter-spacing: -.005em;" +
-    " box-shadow: 0 0 0 1.5px #fff, 0 2px 4px rgba(0, 0, 0, .12), 0 6px 14px -4px rgba(40, 40, 90, .22);";
-  // The host's own styles are set both inline and as :host !important rules; important rules
-  // from inside a shadow root beat the page's, even its inline !important ones.
   var OVERLAY_CSS = [
     ":host { " + HOST_STYLE.map(function (p) { return p[0] + ": " + p[1] + " !important;"; }).join(" ") + " }",
     "* { pointer-events: none !important; box-sizing: border-box; }",
     ".all.shot { display: none; }",
-    ".glow { position: fixed; inset: 0; opacity: 0; border: 2px solid transparent; border-image: " + ACCENT + " 1;",
-    "  box-shadow: inset 0 0 18px rgba(110, 120, 240, .26); transition: opacity 300ms, filter 300ms; }",
+    ".cursor { position: fixed; left: 0; top: 0; width: 20px; height: 20px; overflow: visible; opacity: 0; color: #7962e3;",
+    "  filter: drop-shadow(0 1px 2px rgba(0,0,0,.5)); transition: transform 110ms ease-out, opacity 140ms; }",
+    ".cursor.on { opacity: 1; }",
+    ".cursor.direct { transition: opacity 140ms; }",
+    ".cursor.pressed { color: #4f36c9; }",
+    ".cursor.failed { color: #b96a1b; }",
+    ".cursor.on.paused { opacity: .55; color: #737373; }",
+    ".glow { position: fixed; inset: 0; opacity: 0; border: 2px solid transparent;",
+    "  border-image: linear-gradient(120deg, #9a7ef0, #4c9ff0) 1; box-shadow: inset 0 0 18px rgba(110,120,240,.26);",
+    "  transition: opacity 300ms, filter 300ms; }",
     ".glow.on { opacity: 1; }",
     ".glow.on.paused { opacity: .55; filter: grayscale(1); }",
-    // The 2 px gradient border is a masked ::before, so the inside keeps only the faint tint.
-    ".ring { position: fixed; left: 0; top: 0; width: 0; height: 0; opacity: 0; border-radius: 8px; background: rgba(110, 120, 240, .08);",
-    "  box-shadow: 0 0 0 1.5px #fff, 0 1px 2px 1px rgba(0, 0, 0, .2), 0 4px 10px rgba(40, 40, 90, .18);",
-    "  transition: opacity " + RING_MS.fade + "ms; }",
-    ".ring::before { content: \"\"; position: absolute; inset: 0; padding: 2px; border-radius: inherit; background: " + ACCENT + ";",
-    "  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;",
-    "  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); }",
-    ".ring.on { opacity: 1; }",
-    ".ring.slide { transition: transform " + RING_MS.slide + "ms " + EASE + ", width " + RING_MS.slide + "ms " + EASE + ", height " + RING_MS.slide + "ms " + EASE +
-      ", border-radius " + RING_MS.slide + "ms " + EASE + ", opacity " + RING_MS.fade + "ms; }",
-    ".ring.pulse { animation: pulse " + RING_MS.pulse + "ms " + EASE + "; }",
-    "@keyframes pulse { 40% { box-shadow: 0 0 0 1.5px #fff, inset 0 0 0 4px rgba(124, 110, 240, .4), 0 1px 2px 1px rgba(0, 0, 0, .2), 0 4px 10px rgba(40, 40, 90, .18); } }",
-    ".ring.fail { background: rgba(232, 150, 50, .1); animation: shake 360ms ease-in-out; }",
-    ".ring.fail::before { background: " + AMBER + "; }",
-    "@keyframes shake { 20% { translate: -4px 0; } 40% { translate: 4px 0; } 60% { translate: -3px 0; } 80% { translate: 2px 0; } }",
-    ".ring.on.paused { opacity: .5; filter: grayscale(1); }",
-    ".tag { position: absolute; left: -2px; bottom: calc(100% + 4px);" + PILL + " }",
-    ".ring.below .tag { bottom: auto; top: calc(100% + 4px); }",
-    ".ring.right .tag { left: auto; right: -2px; }",
-    ".ring.edge .tag { left: 8px; top: 8px; right: auto; bottom: auto; }",
-    ".ring.fail .tag { background: linear-gradient(120deg, #fbe0b4, #f6c98a); }",
-    ".bar { display: none; position: absolute; left: 5px; right: 5px; bottom: 2px; height: 2px; border-radius: 1px; background: " + ACCENT + ";",
-    "  transform-origin: left center; transform: scaleX(0); }",
-    ".ring.type .bar { display: block; animation: fill 700ms ease-out forwards; }",
-    "@keyframes fill { to { transform: scaleX(1); } }",
-    ".arrow { display: none; position: absolute; width: 0; height: 0; border: 5px solid transparent; }",
-    ".ring.off .arrow { display: block; }",
-    ".ring.off.down .arrow { left: calc(50% - 5px); top: 100%; border-top-color: #4c9ff0; }",
-    ".ring.off.up .arrow { left: calc(50% - 5px); bottom: 100%; border-bottom-color: #9a7ef0; }",
-    ".ring.off.left .arrow { top: calc(50% - 5px); right: 100%; border-right-color: #9a7ef0; }",
-    ".ring.off.right .arrow { top: calc(50% - 5px); left: 100%; border-left-color: #4c9ff0; }",
-    ".sweep { position: fixed; inset: 0; background: linear-gradient(to bottom, rgba(124, 140, 240, 0), rgba(124, 140, 240, .13), rgba(124, 140, 240, 0)) no-repeat;",
-    "  background-size: 100% 160px; background-position: 0 -160px; animation: sweep " + RING_MS.sweep + "ms ease-in-out forwards; }",
+    ".sweep { position: fixed; inset: 0; background: linear-gradient(to bottom, transparent, rgba(124,140,240,.13), transparent) no-repeat;",
+    "  background-size: 100% 160px; background-position: 0 -160px; animation: sweep 600ms ease-in-out forwards; }",
     "@keyframes sweep { from { background-position: 0 -160px; } to { background-position: 0 100vh; } }",
-    ".sweep.still { animation: none; background: rgba(124, 140, 240, .06); }",
-    ".sweep .tag { left: 50%; top: 10px; bottom: auto; translate: -50% 0; }",
-    ".flash { position: fixed; left: 0; top: 0; border: 1.5px solid rgba(124, 110, 240, .75); border-radius: 4px; background: rgba(124, 110, 240, .06);",
-    "  animation: flash " + RING_MS.flash + "ms ease-in forwards; }",
-    "@keyframes flash { 70% { opacity: 1; } to { opacity: 0; } }",
-    ".badge { position: fixed; left: 0; top: 0; width: 14px; height: 14px; border-radius: 50%; background: " + ACCENT + "; color: #fff;",
-    "  font: 700 9px/14px system-ui, sans-serif; text-align: center; box-shadow: 0 0 0 1.5px #fff, 0 1px 3px rgba(0, 0, 0, .25); }",
-    "@media (prefers-reduced-motion: reduce) {",
-    "  .ring, .ring.slide { transition: opacity " + RING_MS.fadeReduced + "ms !important; }",
-    "  .ring.pulse, .ring.fail, .ring.type .bar, .flash { animation: none !important; }",
-    "  .ring.type .bar { transform: none; }",
-    "  .sweep { animation: none !important; background: rgba(124, 140, 240, .06); }",
-    "}",
+    ".sweep .tag { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); padding: 5px 9px;",
+    "  border-radius: 6px; background: #dfd6fc; color: #242037; font: 600 12px/1 system-ui, sans-serif; }",
+    "@media (prefers-reduced-motion: reduce) { .cursor, .cursor.direct { transition: opacity 120ms; }",
+    "  .sweep { animation: none; background: rgba(124,140,240,.06); } }",
   ].join("\n");
-
-  // The ring's state: what it's on, how it got there and its timers.
-  var hl = freshRing();
-  function freshRing() {
-    return { el: null, edge: false, mode: "", keep: false, active: false, shown: false, paused: false, pending: false, box: null, key: "", timer: 0, slideTimer: 0, jumpTimer: 0, pulseTimer: 0 };
-  }
 
   function reducedMotion() {
     try { return !!W.matchMedia && W.matchMedia("(prefers-reduced-motion: reduce)").matches; } catch (e) { return false; }
   }
-  function viewport() {
-    var de = D.documentElement;
-    return { w: (de && de.clientWidth) || W.innerWidth, h: (de && de.clientHeight) || W.innerHeight };
-  }
   function el(tag, cls) { var e = D.createElement(tag); if (cls) e.className = cls; return e; }
 
-  // Built with DOM calls (no innerHTML, for Trusted Types pages) and styled with a constructed
-  // stylesheet (not subject to the page's style-src CSP), in a closed shadow root.
+  // A closed shadow root keeps the overlay out of reads and insulated from page styles.
   function overlay() {
     if (overlayUi && overlayUi.host.isConnected) return overlayUi;
     var de = D.documentElement;
     if (!de) fail(ERR.noDocument);
-    clearOverlayTimers();
-    var host = D.createElement("div");
+    if (overlayUi) {
+      clearTimeout(overlayUi.cursorTimer);
+      clearTimeout(overlayUi.glowTimer);
+      clearTimeout(overlayUi.sweepTimer);
+    }
+    var host = el("div");
     HOST_STYLE.forEach(function (p) { host.style.setProperty(p[0], p[1], "important"); });
     host.setAttribute("aria-hidden", "true");
     var root = host.attachShadow({ mode: "closed" });
@@ -2486,335 +2514,98 @@
         sheetDone = true;
       }
     } catch (e) {}
-    if (!sheetDone) { var st = D.createElement("style"); st.textContent = OVERLAY_CSS; root.appendChild(st); }
-    var all = el("div", "all"), glowEl = el("div", "glow"), marks = el("div", "marks"), ring = el("div", "ring");
-    var bar = el("span", "bar"), tag = el("span", "tag"), arrow = el("span", "arrow");
-    ring.appendChild(bar);
-    ring.appendChild(tag);
-    ring.appendChild(arrow);
+    if (!sheetDone) { var style = el("style"); style.textContent = OVERLAY_CSS; root.appendChild(style); }
+
+    var all = el("div", "all"), glowEl = el("div", "glow");
+    var ns = "http://www.w3.org/2000/svg";
+    var arrow = D.createElementNS(ns, "svg"), shape = D.createElementNS(ns, "path");
+    arrow.setAttribute("class", "cursor");
+    arrow.setAttribute("viewBox", "0 0 20 20");
+    // Equilateral triangle, rotated with its apex at the input point.
+    shape.setAttribute("d", "M0 0 L17.3867 4.6587 L4.6587 17.3867 Z");
+    shape.setAttribute("fill", "currentColor");
+    shape.setAttribute("stroke", "white");
+    shape.setAttribute("stroke-width", "1.5");
+    shape.setAttribute("stroke-linejoin", "round");
+    arrow.appendChild(shape);
     all.appendChild(glowEl);
-    all.appendChild(marks);
-    all.appendChild(ring);
+    all.appendChild(arrow);
     root.appendChild(all);
     de.appendChild(host);
-    overlayUi = { host: host, all: all, glow: glowEl, marks: marks, ring: ring, tag: tag, sweep: null, flashes: [], badges: [], raf: 0,
-      glowOn: false, glowPaused: false, glowTimer: 0, sweepTimer: 0, flashTimer: 0 };
-    hl = freshRing();
+    overlayUi = { host: host, all: all, glow: glowEl, cursor: arrow, sweep: null,
+      glowOn: false, glowPaused: false, glowTimer: 0, cursorTimer: 0, sweepTimer: 0 };
     return overlayUi;
   }
 
-  function clearOverlayTimers() {
-    clearTimeout(hl.timer); clearTimeout(hl.slideTimer); clearTimeout(hl.jumpTimer); clearTimeout(hl.pulseTimer);
-    if (!overlayUi) return;
-    clearTimeout(overlayUi.glowTimer); clearTimeout(overlayUi.sweepTimer); clearTimeout(overlayUi.flashTimer);
-    if (overlayUi.raf && W.cancelAnimationFrame) W.cancelAnimationFrame(overlayUi.raf);
-    overlayUi.raf = 0;
-  }
-
-  // Stay above layers the page added after ours (the same z-index paints in tree order).
   function onTop(ui) {
     var de = D.documentElement;
     if (de && de.lastElementChild !== ui.host) de.appendChild(ui.host);
   }
 
-  // An element's box in the top window's viewport.
-  function boxOf(e) {
-    var r = e.getBoundingClientRect(), off = frameOffset(winOf(e));
-    return { x: r.left + off.x, y: r.top + off.y, w: r.width, h: r.height };
-  }
-  function present(e) {
-    return !!e && e.isConnected && !!(e.ownerDocument && e.ownerDocument.defaultView) && hasArea(e);
-  }
-
-  // 4 px outside the element, at least 24 px across, clipped to the viewport; an element
-  // entirely off screen gets a small ring on the nearest edge with an arrow pointing to it.
-  function ringBox(t) {
-    var b = { x: t.x - 4, y: t.y - 4, w: t.w + 8, h: t.h + 8, off: "" };
-    if (b.w < 24) { b.x -= (24 - b.w) / 2; b.w = 24; }
-    if (b.h < 24) { b.y -= (24 - b.h) / 2; b.h = 24; }
-    var v = viewport(), cx = b.x + b.w / 2, cy = b.y + b.h / 2;
-    var clampX = function (x) { return Math.max(14, Math.min(v.w - 14, x)); };
-    var clampY = function (y) { return Math.max(14, Math.min(v.h - 14, y)); };
-    if (b.y + b.h <= 0) return { x: clampX(cx) - 12, y: 2, w: 24, h: 24, off: "up", c: { x: cx, y: cy } };
-    if (b.y >= v.h) return { x: clampX(cx) - 12, y: v.h - 26, w: 24, h: 24, off: "down", c: { x: cx, y: cy } };
-    if (b.x + b.w <= 0) return { x: 2, y: clampY(cy) - 12, w: 24, h: 24, off: "left", c: { x: cx, y: cy } };
-    if (b.x >= v.w) return { x: v.w - 26, y: clampY(cy) - 12, w: 24, h: 24, off: "right", c: { x: cx, y: cy } };
-    // Partly on screen: only the part that shows.
-    var x0 = Math.max(b.x, 1), y0 = Math.max(b.y, 1), x1 = Math.min(b.x + b.w, v.w - 1), y1 = Math.min(b.y + b.h, v.h - 1);
-    return { x: x0, y: y0, w: Math.max(x1 - x0, 24), h: Math.max(y1 - y0, 24), off: "", c: { x: cx, y: cy } };
-  }
-  function edgeBox() {
-    var v = viewport();
-    return { x: 3, y: 3, w: v.w - 6, h: v.h - 6, off: "", c: { x: v.w / 2, y: v.h / 2 } };
-  }
-  function radiusFor(e, t) {
-    if (!e) return 10;
-    var v = String(styleOf(e).borderTopLeftRadius || "0"), n = parseFloat(v) || 0;
-    if (/%/.test(v)) n = Math.min(t.w, t.h) * n / 100;
-    return Math.min(n + 4, 14);
-  }
-
-  // The ring's box now, from its element (or the page edge). Null when the element is gone.
-  function ringNow() {
-    if (hl.edge) return edgeBox();
-    if (!present(hl.el)) return null;
-    var t = boxOf(hl.el), b = ringBox(t);
-    b.r = b.off ? 12 : radiusFor(hl.el, t);
-    return b;
-  }
-
-  // Label placement and the off-screen arrow, from the box.
-  function placeClasses(b) {
-    var ring = overlayUi.ring, v = viewport();
-    ring.classList.toggle("off", !!b.off);
-    ["up", "down", "left", "right"].forEach(function (d) { ring.classList.toggle(d, b.off === d); });
-    var tagW = overlayUi.tag.offsetWidth || 0;
-    ring.classList.toggle("below", !hl.edge && b.y < 30);
-    ring.classList.toggle("right", !hl.edge && b.x + tagW > v.w - 8);
-  }
-  function move(b) {
-    var s = overlayUi.ring.style;
-    s.transform = "translate(" + round(b.x) + "px, " + round(b.y) + "px)";
-    s.width = round(b.w) + "px";
-    s.height = round(b.h) + "px";
-    s.borderRadius = round(b.r == null ? 10 : b.r) + "px";
-    hl.box = b;
-    hl.key = [round(b.x), round(b.y), round(b.w), round(b.h), b.off].join(",");
-  }
-
-  // The frame loop: while the ring is on (or batch badges are up), keep them on their elements.
-  // It writes only when something moved, and stops by itself when there's nothing to follow.
-  function kick() {
-    if (overlayUi && !overlayUi.raf) overlayUi.raf = W.requestAnimationFrame(frame);
-  }
-  function frame() {
-    var ui = overlayUi;
-    if (!ui) return;
-    ui.raf = 0;
-    var keep = false;
-    if (hl.shown && !hl.pending) {
-      var b = ringNow();
-      if (!b) fadeRing();
-      else {
-        keep = true;
-        var key = [round(b.x), round(b.y), round(b.w), round(b.h), b.off].join(",");
-        if (key !== hl.key) { placeClasses(b); move(b); }
+  function cursor(a) {
+    if (a.paused) {
+      if (overlayUi) {
+        overlayUi.cursor.classList.remove("pressed");
+        overlayUi.cursor.classList.add("paused");
+        clearTimeout(overlayUi.cursorTimer);
       }
-    } else if (hl.shown) keep = true;
-    if (ui.badges.length) { keep = true; placeBadges(); }
-    if (keep && ui.host.isConnected) ui.raf = W.requestAnimationFrame(frame);
-  }
-
-  function fadeRing() {
-    if (!overlayUi) return;
-    clearTimeout(hl.timer); clearTimeout(hl.slideTimer); clearTimeout(hl.jumpTimer); clearTimeout(hl.pulseTimer);
-    overlayUi.ring.classList.remove("on", "slide", "pulse", "jump");
-    hl = freshRing();
-  }
-  function arm(ms) {
-    clearTimeout(hl.timer);
-    hl.timer = setTimeout(fadeRing, ms);
-  }
-
-  function ringLabel(a, mode, e) {
-    if (mode === "paused") return VERBS.paused;
-    var verb = cut(collapse(a.label), LABEL_CHARS) || VERBS[mode];
-    var p = a.progress;
-    if (p && typeof p === "object" && isFinite(Number(p.i)) && isFinite(Number(p.n))) return verb + " · " + Math.floor(p.i) + " of " + Math.floor(p.n);
-    var detail = collapse(a.detail);
-    if (detail) return verb + " · " + cut(detail, LABEL_CHARS);
-    if (e && mode !== "key" && mode !== "fail") {
-      var name = accName(e);
-      if (name) return verb + " · " + cut(name, LABEL_CHARS);
+      return { ok: true };
     }
-    return verb;
-  }
-
-  // highlight({ref, mode, label, detail, progress: {i, n}, keepDone}): the ring on the element
-  // `ref` (for "key" without a ref: the focused element, or the page edge), labelled
-  // "<label> · <detail, the progress or the element's name>". keepDone: a batch step; it gets a
-  // ✓ badge when it's done, and badges stay until a highlight without keepDone or highlightHide.
-  // {mode: "paused"} without a ref dims what's showing: "Paused · you're using this tab".
-  function highlight(a) {
-    var mode = VERBS[a.mode] ? a.mode : "click";
-    var e = null, edge = false;
-    if (a.ref != null && a.ref !== "") e = target(a);
-    else if (mode === "paused" && overlayUi && hl.shown) return pauseRing();
-    else if (mode === "key") {
-      e = deepActive();
-      var doc = e && e.ownerDocument;
-      if (!e || !doc || e === doc.body || e === doc.documentElement) { e = null; edge = true; }
-    } else edge = true;
-    var ui = overlay();
+    var p = a.ref ? aim(target(a)) : a;
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) fail("There is no pointer position to show.");
+    var ui = overlay(), arrow = ui.cursor;
     onTop(ui);
-    if (!a.keepDone && ui.badges.length) clearBadges();
-    var ring = ui.ring, wasOn = hl.shown && !hl.pending;
-    var from = hl.box;
-    clearTimeout(hl.slideTimer); clearTimeout(hl.jumpTimer); clearTimeout(hl.pulseTimer);
-    hl.el = e;
-    hl.edge = edge;
-    hl.mode = mode;
-    hl.keep = !!a.keepDone;
-    hl.active = mode !== "paused";
-    hl.paused = mode === "paused";
-    hl.pending = false;
-    hl.shown = true;
-    var text = ringLabel(a, mode, e);
-    ui.tag.textContent = text;
-    ring.className = "ring " + mode + (edge ? " edge" : "") + (mode === "paused" ? " paused" : "");
-    var b = ringNow() || edgeBox();
-    if (!b.c) b.c = { x: b.x + b.w / 2, y: b.y + b.h / 2 };
-    var v = viewport(), reduced = reducedMotion();
-    placeClasses(b);
-    if (!wasOn) {
-      // Place it without animating from wherever it was, then fade in.
-      move(b);
-      void ring.offsetWidth;
-      ring.classList.add("on");
-    } else {
-      var fc = from && from.c ? from.c : { x: 0, y: 0 };
-      var far = Math.abs(b.c.y - fc.y) > v.h || Math.abs(b.c.x - fc.x) > v.w;
-      if (far || reduced) {
-        // Fade out, move, fade in.
-        ring.classList.add("jump");
-        hl.pending = true;
-        hl.jumpTimer = setTimeout(function () {
-          hl.pending = false;
-          var now = ringNow();
-          if (!now) return fadeRing();
-          placeClasses(now);
-          move(now);
-          void ring.offsetWidth;
-          ring.classList.add("on");
-          ring.classList.remove("jump");
-        }, reduced ? RING_MS.fadeReduced : RING_MS.fade);
-      } else {
-        ring.classList.add("on", "slide");
-        move(b);
-        hl.slideTimer = setTimeout(function () { ring.classList.remove("slide"); }, RING_MS.slide + 20);
-      }
-    }
-    if (mode === "click" && !reduced) {
-      ring.classList.remove("pulse");
-      void ring.offsetWidth;
-      ring.classList.add("pulse");
-      hl.pulseTimer = setTimeout(function () { ring.classList.remove("pulse"); }, RING_MS.pulse + 20);
-    }
-    if (hl.paused) clearTimeout(hl.timer);
-    else arm(RING_MS.safety);
-    kick();
-    return { ok: true, label: text, x: round(b.x), y: round(b.y), width: round(b.w), height: round(b.h) };
+    var direct = !!a.direct || !arrow.classList.contains("on");
+    arrow.classList.toggle("direct", direct);
+    arrow.style.transform = "translate(" + p.x + "px," + p.y + "px)";
+    arrow.classList.remove("failed", "paused");
+    arrow.classList.toggle("pressed", !!a.pressed);
+    arrow.classList.add("on");
+    if (!ui.glowOn) armCursor(4000);
+    return { ok: true, x: p.x, y: p.y };
   }
 
-  function pauseRing() {
-    var ring = overlayUi.ring;
-    clearTimeout(hl.timer);
-    hl.active = false;
-    hl.paused = true;
-    ring.classList.remove("pulse", "fail");
-    ring.classList.add("paused");
-    overlayUi.tag.textContent = VERBS.paused;
-    var b = hl.box;
-    if (b) placeClasses(b);
-    return { ok: true, label: VERBS.paused };
-  }
-
-  // highlightDone({ok}): the step the ring is on finished. Success leaves the ring until 1.5 s
-  // without a new step (and gives a batch item its ✓); failure turns it amber with "Couldn't …"
-  // first. With nothing showing, it does nothing.
-  function highlightDone(a) {
-    if (!overlayUi || !hl.shown || !hl.active) return { ok: true, shown: false };
-    hl.active = false;
-    var ring = overlayUi.ring;
-    if (a.ok === false) {
-      ring.classList.remove("pulse");
-      ring.classList.add("fail");
-      overlayUi.tag.textContent = FAILED[hl.mode] || FAILED.click;
-      if (hl.box) placeClasses(hl.box);
-    } else if (hl.keep && present(hl.el)) addBadge(hl.el);
-    arm(RING_MS.idle);
-    return { ok: true, shown: true };
-  }
-
-  function addBadge(e) {
+  function armCursor(ms) {
     var ui = overlayUi;
-    if (ui.badges.length >= MAX_BADGES) return;
-    for (var i = 0; i < ui.badges.length; i++) if (ui.badges[i].el === e) return;
-    var node = el("span", "badge");
-    node.textContent = "✓";
-    ui.marks.appendChild(node);
-    ui.badges.push({ el: e, node: node, key: "" });
-    placeBadges();
-    kick();
-  }
-  function placeBadges() {
-    overlayUi.badges.forEach(function (bd) {
-      if (!present(bd.el)) { bd.node.style.display = "none"; bd.key = ""; return; }
-      var t = boxOf(bd.el), key = round(t.x) + "," + round(t.y);
-      if (key === bd.key) return;
-      bd.key = key;
-      bd.node.style.display = "";
-      bd.node.style.transform = "translate(" + round(t.x - 10) + "px, " + round(t.y - 10) + "px)"; // centred just outside the corner
-    });
-  }
-  function clearBadges() {
-    var ui = overlayUi;
-    if (!ui) return;
-    ui.badges.forEach(function (bd) { bd.node.remove(); });
-    ui.badges = [];
+    clearTimeout(ui.cursorTimer);
+    ui.cursorTimer = setTimeout(function () { ui.cursor.classList.remove("on", "pressed"); }, ms);
   }
 
-  // sweep({label}): a soft band down the visible page once, with "Reading" at the top.
+  function cursorDone(a) {
+    if (!overlayUi || !overlayUi.cursor.classList.contains("on")) return { ok: true };
+    overlayUi.cursor.classList.remove("pressed");
+    overlayUi.cursor.classList.toggle("failed", a.ok === false);
+    if (!overlayUi.glowOn) armCursor(1500);
+    return { ok: true };
+  }
+
   function sweep(a) {
     var ui = overlay();
     onTop(ui);
     if (ui.sweep) ui.sweep.remove();
-    var reduced = reducedMotion();
-    var s = el("div", "sweep" + (reduced ? " still" : "")), tag = el("span", "tag");
-    tag.textContent = cut(collapse(a.label), LABEL_CHARS) || "Reading";
-    s.appendChild(tag);
-    ui.all.insertBefore(s, ui.marks);
-    ui.sweep = s;
+    var band = el("div", "sweep"), tag = el("span", "tag");
+    tag.textContent = cut(collapse(a.label), 40) || "Reading";
+    band.appendChild(tag);
+    ui.all.insertBefore(band, ui.cursor);
+    ui.sweep = band;
     clearTimeout(ui.sweepTimer);
-    ui.sweepTimer = setTimeout(function () {
-      if (ui.sweep === s) { s.remove(); ui.sweep = null; }
-    }, (reduced ? RING_MS.sweepReduced : RING_MS.sweep) + 50);
+    ui.sweepTimer = setTimeout(function () { band.remove(); ui.sweep = null; }, reducedMotion() ? 450 : 650);
     return { ok: true };
   }
 
-  // flash({refs}): faint outlines on what find found, for 1.2 s (at most 20).
-  function flash(a) {
-    var ui = overlay();
-    onTop(ui);
-    ui.flashes.forEach(function (f) { f.remove(); });
-    ui.flashes = [];
-    var refs = Array.isArray(a.refs) ? a.refs : [];
-    for (var i = 0; i < refs.length && ui.flashes.length < MAX_FLASH; i++) {
-      var e = lookup(refs[i]);
-      if (!present(e)) continue;
-      var t = boxOf(e), f = el("div", "flash");
-      f.style.transform = "translate(" + round(t.x - 2) + "px, " + round(t.y - 2) + "px)";
-      f.style.width = round(t.w + 4) + "px";
-      f.style.height = round(t.h + 4) + "px";
-      ui.marks.appendChild(f);
-      ui.flashes.push(f);
-    }
-    var mine = ui.flashes.slice();
-    clearTimeout(ui.flashTimer);
-    ui.flashTimer = setTimeout(function () {
-      mine.forEach(function (f) { f.remove(); });
-      if (ui.flashes[0] === mine[0]) ui.flashes = [];
-    }, RING_MS.flash);
-    return { ok: true, shown: ui.flashes.length };
-  }
-
-  // glow({on, paused}): the edge glow while the agent works in this tab; grey while paused.
-  // It goes after 30 s without any agent call (a lost tab, a crash) and comes back with the next.
+  // The glow is also the user-input watch, even while the cursor is idle.
   function glow(a) {
     var ui = overlay();
     onTop(ui);
     ui.glowOn = a.on !== false;
     ui.glowPaused = ui.glowOn && !!a.paused;
+    if (ui.glowOn) {
+      clearTimeout(ui.cursorTimer);
+      if (!ui.cursor.classList.contains("on")) cursor({ x: 24, y: 24, direct: true });
+      ui.cursor.classList.toggle("paused", ui.glowPaused);
+    } else {
+      ui.cursor.classList.remove("on", "pressed", "paused");
+    }
     ui.glow.classList.toggle("on", ui.glowOn);
     ui.glow.classList.toggle("paused", ui.glowPaused);
     armGlow();
@@ -2825,12 +2616,8 @@
     var ui = overlayUi;
     clearTimeout(ui.glowTimer);
     if (!ui.glowOn || ui.glowPaused) return;
-    ui.glowTimer = setTimeout(function () {
-      ui.glow.classList.remove("on");
-      clearBadges();
-    }, RING_MS.glow);
+    ui.glowTimer = setTimeout(function () { ui.glow.classList.remove("on"); }, 30000);
   }
-  // Every agent call: a glow that timed out comes back.
   function touched() {
     var ui = overlayUi;
     if (!ui || !ui.glowOn) return;
@@ -2840,25 +2627,21 @@
     armGlow();
   }
 
-  // highlightHide(): everything goes (ring, glow, badges, outlines, sweep).
-  // highlightHide({forShot: true}): hidden at once for a screenshot, everything kept, until
-  // highlightRestore().
-  function highlightHide(a) {
+  function overlayHide(a) {
     var ui = overlayUi;
     if (!ui) return { ok: true };
     if (a.forShot) { ui.all.classList.add("shot"); return { ok: true }; }
-    fadeRing();
-    clearOverlayTimers();
-    clearBadges();
-    ui.flashes.forEach(function (f) { f.remove(); });
-    ui.flashes = [];
+    clearTimeout(ui.cursorTimer);
+    clearTimeout(ui.glowTimer);
+    clearTimeout(ui.sweepTimer);
     if (ui.sweep) { ui.sweep.remove(); ui.sweep = null; }
+    ui.cursor.classList.remove("on", "pressed", "paused");
     ui.glowOn = ui.glowPaused = false;
     ui.glow.classList.remove("on", "paused");
     ui.all.classList.remove("shot");
     return { ok: true };
   }
-  function highlightRestore() {
+  function overlayRestore() {
     if (overlayUi) overlayUi.all.classList.remove("shot");
     return { ok: true };
   }
@@ -3225,6 +3008,8 @@
     snapshot: entry(snapshot),
     find: entry(find),
     locate: entry(locate),
+    pointerLocate: entry(pointerLocate),
+    pointerInput: entry(pointerInput),
     click: entry(click),
     type: entry(type),
     press: entry(press),
@@ -3239,12 +3024,11 @@
     watch: entry(watch),
     rows: entry(rows),
     changes: entry(changes),
-    highlight: entry(highlight),
-    highlightDone: entry(highlightDone),
-    highlightHide: entry(highlightHide),
-    highlightRestore: entry(highlightRestore),
+    cursor: entry(cursor),
+    cursorDone: entry(cursorDone),
+    overlayHide: entry(overlayHide),
+    overlayRestore: entry(overlayRestore),
     sweep: entry(sweep),
-    flash: entry(flash),
     glow: entry(glow),
     expect: entry(expect),
     screen: entry(screenApi),

@@ -43,7 +43,7 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{
-    AGENT_BUSY, AGENT_PANEL_DIP, Browser, Rect, Surface, TIMER_AGENT, TabId,
+    AGENT_BUSY, AGENT_PANEL_DIP, Browser, Rect, Surface, TIMER_AGENT, TIMER_POINTER, TabId,
     context::{self, Context, SpaceFacts, SpaceId, TabFacts, World},
     entry::{self, Entry},
     log, now_secs, post_from_worker,
@@ -80,6 +80,11 @@ const SAVE_EVERY: Duration = Duration::from_secs(2);
 const RESTORE_SCAN: usize = 8;
 /// What the model is told when the user continues a task the browser closed on.
 const CONTINUE_TEXT: &str = "Continue the task. The browser was restarted: tab ids and element refs from before are gone; check the tabs first.";
+
+enum AgentTab {
+    FromTab(Option<TabId>),
+    Selected(TabId),
+}
 /// The first time memory is used.
 const MEMORY_NOTICE: &str = "The agent keeps short notes about your preferences and how sites work for you. You can see and change them under Memory.";
 /// The user's own "remember that …" changed nothing (the request failed, or found nothing).
@@ -1318,6 +1323,7 @@ impl Browser {
         });
         // This task, and every task of this run (the panel's list).
         state["task"] = json!({ "id": a.t.id, "background": a.t.background, "startedBg": a.t.just_started_bg(Instant::now()) });
+        state["task"]["canBackground"] = json!(a.t.can_move_to_background());
         // A routine's chat shows its routine (19).
         state["task"]["routine"] = json!(a.routines.list.by_chat(a.t.chat.id).map(|r| r.id.clone()));
         state["tasks"] = self.tasks_json();
@@ -1326,6 +1332,9 @@ impl Browser {
         state["vault"] = self.vault_json();
         // The Send menu's "Run with a separate sign-in" (16): only where profiles work.
         state["separateSignIn"] = json!(self.profile_support().profiles);
+        if mode == "panel" && !a.t.busy() && (!a.t.background || matches!(a.t.origin, Origin::Routine(_))) {
+            state["tabGroups"] = json!(self.agent_target_groups());
+        }
         // Other apps using the browser (21): the switch, the cards, the apps.
         state["outside"] = self.outside_json();
         state
@@ -1373,7 +1382,26 @@ impl Browser {
                 }
             }
             "send" | "sendNow" if msg["cmd"] == "send" || !self.agent.busy() => {
-                let tab = self.active;
+                let selected = if i == 0 && let Some(target) = msg.get("targetTab") {
+                    let target = target.as_u64().and_then(|id| TabId::try_from(id).ok());
+                    let error = match target.filter(|&id| self.is_agent_target(id)) {
+                        None => Some("The selected tab is unavailable. Choose another target tab."),
+                        Some(_) if self.agent.busy() => Some("The current task is still running. Start a new task to change tabs."),
+                        Some(id) if self.agent.holder(id).is_some() => Some("The selected tab is in use by another task."),
+                        Some(_) => None,
+                    };
+                    if let Some(error) = error {
+                        self.agent.draft = Some(text("text"));
+                        self.agent.draft_seq += 1;
+                        self.agent.add_row(RowKind::Error { link: None }, error, "");
+                        self.agent_changed();
+                        return;
+                    }
+                    target
+                } else {
+                    None
+                };
+                let tab = selected.or(self.active);
                 self.agent.draft = None;
                 let mut context: Vec<Context> = std::mem::take(&mut self.agent.attached).into_iter().map(|(_, c)| c).collect();
                 context.extend(Context::mentions(&msg["mentions"]));
@@ -1388,6 +1416,8 @@ impl Browser {
                     // Run in background: a task of its own; the panel stays where it is. With a
                     // separate sign-in (16), its tabs open in a temporary profile of its own.
                     self.start_task(Start { history, separate, ..Start::new(&text("text"), tab, context, true) });
+                } else if let Some(id) = selected {
+                    self.agent_start_as(&text("text"), None, AgentTab::Selected(id), context, history);
                 } else {
                     self.agent_start(&text("text"), tab, context, history);
                 }
@@ -1400,6 +1430,11 @@ impl Browser {
             "stopTask" => {
                 if let Some(id) = msg["id"].as_u64() {
                     self.stop_task(id, "Stopped.");
+                }
+            }
+            "backgroundTask" if i == 0 => {
+                if let Some(id) = msg["id"].as_u64() {
+                    self.background_task(id);
                 }
             }
             "stopAll" => self.stop_all(),
@@ -1825,7 +1860,7 @@ impl Browser {
     /// a selection or link it started from), resolved now into blocks after the text.
     /// `history`: add recent history that matches the message.
     pub(super) fn agent_start(&mut self, text: &str, tab: Option<TabId>, context: Vec<Context>, history: bool) {
-        self.agent_start_as(text, None, tab, context, history);
+        self.agent_start_as(text, None, AgentTab::FromTab(tab), context, history);
     }
 
     /// Continue: carry on with a task the browser closed on, in its own chat (and model).
@@ -1844,11 +1879,11 @@ impl Browser {
             }
         }
         let tab = self.active;
-        self.agent_start_as("Continue", Some(CONTINUE_TEXT), tab, Vec::new(), false);
+        self.agent_start_as("Continue", Some(CONTINUE_TEXT), AgentTab::FromTab(tab), Vec::new(), false);
     }
 
     /// `sent`: what the model gets, if not what the user sees (`text`).
-    fn agent_start_as(&mut self, text: &str, sent: Option<&str>, tab: Option<TabId>, context: Vec<Context>, history: bool) {
+    fn agent_start_as(&mut self, text: &str, sent: Option<&str>, entry_tab: AgentTab, context: Vec<Context>, history: bool) {
         let text = text.trim().to_string();
         if text.is_empty() {
             return;
@@ -1943,6 +1978,10 @@ impl Browser {
         self.agent.t.watch.new_task(&text);
         // A worker opens its own tab and is told nothing about the user's; an unattended run (a
         // routine) doesn't get what the user happens to have open.
+        let tab = match entry_tab {
+            AgentTab::FromTab(tab) => tab,
+            AgentTab::Selected(id) => Some(id),
+        };
         let tab = if worker { None } else if self.agent.t.unattended { tab } else { tab.or(self.active) };
         let tab = tab.filter(|&t| self.tab(t).is_some() && !self.agent.is_signin_tab(t));
         // A background task gets the user's tab as context only (it opens its own); a
@@ -1950,7 +1989,11 @@ impl Browser {
         let me = self.agent.t.id;
         let free = tab.filter(|&t| self.agent.holder(t).is_none_or(|o| o == me));
         self.agent.t.tab = if self.agent.t.background { self.agent.t.tab.filter(|&t| self.tab(t).is_some()) } else { free };
+        self.agent.t.explicit_target = matches!(entry_tab, AgentTab::Selected(_)) && !self.agent.t.background;
         let mut here = context::build(tab, &[], self).text;
+        if let Some(id) = free.filter(|_| self.agent.t.explicit_target) {
+            here.push_str(&format!("\n\nWork in tab {id}. Leave the current tab on screen unless the user asks to switch."));
+        }
         // The site's notes (05), so the first plan is right.
         if let Some(url) = tab.and_then(|t| self.tab(t)).map(|t| t.url.clone()) {
             self.agent.site_note(&url, &mut here);
@@ -2009,6 +2052,9 @@ impl Browser {
         if self.agent.t.origin.direct_app().is_some() {
             self.agent.t.steer.now = false;
             return self.outside_turn_done();
+        }
+        if let Some(tab) = self.agent.t.tab {
+            self.glow_after_load(tab);
         }
         let a = &mut self.agent;
         let Some(provider) = a.settings.provider else { return self.finish_run() };
@@ -2567,6 +2613,7 @@ impl Browser {
         // Its workers stop, and the fan-out's call gets what's in (09).
         self.stop_fanout();
         if let Some(op) = self.agent.t.op.take() {
+            self.release_pointer(&op);
             let msg = tools::stopped_text(op.act);
             self.finish_call(&op.call.id, op.row, Outcome::Failed(msg));
         }
@@ -2588,6 +2635,9 @@ impl Browser {
             self.stop_fanout();
         }
         let tab = self.agent.t.tab;
+        if let Some(op) = &self.agent.t.op {
+            self.release_pointer(op);
+        }
         let a = &mut self.agent;
         a.end_task();
         a.t.phase = Phase::Idle;
@@ -2624,7 +2674,7 @@ impl Browser {
         self.outside_run_ended();
         let glow = self.agent.t.glow_tab.filter(|&g| Some(g) != tab);
         for t in [tab, glow].into_iter().flatten() {
-            self.hide_highlight(t);
+            self.hide_agent_overlay(t);
         }
         if self.agent.t.parent.is_some() {
             // A worker: its result goes to its parent, its tabs close; nothing else (09).
@@ -2727,6 +2777,18 @@ impl Browser {
         }
     }
 
+    pub(super) fn pointer_tick(&mut self) {
+        let tasks: Vec<_> = self.agent.tasks_iter()
+            .filter(|t| t.op.as_ref().is_some_and(|op| matches!(op.stage, Stage::Aim { .. } | Stage::Pointer(_))))
+            .map(|t| t.id).collect();
+        if tasks.is_empty() {
+            self.host.kill_timer(TIMER_POINTER);
+        }
+        for id in tasks {
+            self.with_task(id, |b| b.agent_continue());
+        }
+    }
+
     /// One task's turn of the timer.
     fn task_tick(&mut self) {
         if !self.agent.busy() {
@@ -2760,17 +2822,24 @@ impl Browser {
         self.routine_check_loaded(id);
     }
 
-    /// A tab started loading a new page: the old document's highlight went with it.
+    /// A tab started loading a new page: the old document's overlay went with it.
     pub(super) fn on_tab_navigating_for_agent(&mut self, id: TabId) {
         for t in self.agent.tasks_iter_mut() {
             if t.glow_tab == Some(id) {
                 t.glow_tab = None;
             }
         }
-        // A fill under way there stops, in whichever task is filling.
-        let filling: Vec<TaskId> = self.agent.tasks_iter().filter(|t| t.op.as_ref().is_some_and(|o| o.tab == id)).map(|t| t.id).collect();
-        for task in filling {
-            self.with_task(task, |b| b.fill_navigating(id));
+        // A fill or a gesture still sending input can't continue on a different document.
+        let tasks: Vec<TaskId> = self.agent.tasks_iter().filter(|t| t.op.as_ref().is_some_and(|o| o.tab == id)).map(|t| t.id).collect();
+        for task in tasks {
+            self.with_task(task, |b| {
+                if b.agent.t.op.as_ref().is_some_and(|op| matches!(op.stage, Stage::Aim { .. }) || matches!(&op.stage, Stage::Pointer(p) if p.will_dispatch_more())) {
+                    b.pointer_failed("The page changed before the pointer action finished.");
+                    b.agent.kick.insert(b.agent.t.id);
+                } else {
+                    b.fill_navigating(id);
+                }
+            });
         }
     }
 
@@ -2788,6 +2857,7 @@ impl Browser {
         for task in self.agent.forget_tab(id) {
             self.with_task(task, |b| {
                 if let Some(op) = b.agent.t.op.take() {
+                    b.release_pointer(&op);
                     b.finish_call(&op.call.id, op.row, Outcome::Failed("The tab was closed.".into()));
                     b.agent.kick.insert(b.agent.t.id);
                 }

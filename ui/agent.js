@@ -7,7 +7,7 @@
 // here, lastRun, dockText, history, keepChats, keepChoices, draft, draftSeq, focus, keys, memory,
 // notes, sites, switches, siteError, mcp, files, folders, prompts:[{id, name, text}],
 // attached:[{id, kind, label}], chips:{rowId: [{kind, label}]}, historyAuto, historyTold,
-// suggest:[prompt text] (the page button's suggested prompts), task:{id, background, startedBg,
+// suggest:[prompt text] (the page button's suggested prompts), task:{id, background, startedBg, canBackground,
 // routine (the routine whose chat this is)|null},
 // tasks:[{id, title, state:"run"|"needs"|"paused"|"done"|"stopped"|"failed"|"waiting", step,
 // tab:{title, favicon, host}|null, ended (seconds ago)|null, background, focused,
@@ -49,7 +49,7 @@
 // gets {type:"composerItems", seq, kind, items}.
 //
 // We send: ready | send {text, mentions?, history?, background?, separate? (16)} | sendNow {text, mentions?, history?} | takeOver | resume | stop |
-// newTask | focusTask {id} | stopTask {id} | stopAll | openTasks (dock) | panelFocus {on} |
+// newTask | focusTask {id} | stopTask {id} | backgroundTask {id} | stopAll | openTasks (dock) | panelFocus {on} |
 // approve {id, answer:"once"|"task"|"always"|"never"|"no"} | undo {id} | setup {provider, key} |
 // signIn | cancelSignIn | changeProvider | closeSetup | useProvider {provider} | forget {provider} |
 // chooseModel {model} | effort {effort} | newChat | openChat {id} | deleteChat {id} |
@@ -98,7 +98,7 @@ const I = {
   key: '<svg viewBox="0 0 16 16"><circle cx="5.25" cy="10.75" r="2.75"/><path d="M7.25 8.75l6-6M11 5l1.75 1.75"/></svg>',
   open: '<svg viewBox="0 0 16 16"><path d="M9 2.75h4.25V7M13.25 2.75L7.5 8.5M11.75 9.5v2.75a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1H6.5"/></svg>',
   bubble: '<svg viewBox="0 0 16 16"><path d="M8 2.5c3.2 0 5.5 2.1 5.5 4.75S11.2 12 8 12c-.6 0-1.2-.07-1.75-.2L3 13.25l.75-2.6C2.97 9.8 2.5 8.6 2.5 7.25 2.5 4.6 4.8 2.5 8 2.5z"/></svg>',
-  globe: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c-2.1 2.4-2.1 9.6 0 12M8 2c2.1 2.4 2.1 9.6 0 12"/></svg>',
+  tab: '<svg viewBox="0 0 16 16"><rect x="2.25" y="3.25" width="11.5" height="9.5" rx="2"/><path d="M2.25 6.25h11.5"/></svg>',
   swap: '<svg viewBox="0 0 16 16"><path d="M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13"/></svg>',
   note: '<svg viewBox="0 0 16 16"><path d="M4.25 2.75h7.5v10.5L8 10.75l-3.75 2.5z"/></svg>',
   read: '<svg viewBox="0 0 16 16"><path d="M3.75 2.75h5.5l3 3v7.5h-8.5zM9.25 2.75v3h3M6 8.5h4M6 10.75h2.75"/></svg>',
@@ -119,6 +119,7 @@ let state = null;
 let mode = "";
 let lastDraftSeq = 0;
 let lastFocus = 0;
+let targetTab = null;
 let unfolded = new Set(); // step groups the user opened
 let shown = new Set(); // notes about ignored page text the user opened
 let folded = new Set(); // ...or closed
@@ -164,7 +165,7 @@ function mark(id) {
 
 function favicon(tab) {
   if (tab && tab.favicon && /^(https?:|data:image\/)/.test(tab.favicon)) return `<img class="fav" src="${esc(tab.favicon)}" alt="">`;
-  return `<span class="fav-blank">${I.globe}</span>`;
+  return `<span class="fav-blank" aria-hidden="true">${I.tab}</span>`;
 }
 
 /** The agent's answers: paragraphs, "- " lists, **bold** and `code`. Escaped first. */
@@ -334,10 +335,11 @@ function askHtml(a) {
 /** The task waits while the user uses its tab (a click there, or Take over). */
 const pausedText = (p) => (p.long ? "Paused. Continue when you're done." : "Paused while you use this tab");
 const resumeLabel = (p) => (p.by === "takeover" ? "Hand back" : "Continue");
-function pausedHtml(p) {
+function pausedHtml(p, task) {
+  const background = task?.canBackground ? '<button type="button" class="btn-quiet solo" data-act="backgroundTask">Continue in background</button>' : "";
   return `<div class="ask paused">
     <div class="ask-head"><span class="ico">${I.pause}</span><div><h3>${esc(pausedText(p))}</h3><p>The agent goes on from the page as you leave it.</p></div></div>
-    <div class="actions"><button class="btn-primary solo" data-act="resume">${resumeLabel(p)}</button><button class="btn-quiet" data-act="stop">Stop<kbd>Esc</kbd></button></div>
+    <div class="actions"><button class="btn-primary solo" data-act="resume">${resumeLabel(p)}</button>${background}<button class="btn-quiet" data-act="stop">Stop<kbd>Esc</kbd></button></div>
   </div>`;
 }
 
@@ -427,7 +429,7 @@ function renderTranscript() {
     }
   }
   if (s.ask) blocks.push({ key: `ask${s.ask.id}`, html: askHtml(s.ask) });
-  else if (s.paused) blocks.push({ key: "paused", html: pausedHtml(s.paused) });
+  else if (s.paused) blocks.push({ key: "paused", html: pausedHtml(s.paused, s.task) });
   if (s.phase === "thinking") {
     if (s.live.text) blocks.push({ key: "live", html: `<div class="msg-agent partial">${rich(s.live.text)}</div>`, enter: false });
     else blocks.push({ key: "live-wait", html: `<div class="thinking"><span class="dot"></span><span class="shim">${esc(s.live.note || s.live.tool || "Thinking")}</span></div>` });
@@ -1142,6 +1144,7 @@ function renderPanel() {
   // A worker (09) is read-only: no composer, a way back to its task instead.
   const worker = !view && s.worker;
   $("#composer").hidden = view || !!worker;
+  if ($("#composer").hidden && $("#target-picker").getAttribute("aria-expanded") === "true") closeMenu();
   $("#worker-bar").hidden = !worker;
   if (worker) {
     $("#worker-bar .wb-text").textContent = `A worker of “${worker.parentTitle || "a task"}”`;
@@ -1160,8 +1163,9 @@ function renderPanel() {
   renderTranscript();
   renderOutputs();
 
-  const tab = s.current;
-  $("#ctx").hidden = !tab || !tab.url;
+  renderTargetPicker(s);
+  const tab = s.phase === "idle" ? s.current : s.tab || s.current;
+  $("#ctx").hidden = !$("#target-picker").hidden || !tab || !tab.url;
   if (tab && tab.url) {
     const html = `${favicon(tab)}<span>${esc(tab.title)}</span>`;
     if ($("#ctx")._html !== html) {
@@ -1204,26 +1208,58 @@ function fit() {
   sendButtons();
 }
 
+function renderTargetPicker(s) {
+  const button = $("#target-picker");
+  button.hidden = s.phase !== "idle" || !Array.isArray(s.tabGroups) || (!s.tabGroups.length && targetTab === null);
+  if (button.hidden) {
+    if (button.getAttribute("aria-expanded") === "true") closeMenu();
+    return;
+  }
+  const tab = targetTabEntry();
+  const title = targetTab === null ? s.current?.title || "Current tab" : tab?.title || "Tab unavailable";
+  const status = tab?.busy ? `${title} (in use)` : title;
+  if ($("#target-title").textContent !== status) $("#target-title").textContent = status;
+  button.toggleAttribute("data-picked", targetTab !== null);
+  const label = targetTab === null && s.current?.title ? `Current tab · ${title}` : status;
+  button.title = label;
+  button.setAttribute("aria-label", `Target tab: ${label}`);
+}
+
+function targetTabEntry() {
+  for (const group of state?.tabGroups || []) {
+    const tab = group.tabs.find((entry) => entry.id === targetTab);
+    if (tab) return tab;
+  }
+}
+
+function targetTabUnavailable() {
+  if ($("#target-picker").hidden || targetTab === null) return false;
+  const tab = targetTabEntry();
+  return !tab || tab.busy;
+}
+
 /** Send shows once there's something to send, with its menu (Run in background; Send now while
  *  the agent works). */
 function sendButtons() {
   if (!state) return;
   const text = $("#input").value.trim();
   const busy = state.phase !== "idle";
-  $("#send").disabled = !text;
+  const unavailable = targetTabUnavailable();
+  $("#send").disabled = !text || unavailable;
   $("#send").hidden = busy && !text;
-  $("#send-more").hidden = !text;
+  $("#send-more").hidden = !text || unavailable;
 }
 
 /** Send: with the next request. Send now (while it works): changes course at once. Run in
  *  background: a task of its own that never changes what's on screen. */
 function submit(now = false, background = false, separate = false) {
-  if (dictation.listening) return; // the words aren't all in yet
+  if (dictation.listening || targetTabUnavailable()) return;
   const input = $("#input");
   const { text: raw, mentions } = composer.value();
   const text = raw.trim();
   if (!text) return;
   const extra = { text };
+  if (!$("#target-picker").hidden && targetTab !== null) extra.targetTab = targetTab;
   if (mentions.length) extra.mentions = mentions;
   if (historyChipOn()) extra.history = true;
   if (background) extra.background = true;
@@ -1692,6 +1728,9 @@ function proposalAction(act, el) {
 
 function openMenu(anchor, items) {
   const menu = $("#menu");
+  const choosingTab = anchor.id === "target-picker";
+  $("#target-picker").setAttribute("aria-expanded", choosingTab);
+  menu.classList.toggle("tab-choice-menu", choosingTab);
   menu.innerHTML = items
     .map((it) => {
       if (it === "-") return '<div class="ms"></div>';
@@ -1700,7 +1739,8 @@ function openMenu(anchor, items) {
       // A task: its state's icon, its title and a line under it; the one on show is marked.
       const tick = it.sub ? it.icon : it.on ? I.check : it.icon || "";
       const label = it.sub ? `<span class="l"><span class="t">${esc(it.label)}</span><small>${esc(it.sub)}</small></span>` : `<span class="l">${esc(it.label)}</span>`;
-      const mi = `<button class="mi ${it.cls || ""} ${it.sub ? "two" : ""} ${it.sub && it.on ? "on" : ""}" role="menuitem" ${it.disabled ? "disabled" : ""} ${it.sub && it.on ? 'aria-current="true"' : ""}><span class="tick">${tick}</span>${label}${keys}</button>`;
+      const role = it.radio ? `role="menuitemradio" aria-checked="${it.on}" aria-label="${esc(it.accessibleLabel)}"` : 'role="menuitem"';
+      const mi = `<button class="mi ${it.cls || ""} ${it.sub ? "two" : ""} ${it.sub && it.on ? "on" : ""}" ${role} ${it.disabled ? "disabled" : ""} ${it.sub && it.on ? 'aria-current="true"' : ""}><span class="tick">${tick}</span>${label}${keys}</button>`;
       if (it.stop) return `<div class="mi-row">${mi}<button class="mi-stop" title="Stop" aria-label="Stop ${esc(it.label)}"><span class="sq"></span></button></div>`;
       if (!it.del) return mi;
       // A chat: open it, or delete it with the button at its end.
@@ -1739,11 +1779,33 @@ function openMenu(anchor, items) {
   const below = r.bottom + 6 + m.height <= innerHeight;
   menu.style.left = `${Math.max(8, Math.min(r.left, innerWidth - m.width - 8))}px`;
   menu.style.top = `${below ? r.bottom + 6 : Math.max(8, r.top - 6 - m.height)}px`;
-  menu.querySelector(".mi:not(:disabled)")?.focus();
+  const checked = choosingTab && menu.querySelector('.mi[aria-checked="true"]:not(:disabled)');
+  (checked || menu.querySelector(".mi:not(:disabled)"))?.focus();
 }
 
 function closeMenu() {
   $("#menu").hidden = true;
+  $("#target-picker").setAttribute("aria-expanded", "false");
+}
+
+function targetTabMenu() {
+  const button = $("#target-picker");
+  const pick = (id) => {
+    targetTab = id;
+    renderTargetPicker(state);
+    sendButtons();
+    button.focus();
+  };
+  const current = state.current?.title ? `Current tab · ${state.current.title}` : "Current tab";
+  const items = [{ label: current, accessibleLabel: current, radio: true, on: targetTab === null, run: () => pick(null) }];
+  for (const group of state.tabGroups || []) {
+    items.push("-", { heading: group.label });
+    for (const tab of group.tabs) {
+      const label = tab.busy ? `${tab.title} (in use)` : tab.title;
+      items.push({ label, accessibleLabel: `${label}, ${group.label}`, radio: true, on: tab.id === targetTab, disabled: !!tab.busy, run: () => pick(tab.id) });
+    }
+  }
+  openMenu(button, items);
 }
 
 function modelMenu() {
@@ -1795,7 +1857,7 @@ function taskState(t) {
   const where = t.tab && t.tab.host ? ` · ${t.tab.host}` : "";
   const step = t.step ? ` · ${t.step[0].toUpperCase()}${t.step.slice(1)}` : "";
   switch (t.state) {
-    case "run": return `Working${step}${where}`;
+    case "run": return `${t.background && t.origin === "user" ? "Working in background" : "Working"}${step}${where}`;
     case "needs": return t.unattended ? "Needs attention" : "Needs your OK";
     case "paused": return "Paused";
     case "waiting": return "Waiting to start";
@@ -1815,6 +1877,10 @@ function chatsMenu() {
   if (s.setup) return;
   const busy = s.phase !== "idle";
   const items = [{ label: "New task", icon: I.plus, disabled: !s.chat.rows.length, run: () => send("newTask") }];
+  if (s.task?.canBackground) {
+    const id = s.task.id;
+    items.push({ label: "Move to background", run: () => send("backgroundTask", { id }) });
+  }
   if (s.chat.rows.length) items.push({ label: "Delete this chat", icon: I.x, disabled: busy, run: () => send("deleteChat", { id: s.chat.id }) });
   const tasks = s.tasks || [];
   if (tasks.length) {
@@ -1943,6 +2009,7 @@ document.addEventListener("click", (e) => {
     voiceEdit();
     $("#input").focus();
   } else if (d.settings) send("openSettings", { page: d.settings });
+  else if (d.act === "backgroundTask" && state.task?.canBackground) send("backgroundTask", { id: state.task.id });
   else if (d.answer) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), answer: d.answer });
   else if (d.fanToggle) {
     const id = Number(d.fanToggle);
@@ -2175,6 +2242,26 @@ const rcomposer = Composer.attach($("#rform textarea[name=prompt]"), {
 });
 
 $("#input").addEventListener("input", fit);
+$("#target-picker").addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (e.currentTarget.getAttribute("aria-expanded") === "true") closeMenu();
+  else targetTabMenu();
+});
+$("#target-picker").addEventListener("keydown", (e) => {
+  if (e.key !== "ArrowDown" || e.currentTarget.getAttribute("aria-expanded") === "true") return;
+  e.preventDefault();
+  targetTabMenu();
+});
+$("#menu").addEventListener("keydown", (e) => {
+  if (!e.currentTarget.classList.contains("tab-choice-menu")) return;
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+  const items = [...e.currentTarget.querySelectorAll(".mi:not(:disabled)")];
+  const index = items.indexOf(document.activeElement);
+  const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1
+    : (index + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length;
+  e.preventDefault();
+  items[next]?.focus();
+});
 $("#input").addEventListener("mousedown", voiceEdit);
 $("#input").addEventListener("scroll", () => {
   $("#ghost").scrollTop = $("#input").scrollTop;
@@ -2224,9 +2311,11 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (!["Control", "Shift", "Alt", "Meta"].includes(e.key) && voiceEdit()) return;
-  if (e.key === "Escape" && !$("#menu").hidden) {
-    e.preventDefault();
+  const choosingTab = $("#target-picker").getAttribute("aria-expanded") === "true";
+  if ((e.key === "Escape" && !$("#menu").hidden) || (e.key === "Tab" && choosingTab)) {
+    if (e.key === "Escape") e.preventDefault();
     closeMenu();
+    if (choosingTab) $("#target-picker").focus();
     return;
   }
   if (e.key === "Escape" && sheet) {
@@ -2247,7 +2336,7 @@ document.addEventListener("keydown", (e) => {
   }
   if (sheet && e.target.closest?.("#sheet")) return;
   const ask = state && state.ask;
-  const typing = e.target.closest?.("textarea, input");
+  const typing = e.target.closest?.("textarea, input, select, #target-picker, .tab-choice-menu");
   if (ask && e.key === "Enter" && !typing && ask.buttons && ask.buttons.length && !ask.verifying) {
     e.preventDefault();
     send("approve", { id: ask.id, answer: ask.buttons[0].answer });

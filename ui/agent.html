@@ -41,7 +41,13 @@
     <div id="outputs" class="outputs" aria-label="Files from this chat" hidden></div>
     <div id="worker-bar" class="worker-bar" hidden><span class="wb-text"></span><button type="button" class="btn-quiet solo">Back to the task</button></div>
     <form id="composer" class="composer" autocomplete="off" hidden>
-      <div id="ctx-row" class="ctx-row"><span class="ctx" id="ctx" hidden></span><span id="attached" class="attached"></span><button type="button" id="history-chip" class="ctx toggle" aria-pressed="false" title="Send the titles and addresses of recent pages that match your message"></button></div>
+      <div id="ctx-row" class="ctx-row">
+        <button id="target-picker" class="ctx target-picker" type="button" aria-haspopup="menu" aria-controls="menu" aria-expanded="false" hidden>
+          <span class="target-label">Tab</span><span id="target-title"></span>
+          <svg class="target-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.25 6.75L8 9.5l2.75-2.75"/></svg>
+        </button>
+        <span class="ctx" id="ctx" hidden></span><span id="attached" class="attached"></span><button type="button" id="history-chip" class="ctx toggle" aria-pressed="false" title="Send the titles and addresses of recent pages that match your message"></button>
+      </div>
       <div id="suggest" class="suggest" hidden></div>
       <div id="history-note" class="history-note" hidden>Sends the titles and addresses of pages you visited in the last 7 days that match your message.</div>
       <div class="field">

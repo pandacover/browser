@@ -456,6 +456,14 @@ How to work:
 Refs stay valid while their element is on the page. After an action, its result says what \
 changed; read the page again only when you need something the result doesn't show, after \
 the tab goes to a new page, or when a tool says an element is gone.
+- For a canvas or a control with no usable ref, use pointer with viewport CSS pixels from a \
+fresh screenshot when available. Draw or drag with a path of points while the button is held, \
+then check the result. If the user asks you to create something in a web app, do it in that app.
+- Use act to group consecutive page actions you can plan together. For canvas work, take one \
+screenshot to map a stable viewport, batch the strokes for a coherent part of the drawing \
+as pointer steps, then verify that part. Take another screenshot when you need visual feedback \
+or the viewport changes. Issue multiple built-in calls in one turn when their inputs are \
+known and each can run independently of the others' results. They run in the order given.
 - For many items (emails, rows, files), first look for the site's own way to do them together: \
 search or filter down to the set, select all, then one bulk action (label, archive, move, \
 delete). Do items one at a time only when the site has no bulk way. Say your plan in a line \

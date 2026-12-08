@@ -224,6 +224,20 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .ctx-row { display: flex; gap: 6px; min-width: 0; }
 .ctx { height: 26px; max-width: 100%; display: inline-flex; align-items: center; gap: 7px; padding: 0 9px 0 7px; border-radius: var(--r-s); background: var(--field); color: var(--text-soft); font-size: var(--t-s); font-weight: 500; }
 .ctx span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.target-picker {
+  min-width: 0;
+  max-width: min(100%, 240px);
+  gap: 6px;
+  padding: 0 6px 0 8px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--line);
+  transition: background-color 120ms, color 120ms;
+}
+.target-picker:hover, .target-picker[data-picked], .target-picker[aria-expanded="true"] { background: var(--field); color: var(--text); }
+.target-picker:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.target-label, .target-chevron { flex: none; color: var(--muted); }
+.target-label { font-size: var(--t-xs); }
+.target-chevron { width: 12px; height: 12px; }
 .fav { width: 14px; height: 14px; flex: none; border-radius: 3px; object-fit: contain; }
 .fav-blank { width: 14px; height: 14px; flex: none; color: var(--faint); }
 .composer textarea { min-height: 44px; max-height: 160px; border: 0; outline: 0; background: none; resize: none; padding: 4px 2px 0; line-height: 1.45; user-select: text; -webkit-user-select: text; }
@@ -314,6 +328,12 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 
 /* menus */
 .menu { position: fixed; z-index: 20; min-width: 220px; max-width: 320px; max-height: 70vh; overflow-y: auto; padding: 6px; border-radius: var(--r-l); background: var(--raised); box-shadow: var(--float-shadow); animation: pop 120ms var(--ease); }
+.menu.tab-choice-menu { width: min(320px, calc(100vw - 24px)); min-width: 0; }
+.tab-choice-menu .mlabel { font-weight: 600; }
+.tab-choice-menu .mi .tick { order: 1; flex: none; }
+.tab-choice-menu .mi[aria-checked="true"] { background: var(--field); font-weight: 600; }
+.tab-choice-menu .mi:focus-visible { box-shadow: inset 0 0 0 1px var(--line-strong); }
+.tab-choice-menu .mi:disabled:hover { background: transparent; }
 @keyframes pop { from { opacity: 0; transform: scale(.97) translateY(-2px); } }
 .mi { width: 100%; height: 34px; display: flex; align-items: center; gap: 10px; padding: 0 8px 0 10px; border-radius: var(--r-s); text-align: left; color: var(--text); transition: background-color 80ms; }
 .mi:hover, .mi:focus-visible { background: var(--field); outline: none; }

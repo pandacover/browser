@@ -10,8 +10,7 @@
 //
 // Needs playwright-core and its headless shell (`npx playwright install chromium-headless-shell`,
 // and `npx playwright install webkit` for WebKit). Set PLAYWRIGHT_CORE to the module folder and
-// CHROME_PATH to the executable if they aren't found. HIGHLIGHT_SHOTS=<folder> saves pictures
-// of every look of the agent's highlight on a light and a dark page, for review.
+// CHROME_PATH to the executable if they aren't found. CURSOR_SHOTS=<folder> saves screenshots of the agent cursor on light and dark pages.
 
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
@@ -176,7 +175,7 @@ await check("installs only window.<name>, non-enumerable, frozen, and nothing el
   const after = await js(P, () => Object.getOwnPropertyNames(window));
   eq(after.filter((k) => !before.includes(k)), [NAME], "new globals");
   const d = await js(P, (n) => { const d = Object.getOwnPropertyDescriptor(window, n); return [d.enumerable, Object.keys(window).includes(n), Object.isFrozen(d.value), d.value.version]; }, NAME);
-  eq(d, [false, false, true, 1], "[enumerable, in keys, frozen, version]");
+  eq(d, [false, false, true, 2], "[enumerable, in keys, frozen, version]");
   await P.page.context().close();
 });
 
@@ -190,8 +189,8 @@ await check("the file evaluates again and again as a top-level script, keeping t
   eq(a.elements.map((e) => e.ref), b.elements.map((e) => e.ref), "refs after re-injection");
   eq(await js(P, (n) => window.__keep === window[n], NAME), true, "same object");
   // A new version replaces it.
-  await evalScript(P, SRC.replace("var VERSION = 1;", "var VERSION = 2;"));
-  eq(await js(P, (n) => [window.__keep === window[n], window[n].version], NAME), [false, 2], "replaced by v2");
+  await evalScript(P, SRC.replace("var VERSION = 2;", "var VERSION = 3;"));
+  eq(await js(P, (n) => [window.__keep === window[n], window[n].version], NAME), [false, 3], "replaced by v3");
   await P.page.context().close();
 });
 
@@ -557,11 +556,10 @@ await check("widgets: focusEditable", async () => {
   eq(await call(W, "focusEditable"), { ok: true, editable: true, tag: "input" }, "inside a frame");
 });
 
-// ================================================================== the working highlight (04)
+// ================================================================== the agent cursor
 // The overlay's shadow root is closed. The tests catch it by wrapping attachShadow before the
-// script first draws (a page can do the same; that's harmless, the overlay only draws), and
-// count requestAnimationFrame calls to see the frame loop stop.
-async function openHl(opts = {}) {
+// script first draws.
+async function openOverlay(opts = {}) {
   const P = await open(opts.file || "highlight.html", opts);
   await js(P, () => {
     const orig = Element.prototype.attachShadow;
@@ -571,9 +569,6 @@ async function openHl(opts = {}) {
       if (o && o.mode === "closed") window.__roots.push(r);
       return r;
     };
-    const raf = window.requestAnimationFrame;
-    window.__rafs = 0;
-    window.requestAnimationFrame = function (f) { window.__rafs++; return raf.call(window, f); };
   });
   P.snap = await okCall(P, "snapshot");
   P.ref = (name) => byName(P.snap, name).ref;
@@ -589,22 +584,19 @@ const ov = (P) => js(P, () => {
     let shown = cs.display !== "none" && cs.visibility !== "hidden";
     for (let e = el.parentElement; e && shown; e = e.parentElement) shown = getComputedStyle(e).display !== "none";
     return {
-      x: r.left, y: r.top, w: r.width, h: r.height, cls: String(el.className), shown, text: el.textContent,
-      radius: cs.borderTopLeftRadius, transition: `${cs.transitionProperty}|${cs.transitionDuration}`,
+      x: r.left, y: r.top, w: r.width, h: r.height, cls: el.getAttribute("class"), shown, text: el.textContent,
+      opacity: Number(cs.opacity), transition: `${cs.transitionProperty}|${cs.transitionDuration}`,
       anim: cs.animationName, pe: cs.pointerEvents,
     };
   };
   const host = root.host;
   return {
     last: document.documentElement.lastElementChild === host,
-    ring: info(root.querySelector(".ring")),
-    tag: info(root.querySelector(".ring .tag")),
-    bar: info(root.querySelector(".ring .bar")),
+    cursor: info(root.querySelector(".cursor")),
+    path: root.querySelector(".cursor path").getAttribute("d"),
+    marks: root.querySelectorAll(".ring, .badge, .flash").length,
     glow: info(root.querySelector(".glow")),
     sweep: info(root.querySelector(".sweep")),
-    badges: [...root.querySelectorAll(".badge")].map(info),
-    flashes: [...root.querySelectorAll(".flash")].map(info),
-    imgs: root.querySelectorAll("img").length,
   };
 });
 const rectOf = (P, sel) => js(P, (sel) => {
@@ -619,401 +611,204 @@ const frames = (P, n = 3) => js(P, (n) => new Promise((done) => {
 }), n);
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 const on = (part) => !!part && /(^|\s)on(\s|$)/.test(part.cls);
-const has = (part, c) => !!part && new RegExp(`(^|\\s)${c}(\\s|$)`).test(part.cls);
-/** The ring sits 4 px outside the element's box. */
-const ringAround = (o, t, what) => {
-  near(o.ring.x, t.x - 4, `${what} x`, 1);
-  near(o.ring.y, t.y - 4, `${what} y`, 1);
-  near(o.ring.w, t.w + 8, `${what} width`, 1);
-  near(o.ring.h, t.h + 8, `${what} height`, 1);
-};
-const layout = (P) => js(P, () => [(({ left, top, width, height }) => [left, top + scrollY, width, height])(document.body.getBoundingClientRect()),
-  document.documentElement.scrollHeight, document.documentElement.scrollWidth, document.body.childElementCount, scrollY]);
-
-const H = await openHl();
-
-await check("highlight: a ring 4 px outside the target, labelled “Clicking · Label as”, that moves nothing and takes no clicks", async () => {
-  const t = await rectOf(H, "#label");
-  // Points on the ring's edge, inside the ring, and under the label pill above it.
-  const points = [[t.x - 3, t.y + t.h / 2], [t.x + 1, t.y + 1], [t.x + t.w / 2, t.y + t.h / 2], [t.x + 10, t.y - 12], [t.x + 60, t.y - 12]];
-  const at = () => js(H, (ps) => ps.map(([x, y]) => { const e = document.elementFromPoint(x, y); return e && (e.id || e.tagName); }), points);
-  const before = await layout(H), hitsBefore = await at();
-  const r = await okCall(H, "highlight", { ref: H.ref("Label as"), mode: "click", label: "Clicking" });
-  eq(r.label, "Clicking · Label as");
-  await frames(H);
-  const o = await ov(H);
-  ringAround(o, t, "ring");
-  ok(on(o.ring) && has(o.ring, "click"), `ring classes ${o.ring.cls}`);
-  eq(o.tag.text, "Clicking · Label as");
-  ok(o.tag.y < t.y, "the label sits on the ring's top edge");
-  eq(o.ring.pe, "none");
-  eq(await layout(H), before, "layout");
-  eq(await at(), hitsBefore, "elementFromPoint on the ring, inside it and under the label");
-  const host = await js(H, () => {
-    const h = document.documentElement.lastElementChild, cs = getComputedStyle(h);
-    return { body: h === document.body, shadow: h.shadowRoot, pe: cs.pointerEvents, pos: cs.position, z: cs.zIndex, hidden: h.getAttribute("aria-hidden"), kids: h.childNodes.length };
-  });
-  eq(host, { body: false, shadow: null, pe: "none", pos: "fixed", z: "2147483647", hidden: "true", kids: 0 });
-  const clicks = await js(H, () => window.__labelClicks);
-  await H.page.mouse.click(t.x + 2, t.y + 2);
-  eq(await js(H, () => window.__labelClicks), clicks + 1, "a real click on the ring reaches the button");
-});
-
-await check("highlight: the overlay is in neither the snapshot's text nor its elements", async () => {
-  const s = await okCall(H, "snapshot");
-  eq(s.text, H.snap.text);
-  eq(s.elements.map((e) => e.name), H.snap.elements.map((e) => e.name));
-  const f = await okCall(H, "find", { query: "Clicking" });
-  eq([f.total, f.elements.length], [0, 0]);
-});
-
-await check("highlight: the label flips below near the top edge and leftwards near the right edge", async () => {
-  await okCall(H, "highlightHide");
-  await okCall(H, "highlight", { ref: H.ref("Menu"), mode: "click", label: "Clicking" });
-  await frames(H);
-  let o = await ov(H);
-  ok(has(o.ring, "below") && !has(o.ring, "right"), `menu: ${o.ring.cls}`);
-  ok(o.tag.y > o.ring.y + o.ring.h - 2, "the label is under the ring");
-  await okCall(H, "highlightHide");
-  await okCall(H, "highlight", { ref: H.ref("Settings"), mode: "click", label: "Clicking" });
-  await frames(H);
-  o = await ov(H);
-  ok(has(o.ring, "right"), `settings: ${o.ring.cls}`);
-  ok(o.tag.x + o.tag.w <= 1000, `the label stays on screen: ${o.tag.x}+${o.tag.w}`);
-  await okCall(H, "highlightHide");
-});
-
-await check("highlight: follows a target inside a scrolling box, and a fixed header while the page scrolls", async () => {
-  await okCall(H, "highlight", { ref: H.ref("Item 2"), mode: "click", label: "Clicking" });
-  await frames(H);
-  ringAround(await ov(H), await rectOf(H, "#item2"), "before");
-  await js(H, () => { document.getElementById("box").scrollTop = 30; });
-  await frames(H);
-  const t = await rectOf(H, "#item2");
-  ringAround(await ov(H), t, "after the box scrolled");
-  await okCall(H, "highlightHide");
-  await okCall(H, "highlight", { ref: H.ref("Menu"), mode: "click", label: "Clicking" });
-  await frames(H);
-  const m = await rectOf(H, "#menu");
-  await js(H, () => scrollTo({ top: 200, behavior: "instant" }));
-  await frames(H);
-  ringAround(await ov(H), m, "fixed header after scrolling");
-  await okCall(H, "highlightHide");
-  await okCall(H, "highlight", { ref: H.ref("Label as"), mode: "click", label: "Clicking" });
-  await js(H, () => scrollTo({ top: 30, behavior: "instant" }));
-  await frames(H);
-  ringAround(await ov(H), await rectOf(H, "#label"), "page element after scrolling");
-  await js(H, () => scrollTo({ top: 0, behavior: "instant" }));
-  await okCall(H, "highlightHide");
-});
-
-await check("highlight: a target in a same-origin frame gets the frame's offset, border and padding", async () => {
-  const l = await okCall(H, "locate", { ref: H.ref("Frame button") });
-  await okCall(H, "highlight", { ref: H.ref("Frame button"), mode: "click", label: "Clicking" });
-  await frames(H);
-  const o = await ov(H);
-  near(o.ring.x + o.ring.w / 2, l.x, `centre x ${JSON.stringify([o.ring, l])}`, 1);
-  near(o.ring.y + o.ring.h / 2, l.y, "centre y", 1);
-  near(o.ring.w, l.width + 8, "width", 1);
-  near(o.ring.h, l.height + 8, "height", 1);
-  await okCall(H, "highlightHide");
-  await js(H, () => scrollTo({ top: 0, behavior: "instant" }));
-});
-
-await check("highlight: radius is the element's own + 4 (at most 14); a tiny target gets a 24 px ring", async () => {
-  for (const [name, want] of [["Soft", "10px"], ["Archive", "14px"], ["Square", "4px"]]) {
-    await okCall(H, "highlightHide");
-    await okCall(H, "highlight", { ref: H.ref(name), mode: "click", label: "Clicking" });
-    await frames(H);
-    eq((await ov(H)).ring.radius, want, name);
+await check("cursor: the equilateral arrow is anchored at the input point and lets clicks through", async () => {
+  const P = await openOverlay();
+  const target = await okCall(P, "locate", { ref: P.ref("Label as") });
+  const { x, y } = target;
+  await okCall(P, "cursor", { x, y, direct: true });
+  const overlay = await ov(P);
+  near(overlay.cursor.x, x, "tip x");
+  near(overlay.cursor.y, y, "tip y");
+  const [ax, ay, bx, by, cx, cy] = overlay.path.match(/[\d.]+/g).map(Number);
+  eq([ax, ay], [0, 0]);
+  ok(overlay.path.endsWith("Z"), "closed triangle");
+  for (const length of [Math.hypot(ax - bx, ay - by), Math.hypot(bx - cx, by - cy), Math.hypot(cx - ax, cy - ay)]) {
+    near(length, 18, "triangle side", 0.001);
   }
-  await okCall(H, "highlightHide");
-  await okCall(H, "highlight", { ref: H.ref("Tiny"), mode: "click", label: "Clicking" });
-  await frames(H);
-  const o = await ov(H), t = await rectOf(H, "#tiny");
-  eq([Math.round(o.ring.w), Math.round(o.ring.h)], [24, 24], "size");
-  near(o.ring.x + 12, t.x + t.w / 2, "centred x");
-  near(o.ring.y + 12, t.y + t.h / 2, "centred y");
-  await okCall(H, "highlightHide");
+  ok(on(overlay.cursor) && overlay.cursor.shown, "cursor drawn");
+  eq(overlay.cursor.pe, "none");
+  eq(overlay.marks, 0);
+  eq(await js(P, ({ x, y }) => document.elementFromPoint(x, y).closest("button").id, { x, y }), "label");
+  await okCall(P, "sweep");
+  eq((await okCall(P, "snapshot")).elements.map((e) => e.name), P.snap.elements.map((e) => e.name));
+  ok(!(await okCall(P, "snapshot")).text.includes("Reading"), "overlay excluded from reads");
+  await P.page.context().close();
 });
 
-await check("highlight: slides to the next target; fades instead when it's more than a viewport away, clipped to the edge with an arrow", async () => {
-  await okCall(H, "highlight", { ref: H.ref("Label as"), mode: "click", label: "Clicking" });
-  await frames(H);
-  await okCall(H, "highlight", { ref: H.ref("Archive"), mode: "click", label: "Clicking" });
-  let o = await ov(H);
-  ok(has(o.ring, "slide") && !has(o.ring, "jump"), `slide: ${o.ring.cls}`);
-  ok(/transform/.test(o.ring.transition) && /0\.28s/.test(o.ring.transition), `slide transition ${o.ring.transition}`);
-  await wait(400);
-  ringAround(await ov(H), await rectOf(H, "#round"), "after the slide");
-  ok(!has((await ov(H)).ring, "slide"), "the slide ends");
-  await okCall(H, "highlight", { ref: H.ref("Far button"), mode: "click", label: "Clicking" });
-  await frames(H);
-  o = await ov(H);
-  ok(has(o.ring, "jump") && !has(o.ring, "slide"), `jump: ${o.ring.cls}`);
-  ok(has(o.ring, "off") && has(o.ring, "down"), `clipped at the bottom: ${o.ring.cls}`);
-  await wait(300); // it fades out, moves, and fades in
-  o = await ov(H);
-  ok(on(o.ring) && has(o.ring, "off") && has(o.ring, "down"), `landed at the bottom edge: ${o.ring.cls}`);
-  ok(o.ring.y >= 0 && o.ring.y + o.ring.h <= 700 + 0.5, `ring inside the viewport: ${o.ring.y}+${o.ring.h}`);
-  // Scrolled into view, it follows and the arrow goes.
-  await okCall(H, "locate", { ref: H.ref("Far button") });
-  await settle(H);
-  await frames(H);
-  o = await ov(H);
-  ok(!has(o.ring, "off"), `in view again: ${o.ring.cls}`);
-  ringAround(o, await rectOf(H, "#farbtn"), "far button");
-  await okCall(H, "highlightHide");
-  await js(H, () => scrollTo({ top: 0, behavior: "instant" }));
+await check("cursor: drag follows coordinates while held, then releases and can pause", async () => {
+  const P = await openOverlay({ clock: true });
+  await okCall(P, "glow", { on: true });
+  await okCall(P, "cursor", { x: 100, y: 120, direct: true, pressed: true });
+  await okCall(P, "cursor", { x: 200, y: 210, direct: true, pressed: true });
+  let o = await ov(P);
+  eq([o.cursor.x, o.cursor.y], [200, 210]);
+  ok(o.cursor.cls.split(" ").includes("pressed"), "held");
+  await okCall(P, "cursorDone", { ok: true });
+  ok(!(await ov(P)).cursor.cls.split(" ").includes("pressed"), "released");
+  await P.page.clock.runFor(1600);
+  ok(on((await ov(P)).cursor), "cursor stays visible between actions");
+  await okCall(P, "cursor", { x: 200, y: 210, direct: true });
+  await okCall(P, "cursor", { paused: true });
+  await okCall(P, "glow", { on: true, paused: true });
+  await P.page.clock.runFor(4500);
+  o = await ov(P);
+  ok(on(o.cursor) && o.cursor.cls.split(" ").includes("paused"), "paused cursor stays");
+  await okCall(P, "overlayHide", { forShot: true });
+  o = await ov(P);
+  ok(!o.cursor.shown && !o.glow.shown, "all drawing is hidden for capture");
+  await okCall(P, "overlayRestore");
+  o = await ov(P);
+  ok(o.cursor.shown && o.glow.shown, "both restored");
+  await okCall(P, "overlayHide");
+  o = await ov(P);
+  ok(!on(o.cursor) && !on(o.glow), "both cleared");
+  await P.page.context().close();
 });
 
-await check("highlight: type, choose and key looks; a key with nothing focused goes on the page edge", async () => {
-  await okCall(H, "highlight", { ref: H.ref("Search mail"), mode: "type", label: "Typing" });
-  await frames(H);
-  let o = await ov(H);
-  eq(o.tag.text, "Typing · Search mail");
-  ok(has(o.ring, "type") && o.bar && o.bar.shown, `type look: ${o.ring.cls}`);
-  await okCall(H, "highlightHide");
-  await okCall(H, "highlight", { ref: H.ref("Sort"), mode: "choose", label: "Choosing", detail: "Newest first" });
-  await frames(H);
-  o = await ov(H);
-  eq(o.tag.text, "Choosing · Newest first");
-  ok(has(o.ring, "choose") && !o.bar.shown, `choose look: ${o.ring.cls}`);
-  await okCall(H, "highlightHide");
-  await js(H, () => document.getElementById("search").focus());
-  await okCall(H, "highlight", { mode: "key", label: "Pressing Enter" });
-  await frames(H);
-  o = await ov(H);
-  eq(o.tag.text, "Pressing Enter");
-  ringAround(o, await rectOf(H, "#search"), "the focused field");
-  await okCall(H, "highlightHide");
-  await js(H, () => document.activeElement.blur());
-  await okCall(H, "highlight", { mode: "key", label: "Pressing Escape" });
-  await frames(H);
-  o = await ov(H);
-  ok(has(o.ring, "edge"), `edge: ${o.ring.cls}`);
-  ok(o.ring.x >= 0 && o.ring.y >= 0 && o.ring.w >= 980 && o.ring.w <= 1000 && o.ring.h >= 680 && o.ring.h <= 700, `on the page edge: ${JSON.stringify(o.ring)}`);
-  eq(o.tag.text, "Pressing Escape");
-  ok(o.tag.y >= 0, "the label is on screen");
-  await okCall(H, "highlightHide");
+await check("cursor: the glow expires without touching the page", async () => {
+  const P = await openOverlay({ clock: true });
+  await okCall(P, "glow", { on: true });
+  await P.page.clock.runFor(29000);
+  await okCall(P, "snapshot");
+  await P.page.clock.runFor(29000);
+  ok(on((await ov(P)).glow), "a page call refreshes the glow");
+  await P.page.clock.runFor(1500);
+  ok(!on((await ov(P)).glow), "glow expires");
+  ok(on((await ov(P)).cursor), "cursor stays visible while the agent is working");
+  await okCall(P, "snapshot");
+  ok(on((await ov(P)).glow), "a later page call restores an enabled glow");
+  await okCall(P, "glow", { on: false });
+  await okCall(P, "snapshot");
+  ok(!on((await ov(P)).glow), "a disabled glow stays hidden");
+  await P.page.context().close();
 });
 
-await check("highlight: the label is text from the page, cut to 40 characters, never HTML", async () => {
-  const r = await okCall(H, "highlight", { ref: H.snap.elements.find((e) => e.name.startsWith("<img")).ref, mode: "click", label: "Clicking" });
-  await frames(H);
-  const o = await ov(H);
-  ok(o.tag.text.startsWith("Clicking · <img src=x"), o.tag.text);
-  eq(o.tag.text.length, "Clicking · ".length + 40, "length");
-  ok(o.tag.text.endsWith("…"), "ellipsis");
-  eq(r.label, o.tag.text);
-  eq([o.imgs, await js(H, () => window.__pwned)], [0, undefined]);
-  await okCall(H, "highlightHide");
-});
-
-await check("highlight: batch progress “Ticking · 3 of 24”; ✓ badges stay on finished items, follow them, and clear on highlightHide", async () => {
-  await okCall(H, "locate", { ref: H.ref("Row 1") });
-  await settle(H);
-  for (let i = 1; i <= 4; i++) {
-    await okCall(H, "highlight", { ref: H.ref(`Row ${i}`), mode: "click", label: "Ticking", progress: { i, n: 24 }, keepDone: true });
-    await okCall(H, "highlightDone", { ok: i !== 4 });
-  }
-  await frames(H);
-  let o = await ov(H);
-  eq(o.badges.length, 3, "a failed item gets no badge");
-  const row = await rectOf(H, "#row1");
-  const dy = o.badges[0].y + o.badges[0].h / 2 - row.y;
-  ok(Math.abs(o.badges[0].x + o.badges[0].w / 2 - row.x) < 4 && Math.abs(dy) < 4, `badge on row 1's top-left corner: ${JSON.stringify([o.badges[0], row])}`);
-  await okCall(H, "highlight", { ref: H.ref("Row 5"), mode: "click", label: "Ticking", progress: { i: 5, n: 24 }, keepDone: true });
-  eq((await ov(H)).tag.text, "Ticking · 5 of 24");
-  await js(H, () => scrollBy({ top: 40, behavior: "instant" }));
-  await frames(H);
-  o = await ov(H);
-  near(o.badges[0].y + o.badges[0].h / 2, row.y - 40 + dy, "the badge follows its item", 1);
-  await okCall(H, "highlightHide");
-  o = await ov(H);
-  eq([o.badges.length, on(o.ring)], [0, false]);
-  await js(H, () => scrollTo({ top: 0, behavior: "instant" }));
-});
-
-await check("highlight: a removed target makes the ring fade, and the frame loop stops with no ring", async () => {
-  await okCall(H, "highlight", { ref: H.ref("Label as"), mode: "click", label: "Clicking" });
-  await frames(H);
-  await okCall(H, "highlight", { ref: H.ref("Removable"), mode: "click", label: "Clicking" });
-  await js(H, () => document.getElementById("removable").remove());
-  await wait(100);
-  ok(!on((await ov(H)).ring), "the ring fades out");
-  await wait(100);
-  const n = await js(H, () => window.__rafs);
-  await wait(300);
-  eq(await js(H, () => window.__rafs), n, "no frames requested");
-  // ...and none after highlightHide either.
-  await okCall(H, "highlight", { ref: H.ref("Label as"), mode: "click", label: "Clicking" });
-  await frames(H);
-  await okCall(H, "highlightHide");
-  await wait(100);
-  const m = await js(H, () => window.__rafs);
-  await wait(300);
-  eq(await js(H, () => window.__rafs), m, "no frames after hide");
-});
-
-await check("highlight: sweep shows “Reading” and a band down the page once; flash outlines at most 20 found elements for 1.2 s", async () => {
-  await okCall(H, "sweep", {});
-  let o = await ov(H);
-  ok(o.sweep && o.sweep.shown && o.sweep.text === "Reading", `sweep ${JSON.stringify(o.sweep)}`);
-  eq(o.sweep.anim.split(",")[0].trim(), "sweep");
-  await wait(800);
-  o = await ov(H);
-  ok(!o.sweep || !o.sweep.shown, "the sweep is gone");
-  const refs = Array.from({ length: 24 }, (_, i) => H.ref(`Row ${i + 1}`)).concat(["e999999"]);
-  const r = await okCall(H, "flash", { refs });
-  eq(r.shown, 20);
-  o = await ov(H);
-  eq(o.flashes.length, 20);
-  const row = await rectOf(H, "#row1");
-  near(o.flashes[0].x, row.x - 2, "outline x", 1);
-  await wait(1350);
-  eq((await ov(H)).flashes.length, 0, "outlines gone");
-});
-
-await check("highlight: glow on, paused (grey) and off; the paused look dims the ring", async () => {
-  await okCall(H, "glow", { on: true });
-  let o = await ov(H);
-  ok(on(o.glow) && !has(o.glow, "paused"), `glow ${o.glow.cls}`);
-  near(o.glow.w, await js(H, () => document.documentElement.clientWidth), "glow width");
-  await okCall(H, "highlight", { ref: H.ref("Label as"), mode: "click", label: "Clicking" });
-  await okCall(H, "glow", { on: true, paused: true });
-  await okCall(H, "highlight", { mode: "paused" });
-  o = await ov(H);
-  ok(has(o.glow, "paused"), `paused glow ${o.glow.cls}`);
-  ok(has(o.ring, "paused") && on(o.ring), `paused ring ${o.ring.cls}`);
-  eq(o.tag.text, "Paused · you’re using this tab");
-  ringAround(o, await rectOf(H, "#label"), "the paused ring stays on its target");
-  await okCall(H, "glow", { on: false });
-  ok(!on((await ov(H)).glow), "glow off");
-  await okCall(H, "highlightHide");
-});
-
-await check("highlight: screenshots hide the whole overlay at once and restore the same ring and glow", async () => {
-  await okCall(H, "glow", { on: true });
-  await okCall(H, "highlight", { ref: H.ref("Label as"), mode: "click", label: "Clicking" });
-  await frames(H);
-  const before = await ov(H);
-  await okCall(H, "highlightHide", { forShot: true });
-  let o = await ov(H);
-  ok(!o.ring.shown && !o.glow.shown, "nothing drawn for the screenshot");
-  ok(on(o.ring) && on(o.glow), "but the state is kept");
-  await okCall(H, "highlightRestore");
-  o = await ov(H);
-  ok(o.ring.shown && o.glow.shown, "drawn again");
-  eq([o.ring.x, o.ring.y, o.ring.w, o.ring.h, o.tag.text], [before.ring.x, before.ring.y, before.ring.w, before.ring.h, before.tag.text]);
-  await okCall(H, "highlightHide");
-  o = await ov(H);
-  ok(!on(o.ring) && !on(o.glow), "highlightHide clears ring and glow");
-});
-
-await check("highlight: a page layer with the highest z-index added later: the overlay moves back on top", async () => {
-  await js(H, () => {
-    const d = document.createElement("div");
-    d.id = "layer";
-    d.style.cssText = "position:fixed;right:0;bottom:0;width:80px;height:40px;z-index:2147483647";
-    document.documentElement.appendChild(d);
+await check("cursor: travels smoothly to the next target and stays visible while waiting", async () => {
+  const P = await openOverlay({ clock: true });
+  await okCall(P, "glow", { on: true });
+  const first = (await ov(P)).cursor;
+  ok(on(first), "visible before the first action");
+  await P.page.clock.runFor(150);
+  await okCall(P, "cursor", { x: 324, y: 224 });
+  const moved = await js(P, () => {
+    const root = window.__roots.at(-1);
+    const arrow = root.querySelector(".cursor");
+    const transition = arrow.getAnimations().find((a) => a.transitionProperty === "transform");
+    if (!transition) return false;
+    transition.pause();
+    transition.currentTime = 55;
+    return true;
   });
-  eq((await ov(H)).last, false);
-  await okCall(H, "highlight", { ref: H.ref("Label as"), mode: "click", label: "Clicking" });
-  eq((await ov(H)).last, true);
-  await okCall(H, "highlightHide");
+  ok(moved, "transform transition started");
+  const travelling = (await ov(P)).cursor;
+  ok(travelling.x > first.x && travelling.x < 324, "intermediate x along the path");
+  ok(travelling.y > first.y && travelling.y < 224, "intermediate y along the path");
+  await js(P, () => {
+    const arrow = window.__roots.at(-1).querySelector(".cursor");
+    arrow.getAnimations().find((a) => a.transitionProperty === "transform").finish();
+  });
+  near((await ov(P)).cursor.x, 324, "final x");
+  await P.page.clock.runFor(32000);
+  ok(on((await ov(P)).cursor), "visible through an idle model turn");
+  await okCall(P, "glow", { on: false });
+  ok(!on((await ov(P)).cursor), "hidden when work ends");
+  await P.page.context().close();
 });
 
-await check("highlight: bad input explains itself; highlightDone with nothing showing does nothing", async () => {
-  eq(await call(H, "highlight", { ref: "e999999", mode: "click" }), { ok: false, error: ERR_GONE });
-  eq((await call(H, "highlightDone", { ok: false })).ok, true);
-  ok(!on((await ov(H)).ring), "nothing drawn");
-});
+for (const native of WEBKIT ? [false] : [true, false]) {
+  await check("pointer: drag a stroke and right-click a page control (" + (native ? "Chromium input" : "page events") + ")", async () => {
+    const P = await openOverlay();
+    await js(P, () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 150;
+      canvas.height = 150;
+      canvas.style.cssText = "position:fixed;left:500px;top:150px;background:white;z-index:20";
+      const password = document.createElement("input");
+      password.type = "password";
+      password.style.cssText = "position:fixed;left:500px;top:100px;z-index:20";
+      document.body.append(canvas, password);
+      window.__pointer = [];
+      for (const type of ["pointerdown", "pointermove", "pointerup", "contextmenu", "pointercancel"]) {
+        canvas.addEventListener(type, (e) => {
+          e.preventDefault();
+          window.__pointer.push([type, e.clientX, e.clientY, e.buttons, e.isTrusted]);
+          if (type === "pointermove" && e.buttons === 1) canvas.getContext("2d").fillRect(e.offsetX, e.offsetY, 2, 2);
+        });
+      }
+      window.__painted = () => canvas.getContext("2d").getImageData(46, 76, 1, 1).data[3];
+    });
+    const start = { x: 515, y: 170 };
+    const middle = { x: 546, y: 226 };
+    const end = { x: 580, y: 250 };
+    const located = await okCall(P, "pointerLocate", { ...start, path: [middle, end] });
+    eq(located.name, "canvas");
+    ok(located.token, "starts a change watch");
+    const protectedPoint = await okCall(P, "pointerLocate", { x: 517, y: 111 });
+    ok(protectedPoint.targets.some((t) => t.sensitive === "password"), "passes password target to policy");
+    ok((await call(P, "pointerLocate", { ...start, path: [{ x: 1000, y: 3 }] })).error.includes("outside the viewport"), "validates every waypoint");
+    const gestures = [
+      { do: "pointer", ...start, path: [middle, end] },
+      { do: "pointer", x: 517, y: 111 },
+      { ref: P.ref("Label as") },
+    ];
+    const batch = await okCall(P, "locateMany", { steps: gestures, watch: true });
+    eq(batch.targets[0].name, "canvas");
+    eq(batch.targets[2].name, "Label as");
+    ok(batch.targets[1].targets.some((t) => t.sensitive === "password"), "batch preflight checks pointer targets");
+    await okCall(P, "pointerLocate", { ...gestures[0], token: batch.token });
+    eq((await okCall(P, "settled", { token: batch.token })).fresh, undefined, "pointer preflight keeps the batch's change watch");
+    ok((await call(P, "pointerLocate", { ...start, token: "stale" })).error.includes("changed during the batch"), "stale batch stops before dispatch");
+    const dispatch = async (type, point, button, buttons, clickCount) => {
+      if (native) {
+        if (type === "mousePressed") await okCall(P, "expect", { ms: 180 });
+        await okCall(P, "cursor", { ...point, direct: true, pressed: !!buttons });
+        await P.cdp.send("Input.dispatchMouseEvent", { type, ...point, button: type === "mouseMoved" ? "none" : button, buttons, clickCount });
+      } else {
+        await okCall(P, "pointerInput", { type, ...point, button, buttons, clickCount });
+      }
+    };
+    await okCall(P, "glow", { on: true });
+    await dispatch("mouseMoved", start, "left", 0, 0);
+    await dispatch("mousePressed", start, "left", 1, 1);
+    await wait(200);
+    await dispatch("mouseMoved", middle, "left", 1, 0);
+    await dispatch("mouseMoved", end, "left", 1, 0);
+    await dispatch("mouseReleased", end, "left", 0, 0);
+    eq((await js(P, () => window.__pointer)).slice(1), [
+      ["pointerdown", 515, 170, 1, native],
+      ["pointermove", 546, 226, 1, native],
+      ["pointermove", 580, 250, 1, native],
+      ["pointerup", 580, 250, 0, native],
+    ]);
+    eq(await js(P, () => window.__painted()), 255, "canvas received and drew the stroke");
+    await dispatch("mousePressed", end, "right", 2, 1);
+    await dispatch("mouseReleased", end, "right", 0, 1);
+    const menu = (await js(P, () => window.__pointer)).filter(([type]) => type === "contextmenu");
+    eq(menu.map(([type, x, y, , trusted]) => [type, x, y, trusted]), [["contextmenu", 580, 250, native]]);
+    if (!native) {
+      await dispatch("mousePressed", start, "left", 1, 1);
+      await dispatch("cancel", start, "left", 0, 0);
+      eq((await js(P, () => window.__pointer)).at(-1), ["pointercancel", 515, 170, 0, false]);
+    }
+    await P.page.context().close();
+  });
+}
 
-await check("highlight: reduced motion: no slide, pulse, shake or moving sweep; a 120 ms fade", async () => {
-  await H.page.emulateMedia({ reducedMotion: "reduce" });
-  await okCall(H, "highlight", { ref: H.ref("Label as"), mode: "click", label: "Clicking" });
-  await frames(H);
-  await okCall(H, "highlight", { ref: H.ref("Archive"), mode: "click", label: "Clicking" });
-  let o = await ov(H);
-  ok(!/transform/.test(o.ring.transition) && /0\.12s/.test(o.ring.transition), `transition ${o.ring.transition}`);
-  eq(o.ring.anim, "none", "no pulse");
-  await okCall(H, "highlightDone", { ok: false });
-  o = await ov(H);
-  ok(has(o.ring, "fail"), o.ring.cls);
-  eq(o.ring.anim, "none", "no shake");
-  await okCall(H, "sweep", {});
-  o = await ov(H);
-  ok(o.sweep.shown && o.sweep.anim === "none" && has(o.sweep, "still"), `static sweep ${JSON.stringify(o.sweep)}`);
-  await wait(500);
-  o = await ov(H);
-  ok(!o.sweep || !o.sweep.shown, "the tint goes after 400 ms");
-  await okCall(H, "highlightHide");
-  await H.page.emulateMedia({ reducedMotion: "no-preference" });
-});
-
-await check("highlight: done fades the ring after 1.5 s idle; a failure shows amber “Couldn't click” first; 4 s safety timeout; glow lasts 30 s without a call", async () => {
-  const C = await openHl({ clock: true });
-  const run = (ms) => C.page.clock.runFor(ms);
-  await okCall(C, "highlight", { ref: C.ref("Label as"), mode: "click", label: "Clicking" });
-  await run(100);
-  await okCall(C, "highlightDone", { ok: true });
-  await run(1400);
-  ok(on((await ov(C)).ring), "still there after 1.4 s");
-  await run(200);
-  ok(!on((await ov(C)).ring), "faded after 1.5 s idle");
-  await okCall(C, "highlight", { ref: C.ref("Search mail"), mode: "type", label: "Typing" });
-  await okCall(C, "highlightDone", { ok: false });
-  let o = await ov(C);
-  ok(has(o.ring, "fail") && on(o.ring), o.ring.cls);
-  eq(o.tag.text, "Couldn't type");
-  eq(o.ring.anim, "shake");
-  await run(1600);
-  ok(!on((await ov(C)).ring), "the failure fades too");
-  // No done at all: the safety timeout.
-  await okCall(C, "glow", { on: true });
-  await okCall(C, "highlight", { ref: C.ref("Label as"), mode: "click", label: "Clicking" });
-  await run(3900);
-  ok(on((await ov(C)).ring), "still there after 3.9 s");
-  await run(200);
-  ok(!on((await ov(C)).ring), "hidden after 4 s");
-  // Paused rings don't time out.
-  await okCall(C, "highlight", { ref: C.ref("Label as"), mode: "click", label: "Clicking" });
-  await okCall(C, "highlight", { mode: "paused" });
-  await run(10000);
-  ok(on((await ov(C)).ring), "a paused ring stays");
-  await okCall(C, "highlightHide");
-  // The glow: 30 s after the last agent call, then back with the next call.
-  await okCall(C, "glow", { on: true });
-  await run(29000);
-  await okCall(C, "snapshot");
-  await run(29000);
-  ok(on((await ov(C)).glow), "each call keeps it");
-  await run(1500);
-  ok(!on((await ov(C)).glow), "gone 30 s after the last call");
-  await okCall(C, "snapshot");
-  ok(on((await ov(C)).glow), "back with the next call");
-  await okCall(C, "glow", { on: false });
-  await run(31000);
-  await okCall(C, "snapshot");
-  ok(!on((await ov(C)).glow), "an agent call doesn't bring back a glow that was turned off");
-  await C.page.context().close();
-});
-
-await check("highlight: survives a page stylesheet with * { all: unset !important }", async () => {
-  const P = await openHl();
+await check("cursor: survives a page stylesheet with * { all: unset !important }", async () => {
+  const P = await openOverlay();
   await js(P, () => {
     const s = document.createElement("style");
     s.textContent = "* { all: unset !important; } html, body, div, p, header, main { display: block !important; } main { padding: 64px 40px !important; }";
     document.head.appendChild(s);
   });
   await okCall(P, "glow", { on: true });
-  await okCall(P, "highlight", { ref: P.ref("Label as"), mode: "click", label: "Clicking" });
+  const { x, y } = await okCall(P, "locate", { ref: P.ref("Label as") });
+  await okCall(P, "cursor", { x, y, direct: true });
   await frames(P);
   const o = await ov(P);
-  ringAround(o, await rectOf(P, "#label"), "ring");
-  ok(on(o.ring) && o.ring.shown && o.glow.shown, "drawn");
-  eq(o.tag.text, "Clicking · Label as");
+  near(o.cursor.x, x, "x");
+  near(o.cursor.y, y, "y");
+  ok(on(o.cursor) && o.cursor.shown && o.glow.shown, "drawn");
   const host = await js(P, () => {
     const h = document.documentElement.lastElementChild, cs = getComputedStyle(h);
     return [cs.pointerEvents, cs.position, cs.zIndex, cs.display];
@@ -1141,12 +936,12 @@ await check("user input: expect({ms}) ignores trusted input until it runs out (t
 await check("user input: not while paused or after the glow goes; again once it's back", async () => {
   const P = await openInput();
   await okCall(P, "glow", { on: true, paused: true });
-  await okCall(P, "highlight", { mode: "paused" });
+  await okCall(P, "cursor", { paused: true });
   eq(await told(P, () => clickAt(P, "#go")), 0, "paused:");
-  await okCall(P, "highlightHide");
+  await okCall(P, "overlayHide");
   await okCall(P, "glow", { on: true });
   eq(await told(P, () => clickAt(P, "#go")), 1, "continued:");
-  await okCall(P, "highlightHide");
+  await okCall(P, "overlayHide");
   eq(await told(P, () => clickAt(P, "#go")), 0, "the task ended:");
   await okCall(P, "glow", { on: true });
   await okCall(P, "glow", { on: false });
@@ -1182,66 +977,34 @@ await check("user input: posts through window.ipc where there's no chrome.webvie
   await P.page.context().close();
 });
 
-const shots = process.env.HIGHLIGHT_SHOTS;
+const shots = process.env.CURSOR_SHOTS;
 if (shots) {
-  await check("highlight: screenshots of every look on light and dark pages", async () => {
+  await check("cursor: screenshots on light and dark pages", async () => {
     const { mkdirSync } = await import("node:fs");
     mkdirSync(shots, { recursive: true });
     for (const theme of ["light", "dark"]) {
-      const P = await openHl({ width: 640, height: 420, scale: 2 });
+      const P = await openOverlay({ width: 640, height: 420, scale: 2 });
       if (theme === "dark") await js(P, () => document.body.classList.add("dark"));
-      const snapAt = async (name, clip) => {
-        await wait(450);
-        await P.page.screenshot({ path: join(shots, `${theme}-${name}.png`), clip });
-      };
+      const { x, y } = await okCall(P, "locate", { ref: P.ref("Label as") });
       await okCall(P, "glow", { on: true });
-      await okCall(P, "highlight", { ref: P.ref("Label as"), mode: "click", label: "Clicking" });
-      await snapAt("click", { x: 0, y: 40, width: 360, height: 120 });
-      await okCall(P, "highlight", { ref: P.ref("Search mail"), mode: "type", label: "Typing" });
-      await snapAt("type", { x: 0, y: 0, width: 360, height: 120 });
-      await okCall(P, "highlight", { ref: P.ref("Sort"), mode: "choose", label: "Choosing", detail: "Newest first" });
-      await snapAt("choose", { x: 0, y: 60, width: 360, height: 140 });
-      await okCall(P, "highlightDone", { ok: false });
-      await snapAt("fail", { x: 0, y: 60, width: 360, height: 140 });
-      await okCall(P, "highlight", { ref: P.ref("Label as"), mode: "click", label: "Clicking" });
-      await okCall(P, "glow", { on: true, paused: true });
-      await okCall(P, "highlight", { mode: "paused" });
-      await snapAt("paused", { x: 0, y: 0, width: 640, height: 200 });
-      await okCall(P, "highlightHide");
-      await okCall(P, "glow", { on: true });
-      for (let i = 1; i <= 3; i++) {
-        await okCall(P, "highlight", { ref: P.ref(`Row ${i}`), mode: "click", label: "Ticking", progress: { i, n: 24 }, keepDone: true });
-        await okCall(P, "highlightDone", { ok: true });
-      }
-      await okCall(P, "highlight", { ref: P.ref("Row 4"), mode: "click", label: "Ticking", progress: { i: 4, n: 24 }, keepDone: true });
-      await okCall(P, "locate", { ref: P.ref("Row 4") });
-      await settle(P);
-      await snapAt("batch", undefined);
-      await okCall(P, "highlightHide");
-      await okCall(P, "glow", { on: true });
-      await okCall(P, "highlight", { mode: "key", label: "Pressing Escape" });
-      await snapAt("key-edge", undefined);
-      await okCall(P, "highlightHide");
-      await okCall(P, "glow", { on: true });
-      await okCall(P, "sweep", {});
-      await wait(250);
-      await P.page.screenshot({ path: join(shots, `${theme}-sweep.png`) });
+      await okCall(P, "cursor", { x, y, direct: true, pressed: true });
+      await wait(350);
+      await P.page.screenshot({ path: join(shots, theme + "-cursor.png") });
       await P.page.context().close();
     }
   });
 }
 
 // ================================================================== a strict CSP + Trusted Types page
-await check("strict CSP / Trusted Types page: read, act and draw the highlight without violations", async () => {
+await check("strict CSP / Trusted Types page: read, act and draw the cursor without violations", async () => {
   const P = await open("csp.html");
   const s = await okCall(P, "snapshot");
   ok(s.text.includes("# Strict CSP and Trusted Types"), s.text);
-  await okCall(P, "locate", { ref: byName(s, "Okay").ref });
+  const { x, y } = await okCall(P, "locate", { ref: byName(s, "Okay").ref });
   await okCall(P, "glow", { on: true });
   await okCall(P, "sweep", {});
-  await okCall(P, "highlight", { ref: byName(s, "Okay").ref, mode: "click", label: "Clicking" });
-  await okCall(P, "flash", { refs: [byName(s, "Okay").ref] });
-  await okCall(P, "highlightDone", { ok: true });
+  await okCall(P, "cursor", { x, y, direct: true });
+  await okCall(P, "cursorDone", { ok: true });
   await okCall(P, "click", { ref: byName(s, "Okay").ref });
   eq(await js(P, () => window.__violations), []);
   await P.page.context().close();

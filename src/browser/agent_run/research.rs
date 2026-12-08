@@ -11,7 +11,7 @@
 
 use serde_json::{Value, json};
 
-use super::{AgentUi, Answer, Ask, Start, TaskId};
+use super::{AgentTab, AgentUi, Answer, Ask, Start, TaskId};
 use crate::{
     agent::{
         RowKind,
@@ -290,7 +290,7 @@ impl Browser {
         }
         if let Some(urls) = self.agent.retry_pages(row) {
             let tab = self.active;
-            self.agent_start_as("Retry these", Some(&research::retry_message(&urls)), tab, Vec::new(), false);
+            self.agent_start_as("Retry these", Some(&research::retry_message(&urls)), AgentTab::FromTab(tab), Vec::new(), false);
         }
     }
 

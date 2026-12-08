@@ -58,6 +58,9 @@ const ICONS = {
   shield: '<svg viewBox="0 0 16 16"><path d="M8 2l5 2v3.75c0 3-2.1 5.15-5 6.25-2.9-1.1-5-3.25-5-6.25V4z"/></svg>',
   rename: '<svg viewBox="0 0 16 16"><path d="M9.75 3.75l2.5 2.5M3 13l.6-2.9 7.4-7.4a1.4 1.4 0 0 1 2 0l.3.3a1.4 1.4 0 0 1 0 2l-7.4 7.4z"/></svg>',
   plus: '<svg viewBox="0 0 16 16"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>',
+  folder: '<svg viewBox="0 0 16 16"><path d="M2.25 4.25a1 1 0 0 1 1-1h3l1.5 1.5h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1z"/></svg>',
+  color: '<svg viewBox="0 0 16 16"><rect x="2.25" y="3" width="11.5" height="10" rx="2"/><path d="M8 3v10M8 8h5.75"/></svg>',
+  more: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.4"/></svg>',
   trash: '<svg viewBox="0 0 16 16"><path d="M2.75 4.5h10.5M6.25 4.5V3.25h3.5V4.5M4.25 4.5l.6 8.25a1 1 0 0 0 1 .9h4.3a1 1 0 0 0 1-.9l.6-8.25"/></svg>',
   profile: '<svg viewBox="0 0 16 16"><circle cx="8" cy="5.75" r="2.75"/><path d="M3 13.25a5 5 0 0 1 10 0"/></svg>',
   signOut: '<svg viewBox="0 0 16 16"><path d="M6.5 13.25H4a1.25 1.25 0 0 1-1.25-1.25V4A1.25 1.25 0 0 1 4 2.75h2.5M10.5 11l3-3-3-3M13.25 8H6.25"/></svg>',
@@ -67,6 +70,7 @@ let state = { active: null, tabs: [], agent: { tabs: [], working: 0 }, space: nu
 /** A tab in the space's list or its Agent group. */
 const findTab = (id) => state.tabs.find((t) => t.id === id) || (state.agent?.tabs || []).find((t) => t.id === id);
 const tabEls = new Map(); // tab id -> element
+const groupEls = new Map(); // space, section and group -> header
 let drag = null;
 // Tabs that appear after the first render animate in, but not when the list is replaced by
 // another space's (that would fade the whole list in on every switch).
@@ -77,7 +81,7 @@ let flashTimer = 0;
 
 host.addEventListener("message", (event) => {
   const msg = event.data;
-  if (msg.type === "profileError") showNotice(msg.text);
+  if (msg.type === "profileError" || msg.type === "tabGroupError") showNotice(msg.text);
   if (msg.type === "state") {
     const previousSpace = state.space;
     state = msg;
@@ -307,22 +311,61 @@ function tabRow(tab, animate) {
 
 function renderTabs() {
   const seen = new Set();
+  const seenGroups = new Set();
   const ordered = [];
   const animate = renderedSpace !== null && renderedSpace === state.space;
-  for (const tab of state.tabs) {
-    seen.add(tab.id);
-    ordered.push(tabRow(tab, animate));
+  const groups = state.tabGroups || [];
+  const collapsed = new Set(state.collapsedTabGroups || []);
+  const counts = new Map(groups.map((name) => [name, 0]));
+  for (const { group } of state.tabs) {
+    if (counts.has(group)) counts.set(group, counts.get(group) + 1);
+  }
+  const pinnedGroups = new Set(state.tabs.filter((t) => t.pinned).map((t) => t.group));
+  for (const pinned of [true, false]) {
+    if (!pinned) ordered.push(todayEl);
+    const members = new Map(groups.map((name) => [name, []]));
+    for (const tab of state.tabs.filter((t) => !!t.pinned === pinned)) {
+      seen.add(tab.id);
+      const row = tabRow(tab, animate);
+      const group = members.get(tab.group);
+      row.classList.toggle("in-tab-group", !!group);
+      if (!drag) row.hidden = !!group && collapsed.has(tab.group);
+      (group || ordered).push(row);
+    }
+    for (const [name, rows] of members) {
+      // Keep an empty group in Today so it can be reused, renamed or removed.
+      if (!rows.length && (pinned || pinnedGroups.has(name))) continue;
+      const key = JSON.stringify([state.space, pinned, name]);
+      seenGroups.add(key);
+      let header = groupEls.get(key);
+      if (!header) {
+        header = createGroupHeader(name);
+        groupEls.set(key, header);
+      }
+      const folded = collapsed.has(name);
+      const toggle = header.querySelector(".tab-group-toggle");
+      const count = counts.get(name);
+      toggle.setAttribute("aria-expanded", String(!folded));
+      toggle.setAttribute("aria-description", tabCount(count));
+      setText(toggle.querySelector(".tab-group-count"), String(count));
+      setTitle(toggle, `${folded ? "Expand" : "Collapse"} ${name}`);
+      header.toggleAttribute("data-active", folded && rows.some((row) => Number(row.dataset.id) === state.active));
+      ordered.push(header, ...rows);
+    }
   }
   for (const tab of state.agent?.tabs || []) seen.add(tab.id);
-  // Pinned tabs above the today line, the rest below it.
-  const pinnedCount = state.tabs.filter((t) => t.pinned).length;
-  ordered.splice(pinnedCount, 0, todayEl);
 
   // Keep DOM order in sync with the host's order (skip while dragging).
   if (!drag) {
     ordered.forEach((el, index) => {
       if (tabsEl.children[index] !== el) tabsEl.insertBefore(el, tabsEl.children[index] || null);
     });
+    for (const [key, header] of groupEls) {
+      if (!seenGroups.has(key)) {
+        header.remove();
+        groupEls.delete(key);
+      }
+    }
   }
   for (const [id, el] of tabEls) {
     if (!seen.has(id)) {
@@ -332,6 +375,42 @@ function renderTabs() {
   }
   tabEls.get(state.active)?.scrollIntoView({ block: "nearest" });
   renderedSpace = state.space;
+}
+
+function createGroupHeader(name) {
+  const header = document.createElement("div");
+  header.className = "tab-group-header";
+  header.dataset.tabGroup = name;
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "tab-group-toggle";
+  toggle.setAttribute("aria-label", `Tab group: ${name}`);
+  const label = document.createElement("span");
+  label.className = "tab-group-name";
+  label.textContent = name;
+  const count = document.createElement("span");
+  count.className = "tab-group-count";
+  count.setAttribute("aria-hidden", "true");
+  toggle.append(label, count);
+  toggle.addEventListener("click", () => {
+    send("setTabGroupCollapsed", { space: state.space, group: name, collapsed: toggle.getAttribute("aria-expanded") === "true" });
+  });
+  const more = document.createElement("button");
+  more.type = "button";
+  more.className = "tab-group-menu";
+  more.setAttribute("aria-haspopup", "menu");
+  more.setAttribute("aria-expanded", "false");
+  more.setAttribute("aria-label", `Actions for ${name}`);
+  more.innerHTML = ICONS.more;
+  more.addEventListener("click", () => {
+    if (closedByOwner !== more) openGroupMenu(name, more);
+  });
+  header.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    openGroupMenu(name, more);
+  });
+  header.append(toggle, more);
+  return header;
 }
 
 /** Whether the Agent group of a space is folded (remembered in this browser only). */
@@ -364,6 +443,7 @@ function renderAgentGroup() {
   const animate = renderedSpace !== null;
   group.tabs.forEach((tab, index) => {
     const el = tabRow(tab, animate);
+    el.hidden = false;
     el.classList.add("agent-tab");
     if (agentTabsEl.children[index] !== el) agentTabsEl.insertBefore(el, agentTabsEl.children[index] || null);
   });
@@ -380,6 +460,9 @@ function updateTab(el, tab, isNew) {
   el.classList.toggle("agent-tab", !!tab.task);
   const title = tabTitle(tab);
   setText(el.querySelector(".tab-title"), title);
+  const color = tab.color || "";
+  el.toggleAttribute("data-colored", !!color);
+  if (el.style.getPropertyValue("--tab-color") !== color) el.style.setProperty("--tab-color", color);
   // Its profile (16): the initial on the favicon, the name in the tooltip.
   const profile = tab.profile || null;
   const badge = el.querySelector(".tab-profile");
@@ -505,7 +588,7 @@ function onDragMove(e) {
   }
 
   // Swap with a neighbour (a tab, or the today line) once the pointer passes its midpoint.
-  const siblings = [...tabsEl.children];
+  const siblings = [...tabsEl.children].filter((row) => !row.hidden);
   const index = siblings.indexOf(drag.el);
   const next = siblings[index + 1];
   const prev = siblings[index - 1];
@@ -536,7 +619,15 @@ function endDrag() {
   const index = children.indexOf(el);
   const line = children.indexOf(todayEl);
   const pinned = index < line;
-  send("moveTab", { id, to: pinned ? index : index - line - 1, pinned });
+  if (!state.tabGroups?.length) {
+    send("moveTab", { id, to: pinned ? index : index - line - 1, pinned });
+    return;
+  }
+  const before = children.slice(pinned ? 0 : line + 1, index);
+  const header = before.findLastIndex((row) => row.classList.contains("tab-group-header"));
+  const group = before[header]?.dataset.tabGroup ?? null;
+  const to = before.slice(header + 1).filter((row) => row.classList.contains("tab")).length;
+  send("moveTab", { id, to, pinned, group });
 }
 
 // ------------------------------------------------------------------ menus
@@ -705,6 +796,8 @@ function openTabMenu(tab, x, y, owner = null) {
   items.push({ label: "Ask the agent", icon: ICONS.agent, hint: shortcut("Ctrl+J"), run: () => send("askAboutTab", { id: tab.id }) });
   // A web page's site: what the agent may do there (the host says which level applies now).
   if (tab.agentSite != null) items.push({ label: "Agent on this site", icon: ICONS.shield, run: () => openSiteMenu(tab, x, y, owner) });
+  items.push({ label: "Tab group", icon: ICONS.folder, hint: tab.group || "", run: () => openTabGroupPicker(tab, x, y, owner) });
+  items.push(tabColorItem(tab, x, y, owner));
   // Profiles (16): not while a task works in it (its page would load again under it).
   if (profilesOn()) items.push({ label: "Open in profile", icon: ICONS.profile, disabled: !!tab.agent, run: () => openTabProfileMenu(tab, x, y, owner) });
   const others = state.spaces.map((s, i) => [s, i]).filter(([s]) => s.id !== state.space);
@@ -727,11 +820,63 @@ function openTabMenu(tab, x, y, owner = null) {
   openMenu(owner ? { below: owner.closest(".tab") } : { x, y }, items, owner);
 }
 
+function groupNameMenu(at, owner, group, done) {
+  openMenu(at, [{ heading: group ? "Rename group" : "New group" }, { field: {
+    value: group,
+    placeholder: "Group name",
+    submit: (value) => {
+      const name = value.trim();
+      if (!name || name.toLowerCase() === "no groups") return "Enter a group name other than No groups.";
+      if ((state.tabGroups || []).some((g) => g !== group && g.toLowerCase() === name.toLowerCase())) return "A group already has that name.";
+      done(name);
+      return "";
+    },
+  } }], owner);
+}
+
+function openTabGroupPicker(tab, x, y, owner) {
+  const at = owner ? { below: owner.closest(".tab") } : { x, y };
+  const space = state.space;
+  const move = (group) => send("setTabGroup", { id: tab.id, space, group });
+  const current = tab.group ?? null;
+  const groups = state.tabGroups || [];
+  openMenu(at, [
+    { heading: "Tab group" },
+    { label: "No groups", checked: current === null, run: () => move(null) },
+    ...groups.map((name) => ({ label: name, checked: current === name, run: () => move(name) })),
+    "-",
+    { label: "New group…", icon: ICONS.plus, run: () => groupNameMenu(at, owner, null, (name) => send("createTabGroup", { id: tab.id, space, name })) },
+  ], owner);
+}
+
+function openGroupMenu(group, owner) {
+  const at = { below: owner.closest(".tab-group-header") };
+  const space = state.space;
+  openMenu(at, [
+    { heading: group },
+    { label: "Rename group…", icon: ICONS.rename, run: () => groupNameMenu(at, owner, group, (name) => send("renameTabGroup", { space, group, name })) },
+    { label: "Ungroup tabs", icon: ICONS.x, run: () => send("deleteTabGroup", { space, group }) },
+  ], owner);
+}
+
+function tabColorItem(tab, x, y, owner) {
+  return { label: "Tab color", icon: ICONS.color, run: () => {
+    const at = owner ? { below: owner.closest(".tab") } : { x, y };
+    const pick = (color) => send("tabColor", { id: tab.id, color });
+    openMenu(at, [
+      { heading: "Tab color" },
+      { swatches: SPACE_COLORS, selected: tab.color, pick },
+      { label: "Default color", checked: !tab.color, run: () => pick(null) },
+    ], owner);
+  } };
+}
+
 /** An agent tab's menu: keep it among today's tabs, stop its task, or close it. */
 function openAgentTabMenu(tab, x, y, owner) {
   const items = [{ label: "Keep this tab", icon: ICONS.here, run: () => send("keepTab", { id: tab.id }) }];
   if (tab.agent) items.push({ label: "Stop task", icon: ICONS.stop, run: () => send("stopTask", { task: tab.task }) });
   if (tab.url && !tab.newTab) items.push({ label: "Copy link", icon: ICONS.copy, hint: shortcut("Ctrl+Shift+C"), run: () => copyLink(tab.url) });
+  items.push(tabColorItem(tab, x, y, owner));
   items.push("-", { label: "Close tab", icon: ICONS.x, danger: true, hint: shortcut("Ctrl+W"), run: () => send("closeTab", { id: tab.id }) });
   openMenu(owner ? { below: owner.closest(".tab") } : { x, y }, items, owner);
 }
@@ -978,8 +1123,7 @@ $("#clear-today").addEventListener("click", () => send("clearToday"));
 archiveBtn.addEventListener("click", () => send("openArchive"));
 $("#new-space").addEventListener("click", newSpace);
 
-// The top row is the window's title bar. WebView2 normally handles `app-region: drag`
-// itself and this page never sees the click; if it does, ask the host to move the window.
+// Empty space in the top row starts a native window drag or toggles maximization.
 $("#topbar").addEventListener("mousedown", (e) => {
   if (e.button !== 0 || e.target.closest("button, input")) return;
   send(e.detail === 2 ? "maximize" : "dragWindow");

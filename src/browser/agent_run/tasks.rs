@@ -23,7 +23,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{AgentUi, Ask, Phase, steer};
+use super::{AgentTab, AgentUi, Ask, Phase, steer};
 use crate::{
     agent::{
         Chat, RowKind, StepState,
@@ -170,9 +170,11 @@ pub(in crate::browser) struct Task {
     pub space: SpaceId,
     /// The tab it works in.
     pub tab: Option<TabId>,
-    /// Tabs it opened. It holds them, and its `tab`, while busy.
+    /// A tab chosen in the panel never falls back to the active tab if it goes away.
+    pub explicit_target: bool,
+    /// Tabs it opened or kept working in when it moved to the background.
     pub tabs: BTreeSet<TabId>,
-    /// The tab whose page shows the working highlight's edge glow (until it navigates).
+    /// The tab whose page shows the agent's edge glow (until it navigates).
     pub glow_tab: Option<TabId>,
     pub queue: VecDeque<ToolCall>,
     pub op: Option<Op>,
@@ -248,6 +250,7 @@ impl Task {
             unattended: false,
             space: 0,
             tab: None,
+            explicit_target: false,
             tabs: BTreeSet::new(),
             glow_tab: None,
             queue: VecDeque::new(),
@@ -293,6 +296,19 @@ impl Task {
     /// Busy and not waiting for a free slot: it counts against `MAX_RUNNING_TASKS`.
     pub fn acting(&self) -> bool {
         self.busy() && self.phase != Phase::Waiting
+    }
+
+    pub fn can_move_to_background(&self) -> bool {
+        self.acting() && !self.background && self.parent.is_none() && matches!(self.origin, Origin::User)
+    }
+
+    fn move_to_background(&mut self) -> bool {
+        if !self.can_move_to_background() {
+            return false;
+        }
+        self.background = true;
+        self.tabs.extend(self.tab);
+        true
     }
 
     /// Waiting for the user: a question, or paused while they use its tab.
@@ -480,6 +496,7 @@ impl AgentUi {
         let id = match asked.or(own) {
             Some(id) => id,
             None if t.background => return Err(NO_TAB_YET.into()),
+            None if t.explicit_target => return Err("The target tab is unavailable. Choose a tab to work in.".into()),
             None => active.ok_or("There's no tab to work in. Open one with open_tab.")?,
         };
         if self.tasks.iter().any(|o| o.holds(id)) {
@@ -695,7 +712,7 @@ impl Browser {
                 t.chat.research = Some(Research::default());
             }
         }
-        self.with_task(id, |b| b.agent_start_as(text, s.sent.as_deref(), s.tab, s.context, s.history));
+        self.with_task(id, |b| b.agent_start_as(text, s.sent.as_deref(), AgentTab::FromTab(s.tab), s.context, s.history));
         if self.agent.task(id).is_none_or(Task::is_empty) {
             self.agent.remove_task(id);
             return None;
@@ -708,6 +725,31 @@ impl Browser {
     /// Stop task `id` (Esc, its Stop button, the list, the tab menu). Others carry on.
     pub(in crate::browser) fn stop_task(&mut self, id: TaskId, note: &str) {
         self.with_task(id, |b| b.stop_agent(note));
+    }
+
+    pub(super) fn background_task(&mut self, id: TaskId) {
+        self.with_task(id, |b| {
+            if !b.agent.t.move_to_background() {
+                return;
+            }
+            b.agent.add_row(RowKind::Note, "Moved to background.", "");
+            if let Some(tab) = b.agent.t.tab.filter(|id| b.visible_tabs().contains(id)) {
+                // Switch to an ordinary tab outside the working split. Keep the work tab's
+                // webview and its ownership intact so the same page can carry on off screen.
+                let next = b.tabs.iter()
+                    .filter(|t| t.space == b.space && t.owner.is_none() && b.agent.holder(t.id).is_none())
+                    .filter(|t| !b.split.is_some_and(|split| split.has(tab) && split.has(t.id)))
+                    .max_by_key(|t| (!t.unloaded(), t.last_active))
+                    .map(|t| t.id);
+                if let Some(next) = next {
+                    b.activate(next);
+                } else {
+                    b.open_tab(super::NEW_TAB_URL.to_string(), true, Some(tab));
+                }
+            }
+            b.agent_changed();
+            b.resume_task();
+        });
     }
 
     /// Stop all: every busy task.
@@ -921,6 +963,45 @@ pub(super) mod tests {
         let refused = a.tab_for_call(None, None, Some(1)).unwrap_err();
         assert!(refused.contains("in use by another task"), "{refused}");
         assert_eq!(a.tab_for_call(None, None, None), Err("There's no tab to work in. Open one with open_tab.".into()));
+    }
+
+    #[test]
+    fn moving_a_running_task_to_the_background_preserves_its_run_and_work_tab() {
+        let mut a = agent();
+        assert!(!a.t.move_to_background(), "idle tasks don't move");
+        a.t.phase = Phase::Acting;
+        a.t.run = a.new_run();
+        a.t.tab = Some(8);
+        a.t.tabs.insert(9);
+        let req = a.next_request();
+        a.t.op = Some(op(8, req));
+        let (run, chat) = (a.t.run, a.t.chat.id);
+        let cancel = a.t.cancel.clone();
+
+        assert!(a.t.move_to_background());
+        assert!(!a.t.move_to_background(), "a task only moves once");
+        assert_eq!((a.t.run, a.t.chat.id, a.t.phase, a.t.tab), (run, chat, Phase::Acting, Some(8)));
+        assert!(Arc::ptr_eq(&a.t.cancel, &cancel));
+        assert_eq!(a.by_req(req), Some(a.t.id), "an in-flight browser action still completes in this task");
+        assert_eq!(a.held_tabs(), vec![8, 9]);
+        assert_eq!(a.tab_for_call(None, Some(8), Some(1)), Ok(8));
+        assert_eq!(a.tab_for_call(Some(1), Some(8), Some(1)), Err(USERS_TAB.into()));
+
+        a.t.tab = Some(9);
+        assert_eq!(a.tab_for_call(Some(8), Some(9), Some(1)), Ok(8), "the task can return to its work tab");
+        a.t.phase = Phase::Idle;
+        assert!(a.held_tabs().is_empty(), "the user's tab is released when the task ends");
+    }
+
+    #[test]
+    fn a_panel_target_does_not_fall_back_to_the_visible_tab_when_closed() {
+        let mut a = agent();
+        a.t.explicit_target = true;
+        a.t.tab = Some(20);
+        assert_eq!(a.tab_for_call(None, a.t.tab, Some(1)), Ok(20));
+        a.forget_tab(20);
+        assert_eq!(a.tab_for_call(None, a.t.tab, Some(1)), Err("The target tab is unavailable. Choose a tab to work in.".into()));
+        assert_eq!(a.tab_for_call(Some(21), a.t.tab, Some(1)), Ok(21));
     }
 
     #[test]
