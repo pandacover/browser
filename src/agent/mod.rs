@@ -25,6 +25,7 @@ pub mod reads;
 pub mod routines;
 pub mod screen;
 pub mod quick;
+pub mod research;
 pub mod sse;
 pub mod trim;
 pub mod types;
@@ -372,6 +373,8 @@ pub struct Chat {
     pub tools: Option<Vec<mcp::ToolSpec>>,
     /// Files it saved and downloads it caused, in this chat.
     pub files: Vec<files::ChatFile>,
+    /// A research chat (20): its plan, sources, claims and outputs. Its tools are research's.
+    pub research: Option<research::Research>,
 }
 
 impl Chat {
@@ -390,6 +393,7 @@ impl Chat {
             notes_sent: HashSet::new(),
             tools: None,
             files: Vec::new(),
+            research: None,
         }
     }
 

@@ -27,6 +27,7 @@ use crate::{
         RowKind,
         fanout::{self, Fanout, Role},
         policy::{self, Approval, Decision},
+        research,
         types::{ToolCall, ToolOutput},
     },
     browser::{
@@ -136,7 +137,13 @@ impl AgentUi {
     /// Which tools the current task is offered: a worker's are its parent's fan-out's.
     pub(in crate::browser) fn role(&self) -> Role {
         match self.t.parent {
-            Some(p) => Role::Worker { may_act: self.task(p).and_then(|p| p.fanout.as_ref()).is_some_and(|f| f.may_act) },
+            Some(p) => match self.task(p).and_then(|p| p.fanout.as_ref()) {
+                // A research reader (20).
+                Some(f) if f.readers => Role::Reader,
+                f => Role::Worker { may_act: f.is_some_and(|f| f.may_act) },
+            },
+            // A research task (20): its chat says so, so a continued one keeps its tools.
+            None if self.t.chat.research.is_some() => Role::Research,
             None => Role::Main,
         }
     }
@@ -163,7 +170,7 @@ impl Browser {
     /// handles. Some(going), as `start_call` returns.
     pub(in crate::browser) fn start_fanout_call(&mut self, call: &ToolCall, row: u64, input: &Value) -> Option<bool> {
         match (self.agent.role(), call.name.as_str()) {
-            (Role::Worker { .. }, "finish") => {
+            (Role::Worker { .. } | Role::Reader, "finish") => {
                 let result = fanout::finish_result(input);
                 self.worker_result(result);
                 let done = Done { output: ToolOutput::Text("Reported.".into()), text: None, detail: String::new(), undo: None };
@@ -177,7 +184,11 @@ impl Browser {
                 self.finish_call(&call.id, row, Outcome::Failed(format!("There's no tool called {name}.")));
                 Some(false)
             }
-            (Role::Main, "run_in_parallel") => {
+            (Role::Reader, name) if !research::reader_may(name) => {
+                self.finish_call(&call.id, row, Outcome::Failed(format!("There's no tool called {name}.")));
+                Some(false)
+            }
+            (Role::Main | Role::Research, "run_in_parallel") => {
                 let req = match fanout::parse(input) {
                     Ok(r) => r,
                     Err(e) => {
@@ -185,6 +196,10 @@ impl Browser {
                         return Some(false);
                     }
                 };
+                if let Some(r) = self.agent.t.chat.research.as_mut().filter(|_| self.agent.t.parent.is_none()) {
+                    // A round of readers for gaps (the gate let it through).
+                    r.rounds += 1;
+                }
                 if req.items.len() > fanout::ASK_OVER {
                     let approval = Approval::Fanout { count: req.items.len(), sites: fanout::sites(&req.items) };
                     return Some(self.agent_ask(call.clone(), row, approval, None));
@@ -210,9 +225,21 @@ impl Browser {
     }
 
     /// Start a fan-out on the current task. True while it's going.
-    pub(in crate::browser) fn begin_fanout(&mut self, call: ToolCall, row: u64, req: fanout::Request) -> bool {
+    pub(in crate::browser) fn begin_fanout(&mut self, call: ToolCall, row: u64, mut req: fanout::Request) -> bool {
+        // A research task's workers are its readers (20): read-only, six at once, reporting claims.
+        let readers = self.agent.role() == Role::Research;
+        if readers {
+            let rules = research::reader_instruction(&super::research::today());
+            if !req.instruction.starts_with(&rules) {
+                req.instruction = format!("{rules}\n\n{}", req.instruction);
+            }
+            req.fields = vec!["claims".into(), "unreachable".into()];
+            req.may_act = false;
+        }
+        let parallel = if readers { research::PARALLEL } else { fanout::PARALLEL };
         let grants = &self.agent.grants;
-        let f = Fanout::new(call, row, req, fanout::PARALLEL, Instant::now(), |u| grants.blocked(u));
+        let mut f = Fanout::new(call, row, req, parallel, Instant::now(), |u| grants.blocked(u));
+        f.readers = readers;
         self.agent.t.fanout = Some(Box::new(f));
         self.host.set_timer(TIMER_AGENT, TICK_MS);
         self.pump_fanout()
@@ -271,7 +298,7 @@ impl Browser {
     fn start_worker(&mut self, title: &str, message: String) -> Option<TaskId> {
         let parent = &self.agent.t;
         let (pid, space, unattended) = (parent.id, parent.space, parent.unattended);
-        let start = Start { sent: Some(message), parent: Some(pid), unattended, origin: parent.origin.clone(), ..Start::new(title, None, Vec::new(), true) };
+        let start = Start { sent: Some(message), parent: Some(pid), unattended, origin: parent.origin.clone(), separate: parent.separate, ..Start::new(title, None, Vec::new(), true) };
         let id = self.start_task(start)?;
         self.agent.inherit_grants(id);
         if let Some(t) = self.agent.task_mut(id) {
@@ -284,7 +311,14 @@ impl Browser {
     fn end_fanout(&mut self, _parent: TaskId, f: Fanout) {
         let n = f.items.len();
         let what = if n == 1 { "1 worker".to_string() } else { format!("{n} workers") };
-        let done = Done { output: ToolOutput::Text(f.output()), text: Some(format!("Ran {what}")), detail: f.summary(), undo: None };
+        let done = if f.readers {
+            // Research (20): the claims, checked against what each reader read.
+            let (digest, line) = self.agent.research_round(&f);
+            let what = if n == 1 { "1 source".to_string() } else { format!("{n} sources") };
+            Done { output: ToolOutput::Text(digest), text: Some(format!("Read {what}")), detail: line, undo: None }
+        } else {
+            Done { output: ToolOutput::Text(f.output()), text: Some(format!("Ran {what}")), detail: f.summary(), undo: None }
+        };
         let snapshot = self.agent.fanout_json(&f);
         self.agent.t.fanouts.insert(f.row, snapshot);
         self.finish_call(&f.call.id, f.row, Outcome::Ok(done));
@@ -311,8 +345,13 @@ impl Browser {
     /// result (the first one counts) and carries on.
     pub(in crate::browser) fn worker_result(&mut self, result: Result<String, String>) {
         let (me, Some(parent)) = (self.agent.t.id, self.agent.t.parent) else { return };
+        let pages = std::mem::take(&mut self.agent.t.pages);
         if let Some(f) = self.agent.task_mut(parent).and_then(|p| p.fanout.as_mut()) {
             f.set_result(me, result);
+            // A reader's pages go with its result (20); a second end brings none.
+            if f.readers && (!pages.is_empty() || !f.pages.contains_key(&me)) {
+                f.pages.insert(me, pages);
+            }
         }
         self.agent.kick.insert(parent);
     }

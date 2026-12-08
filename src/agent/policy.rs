@@ -189,6 +189,9 @@ pub enum Approval {
     /// Let an app on this computer (spec 21) read and act in one of the user's own tabs: "Share
     /// this tab with Claude Code?" (for that app's session).
     ShareTab { app: String, tab: u32, title: String, origin: String },
+    /// Start a research plan (spec 20): the card shows its questions, sources, output, time and
+    /// cost (the plan itself is the task's, `Research::plan`). Start, Change or Cancel.
+    Research,
 }
 
 #[derive(Clone, Debug, PartialEq)]

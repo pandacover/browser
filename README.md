@@ -243,7 +243,7 @@ cargo run
   store. Each asks every time unless you choose *Ask once per task* or *Always* (which need
   Windows Hello or Touch ID, and *Always* lapses after 30 days unused); a card asks every time.
   Read only and No access sites never get one. **Activity** lists every fill, refusal and no
-  for 30 days.
+  for 30 days. Choose a preferred browser profile for a saved login in the Sign-ins view.
 - **Site permissions** (the model menu, or a tab's menu → Agent on this site): each site can be
   **Can act**, **Read only** or **No access** (never read, opened or acted on; its tabs' titles
   and paths aren't sent), or unset (ask). A site rule like `github.com` covers its subdomains;
@@ -331,6 +331,9 @@ cargo run
   framework with on-device recognition on macOS); the microphone is the app's, never a web
   page's. The model menu turns on **Read answers aloud** and off **Send after speaking**
   (`voice.json` in the profile).
+- **Research** (model menu) applies to the next message. Review the plan and estimate, then
+  start the read-only research in the background. The answer includes a cited table or document
+  and lists sources it couldn't read. Tables can be saved as CSV.
 - **Other apps** (off until turned on: model menu → **Let other apps use the browser…**): a
   coding agent or a script on this computer can use the browser, with the user's approval. Set
   one up with what the view shows, for example

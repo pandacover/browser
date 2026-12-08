@@ -172,7 +172,7 @@ impl Browser {
                 view.post_json(&json!({ "type": "profileError", "text": e }).to_string());
             }
         }
-        self.agent.dirty = true;
+        self.agent_changed();
         self.ui_dirty = true;
     }
 

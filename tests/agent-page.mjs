@@ -312,6 +312,24 @@ await check("news: truncation at maxChars, and maxElements", async () => {
 });
 await news.page.context().close();
 
+// ================================================================== pages that can't be read (20)
+await check("blocked: a paywall or a sign-in wall with little text says so; a long page or an article doesn't", async () => {
+  const pay = await open("paywall.html");
+  const s = await okCall(pay, "snapshot");
+  eq(s.blocked, "paywall");
+  // Only on the first part: later parts of a long read don't repeat it.
+  await pay.page.context().close();
+  const login = await open("login.html");
+  eq((await okCall(login, "snapshot")).blocked, "sign-in");
+  await login.page.context().close();
+  const free = await open("paywall-free.html");
+  eq((await okCall(free, "snapshot")).blocked, undefined, "a long page with a newsletter box isn't blocked");
+  await free.page.context().close();
+  const n = await open("news.html");
+  eq((await okCall(n, "snapshot")).blocked, undefined);
+  await n.page.context().close();
+});
+
 // ================================================================== widgets
 const W = await open("widgets.html");
 await W.page.waitForFunction(() => document.getElementById("same").contentDocument?.getElementById("fb"));

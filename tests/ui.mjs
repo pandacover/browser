@@ -2861,6 +2861,129 @@ await check("agent: a worker's question shows in its task with its item, and can
   await page.close();
 });
 
+// Deep research (20).
+await check("agent: Research in the model menu goes with the next message only, as a chip with ×", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState());
+  eq(await page.evaluate(() => document.querySelector(".research-chip")), null);
+  await page.click("#model");
+  const item = page.locator("#menu .mi:has-text('Research')");
+  eq(await item.evaluate((b) => b.querySelector("small").textContent), "Reads many sources in parallel and returns a cited table. Slower; uses more of your plan or key.");
+  await item.click();
+  eq(await page.evaluate(() => document.querySelector(".research-chip span").textContent), "Research");
+  // Still chosen in the menu, which can take it back.
+  await page.click("#model");
+  eq(await page.locator("#menu .mi:has-text('Research')").evaluate((b) => b.classList.contains("on")), true);
+  await page.keyboard.press("Escape");
+  await page.click("#input");
+  await page.keyboard.type("compare five e-bikes");
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "send", text: "compare five e-bikes", research: true });
+  eq(await page.evaluate(() => document.querySelector(".research-chip")), null, "the next message only");
+  await page.keyboard.type("and one more");
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "send", text: "and one more" });
+  // × takes it off before sending.
+  await page.click("#model");
+  await page.click("#menu .mi:has-text('Research')");
+  await page.click(".research-chip .ctx-x");
+  eq(await page.evaluate(() => document.querySelector(".research-chip")), null);
+  await page.click("#input");
+  await page.keyboard.type("plain");
+  await page.keyboard.press("Enter");
+  eq((await sent(page)).pop(), { cmd: "send", text: "plain" });
+  await page.close();
+});
+
+const planAsk = {
+  kind: "plan", id: 7, title: "Research plan", body: "", questions: "range, weight, <b>warranty</b>",
+  sources: "1 web search, reviews.example, 1 page · about 6 pages", output: "A table (Model, Range) with a source for every cell",
+  estimate: "Usually 3–6 minutes · roughly 10–20× a normal message", items: ["Search: e-bike reviews", "maker.example/x", "reviews.example"],
+  buttons: [{ answer: "once", label: "Start" }, { answer: "change", label: "Change" }], no: "Cancel", more: null, warn: false, url: "", tab: null,
+};
+
+await check("agent: the research plan card says what it will read and asks Start, Change or Cancel", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, agentState({ phase: "asking", chat: { id: 1, title: "E-bikes", rows: [{ id: 1, kind: "user", text: "compare e-bikes", detail: "" }] }, ask: planAsk }));
+  eq(await page.evaluate(() => document.querySelector(".ask.plan h3").textContent), "Research plan");
+  eq(await page.evaluate(() => [...document.querySelectorAll(".ask.plan .plan-lines dt")].map((d) => d.textContent)), ["Questions", "Sources", "Output"]);
+  eq(await page.evaluate(() => [...document.querySelectorAll(".ask.plan .plan-lines dd")].map((d) => d.textContent)), [planAsk.questions, planAsk.sources, planAsk.output]);
+  eq(await page.evaluate(() => document.querySelectorAll(".ask.plan b").length), 0, "the model's words are text");
+  eq(await page.evaluate(() => [...document.querySelectorAll(".ask.plan .items li")].map((l) => l.textContent)), planAsk.items);
+  eq(await page.evaluate(() => document.querySelector(".ask.plan .plan-est").textContent), planAsk.estimate);
+  eq(await page.evaluate(() => [...document.querySelectorAll(".ask.plan [data-answer]")].map((b) => [b.dataset.answer, b.firstChild.textContent])), [["once", "Start"], ["change", "Change"], ["no", "Cancel"]]);
+  await page.click('.ask.plan [data-answer="change"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 7, answer: "change" });
+  await page.click('.ask.plan [data-answer="no"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 7, answer: "no" });
+  await page.click('.ask.plan [data-answer="once"]');
+  eq((await sent(page)).pop(), { cmd: "approve", id: 7, answer: "once" });
+  await page.close();
+});
+
+const outputCard = {
+  title: "E-bike <i>comparison</i>", kind: "table", line: "table, 1 row, 2 sources", file: 4, markdown: null,
+  columns: ["Model", "Range", "Warranty"],
+  rows: [[
+    { value: "Model X", note: "", sources: [{ n: 1, url: "https://reviews.example/x", site: "reviews.example" }] },
+    { value: "65–80 km", note: "Conflicting: 2 sources disagree", sources: [{ n: 1, url: "https://reviews.example/x", site: "reviews.example" }, { n: 2, url: "https://maker.example/x", site: "maker.example" }] },
+    { value: "", note: "Paywalled: wsj.example", sources: [] },
+  ]],
+  sources: [{ n: 1, url: "https://reviews.example/x", site: "reviews.example" }, { n: 2, url: "https://maker.example/x", site: "maker.example" }],
+  unreachable: [{ url: "https://wsj.example/bikes", label: "Paywalled: wsj.example", retry: true }, { url: "https://evil.example/", label: "Hidden instructions: evil.example", retry: false }],
+  copy: "# E-bike comparison\n\n| Model |",
+  csv: [["Model", "Range", "Warranty", "Sources"]],
+};
+const outputRows = [
+  { id: 1, kind: "user", text: "compare e-bikes", detail: "" },
+  { id: 2, kind: "step", text: "Read 3 sources", detail: "3 claims from 2 sources · 2 couldn't be read", state: "done", undo: false },
+  { id: 3, kind: "step", text: "Wrote “E-bike comparison.md”", detail: "table, 1 row, 2 sources", state: "done", undo: false },
+  { id: 4, kind: "file", text: "E-bike comparison.md", detail: "Downloads/Agent", file: 4, research: outputCard },
+  { id: 5, kind: "text", text: "Model X goes 65–80 km.", detail: "" },
+];
+
+await check("agent: a research output card shows the table with linked cells, notes, and what couldn't be read", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await page.evaluate(() => {
+    window.__copied = [];
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: (t) => { window.__copied.push(t); return Promise.resolve(); } }, configurable: true });
+  });
+  const files = [{ id: 4, name: "E-bike comparison.md", path: "C:/x/E-bike comparison.md", kind: "output", open: true }];
+  await deliver(page, agentState({ chat: { id: 1, title: "E-bikes", rows: outputRows }, files }));
+  eq(await page.evaluate(() => document.querySelector(".output-card .oc-title").textContent), "E-bike <i>comparison</i>");
+  eq(await page.evaluate(() => document.querySelector(".output-card .oc-line").textContent), "table, 1 row, 2 sources");
+  eq(await page.evaluate(() => [...document.querySelectorAll(".output-card th")].map((t) => t.textContent)), ["Model", "Range", "Warranty"]);
+  // Each cell links to its sources; a cell without one says why.
+  eq(await page.evaluate(() => [...document.querySelectorAll(".output-card tbody td")].map((td) => [td.querySelector(".cv")?.textContent || "", [...td.querySelectorAll(".cite")].map((c) => c.textContent), td.querySelector(".cn")?.textContent || ""])), [
+    ["Model X", ["1"], ""],
+    ["65–80 km", ["1", "2"], "Conflicting: 2 sources disagree"],
+    ["", [], "Paywalled: wsj.example"],
+  ]);
+  eq(await page.evaluate(() => document.querySelector(".output-card .cite").title), "reviews.example");
+  await page.click(".output-card tbody tr td:nth-child(2) .cite >> nth=1");
+  eq((await sent(page)).pop(), { cmd: "openLink", url: "https://maker.example/x" });
+  // What couldn't be read, and Retry these for what a sign-in might fix.
+  eq(await page.evaluate(() => [...document.querySelectorAll(".output-card .oc-unreach li")].map((l) => l.textContent)), ["Paywalled: wsj.example", "Hidden instructions: evil.example"]);
+  await page.click(".output-card [data-research-retry]");
+  eq((await sent(page)).pop(), { cmd: "researchRetry", row: 4 });
+  await page.click(".output-card [data-research-csv]");
+  eq((await sent(page)).pop(), { cmd: "researchCsv", row: 4 });
+  await page.click(".output-card [data-research-open]");
+  eq((await sent(page)).pop(), { cmd: "openFile", id: 4 });
+  await page.click(".output-card [data-research-copy]");
+  eq(await page.evaluate(() => window.__copied), [outputCard.copy]);
+  await page.waitForFunction(() => document.querySelector(".output-card [data-research-copy]").textContent === "Copied");
+  // The steps that made it are folded once it's done; the card stays in sight.
+  eq(await page.evaluate(() => [!!document.querySelector(".steps.folded .output-card"), document.querySelector(".output-card").getBoundingClientRect().height > 0, document.querySelector(".steps.folded .step").getBoundingClientRect().height]), [true, true, 0]);
+  // Nothing to retry: no button. A document has no Save as CSV. A file gone after a restart can't open.
+  const doc = { ...outputCard, kind: "document", columns: null, rows: null, markdown: "Model X goes **80 km** [1].", csv: null, unreachable: [{ url: "https://evil.example/", label: "Hidden instructions: evil.example", retry: false }] };
+  await deliver(page, agentState({ chat: { id: 1, title: "E-bikes", rows: outputRows.map((r) => (r.id === 4 ? { ...r, research: doc } : r)) }, files: [] }));
+  eq(await page.evaluate(() => [!!document.querySelector(".output-card [data-research-retry]"), !!document.querySelector(".output-card [data-research-csv]"), document.querySelector(".output-card [data-research-open]").disabled]), [false, false, true]);
+  eq(await page.evaluate(() => document.querySelector(".output-card .oc-doc b").textContent), "80 km");
+  eq(await page.evaluate(() => [...document.querySelectorAll(".output-card .oc-sources .cite")].map((c) => c.textContent)), ["1 reviews.example", "2 maker.example"]);
+  await page.close();
+});
+
 await check("agent: a worker opens read-only, with a way back to its task", async () => {
   const page = await newPage("agent.html", 380, 760);
   const rows = [{ id: 1, kind: "user", text: "Data lead", detail: "" }, { id: 2, kind: "step", text: "Reading “Data lead”", detail: "", state: "run", undo: false }];
@@ -2913,6 +3036,13 @@ await check("agent: Run with a separate sign-in (16) starts a background task in
   await page.keyboard.type("compare laptops");
   await page.keyboard.press("Alt+Enter");
   eq((await sent(page)).pop(), { cmd: "send", text: "compare laptops", background: true });
+  await page.click("#model");
+  await page.click("#menu .mi:has-text('Research')");
+  await page.click("#input");
+  await page.keyboard.type("compare warranty terms");
+  await page.click("#send-more");
+  await page.click("#menu .mi:has-text('separate sign-in')");
+  eq((await sent(page)).pop(), { cmd: "send", text: "compare warranty terms", background: true, separate: true, research: true });
   await deliver(page, agentState({ separateSignIn: false }));
   await page.click("#input");
   await page.keyboard.type("x");

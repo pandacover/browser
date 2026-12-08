@@ -7,13 +7,13 @@
 //! one result the parent's call gets). `browser::agent_run::fanout` runs it.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
 
-use super::{anthropic, openai, policy, types::ToolCall};
+use super::{anthropic, openai, policy, research, types::ToolCall};
 use crate::actions;
 
 /// Items one call may have (the schema's `maxItems`, checked again in `parse`).
@@ -48,6 +48,11 @@ pub enum Role {
     Main,
     /// A worker: the page tools (clicking and typing only with `may_act`) and `finish`.
     Worker { may_act: bool },
+    /// A research task (20): the browser tools that only read, `run_in_parallel`, and the two
+    /// research tools.
+    Research,
+    /// A research reader (20): reading tools, the user's history and bookmarks, and `finish`.
+    Reader,
 }
 
 /// May a worker call this tool?
@@ -115,6 +120,17 @@ pub fn anthropic_tools(role: Role) -> Vec<Value> {
             tools.push(anthropic::tool("finish", FINISH_DOC, finish_schema(false)));
             tools
         }
+        Role::Research => {
+            let mut tools: Vec<Value> = actions::anthropic_tools().into_iter().filter(|t| research::main_may(t["name"].as_str().unwrap_or_default())).collect();
+            tools.push(anthropic::tool("run_in_parallel", RUN_DOC, run_schema(false)));
+            tools.extend(research::anthropic_tools());
+            tools
+        }
+        Role::Reader => {
+            let mut tools: Vec<Value> = actions::anthropic_tools().into_iter().filter(|t| research::reader_may(t["name"].as_str().unwrap_or_default())).collect();
+            tools.push(anthropic::tool("finish", FINISH_DOC, finish_schema(false)));
+            tools
+        }
     }
 }
 
@@ -128,6 +144,17 @@ pub fn openai_tools(role: Role) -> Vec<Value> {
         }
         Role::Worker { may_act } => {
             let mut tools: Vec<Value> = actions::openai_tools().into_iter().filter(|t| worker_may(t["name"].as_str().unwrap_or_default(), may_act)).collect();
+            tools.push(openai::tool("finish", FINISH_DOC, finish_schema(true)));
+            tools
+        }
+        Role::Research => {
+            let mut tools: Vec<Value> = actions::openai_tools().into_iter().filter(|t| research::main_may(t["name"].as_str().unwrap_or_default())).collect();
+            tools.push(openai::tool("run_in_parallel", RUN_DOC, run_schema(true)));
+            tools.extend(research::openai_tools());
+            tools
+        }
+        Role::Reader => {
+            let mut tools: Vec<Value> = actions::openai_tools().into_iter().filter(|t| research::reader_may(t["name"].as_str().unwrap_or_default())).collect();
             tools.push(openai::tool("finish", FINISH_DOC, finish_schema(true)));
             tools
         }
@@ -334,6 +361,10 @@ pub struct Fanout {
     /// (origin, target) the user allowed for every worker of this batch.
     pub batch_allow: HashSet<(String, String)>,
     pub deadline: Instant,
+    /// Research readers (20): read-only, and what each worker read is kept (`pages`) to check
+    /// its claims against.
+    pub readers: bool,
+    pub pages: HashMap<u64, research::Pages>,
 }
 
 impl Fanout {
@@ -355,6 +386,8 @@ impl Fanout {
             may_act: req.may_act,
             batch_allow: HashSet::new(),
             deadline: now + TIMEOUT,
+            readers: false,
+            pages: HashMap::new(),
         }
     }
 
@@ -807,5 +840,42 @@ mod tests {
         assert_eq!(phrases("finish", &json!({})).unwrap().0, "Reporting the result");
         assert_eq!(phrases("click", &json!({})), None);
         assert_eq!(label("run_in_parallel"), Some("Workers"));
+    }
+
+    fn names(tools: &[Value]) -> Vec<String> {
+        tools.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn research_readers_get_the_read_only_set_with_history_and_bookmarks() {
+        for list in [names(&anthropic_tools(Role::Reader)), names(&openai_tools(Role::Reader))] {
+            let mut want: Vec<String> = super::super::research::READER_TOOLS.iter().map(|s| s.to_string()).collect();
+            want.push("finish".into());
+            let (mut a, mut b) = (list.clone(), want);
+            a.sort();
+            b.sort();
+            assert_eq!(a, b);
+        }
+        assert!(!names(&anthropic_tools(Role::Worker { may_act: false })).contains(&"search_history".to_string()), "other workers don't widen");
+    }
+
+    #[test]
+    fn a_research_task_plans_reads_and_writes_but_never_clicks() {
+        for list in [names(&anthropic_tools(Role::Research)), names(&openai_tools(Role::Research))] {
+            for t in ["research_plan", "research_output", "run_in_parallel", "read_page", "navigate", "search_history", "read_file"] {
+                assert!(list.contains(&t.to_string()), "{t}");
+            }
+            for t in ["click", "type_text", "act", "press_key", "select_option", "upload_file", "delete_space", "fill_card", "finish"] {
+                assert!(!list.contains(&t.to_string()), "{t}");
+            }
+        }
+        assert!(!names(&anthropic_tools(Role::Main)).contains(&"research_plan".to_string()), "only research chats get its tools");
+    }
+
+    #[test]
+    fn readers_run_six_at_once() {
+        let req = parse(&json!({ "instruction": "Read", "items": items(10) })).unwrap();
+        let f = Fanout::new(call(), 7, req, super::super::research::PARALLEL, Instant::now(), |_| false);
+        assert_eq!(f.to_start().len(), 6);
     }
 }

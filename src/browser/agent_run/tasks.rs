@@ -31,6 +31,7 @@ use crate::{
         chats,
         fanout::Fanout,
         policy::{self, Grants},
+        research::{self, Research},
         screen::Watch,
         types::ToolCall,
     },
@@ -227,6 +228,8 @@ pub(in crate::browser) struct Task {
     pub separate: bool,
     /// That temporary profile, once its first tab opens.
     pub own_profile: Option<crate::browser::ProfileId>,
+    /// A research reader's pages (20), to check its claims against.
+    pub pages: research::Pages,
 }
 
 impl Task {
@@ -279,6 +282,7 @@ impl Task {
             sensitive: None,
             separate: false,
             own_profile: None,
+            pages: research::Pages::default(),
         }
     }
 
@@ -621,6 +625,8 @@ pub(in crate::browser) struct Start {
     pub unattended: bool,
     /// A separate sign-in (16): a background task's tabs open in a temporary profile of its own.
     pub separate: bool,
+    /// A research task (20): research's tools, plan first, read only.
+    pub research: bool,
 }
 
 impl Start {
@@ -636,6 +642,7 @@ impl Start {
             parent: None,
             unattended: false,
             separate: false,
+            research: false,
         }
     }
 }
@@ -684,6 +691,9 @@ impl Browser {
             t.space = space;
             // Only a background task: a foreground one works in the user's tab, in their profile.
             t.separate = s.separate && s.background;
+            if s.research {
+                t.chat.research = Some(Research::default());
+            }
         }
         self.with_task(id, |b| b.agent_start_as(text, s.sent.as_deref(), s.tab, s.context, s.history));
         if self.agent.task(id).is_none_or(Task::is_empty) {

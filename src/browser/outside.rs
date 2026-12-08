@@ -334,6 +334,7 @@ impl Browser {
             unattended: true,
             // In the user's own sessions (16), like the agent's own tasks.
             separate: false,
+            research: false,
         };
         match self.start_task(start) {
             Some(task) => {

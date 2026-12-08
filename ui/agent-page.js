@@ -1085,6 +1085,22 @@
     return snap;
   }
 
+  // Pages that can't be read (20): little text, and a visible password field (a sign-in wall)
+  // or a paywall's marks (the article says it isn't free, or a paywall box is showing). Research
+  // readers report these instead of guessing what the page says.
+  var BLOCKED_TEXT = 2500;
+  var PAYWALL_SEL = '[class*="paywall" i],[id*="paywall" i],[data-testid*="paywall" i],[class*="regwall" i],[id*="regwall" i]';
+  function blockedHint(text) {
+    if (collapse(text).length > BLOCKED_TEXT) return "";
+    var pw = D.querySelectorAll('input[type="password"]');
+    for (var i = 0; i < pw.length; i++) if (shown(pw[i])) return "sign-in";
+    var ld = D.querySelectorAll('script[type="application/ld+json"]');
+    for (var j = 0; j < ld.length; j++) if (/"isAccessibleForFree"\s*:\s*"?false/i.test(ld[j].textContent || "")) return "paywall";
+    var walls = D.querySelectorAll(PAYWALL_SEL);
+    for (var k = 0; k < walls.length; k++) if (shown(walls[k]) && collapse(walls[k].textContent).length > 0) return "paywall";
+    return "";
+  }
+
   function snapshot(a) {
     var maxChars = int(a.maxChars, 12000, 100, 1000000), maxEls = int(a.maxElements, 250, 0, 5000);
     var t0 = 0, e0 = 0, changed = false, snap;
@@ -1118,6 +1134,10 @@
     if (more) res.next = snap.id + ":" + tEnd + ":" + e1;
     if (t0 > 0 || more) res.part = { from: t0, to: tEnd, length: text.length, elementsFrom: e0, elementsTo: e1 };
     if (changed) res.changed = true;
+    if (t0 === 0 && !snap.root) {
+      var blocked = blockedHint(text);
+      if (blocked) res.blocked = blocked;
+    }
     // Screened around this part only; flagged spans are clipped to it. Hidden text goes with the first.
     res.flags = screenText(text, snap.c, [[t0, tEnd]]).filter(function (f) { return f.end > t0 && f.start < tEnd; }).map(function (f) {
       var s = Math.max(f.start, t0), e = Math.min(f.end, tEnd);

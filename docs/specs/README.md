@@ -72,7 +72,8 @@ Contracts several specs rely on. Change one here and in every spec that names it
   first, for the vault (15).
 - **Approvals** extend `policy::Approval`: `SensitiveMany` (03), `CheckIn` (06), `Handoff`
   (07), `Fanout` (09), `CrossSite` (11), `McpServer` / `McpDestructive` (12), `SignIn` /
-  `Card` (15), `Flagged` (19: an unattended run read text aimed at the agent), `ShareTab` (21). Site levels Act / Read / Blocked and the global switches (10) are checked first.
+  `Card` (15), `Flagged` (19: an unattended run read text aimed at the agent), `Research` (20),
+  `ShareTab` (21). Site levels Act / Read / Blocked and the global switches (10) are checked first.
 - **On-page feedback** is drawn by the page script's overlay: the highlight, sweep and edge
   glow (04), the paused look (07). The browser window draws nothing over pages.
 - **Site know-how vs memory:** how a site works lives in site notes (05, learned ones too);
