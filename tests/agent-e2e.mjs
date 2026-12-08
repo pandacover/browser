@@ -158,10 +158,10 @@ async function waitFor(description, check, timeout = 10_000) {
   throw new Error("Timed out waiting for " + description);
 }
 
-async function connectPage(url, filter = () => true) {
+async function connectPage(url) {
   const target = await waitFor(url, async () => {
     const pages = await targets(cdpPort).catch(() => []);
-    return pages.find((page) => page.url.startsWith(url) && filter(page));
+    return pages.find((page) => page.url.startsWith(url));
   });
   const connection = await Cdp.connect(target.webSocketDebuggerUrl);
   connections.push(connection);
@@ -174,7 +174,19 @@ try {
   const page = await connectPage(`http://127.0.0.1:${port}/page`);
   await waitFor("local page document", () => page.eval("document.querySelector('button') !== null"));
   await toolbar.eval("send('toggleAgent'); true");
-  const panel = await connectPage("https://browser.ui/agent.html", (target) => !target.url.includes("dock"));
+  const agentViews = new Map();
+  const panel = await waitFor("native agent panel", async () => {
+    for (const target of (await targets(cdpPort)).filter((view) => view.url === "https://browser.ui/agent.html")) {
+      if (!agentViews.has(target.id)) {
+        const connection = await Cdp.connect(target.webSocketDebuggerUrl);
+        connections.push(connection);
+        agentViews.set(target.id, connection);
+      }
+      const connection = agentViews.get(target.id);
+      if (await connection.eval("state?.mode === 'panel'")) return connection;
+    }
+    return false;
+  });
   const state = () => panel.eval("state");
   const send = (command, args = {}) => panel.eval(`send(${JSON.stringify(command)}, ${JSON.stringify(args)}); true`);
   const task = (snapshot) => snapshot.tasks.find((item) => item.id === snapshot.task.id);
