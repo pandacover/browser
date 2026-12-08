@@ -209,9 +209,11 @@ try {
   assert.match(JSON.stringify(awaitingApproval), /Send confirmation/);
   assert.equal(await page.eval("Number(document.querySelector('button').dataset.count || 0)"), 0);
   await send("approve", { id: awaitingApproval.id, answer: "once" });
-  await awaitTask("done");
+  const completed = await awaitTask("done");
   assert.equal(await page.eval("Number(document.querySelector('button').dataset.count)"), 1);
   assert.equal(requests.length, 3);
+  assert.equal(completed.runMetrics.modelTurns, 3);
+  assert.ok(completed.runMetrics.estimatedContextTokens > completed.runMetrics.peakEstimatedContextTokens);
   for (const request of requests) {
     assert.equal(request.provider, "anthropic");
     assert.equal(request.body.model, requests[0].body.model);
@@ -231,8 +233,9 @@ try {
   const checkIn = await waitFor("tool-budget check-in", async () => (await state()).ask);
   assert.equal(checkIn.no, "Stop here");
   await send("approve", { id: checkIn.id, answer: "no" });
-  await awaitTask("stopped");
+  const summarized = await awaitTask("stopped");
   assert.equal(requests.length - beforeBudget, 2, "one run request and one finalization request");
+  assert.equal(summarized.runMetrics.modelTurns, 2);
   assert.match(requests.at(-1).body.instructions, /^Summarize the interrupted task/);
   console.log("ok   check-in Stop here finalizes once and ignores a tool call from the summary");
 
