@@ -1,5 +1,6 @@
-// Sidebar logic. The Rust host owns all state; it sends {type:"state"} snapshots and this
-// file renders them. User actions are sent back as {cmd: ...} messages. The page cards'
+// The Rust host owns the sidebar state. It sends {type:"state"} snapshots and
+// {type:"tabMetadata", space, tabs} patches keyed by tab ID. User actions are sent back
+// as {cmd: ...} messages. The page cards'
 // toolbars (back, forward, reload, the omnibox, Split, Agent, the window buttons) are
 // ui/toolbar.js.
 // Renders only touch what changed, so the sidebar never re-lays out for nothing.
@@ -67,8 +68,9 @@ const ICONS = {
 };
 
 let state = { active: null, tabs: [], agent: { tabs: [], working: 0 }, space: null, spaces: [], sidebar: "docked", maximized: false, commandBar: false };
+let userTabs = new Map();
 /** A tab in the space's list or its Agent group. */
-const findTab = (id) => state.tabs.find((t) => t.id === id) || (state.agent?.tabs || []).find((t) => t.id === id);
+const findTab = (id) => userTabs.get(id) || (state.agent?.tabs || []).find((t) => t.id === id);
 const tabEls = new Map(); // tab id -> element
 const groupEls = new Map(); // space, section and group -> header
 let drag = null;
@@ -85,10 +87,20 @@ host.addEventListener("message", (event) => {
   if (msg.type === "state") {
     const previousSpace = state.space;
     state = msg;
+    userTabs = new Map(state.tabs.map((tab) => [tab.id, tab]));
     render();
     if (renameNewSpace && state.space !== previousSpace) {
       renameNewSpace = false;
       startRename();
+    }
+  } else if (msg.type === "tabMetadata" && msg.space === state.space) {
+    // The order and groups stayed the same. Preserve the rows, including any drag in progress.
+    for (const tab of msg.tabs) {
+      const current = userTabs.get(tab.id);
+      if (!current) continue;
+      Object.assign(current, tab);
+      const row = tabEls.get(tab.id);
+      if (row) updateTab(row, current, false);
     }
   }
 });
@@ -356,7 +368,9 @@ function renderTabs() {
   for (const tab of state.agent?.tabs || []) seen.add(tab.id);
 
   // Keep DOM order in sync with the host's order (skip while dragging).
-  if (!drag) {
+  if (drag) {
+    drag.needsRender = true;
+  } else {
     ordered.forEach((el, index) => {
       if (tabsEl.children[index] !== el) tabsEl.insertBefore(el, tabsEl.children[index] || null);
     });
@@ -456,7 +470,6 @@ agentToggle.addEventListener("click", () => {
 
 /** Bring a tab's row up to date with the host's state. */
 function updateTab(el, tab, isNew) {
-  const shownPair = state.splitShown ? state.tabs.filter((t) => t.split).map((t) => t.id) : [];
   el.classList.toggle("agent-tab", !!tab.task);
   const title = tabTitle(tab);
   setText(el.querySelector(".tab-title"), title);
@@ -473,7 +486,7 @@ function updateTab(el, tab, isNew) {
   setTitle(el, tab.suspended ? `${named}\n(Asleep to save memory)` : named);
   const active = tab.id === state.active;
   el.classList.toggle("active", active);
-  el.classList.toggle("split-partner", !active && shownPair.includes(tab.id));
+  el.classList.toggle("split-partner", !active && !!state.splitShown && !!tab.split && userTabs.has(tab.id));
   el.classList.toggle("in-split", !!tab.split);
   el.classList.toggle("loading", !!tab.loading && !tab.newTab);
   el.classList.toggle("suspended", !!tab.suspended);
@@ -607,13 +620,16 @@ function onDragMove(e) {
 
 function endDrag() {
   if (!drag) return;
-  const { el, id, moved } = drag;
+  const { el, id, moved, needsRender } = drag;
   el.removeEventListener("pointermove", onDragMove);
   el.classList.remove("dragging");
   el.style.transform = "";
   document.body.classList.remove("dragging-today", "over-pinned");
   drag = null;
-  if (!moved) return;
+  if (!moved) {
+    if (needsRender) renderTabs();
+    return;
+  }
   // Above the today line is pinned; positions count within each section.
   const children = [...tabsEl.children];
   const index = children.indexOf(el);
