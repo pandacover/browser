@@ -172,6 +172,8 @@ try {
   chrome = await connectPage("https://browser.ui/chrome.html");
   const toolbar = await connectPage("https://browser.ui/toolbar.html");
   const page = await connectPage(`http://127.0.0.1:${port}/page`);
+  await waitFor("browser controls", async () =>
+    await chrome.eval("typeof send === 'function'") && await toolbar.eval("typeof send === 'function'"));
   await waitFor("local page document", () => page.eval("document.querySelector('button') !== null"));
   await toolbar.eval("send('toggleAgent'); true");
   const agentViews = new Map();
@@ -183,7 +185,7 @@ try {
         agentViews.set(target.id, connection);
       }
       const connection = agentViews.get(target.id);
-      if (await connection.eval("state?.mode === 'panel'")) return connection;
+      if (await connection.eval("typeof state !== 'undefined' && state?.mode === 'panel'")) return connection;
     }
     return false;
   });
