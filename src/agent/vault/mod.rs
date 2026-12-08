@@ -431,10 +431,15 @@ impl Vault {
     }
 
     fn save(&self) {
+        let _ = self.persist();
+    }
+
+    fn persist(&self) -> std::io::Result<()> {
         if let Some(dir) = &self.dir {
             let list: Vec<Value> = self.entries.iter().map(Entry::to_json).collect();
-            crate::session::write_atomic(&dir.join("vault.json"), serde_json::to_string_pretty(&list).unwrap_or_default());
+            crate::session::try_write_atomic(&dir.join("vault.json"), serde_json::to_string_pretty(&list).unwrap_or_default())?;
         }
+        Ok(())
     }
 
     fn save_log(&self) {
@@ -501,7 +506,13 @@ impl Vault {
             }),
         }
         self.sort();
-        self.save();
+        if let Err(error) = self.persist()
+            && existing.is_none()
+        {
+            self.entries.retain(|entry| entry.id != id);
+            self.keyring.delete(&key_name(&id));
+            return Err(format!("Couldn’t save the sign-in. {error}"));
+        }
         Ok(id)
     }
 
@@ -541,8 +552,18 @@ impl Vault {
 
     /// The CSV Edge and Chrome export. Returns what happened, in a line for the panel.
     pub fn import(&mut self, text: &str, now: u64) -> Result<String, String> {
-        let (rows, mut skipped) = csv::sign_ins(text).ok_or("That file isn't a password export. In Edge or Chrome, export passwords to a .csv file.")?;
-        let (mut added, mut updated) = (0, 0);
+        self.import_passwords(text, now, true)
+    }
+
+    /// Migration is additive, so a repeated import can't overwrite an edited sign-in.
+    pub fn import_arc(&mut self, text: &str, now: u64) -> Result<String, String> {
+        self.import_passwords(text, now, false)
+    }
+
+    fn import_passwords(&mut self, text: &str, now: u64, update_existing: bool) -> Result<String, String> {
+        let (rows, mut skipped) = csv::sign_ins(text)
+            .ok_or("That file isn't a password export. Choose a password export in CSV format.")?;
+        let (mut added, mut updated, mut kept, mut failed) = (0, 0, 0, 0);
         let mut seen = HashSet::new();
         for row in rows {
             let https = !row.url.contains("://") || row.url.to_ascii_lowercase().starts_with("https://");
@@ -555,10 +576,14 @@ impl Vault {
                 continue;
             }
             let existed = self.entries.iter().any(|e| e.kind == Kind::Login && e.site == site && e.username == row.username);
+            if existed && !update_existing {
+                kept += 1;
+                continue;
+            }
             match self.add_login(&site, &row.username, &row.password, "", now) {
                 Ok(_) if existed => updated += 1,
                 Ok(_) => added += 1,
-                Err(_) => skipped += 1,
+                Err(_) => failed += 1,
             }
         }
         let n = |k: usize, one: &str| if k == 1 { format!("1 {one}") } else { format!("{k} {one}s") };
@@ -566,8 +591,16 @@ impl Vault {
         if updated > 0 {
             parts.push(format!("updated {}", n(updated, "password")));
         }
-        if skipped > 0 {
-            parts.push(format!("skipped {} (not https, or missing a password)", skipped));
+        if kept > 0 {
+            parts.push(format!("kept {} already saved", n(kept, "sign-in")));
+        }
+        if update_existing && skipped + failed > 0 {
+            parts.push(format!("skipped {} (not https, or missing a password)", skipped + failed));
+        } else if skipped > 0 {
+            parts.push(format!("skipped {skipped} duplicate or unsupported rows"));
+        }
+        if !update_existing && failed > 0 {
+            parts.push(format!("couldn’t save {} to the system credential store", n(failed, "sign-in")));
         }
         Ok(format!("{}.", parts.join(", ")))
     }
@@ -1188,6 +1221,30 @@ mod tests {
         assert_eq!(v.value(&ex.id.clone(), Field::Password, NOW).unwrap().as_str(), "pw2", "the first of two rows wins");
         assert_eq!(m.0.borrow().len(), 2);
         assert!(v.import("a,b\n1,2\n", NOW).unwrap_err().contains("isn't a password export"));
+    }
+
+    #[test]
+    fn arc_import_keeps_an_existing_password() {
+        let (mut v, store) = vault();
+        let id = v.add_login("github.com", "me", "edited", "", NOW).unwrap();
+        let csv = "name,url,username,password,note\nGitHub,https://github.com/login,me,old,\nExample,https://example.com,me,new,\n";
+        assert_eq!(v.import_arc(csv, NOW).unwrap(), "Imported 1 sign-in, kept 1 sign-in already saved.");
+        assert_eq!(v.import_arc(csv, NOW).unwrap(), "Imported 0 sign-ins, kept 2 sign-ins already saved.");
+        assert_eq!(v.value(&id, Field::Password, NOW).unwrap().as_str(), "edited");
+        assert_eq!(store.0.borrow().len(), 2);
+    }
+
+    #[test]
+    fn arc_import_rolls_back_a_password_if_its_entry_cannot_be_saved() {
+        let dir = temp_dir("arc-import-write-failure");
+        std::fs::create_dir_all(dir.join("vault.json")).unwrap();
+        let store = Memory::default();
+        let mut v = Vault::open(Some(&dir), Box::new(store.clone()), NOW);
+        let csv = "url,username,password\nhttps://example.com,me,example\n";
+        assert!(v.import_arc(csv, NOW).unwrap().contains("couldn’t save 1 sign-in"));
+        assert!(v.entries().is_empty());
+        assert!(store.0.borrow().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

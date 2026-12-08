@@ -1,10 +1,12 @@
 //! History, bookmarks and archived tabs, kept in `library.json` in the profile, and the
 //! search over them that feeds the command bar. No WebView2 or Win32 here, so it is unit tested.
 
+use std::{cmp::Reverse, collections::{HashMap, HashSet}};
+
 use serde_json::{Value, json};
 
-const MAX_HISTORY: usize = 10_000;
-const HISTORY_DAYS: u64 = 90;
+pub(crate) const MAX_HISTORY: usize = 10_000;
+pub(crate) const HISTORY_WINDOW: u64 = 90 * DAY;
 const MAX_ARCHIVE: usize = 500;
 /// Favicons are usually short URLs; the odd huge data: URI isn't worth keeping.
 const MAX_FAVICON_LEN: usize = 2048;
@@ -181,8 +183,70 @@ impl Library {
     /// Forget history older than the limit.
     pub fn prune(&mut self, now: u64) {
         let before = self.history.len();
-        self.history.retain(|e| now.saturating_sub(e.last) < HISTORY_DAYS * DAY);
+        self.history.retain(|e| now.saturating_sub(e.last) < HISTORY_WINDOW);
         self.dirty |= self.history.len() != before;
+    }
+
+    /// Merge an imported library without duplicating existing URLs or replacing local bookmarks.
+    /// Counts include only new entries that fit inside the library's existing limits.
+    pub fn merge_import(&mut self, bookmarks: Vec<Page>, history: Vec<Visit>, archive: Vec<Archived>, now: u64) -> [usize; 3] {
+        let mut saved: HashSet<_> = self.bookmarks.iter().map(|p| p.url.clone()).collect();
+        let mut new_bookmarks: Vec<_> = bookmarks.into_iter().filter(|p| recordable(&p.url) && saved.insert(p.url.clone())).collect();
+        let count_bookmarks = new_bookmarks.len();
+        if count_bookmarks != 0 {
+            new_bookmarks.append(&mut self.bookmarks);
+            self.bookmarks = new_bookmarks;
+            self.dirty = true;
+        }
+
+        self.prune(now);
+        let mut positions: HashMap<_, _> = self.history.iter().enumerate().map(|(i, v)| (v.page.url.clone(), i)).collect();
+        let mut added_history = HashSet::new();
+        for visit in history.into_iter().filter(|v| recordable(&v.page.url) && now.saturating_sub(v.last) < HISTORY_WINDOW) {
+            let Some(&i) = positions.get(&visit.page.url) else {
+                added_history.insert(visit.page.url.clone());
+                positions.insert(visit.page.url.clone(), self.history.len());
+                self.history.push(visit);
+                continue;
+            };
+            let existing = &mut self.history[i];
+            if visit.last > existing.last {
+                existing.last = visit.last;
+                if !visit.page.title.is_empty() {
+                    existing.page.title = visit.page.title;
+                }
+                self.dirty = true;
+            }
+            if visit.visits > existing.visits {
+                existing.visits = visit.visits;
+                self.dirty = true;
+            }
+        }
+        if self.history.len() > MAX_HISTORY {
+            self.history.sort_by_key(|v| Reverse(v.last));
+            self.history.truncate(MAX_HISTORY);
+        }
+        let count_history = self.history.iter().filter(|v| added_history.contains(&v.page.url)).count();
+
+        let mut positions: HashMap<_, _> = self.archive.iter().enumerate().map(|(i, v)| (v.page.url.clone(), i)).collect();
+        let mut added_archive = HashSet::new();
+        for item in archive.into_iter().filter(|a| recordable(&a.page.url)) {
+            if let Some(&i) = positions.get(&item.page.url) {
+                if item.at > self.archive[i].at {
+                    self.archive[i] = item;
+                    self.dirty = true;
+                }
+            } else {
+                added_archive.insert(item.page.url.clone());
+                positions.insert(item.page.url.clone(), self.archive.len());
+                self.archive.push(item);
+            }
+        }
+        self.archive.sort_by_key(|a| Reverse(a.at));
+        self.archive.truncate(MAX_ARCHIVE);
+        let count_archive = self.archive.iter().filter(|a| added_archive.contains(&a.page.url)).count();
+        self.dirty |= count_history > 0 || count_archive > 0;
+        [count_bookmarks, count_history, count_archive]
     }
 
     // ------------------------------------------------------------ bookmarks

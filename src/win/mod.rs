@@ -73,6 +73,7 @@ pub const UI_URL: &str = "https://browser.ui/chrome.html";
 pub const COMMAND_URL: &str = "https://browser.ui/command.html";
 pub const TOOLBAR_URL: &str = "https://browser.ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "https://browser.ui/newtab.html";
+pub const SETTINGS_URL: &str = "https://browser.ui/settings.html";
 pub const AGENT_URL: &str = "https://browser.ui/agent.html";
 /// Strip along the top edge that resizes the window. Webviews start below it, because
 /// the window only sees the mouse where no webview covers it.
@@ -313,6 +314,7 @@ pub fn run_window_actions(actions: Vec<WindowAction>) {
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(lparam)));
             },
             WindowAction::PickFolder => files::pick_folder(hwnd),
+            WindowAction::PickArc(kind) => files::pick_arc(hwnd, kind),
             WindowAction::OpenFile(path) => files::open(hwnd, &path),
             WindowAction::RevealFile(path) => files::reveal(&path),
         }
@@ -1407,7 +1409,8 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
                     }
                     let mut source = PWSTR::null();
                     args.Source(&mut source)?;
-                    if take_pwstr(source) == NEW_TAB_URL {
+                    let source = take_pwstr(source);
+                    if matches!(source.as_str(), NEW_TAB_URL | SETTINGS_URL) {
                         let msg = match text {
                             Some(t) => t,
                             None => {
@@ -1416,7 +1419,8 @@ unsafe fn register_tab_events(id: TabId, view: &ICoreWebView2) -> Result<()> {
                                 take_pwstr(json)
                             }
                         };
-                        browser::post(Event::NewTabMessage(id, msg));
+                        let event = if source == SETTINGS_URL { Event::SettingsMessage(id, msg) } else { Event::NewTabMessage(id, msg) };
+                        browser::post(event);
                     }
                 }
                 Ok(())
@@ -1637,6 +1641,7 @@ fn command_for_key(vk: VIRTUAL_KEY) -> Option<Command> {
         (true, false, false, VK_D) => ToggleBookmark,
         // The key left of Enter on US keyboards (backslash).
         (true, false, false, VK_OEM_5) => ToggleSplit,
+        (true, false, false, VK_OEM_COMMA) => Settings,
         (true, false, false, k) if (0x31..=0x38).contains(&k.0) => SelectTab((k.0 - 0x31) as usize),
         (true, false, false, k) if k.0 == 0x39 => SelectTab(usize::MAX),
         (false, false, true, k) if (0x31..=0x39).contains(&k.0) => SelectSpace((k.0 - 0x31) as usize),

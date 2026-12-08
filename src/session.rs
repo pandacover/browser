@@ -77,6 +77,8 @@ pub struct SavedSpace {
     pub active: Option<usize>,
     /// The profile its new tabs open in (16); None: the main profile.
     pub profile: Option<u32>,
+    /// The Arc space or export section that created this space.
+    pub arc_source: Option<String>,
 }
 
 /// A saved profile (16): a cookie jar and site storage of its own. Temporary profiles are
@@ -162,7 +164,10 @@ pub fn parse(text: &str) -> Option<Session> {
 
     let mut spaces: Vec<SavedSpace> = v["spaces"]
         .as_array()
-        .map(|a| a.iter().map(|sp| SavedSpace { name: s(&sp["name"]), color: s(&sp["color"]), active: index(&sp["active"]), profile: profile(&sp["profile"]) }).collect())
+        .map(|a| a.iter().map(|sp| SavedSpace {
+            name: s(&sp["name"]), color: s(&sp["color"]), active: index(&sp["active"]), profile: profile(&sp["profile"]),
+            arc_source: sp["arcSource"].as_str().map(str::to_string),
+        }).collect())
         .unwrap_or_default();
     if spaces.is_empty() {
         // Version 1: one space, whose active tab was "active".
@@ -218,8 +223,8 @@ pub fn parse(text: &str) -> Option<Session> {
     })
 }
 
-pub fn save(json: &str) {
-    write_atomic(&session_path(), json);
+pub fn save(json: &str) -> std::io::Result<()> {
+    try_write_atomic(&session_path(), json)
 }
 
 /// The agent's settings (no secrets: those are in the system's credential store).
@@ -262,11 +267,12 @@ pub fn load_library() -> Library {
     std::fs::read_to_string(library_path()).map(|t| Library::from_json(&t)).unwrap_or_default()
 }
 
-pub fn save_library(library: &mut Library) {
+pub fn save_library(library: &mut Library) -> std::io::Result<()> {
     if library.dirty {
-        write_atomic(&library_path(), &library.to_json());
+        try_write_atomic(&library_path(), library.to_json())?;
         library.dirty = false;
     }
+    Ok(())
 }
 
 /// The user's site notes (05), one Markdown file each.
@@ -301,13 +307,16 @@ pub fn delete_skill_file(file: &str) {
 /// The profile folder is made if needed (WebView2 makes it on Windows; WebKit keeps its own
 /// data elsewhere, so on macOS nothing else does).
 pub fn write_atomic(path: &Path, text: impl AsRef<[u8]>) {
+    let _ = try_write_atomic(path, text);
+}
+
+pub fn try_write_atomic(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, text.as_ref()).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    std::fs::write(&tmp, text.as_ref())?;
+    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]

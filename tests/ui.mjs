@@ -441,11 +441,11 @@ await check("top row: sidebar button 10 px in, the space centred, both centred i
   eq(await sent(ui), [{ cmd: "toggleSidebar" }]);
 });
 
-await check("the space menu opens on a left click: spaces with Alt+N, colour, rename, new, delete", async () => {
+await check("the space menu opens on a left click with space actions and Settings", async () => {
   await ui.click("#space-selector");
   const items = await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].map((b) =>
     [b.querySelector(".menu-label").textContent, b.querySelector(".menu-hint")?.textContent || "", b.getAttribute("aria-checked")]));
-  eq(items, [["Home", "Alt 1", "true"], ["Work", "Alt 2", "false"], ["Rename space", "", null], ["New space", "", null], ["Delete space", "", null]]);
+  eq(items, [["Home", "Alt 1", "true"], ["Work", "Alt 2", "false"], ["Rename space", "", null], ["New space", "", null], ["Delete space", "", null], ["Settings…", "Ctrl ,", null]]);
   eq(await ui.evaluate(() => document.querySelectorAll("#menu .swatch").length), 8);
   eq(await ui.evaluate(() => document.querySelector("#space-selector").getAttribute("aria-expanded")), "true");
   const sel = await rect(ui, "#space-selector");
@@ -1017,6 +1017,46 @@ await check("updates: manual check, download progress and a confirmed restart", 
   eq(await ui.locator("#update-label").textContent(), "Restarting…");
   await ui.click("#updates-close");
   await deliver(ui, baseState);
+});
+
+await check("Settings opens from the sidebar and uses the update and Arc import commands", async () => {
+  await ui.click("#space-selector");
+  await clickMenu("Settings…");
+  eq(await lastSent(ui, "openBrowserSettings"), { cmd: "openBrowserSettings" });
+
+  const settings = await newPage("settings.html", 460, 720);
+  const shell = { type: "browserSettings", sidebarDocked: true, importBusy: false };
+  const base = { current: "0.3.0", next: "0.3.1", canInstall: true };
+  const show = (status, update = {}, assignments = {}) =>
+    deliver(settings, { ...shell, ...assignments, update: { ...base, ...update, status } });
+  eq(await lastSent(settings, "ready"), { cmd: "ready" });
+  await show("idle");
+  eq(await settings.locator("#sidebar").getAttribute("aria-checked"), "true");
+  await settings.getByRole("button", { name: "Check for updates" }).click();
+  eq(await lastSent(settings, "checkUpdate"), { cmd: "checkUpdate" });
+  await show("available", { canInstall: false });
+  eq(await settings.getByRole("link", { name: "View release" }).isVisible(), true);
+  await show("available");
+  await settings.getByRole("button", { name: "Download update" }).click();
+  eq(await lastSent(settings, "downloadUpdate"), { cmd: "downloadUpdate" });
+  await show("ready");
+  await settings.getByRole("button", { name: "Restart to update" }).click();
+  await settings.getByRole("button", { name: "Cancel" }).click();
+  eq(await lastSent(settings, "restartForUpdate"), undefined);
+  await settings.getByRole("button", { name: "Restart to update" }).click();
+  await settings.getByRole("button", { name: "Restart", exact: true }).click();
+  await settings.waitForFunction(() => window.__sent.some((m) => m.cmd === "restartForUpdate"));
+  await settings.getByRole("button", { name: "Import from this computer" }).click();
+  eq(await lastSent(settings, "importInstalledArc"), { cmd: "importInstalledArc" });
+  await show("ready", {}, { importBusy: true, arcStatus: "Reading Arc data…" });
+  eq(await settings.getByRole("button", { name: "Import password CSV…" }).isDisabled(), true);
+  await show("ready", {}, { arcStatus: "Imported 2 spaces.", passwordStatus: "Imported 3 sign-ins." });
+  eq(await settings.locator("#arc-status").textContent(), "Imported 2 spaces.");
+  await settings.getByRole("button", { name: "Import password CSV…" }).click();
+  eq(await lastSent(settings, "choosePasswords"), { cmd: "choosePasswords" });
+  eq(await settings.locator("#password-status").textContent(), "Imported 3 sign-ins.");
+  eq(await settings.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await settings.close();
 });
 
 // ------------------------------------------------------------------ card toolbar

@@ -26,7 +26,24 @@ Windows setup is unsigned. The Mac bundle is ad-hoc signed and isn’t notarized
 
 Installed copies check for updates in the background. When the sidebar offers a new version,
 click it to download. Once it’s ready, choose **Restart to update** or quit normally to install
-it. The space selector’s **Updates…** menu shows the current version and lets you check manually.
+it. Open **Settings** from the space selector (Ctrl+, on Windows or ⌘, on macOS) and select
+**Check for updates** to check manually. Portable and development builds can check the release
+feed and open the release page. Installed builds can also download and install updates in place.
+
+### Import from Arc
+
+Open **Settings → Import from Arc → Import from this computer** to copy supported data from
+Arc's local profile. You can also select an Arc backup folder, its `StorableSidebar.json`, or
+`Arc Data Export.md` from Arc's **Settings → Advanced → Export Data**. Spaces and tabs open
+in Browser's sidebar. Import brings over folder contents as individual tabs, puts Favorites
+in a separate space, and keeps Markdown links pinned. Local profiles also bring over archived
+tabs, bookmarks and browsing history within Browser's normal 90-day history window.
+
+In Arc, open `arc://password-manager/settings` and export your passwords to CSV. Select
+**Import password CSV…** in Browser to save supported HTTPS passwords to the encrypted
+sign-in vault. **Manage sign-ins** opens the vault. Delete the CSV once you've verified the
+import. Sites require a fresh sign-in. Cookies, passkeys, extensions, and Arc-specific
+items such as Easels or Boosts stay in Arc.
 
 ```powershell
 cargo run                                # restores your last session (or opens a new tab)
@@ -456,6 +473,7 @@ bookmarks and session. What's different:
 | F5, Ctrl+R | ⌘R | Reload |
 | Alt+Left / Alt+Right | ⌘[ / ⌘] | Back / forward |
 | Ctrl+S | ⌘S | Hide / show the sidebar |
+| Ctrl+, | ⌘, | Open Settings |
 | Ctrl+J | ⌘J | Open / close the agent panel |
 | Esc | Esc | While the agent works: stop it (or answer "no" to its question) |
 | Ctrl+Enter | ⌘Enter | In the agent's message box while it works: Send now |
@@ -523,8 +541,8 @@ fullscreen checks (they take focus and briefly cover the screen).
   has no DevTools protocol here). Sign in with ChatGPT has been tested live (`live_` tests:
   every listed model, tool calls and screenshots, token refresh); the Anthropic API and an
   OpenAI key haven't, and the tools haven't run in a live window yet.
-- Settings page, downloads panel (WebView2's built-in download popup works), a list for managing
-  bookmarks (for now: search for one, open it, press Ctrl+D), importing from other browsers.
+- Downloads panel (WebView2's built-in download popup works) and a list for managing
+  bookmarks (for now: search for one, open it, press Ctrl+D).
 - Arc extras not done: folders, favorites (tiles shared by all spaces), a separate profile
   (logins) per space, more than two tabs in a split, dragging the split's divider, tinting the
   window in the space's color.

@@ -29,6 +29,7 @@
 //! event synchronously.
 
 mod agent_run;
+mod arc_import;
 mod files;
 mod context;
 mod entry;
@@ -36,10 +37,12 @@ mod outside;
 mod page_kind;
 mod profiles;
 mod profiles_run;
+mod settings;
 mod tools;
 mod voice_run;
 
 pub use profiles::{ProfileId, Store, Support};
+pub(crate) use arc_import::Picker as ArcPicker;
 pub(crate) use profiles::prefer_profile;
 pub use voice_run::VoiceInput;
 
@@ -60,7 +63,7 @@ use crate::{
     actions::SPACE_COLORS,
     agent::{files::DownloadState, worker::WorkerEvent},
     library::{Library, Page},
-    platform::{self, AGENT_URL, COMMAND_URL, Host, NEW_TAB_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
+    platform::{self, AGENT_URL, COMMAND_URL, Host, NEW_TAB_URL, SETTINGS_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
     session,
     theme::{Palette, Rgb},
     update::{self, Updater},
@@ -264,6 +267,9 @@ pub enum Event {
     Script(u64, Result<String, String>),
     /// The new tab page in this tab asked for something ("ask" the agent, "go" somewhere).
     NewTabMessage(TabId, String),
+    SettingsMessage(TabId, String),
+    ArcPicked(ArcPicker, Option<PathBuf>),
+    ArcImported(arc_import::Report),
     /// `ui/page-entry.js` in a web page posted this (after ENTRY_MESSAGE): untrusted.
     PageEntry(TabId, String),
     /// The page's selection, for Ask (Ctrl+Shift+J), as JSON.
@@ -321,6 +327,7 @@ impl Surface {
 #[derive(Clone, Copy, Debug)]
 pub enum Command {
     NewTab,
+    Settings,
     CloseTab,
     ReopenClosedTab,
     /// Ctrl+L: the command bar, editing the current page's address.
@@ -361,6 +368,7 @@ pub enum WindowAction {
     /// Ask the user for a folder to share with the agent (the system's folder picker, a modal
     /// loop); `Event::FolderPicked` follows.
     PickFolder,
+    PickArc(ArcPicker),
     /// Open a file with its app, or show it in its folder (the agent's outputs and downloads).
     OpenFile(PathBuf),
     RevealFile(PathBuf),
@@ -481,7 +489,10 @@ fn session_value(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space: Sp
         .collect();
     let spaces_json: Vec<Value> = spaces
         .iter()
-        .map(|s| json!({ "name": s.name, "color": s.color, "active": s.active.and_then(tab_index), "profile": profiles.existing(s.profile) }))
+        .map(|s| json!({
+            "name": s.name, "color": s.color, "active": s.active.and_then(tab_index),
+            "profile": profiles.existing(s.profile), "arcSource": s.arc_source,
+        }))
         .collect();
     let split_pair = split.and_then(|s| Some([tab_index(s.left)?, tab_index(s.right)?]));
     let (saved_profiles, next) = profiles.to_saved();
@@ -542,6 +553,7 @@ pub fn drain_events() {
     if let Ok(mut updates) = UPDATE_QUEUE.lock() {
         QUEUE.with(|q| q.borrow_mut().extend(updates.drain(..).map(Event::Update)));
     }
+    settings::drain_imports();
     let heard = crate::voice::drain();
     if !heard.is_empty() {
         QUEUE.with(|q| q.borrow_mut().extend(heard.into_iter().map(|r| Event::Voice(VoiceInput::Report(r)))));
@@ -606,6 +618,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         ui_ready: false,
         ui_dirty: true,
         updater: Updater::new(),
+        settings: settings::State::default(),
         command: None,
         command_ready: false,
         command_open: false,
@@ -701,8 +714,8 @@ pub fn shutdown() {
     BROWSER.with(|b| {
         if let Ok(mut guard) = b.try_borrow_mut() {
             if let Some(mut browser) = guard.take() {
-                browser.save_session();
-                session::save_library(&mut browser.library);
+                let _ = browser.save_session();
+                let _ = session::save_library(&mut browser.library);
                 browser.agent.save_chats(true);
                 browser.agent.shutdown();
                 browser.updater.apply(false);
@@ -839,6 +852,7 @@ struct Space {
     active: Option<TabId>,
     /// The profile its new tabs open in (16). None: the main profile.
     profile: Option<ProfileId>,
+    arc_source: Option<String>,
 }
 
 /// Two tabs side by side. It shows whenever one of them is the active tab.
@@ -897,6 +911,7 @@ pub struct Browser {
     ui_ready: bool,
     ui_dirty: bool,
     updater: Updater,
+    settings: settings::State,
     /// The command bar (Ctrl+T / Ctrl+L), a separate webview floating over the page.
     command: Option<View>,
     command_ready: bool,
@@ -1020,6 +1035,9 @@ impl Browser {
             Event::UiMessage(surface @ (Surface::Agent | Surface::AgentDock), msg) => self.on_agent_message(surface, &msg),
             Event::Script(req, result) => self.on_script(req, result),
             Event::NewTabMessage(id, msg) => self.on_new_tab_message(id, &msg),
+            Event::SettingsMessage(id, msg) => self.on_settings_message(id, &msg),
+            Event::ArcPicked(picker, path) => self.on_arc_picked(picker, path),
+            Event::ArcImported(report) => self.on_arc_imported(report),
             Event::PageEntry(id, msg) => self.on_page_entry(id, &msg),
             Event::PageSelection(id, json) => self.on_page_selection(id, &json),
             Event::ContextAsk(id, what) => self.on_context_ask(id, &what),
@@ -1027,6 +1045,7 @@ impl Browser {
             Event::Update(event) => {
                 self.updater.receive(event);
                 self.ui_dirty = true;
+                self.send_settings();
             }
             Event::Download(d) => self.on_download(d),
             Event::FolderPicked(path) => self.on_folder_picked(path),
@@ -1265,15 +1284,8 @@ impl Browser {
             "clearToday" => self.clear_today(),
             "toggleBookmark" => self.run(Command::ToggleBookmark),
             "openArchive" => self.open_command_bar(CommandMode::Archive),
-            "checkUpdate" | "downloadUpdate" | "restartForUpdate" => {
-                match msg["cmd"].as_str().unwrap_or_default() {
-                    "checkUpdate" => self.updater.check(true),
-                    "downloadUpdate" => self.updater.download(),
-                    _ if self.updater.apply(true) => self.window_action(WindowAction::Close),
-                    _ => {}
-                }
-                self.ui_dirty = true;
-            }
+            "openBrowserSettings" => self.run(Command::Settings),
+            "checkUpdate" | "downloadUpdate" | "restartForUpdate" => self.on_update_command(msg["cmd"].as_str().unwrap_or_default()),
             "switchSpace" => {
                 if let Some(space) = msg["space"].as_u64() {
                     self.switch_space(space as SpaceId);
@@ -1824,7 +1836,7 @@ impl Browser {
             Some(i) => i + 1,
             None => self.tabs.iter().position(|t| t.space == space && t.pin.is_none()).unwrap_or(self.tabs.len()),
         };
-        let background = if url == NEW_TAB_URL { self.palette.page } else { WHITE };
+        let background = if url.starts_with(UI_ORIGIN) { self.palette.page } else { WHITE };
         let id = self.add_tab(url, String::new(), String::new(), false);
         let mut tab = self.tabs.pop().expect("just added");
         tab.loading = true;
@@ -1862,6 +1874,7 @@ impl Browser {
             if let Some(sp) = self.space_mut(space) {
                 sp.active = saved.active.map(|i| ids[i]);
                 sp.profile = saved.profile;
+                sp.arc_source = saved.arc_source.clone();
             }
         }
         self.split = s.split.map(|(l, r)| Split { left: ids[l], right: ids[r] });
@@ -2358,7 +2371,7 @@ impl Browser {
             name => name.chars().take(MAX_SPACE_NAME).collect(),
         };
         let color = if SPACE_COLORS.contains(&color.as_str()) { color } else { SPACE_COLORS[n % SPACE_COLORS.len()].to_string() };
-        self.spaces.push(Space { id, name, color, active: None, profile: None });
+        self.spaces.push(Space { id, name, color, active: None, profile: None, arc_source: None });
         if n == 0 {
             self.space = id;
         }
@@ -2632,6 +2645,7 @@ impl Browser {
                 }
             }
             Command::EditAddress => self.open_command_bar(CommandMode::Current),
+            Command::Settings => self.open_settings(),
             // These go through the current space's tabs, in sidebar order.
             Command::NextTab | Command::PrevTab => {
                 let order = self.space_order(self.space);
@@ -2883,6 +2897,7 @@ impl Browser {
 
     /// Change where the sidebar is, sliding it if it has to come in or go out.
     fn set_sidebar(&mut self, docked: bool, peek: bool) {
+        let docked_changed = self.sidebar_docked != docked;
         let was_out = match self.slide {
             Some(s) => s.showing,
             None => self.sidebar_docked || self.peek,
@@ -2910,6 +2925,9 @@ impl Browser {
         }
         self.layout();
         self.ui_dirty = true;
+        if docked_changed {
+            self.send_settings();
+        }
     }
 
     /// One frame of the slide, paced by the screen so it moves on every refresh.
@@ -3146,10 +3164,10 @@ impl Browser {
                     self.archived_flash = None;
                     self.ui_dirty = true;
                 }
-                self.save_session();
+                let _ = self.save_session();
                 self.agent.save_chats(false);
                 if self.library.dirty && self.library_saved_at.elapsed() >= LIBRARY_SAVE_EVERY {
-                    session::save_library(&mut self.library);
+                    let _ = session::save_library(&mut self.library);
                     self.library_saved_at = Instant::now();
                 }
             }
@@ -3287,12 +3305,13 @@ impl Browser {
         v.to_string()
     }
 
-    fn save_session(&mut self) {
+    fn save_session(&mut self) -> std::io::Result<()> {
         let json = self.session_json();
         if json != self.saved_session {
-            session::save(&json);
+            session::save(&json)?;
             self.saved_session = json;
         }
+        Ok(())
     }
 
     fn close_all(self) {
@@ -3402,7 +3421,7 @@ mod tests {
     }
 
     fn space(id: u32, active: Option<TabId>, profile: Option<u32>) -> Space {
-        Space { id, name: format!("S{id}"), color: "#5b6cf0".into(), active, profile }
+        Space { id, name: format!("S{id}"), color: "#5b6cf0".into(), active, profile, arc_source: None }
     }
 
     #[test]
