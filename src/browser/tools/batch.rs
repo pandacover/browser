@@ -360,8 +360,8 @@ impl Browser {
             Stage::Locate => self.batch_touch(b, v),
             Stage::VerifyTouch { name, input, loc, step } => {
                 if !super::touch_verified_result(step, &v) {
-                    if let Some(op) = &self.agent.t.op {
-                        self.cancel_touch(op.tab, step);
+                    if self.agent.t.op.as_ref().is_some_and(|op| op.effect_dispatched) {
+                        return self.op_lost(&page_error(&v));
                     }
                     self.batch_touched(b, &json!({ "ok": false, "error": page_error(&v) }))
                 } else if matches!(step, super::TouchStep::BeforeHover | super::TouchStep::Dispatch)

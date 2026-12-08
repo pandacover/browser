@@ -1113,9 +1113,9 @@ impl Browser {
             }
             Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) | Stage::VerifyTouch { .. } | Stage::Upload(..) | Stage::Fill(_) | Stage::Capture { .. }
                 if now >= deadline => {
-                match self.agent.t.op.as_ref().map(|o| o.act.clone()) {
-                    Some(Act::Batch(_)) if matches!(stage, Stage::Touch(_)) => self.op_lost("The page didn't confirm this batch action."),
-                    Some(Act::Batch(b)) if !b.targets.is_empty() => self.batch_timeout(*b),
+                match &op.act {
+                    Act::Batch(_) if op.effect_dispatched => self.op_lost("The page didn't confirm this batch action."),
+                    Act::Batch(b) if !b.targets.is_empty() => self.batch_timeout((**b).clone()),
                     _ => self.op_lost("The page didn't respond in time."),
                 }
             }
@@ -1281,7 +1281,8 @@ impl Browser {
 
     pub(super) fn op_wait(&mut self, req: u64, stage: Stage) -> bool {
         if let Some(op) = self.agent.t.op.as_mut() {
-            op.effect_dispatched |= matches!(stage, Stage::Touch(_) | Stage::Upload(UploadStep::Set | UploadStep::Script, _))
+            op.effect_dispatched |= matches!(stage, Stage::Touch(_) | Stage::Upload(UploadStep::Set | UploadStep::Script, _)
+                | Stage::VerifyTouch { step: TouchStep::Pressed | TouchStep::Release, .. })
                 || matches!(&stage, Stage::Fill(fill) if fill.may_have_written());
             op.req = req;
             op.stage = stage;
@@ -1298,7 +1299,7 @@ impl Browser {
         if matches!(op.stage, Stage::Pointer(_)) {
             return self.pointer_result(result);
         }
-        let (stage, act, tab) = (op.stage.clone(), op.act.clone(), op.tab);
+        let (stage, act, tab, dispatched) = (op.stage.clone(), op.act.clone(), op.tab, op.effect_dispatched);
         if let Stage::Changes { summary, url, detail } = stage {
             // The action happened either way; a page that can't answer just says less.
             let v = result.map(|s| page_value(&s)).unwrap_or(Value::Null);
@@ -1316,7 +1317,8 @@ impl Browser {
         }
         let value: Value = match result {
             Ok(s) => page_value(&s),
-            Err(e) if matches!(&act, Act::Batch(_)) && matches!(stage, Stage::Touch(_)) => return self.op_lost(&format!("The page didn't confirm this batch action: {e}")),
+            Err(e) if matches!(&act, Act::Batch(_)) && dispatched =>
+                return self.op_lost(&format!("The page didn't confirm this batch action: {e}")),
             // A batch says what ran before the page failed.
             Err(e) if matches!(&act, Act::Batch(b) if !b.targets.is_empty()) => json!({ "ok": false, "error": format!("The page couldn't run that: {e}") }),
             // Hiding the overlay is only drawing: the screenshot goes ahead.
@@ -1434,7 +1436,7 @@ impl Browser {
             (Stage::Locate, Act::Touch { name, input, approved, relocated }) => self.touch_located(&name, &input, approved, relocated, value),
             (Stage::VerifyTouch { name, input, loc, step }, Act::Touch { .. }) => {
                 if !touch_verified_result(step, &value) {
-                    self.op_fail(&page_error(&value))
+                    self.op_lost(&page_error(&value))
                 } else {
                     self.touch_verified(&name, &input, loc, step)
                 }
@@ -1731,7 +1733,7 @@ impl Browser {
         false
     }
 
-    fn op_lost(&mut self, msg: &str) -> bool {
+    pub(in crate::browser) fn op_lost(&mut self, msg: &str) -> bool {
         if self.agent.t.op.as_ref().is_some_and(|op| op.effect_dispatched) {
             let op = self.agent.t.op.take().expect("checked above");
             self.release_pointer(&op);

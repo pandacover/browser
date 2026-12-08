@@ -321,7 +321,8 @@ pub(in crate::browser) struct Fill {
 
 impl Fill {
     pub(in crate::browser) fn may_have_written(&self) -> bool {
-        matches!(self.phase, Phase::Insert(_) | Phase::Script(_) | Phase::Click)
+        matches!(self.phase, Phase::Insert(_) | Phase::Script(_) | Phase::Click
+            | Phase::SubmitSent(SubmitMouse::Press | SubmitMouse::Release))
     }
 
     fn has(&self, f: Field) -> bool {
@@ -598,7 +599,9 @@ impl Browser {
             Phase::ConfirmSubmit(step) => {
                 let Some(tab) = self.agent.t.op.as_ref().map(|o| o.tab) else { return false };
                 if v["ok"] != true {
-                    self.cancel_fill_pointer(tab, &fill);
+                    if matches!(step, SubmitMouse::Release) {
+                        return self.op_lost(&page_error(&v));
+                    }
                     return self.fill_finish(fill, false, Some(page_error(&v)));
                 }
                 let Some(view) = self.tab(tab).and_then(|t| t.view.clone()) else { return self.op_fail("The tab isn't loaded.") };
@@ -615,8 +618,8 @@ impl Browser {
             }
             Phase::SubmitSent(step) => {
                 if let Err(error) = result {
-                    if let Some(tab) = self.agent.t.op.as_ref().map(|o| o.tab) {
-                        self.cancel_fill_pointer(tab, &fill);
+                    if matches!(step, SubmitMouse::Press | SubmitMouse::Release) {
+                        return self.op_lost(&error);
                     }
                     return self.fill_finish(fill, false, Some(error));
                 }

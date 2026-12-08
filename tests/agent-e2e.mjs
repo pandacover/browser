@@ -114,6 +114,21 @@ const fixtures = createServer(async (request, reply) => {
         responseTool("budget-" + index, "search_bookmarks", { query: "fixture-" + index })));
       return;
     }
+    if (input.includes("Exercise a changing control")) {
+      const read = body.input.find((item) => item.type === "function_call_output" && item.call_id === "changing-read");
+      const click = body.input.find((item) => item.type === "function_call_output" && item.call_id === "changing-click");
+      if (click) {
+        assert.match(click.output, /unknown/i);
+        complete(reply, body.model, [{ type: "message", content: [{ type: "output_text", text: "The action needs review." }] }]);
+      } else if (read) {
+        const ref = read.output.match(/(e\d+) button [^\n]*Send confirmation/)?.[1];
+        assert.ok(ref);
+        complete(reply, body.model, [responseTool("changing-click", "click", { ref })]);
+      } else {
+        complete(reply, body.model, [responseTool("changing-read", "read_page", {})]);
+      }
+      return;
+    }
     if (input.includes("Exercise a stalled request")) {
       reply.on("close", () => { stalledClosed = true; });
       sendEvents(reply, [{ type: "response.created", response: { model: body.model } }], false);
@@ -220,6 +235,20 @@ try {
     assert.equal(request.body.output_config.effort, requests[0].body.output_config.effort);
   }
   console.log("ok   native page read, sensitive approval, provider pinning, and one confirmed action");
+
+  await page.eval(`document.querySelector('button').addEventListener('mousedown', event => {
+    event.currentTarget.dataset.pressed = '1';
+    event.currentTarget.textContent = 'Another local action';
+  }, { once: true }); true`);
+  await send("newTask");
+  await send("send", { text: "Exercise a changing control" });
+  const changing = await waitFor("approval for the changing control", async () => (await state()).ask);
+  await send("approve", { id: changing.id, answer: "once" });
+  const partial = await awaitTask("partial");
+  assert.equal(partial.runOutcome.unknownEffects, 1);
+  assert.equal(await page.eval("document.querySelector('button').dataset.pressed"), "1");
+  assert.equal(await page.eval("Number(document.querySelector('button').dataset.count)"), 1);
+  console.log("ok   a control that changes after press keeps a partial outcome and is never clicked");
 
   await send("newTask");
   await send("send", { text: "Exercise a refusal" });

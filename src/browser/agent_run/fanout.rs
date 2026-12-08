@@ -24,7 +24,6 @@ use super::{
 };
 use crate::{
     agent::{
-        RowKind,
         fanout::{self, Fanout, Role},
         policy::{self, Approval, Decision},
         research,
@@ -468,7 +467,7 @@ mod tests {
     use super::*;
     use crate::{
         agent::{
-            Chat, Row, chats,
+            Chat, Row, RowKind, chats,
             fanout::{Request, Item},
             types::Provider,
         },
