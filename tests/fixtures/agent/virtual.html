@@ -14,17 +14,22 @@
   // only 100 exist until the list is scrolled to its end once.
   const feed = document.getElementById("feed"), pad = document.getElementById("pad");
   let total = 100;
+  const recycle = new URLSearchParams(location.search).has("recycle");
   function draw() {
     pad.style.height = total * 30 + "px";
     const first = Math.floor(feed.scrollTop / 30);
     const nodes = [];
     for (let i = first; i < Math.min(total, first + 20); i++) {
-      const a = document.createElement("article");
+      const a = recycle && pad.children[i - first] || document.createElement("article");
       a.className = "item"; a.style.top = i * 30 + "px";
-      a.innerHTML = `Item ${i + 1} <button>Open</button>`;
+      if (!a.firstChild) a.innerHTML = `Item ${i + 1} <button>Open</button>`;
+      if (recycle) {
+        a.dataset.itemId = String(i + 1);
+        a.firstChild.data = i === 0 || i === 1 || i === 20 ? "Repeated item " : `Item ${i + 1} `;
+      }
       nodes.push(a);
     }
-    pad.replaceChildren(...nodes);
+    if (!recycle || pad.children.length !== nodes.length) pad.replaceChildren(...nodes);
   }
   feed.addEventListener("scroll", () => {
     draw();

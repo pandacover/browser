@@ -150,6 +150,7 @@ pub(super) enum Stage {
     Hide(Value),
     /// Acting on the target `locate` described.
     Touch(Value),
+    VerifyTouch { name: String, input: Value, loc: Value, step: TouchStep },
     Aim { until: Instant, name: String, input: Value, loc: Value },
     Pointer(Box<pointer::Gesture>),
     Capture { width: f64, height: f64 },
@@ -170,12 +171,22 @@ pub(super) enum Stage {
     Fill(Box<super::agent_run::sign_in::Fill>),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TouchStep {
+    BeforeHover,
+    Hovered,
+    Dispatch,
+    Pressed,
+    Release,
+}
+
 /// An upload's steps. Windows: the input's node through the DevTools protocol, then
 /// `DOM.setFileInputFiles`, then a check that the page has them. Elsewhere (or if that fails),
 /// the page script builds the files from their bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum UploadStep {
     Node,
+    Target,
     Set,
     Verify,
     Script,
@@ -1070,7 +1081,7 @@ impl Browser {
                 return true;
             }
             let (name, input, loc) = (name.clone(), input.clone(), loc.clone());
-            return self.touch_at_target(&name, &input, loc);
+            return self.verify_touch(&name, &input, loc);
         }
         let (tab_id, stage, deadline) = (op.tab, op.stage.clone(), op.deadline);
         let Some(tab) = self.tab(tab_id) else { return self.op_fail("The tab was closed.") };
@@ -1100,7 +1111,7 @@ impl Browser {
                 }
                 self.start_act()
             }
-            Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) | Stage::Upload(..) | Stage::Fill(_) | Stage::Capture { .. }
+            Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) | Stage::VerifyTouch { .. } | Stage::Upload(..) | Stage::Fill(_) | Stage::Capture { .. }
                 if now >= deadline => {
                 match self.agent.t.op.as_ref().map(|o| o.act.clone()) {
                     Some(Act::Batch(_)) if matches!(stage, Stage::Touch(_)) => self.op_lost("The page didn't confirm this batch action."),
@@ -1109,7 +1120,7 @@ impl Browser {
                 }
             }
             Stage::Aim { .. } | Stage::Pointer(_) => unreachable!("pointer advanced above"),
-            Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) | Stage::Upload(..) | Stage::Fill(_) | Stage::Capture { .. } => true,
+            Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) | Stage::VerifyTouch { .. } | Stage::Upload(..) | Stage::Fill(_) | Stage::Capture { .. } => true,
             // The action itself happened: without an answer, say what's known.
             Stage::Changes { summary, url, detail } => now < deadline || {
                 let text = self.changes_text(tab_id, &summary, &url, &Value::Null);
@@ -1187,9 +1198,10 @@ impl Browser {
                 }
                 self.op_script("find", args, Stage::Run)
             }
-            Act::ReadList { input, taking, .. } => {
-                let mut args = json!({ "limit": input["limit"].as_u64().unwrap_or(50).clamp(1, 100) });
-                for k in ["within", "from"] {
+            Act::ReadList { input, taking, rows, .. } => {
+                let limit = input["limit"].as_u64().unwrap_or(50).clamp(1, 100);
+                let mut args = json!({ "limit": limit.saturating_sub(rows.len() as u64).max(1) });
+                for k in ["within", "from", "session"] {
                     if !input[k].is_null() {
                         args[k] = input[k].clone();
                     }
@@ -1225,17 +1237,17 @@ impl Browser {
                 true
             }
             Act::Batch(b) => self.batch_go(*b),
-            Act::Upload { input, .. } => self.op_script("fileTarget", json!({ "ref": input["ref"] }), Stage::Locate),
+            Act::Upload { input, .. } => self.op_script("fileTarget", json!({ "ref": input["ref"], "dispatch": true }), Stage::Locate),
             Act::Download => self.download_tick(),
             Act::Fill { what, .. } => self.fill_start(what),
             Act::Touch { name, input, .. } => {
                 self.expect_agent_input(tab_id);
                 if name == "press_key" {
-                    self.op_script("focusEditable", json!({ "watch": true }), Stage::Locate)
+                    self.op_script("focusEditable", json!({ "watch": true, "dispatch": true }), Stage::Locate)
                 } else if name == "pointer" {
                     self.op_script("pointerLocate", json!({ "x": input["x"], "y": input["y"], "path": input["path"] }), Stage::Locate)
                 } else {
-                    self.op_script("locate", json!({ "ref": input["ref"], "watch": true }), Stage::Locate)
+                    self.op_script("locate", json!({ "ref": input["ref"], "watch": true, "dispatch": name }), Stage::Locate)
                 }
             }
         }
@@ -1352,8 +1364,10 @@ impl Browser {
             (Stage::Locate, Act::ReadList { .. }) => {
                 // Scrolled: give the list a moment to load, then take what's new.
                 if let Some(op) = self.agent.t.op.as_mut() {
-                    if let Act::ReadList { taking, .. } = &mut op.act {
+                    if let Act::ReadList { input, taking, .. } = &mut op.act {
                         *taking = true;
+                        input["session"] = value["session"].clone();
+                        input["scrolled"] = value["scrolled"].clone();
                     }
                     op.stage = Stage::Sleep(Instant::now() + LIST_SETTLE);
                 }
@@ -1380,7 +1394,7 @@ impl Browser {
                 rows.truncate(limit);
                 let list = if value["list"].is_object() { value["list"].clone() } else { list };
                 let bottom = list["atBottom"] == true;
-                if fresh > 0 && rows.len() < limit && !bottom && round + 1 < LIST_ROUNDS {
+                if (fresh > 0 || input["scrolled"] == true) && rows.len() < limit && !bottom && round + 1 < LIST_ROUNDS {
                     if let Some(op) = self.agent.t.op.as_mut() {
                         op.act = Act::ReadList { input, round: round + 1, taking: false, rows, list };
                     }
@@ -1418,6 +1432,13 @@ impl Browser {
             }
             (Stage::Locate, Act::Upload { files, approved, .. }) => self.upload_located(files, approved, value),
             (Stage::Locate, Act::Touch { name, input, approved, relocated }) => self.touch_located(&name, &input, approved, relocated, value),
+            (Stage::VerifyTouch { name, input, loc, step }, Act::Touch { .. }) => {
+                if !touch_verified_result(step, &value) {
+                    self.op_fail(&page_error(&value))
+                } else {
+                    self.touch_verified(&name, &input, loc, step)
+                }
+            }
             (Stage::Touch(loc), Act::Touch { name, input, .. }) => self.touch_done(&name, &input, &loc, &value),
             (stage, _) => {
                 if let Some(op) = self.agent.t.op.as_mut() {
@@ -1485,7 +1506,52 @@ impl Browser {
             self.aim_cursor(tab, x, y);
             return true;
         }
-        self.touch_at_target(name, input, loc)
+        self.verify_touch(name, input, loc)
+    }
+
+    fn verify_touch(&mut self, name: &str, input: &Value, loc: Value) -> bool {
+        let step = if cfg!(windows) && matches!(name, "click" | "check" | "uncheck") { TouchStep::BeforeHover } else { TouchStep::Dispatch };
+        let args = json!({ "dispatch": loc["dispatch"], "native": cfg!(windows) });
+        self.op_eval(&self.live_page_call("verifyDispatch", &args), Stage::VerifyTouch { name: name.into(), input: input.clone(), loc, step })
+    }
+
+    fn touch_verified(&mut self, name: &str, input: &Value, loc: Value, step: TouchStep) -> bool {
+        match step {
+            TouchStep::BeforeHover => {
+                let Some(view) = self.agent.t.op.as_ref().and_then(|op| self.tab(op.tab)).and_then(|t| t.view.clone()) else {
+                    return self.op_fail("The tab isn't loaded.");
+                };
+                let req = self.agent.next_request();
+                let moved = json!({ "type": "mouseMoved", "x": loc["x"], "y": loc["y"] });
+                view.cdp("Input.dispatchMouseEvent", &moved.to_string(), req);
+                self.op_wait(req, Stage::VerifyTouch { name: name.into(), input: input.clone(), loc, step: TouchStep::Hovered })
+            }
+            TouchStep::Hovered | TouchStep::Pressed => {
+                let args = json!({ "dispatch": loc["dispatch"], "native": true });
+                let step = if matches!(step, TouchStep::Pressed) { TouchStep::Release } else { TouchStep::Dispatch };
+                self.op_eval(&self.live_page_call("verifyDispatch", &args),
+                    Stage::VerifyTouch { name: name.into(), input: input.clone(), loc, step })
+            }
+            TouchStep::Dispatch => self.touch_at_target(name, input, loc),
+            TouchStep::Release => {
+                let Some(view) = self.agent.t.op.as_ref().and_then(|op| self.tab(op.tab)).and_then(|t| t.view.clone()) else {
+                    return self.op_fail("The tab isn't loaded.");
+                };
+                let req = self.agent.next_request();
+                let release = json!({ "type": "mouseReleased", "x": loc["x"], "y": loc["y"], "button": "left", "clickCount": 1 });
+                view.cdp("Input.dispatchMouseEvent", &release.to_string(), req);
+                self.op_wait(req, Stage::Touch(loc))
+            }
+        }
+    }
+
+    fn cancel_touch(&self, tab: TabId, step: TouchStep) {
+        if matches!(step, TouchStep::Pressed | TouchStep::Release) {
+            if let Some(view) = self.tab(tab).and_then(|t| t.view.as_ref()) {
+                let release = json!({ "type": "mouseReleased", "x": -1, "y": -1, "button": "left", "clickCount": 0 });
+                view.cdp("Input.dispatchMouseEvent", &release.to_string(), 0);
+            }
+        }
     }
 
     fn touch_at_target(&mut self, name: &str, input: &Value, loc: Value) -> bool {
@@ -1496,25 +1562,18 @@ impl Browser {
         // {ref}, or a batch step's {ref, control}, plus what the act needs.
         let with = |extra: Value| {
             let mut args = batch::ref_args(&input["ref"]);
+            args["dispatch"] = loc["dispatch"].clone();
             for (k, v) in extra.as_object().into_iter().flatten() {
                 args[k] = v.clone();
             }
             args
         };
-        // Trusted input from here on is the agent's, not the user's (a batch's steps come here
-        // without going through start_act).
-        if let Some(tab) = self.agent.t.op.as_ref().map(|op| op.tab) {
-            self.expect_agent_input(tab);
-        }
         match name {
             "click" | "check" | "uncheck" => {
-                let mouse = |kind: &str| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }).to_string();
+                let down = json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 });
                 let req = self.agent.next_request();
-                let moved = json!({ "type": "mouseMoved", "x": x, "y": y }).to_string();
-                if view.cdp("Input.dispatchMouseEvent", &moved, 0) {
-                    view.cdp("Input.dispatchMouseEvent", &mouse("mousePressed"), 0);
-                    view.cdp("Input.dispatchMouseEvent", &mouse("mouseReleased"), req);
-                    self.op_wait(req, Stage::Touch(loc))
+                if view.cdp("Input.dispatchMouseEvent", &down.to_string(), req) {
+                    self.op_wait(req, Stage::VerifyTouch { name: name.into(), input: input.clone(), loc, step: TouchStep::Pressed })
                 } else if name == "click" {
                     self.op_script("click", with(json!({})), Stage::Touch(loc))
                 } else {
@@ -1538,10 +1597,10 @@ impl Browser {
                             view.cdp("Input.dispatchKeyEvent", &up.to_string(), req);
                             self.op_wait(req, Stage::Touch(loc))
                         } else {
-                            self.op_script("press", json!({ "key": key }), Stage::Touch(loc))
+                            self.op_script("press", json!({ "key": key, "dispatch": loc["dispatch"] }), Stage::Touch(loc))
                         }
                     }
-                    None => self.op_script("press", json!({ "key": key }), Stage::Touch(loc)),
+                    None => self.op_script("press", json!({ "key": key, "dispatch": loc["dispatch"] }), Stage::Touch(loc)),
                 }
             }
         }
@@ -1688,7 +1747,7 @@ impl Browser {
             self.release_pointer(&op);
             match (&op.stage, &op.act) {
                 // The cursor shows the failed action briefly.
-                (Stage::Touch(_), _) => self.page_eval(op.tab, "cursorDone", json!({ "ok": false })),
+                (Stage::Touch(_) | Stage::VerifyTouch { .. }, _) => self.page_eval(op.tab, "cursorDone", json!({ "ok": false })),
                 (_, Act::Screenshot) => self.page_eval(op.tab, "overlayRestore", json!({})),
                 _ => {}
             }
@@ -1945,6 +2004,15 @@ impl Browser {
 /// The answer for a click or typing: the page rules' (`check_page`), with the typing rule's
 /// question first. `approved` is the question the user just said yes to, so it doesn't come
 /// back; one said yes to before is remembered by the rule itself (a granted site, allowed text).
+fn touch_verified_result(step: TouchStep, value: &Value) -> bool {
+    if matches!(step, TouchStep::Hovered | TouchStep::Pressed) {
+        // DevTools acknowledges a mouse message without the page script's `ok` field.
+        value["ok"] != false
+    } else {
+        value["ok"] == true
+    }
+}
+
 fn touch_decision(page: Decision, typing: Decision, approved: Option<&Approval>) -> Decision {
     match (page, typing) {
         (Decision::Deny(m), _) => Decision::Deny(m),

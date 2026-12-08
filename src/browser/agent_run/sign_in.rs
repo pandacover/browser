@@ -283,13 +283,23 @@ struct Slot {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::browser) enum Phase {
     Focus(usize),
+    ConfirmFocus(usize),
     Insert(usize),
     Verify(usize),
     Script(usize),
     /// Finding the submit button again.
     Locate,
+    ConfirmSubmit(SubmitMouse),
+    SubmitSent(SubmitMouse),
     /// The submit click went out.
     Click,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::browser) enum SubmitMouse {
+    Hover,
+    Press,
+    Release,
 }
 
 /// A fill under way. Nothing secret: which entry, which fields, how far.
@@ -304,6 +314,8 @@ pub(in crate::browser) struct Fill {
     submit: Option<String>,
     filled: Vec<&'static str>,
     token: String,
+    dispatch: Value,
+    submit_point: Value,
     pub(in crate::browser) phase: Phase,
 }
 
@@ -319,9 +331,9 @@ impl Fill {
 
 /// The page script call that fills a value: `fillSecret({ref, value})`. The value is only ever
 /// in strings wiped when dropped.
-fn secret_args(r: &str, value: &str) -> Zeroizing<String> {
+fn secret_args(r: &str, value: &str, dispatch: &Value) -> Zeroizing<String> {
     let v = Zeroizing::new(serde_json::to_string(value).unwrap_or_default());
-    Zeroizing::new(format!("{{\"ref\":{},\"value\":{}}}", json!(r), *v))
+    Zeroizing::new(format!("{{\"ref\":{},\"value\":{},\"dispatch\":{dispatch}}}", json!(r), *v))
 }
 
 /// DevTools' `Input.insertText` parameters for a value.
@@ -479,7 +491,8 @@ impl Browser {
         if let Some(row) = self.agent.t.op.as_ref().map(|o| o.row) {
             self.agent.set_row_text(row, row_text);
         }
-        let fill = Fill { what, entry: id, origin, account, slots, submit, filled: Vec::new(), token: String::new(), phase: Phase::Focus(0) };
+        let fill = Fill { what, entry: id, origin, account, slots, submit, filled: Vec::new(), token: String::new(),
+            dispatch: Value::Null, submit_point: Value::Null, phase: Phase::Focus(0) };
         self.fill_step(fill)
     }
 
@@ -490,20 +503,23 @@ impl Browser {
         let Some(view) = view else { return self.op_fail("The tab isn't loaded.") };
         let slot = |i: usize| fill.slots[i].clone();
         // Before anything goes into the page: it's still the site the entry was matched to.
-        if matches!(fill.phase, Phase::Focus(_) | Phase::Insert(_) | Phase::Script(_)) && vault::page_origin(&url).as_deref() != Some(fill.origin.as_str()) {
+        if matches!(fill.phase, Phase::Focus(_) | Phase::ConfirmFocus(_) | Phase::Insert(_) | Phase::Script(_)) &&
+            vault::page_origin(&url).as_deref() != Some(fill.origin.as_str()) {
             return self.fill_stopped(&fill, "The page went to another address before the sign-in was filled; nothing more was filled. Read the page, then call sign_in again if it still asks.");
         }
         match fill.phase {
             Phase::Focus(i) => {
                 self.expect_agent_input(tab);
                 self.page_eval(tab, "cursor", json!({ "ref": slot(i).r }));
-                self.op_script("focusField", json!({ "ref": slot(i).r }), Stage::Fill(Box::new(fill)))
+                self.op_script("focusField", json!({ "ref": slot(i).r, "dispatch": true }), Stage::Fill(Box::new(fill)))
+            }
+            Phase::ConfirmFocus(_) | Phase::ConfirmSubmit(_) => {
+                self.op_script("verifyDispatch", json!({ "dispatch": fill.dispatch, "native": cfg!(windows) }), Stage::Fill(Box::new(fill)))
             }
             Phase::Insert(i) => {
                 let Some(value) = self.agent.vault.vault().value(&fill.entry, slot(i).field, vault_now()) else {
                     return self.fill_stopped(&fill, &format!("The saved sign-in has no {}.", slot(i).field.name()));
                 };
-                self.expect_agent_input(tab);
                 let req = self.agent.next_request();
                 if view.cdp("Input.insertText", &insert_params(&value), req) {
                     self.op_wait(req, Stage::Fill(Box::new(fill)))
@@ -516,16 +532,16 @@ impl Browser {
                 let Some(value) = self.agent.vault.vault().value(&fill.entry, slot(i).field, vault_now()) else {
                     return self.fill_stopped(&fill, &format!("The saved sign-in has no {}.", slot(i).field.name()));
                 };
-                let js = Zeroizing::new(self.page_call_raw("fillSecret", &secret_args(&slot(i).r, &value)));
+                let js = Zeroizing::new(self.page_call_raw("fillSecret", &secret_args(&slot(i).r, &value, &fill.dispatch)));
                 let req = self.agent.next_request();
                 view.eval_request(&js, req);
                 self.op_wait(req, Stage::Fill(Box::new(fill)))
             }
             Phase::Locate => {
                 let r = fill.submit.clone().unwrap_or_default();
-                self.op_script("locate", json!({ "ref": r, "watch": true }), Stage::Fill(Box::new(fill)))
+                self.op_script("locate", json!({ "ref": r, "watch": true, "dispatch": "click" }), Stage::Fill(Box::new(fill)))
             }
-            Phase::Click => true,
+            Phase::Click | Phase::SubmitSent(_) => true,
         }
     }
 
@@ -538,9 +554,12 @@ impl Browser {
                     let m = format!("{} The sign-in form may have changed: read the page and call sign_in again.", page_error(&v));
                     return self.fill_stopped(&fill, &m);
                 }
-                fill.phase = if fill.slots[i].select { Phase::Script(i) } else { Phase::Insert(i) };
+                fill.dispatch = v["dispatch"].clone();
+                fill.phase = if fill.slots[i].select || !cfg!(windows) { Phase::Script(i) } else { Phase::ConfirmFocus(i) };
                 self.fill_step(fill)
             }
+            Phase::ConfirmFocus(i) if v["ok"] == true => self.fill_step(Fill { phase: Phase::Insert(i), ..fill }),
+            Phase::ConfirmFocus(_) => self.fill_stopped(&fill, &page_error(&v)),
             // The protocol route failed: the page script may still manage.
             Phase::Insert(i) if result.is_err() => self.fill_step(Fill { phase: Phase::Script(i), ..fill }),
             Phase::Insert(i) => self.fill_step(Fill { phase: Phase::Verify(i), ..fill }),
@@ -561,29 +580,64 @@ impl Browser {
                 self.fill_next(fill, i)
             }
             Phase::Locate => {
-                let Some(tab) = self.agent.t.op.as_ref().map(|o| o.tab) else { return false };
                 if v["ok"] != true {
                     // The fields are in; only the button is missing.
                     return self.fill_finish(fill, false, Some(page_error(&v)));
                 }
-                let view = self.tab(tab).and_then(|t| t.view.clone());
-                let Some(view) = view else { return self.op_fail("The tab isn't loaded.") };
                 fill.token = v["token"].as_str().unwrap_or_default().to_string();
-                fill.phase = Phase::Click;
-                self.expect_agent_input(tab);
-                let (x, y) = (v["x"].as_f64().unwrap_or(0.0), v["y"].as_f64().unwrap_or(0.0));
-                let mouse = |kind: &str| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }).to_string();
-                let req = self.agent.next_request();
-                if view.cdp("Input.dispatchMouseEvent", &json!({ "type": "mouseMoved", "x": x, "y": y }).to_string(), 0) {
-                    view.cdp("Input.dispatchMouseEvent", &mouse("mousePressed"), 0);
-                    view.cdp("Input.dispatchMouseEvent", &mouse("mouseReleased"), req);
-                    self.op_wait(req, Stage::Fill(Box::new(fill)))
+                fill.dispatch = v["dispatch"].clone();
+                if cfg!(windows) {
+                    fill.submit_point = json!({ "x": v["x"], "y": v["y"] });
+                    self.fill_step(Fill { phase: Phase::ConfirmSubmit(SubmitMouse::Hover), ..fill })
                 } else {
+                    fill.phase = Phase::Click;
                     let r = fill.submit.clone().unwrap_or_default();
-                    self.op_script("click", json!({ "ref": r }), Stage::Fill(Box::new(fill)))
+                    self.op_script("click", json!({ "ref": r, "dispatch": fill.dispatch }), Stage::Fill(Box::new(fill)))
                 }
             }
-            Phase::Click => self.fill_finish(fill, true, None),
+            Phase::ConfirmSubmit(step) => {
+                let Some(tab) = self.agent.t.op.as_ref().map(|o| o.tab) else { return false };
+                if v["ok"] != true {
+                    self.cancel_fill_pointer(tab, &fill);
+                    return self.fill_finish(fill, false, Some(page_error(&v)));
+                }
+                let Some(view) = self.tab(tab).and_then(|t| t.view.clone()) else { return self.op_fail("The tab isn't loaded.") };
+                let (kind, button, clicks) = match step {
+                    SubmitMouse::Hover => ("mouseMoved", "none", 0),
+                    SubmitMouse::Press => ("mousePressed", "left", 1),
+                    SubmitMouse::Release => ("mouseReleased", "left", 1),
+                };
+                let event = json!({ "type": kind, "x": fill.submit_point["x"], "y": fill.submit_point["y"],
+                    "button": button, "clickCount": clicks });
+                let req = self.agent.next_request();
+                view.cdp("Input.dispatchMouseEvent", &event.to_string(), req);
+                self.op_wait(req, Stage::Fill(Box::new(Fill { phase: Phase::SubmitSent(step), ..fill })))
+            }
+            Phase::SubmitSent(step) => {
+                if let Err(error) = result {
+                    if let Some(tab) = self.agent.t.op.as_ref().map(|o| o.tab) {
+                        self.cancel_fill_pointer(tab, &fill);
+                    }
+                    return self.fill_finish(fill, false, Some(error));
+                }
+                let next = match step {
+                    SubmitMouse::Hover => SubmitMouse::Press,
+                    SubmitMouse::Press => SubmitMouse::Release,
+                    SubmitMouse::Release => return self.fill_finish(fill, true, None),
+                };
+                self.fill_step(Fill { phase: Phase::ConfirmSubmit(next), ..fill })
+            }
+            Phase::Click if v["ok"] == true => self.fill_finish(fill, true, None),
+            Phase::Click => self.fill_finish(fill, false, Some(page_error(&v))),
+        }
+    }
+
+    pub(in crate::browser) fn cancel_fill_pointer(&self, tab: crate::browser::TabId, fill: &Fill) {
+        if matches!(fill.phase, Phase::SubmitSent(SubmitMouse::Press | SubmitMouse::Release) | Phase::ConfirmSubmit(SubmitMouse::Release)) {
+            if let Some(view) = self.tab(tab).and_then(|t| t.view.as_ref()) {
+                let release = json!({ "type": "mouseReleased", "x": -1, "y": -1, "button": "left", "clickCount": 0 });
+                view.cdp("Input.dispatchMouseEvent", &release.to_string(), 0);
+            }
         }
     }
 
@@ -867,6 +921,8 @@ mod tests {
             submit: None,
             filled: fields.iter().map(|f| f.name()).collect(),
             token: String::new(),
+            dispatch: Value::Null,
+            submit_point: Value::Null,
             phase: Phase::Click,
         }
     }
@@ -902,7 +958,7 @@ mod tests {
     #[test]
     fn secret_strings_are_escaped_json() {
         let tricky = "pa\"ss\\word</script>\u{2028}é";
-        let args: Value = serde_json::from_str(&secret_args("e7", tricky)).unwrap();
+        let args: Value = serde_json::from_str(&secret_args("e7", tricky, &Value::Null)).unwrap();
         assert_eq!((args["ref"].as_str(), args["value"].as_str()), (Some("e7"), Some(tricky)));
         let params: Value = serde_json::from_str(&insert_params(tricky)).unwrap();
         assert_eq!(params["text"].as_str(), Some(tricky));

@@ -55,6 +55,7 @@ pub(in crate::browser) struct Gesture {
     hold: Duration,
     ready: Instant,
     target: Value,
+    verifying: bool,
 }
 
 impl Gesture {
@@ -63,7 +64,7 @@ impl Gesture {
         Self {
             points, next: 0, held: None, button: if input["button"] == "right" { "right" } else { "left" },
             native: cfg!(windows), hold: Duration::from_millis(input["hold_ms"].as_u64().unwrap_or(0)),
-            ready: Instant::now() + CURSOR_TRAVEL, target,
+            ready: Instant::now() + CURSOR_TRAVEL, target, verifying: false,
         }
     }
 
@@ -115,6 +116,17 @@ impl Browser {
         }
         let tab = op.tab;
         let Some(view) = self.tab(tab).and_then(|t| t.view.clone()) else { return self.pointer_failed("The tab isn't loaded.") };
+        let index = gesture.next.saturating_sub(1).min(gesture.points.len() - 1);
+        if gesture.native && !gesture.verifying {
+            let args = json!({ "dispatch": gesture.target["dispatch"], "index": index, "held": gesture.held.is_some(), "native": true });
+            let req = self.agent.next_request();
+            let op = self.agent.t.op.as_mut().expect("checked above");
+            let Stage::Pointer(gesture) = &mut op.stage else { unreachable!() };
+            gesture.verifying = true;
+            op.req = req;
+            view.eval_request(&self.live_page_call("verifyDispatch", &args), req);
+            return true;
+        }
         let req = self.agent.next_request();
         let op = self.agent.t.op.as_mut().expect("checked above");
         let Stage::Pointer(gesture) = &mut op.stage else { unreachable!() };
@@ -127,21 +139,26 @@ impl Browser {
             n => ("mouseMoved", gesture.points[n - 1], mask, 0),
         };
         let button = if kind == "mouseMoved" && gesture.native { "none" } else { gesture.button };
-        let event = point.event(kind, button, buttons, clicks);
+        let mut event = point.event(kind, button, buttons, clicks);
+        if !gesture.native {
+            event["dispatch"] = gesture.target["dispatch"].clone();
+            event["index"] = json!(index);
+            event["held"] = json!(gesture.held.is_some());
+        }
         if buttons != 0 {
             gesture.held = Some(point);
         }
         op.effect_dispatched |= gesture.next > 0;
         gesture.next += 1;
+        gesture.verifying = false;
         op.req = req;
         op.deadline = Instant::now() + Duration::from_secs(4);
         if gesture.native {
             // A brief trust window covers our press, without ignoring the user's input for
             // the rest of a drag or a hold.
             let id = &self.agent.script_id;
-            let expect = if kind == "mousePressed" { format!("window.{id}?.expect({{ms:180}});") } else { String::new() };
-            view.eval(&format!("{expect}window.{id}?.cursor({{x:{},y:{},direct:true,pressed:{}}});", point.x, point.y, buttons != 0));
             view.cdp("Input.dispatchMouseEvent", &event.to_string(), req);
+            view.eval(&format!("window.{id}?.cursor({{x:{},y:{},direct:true,pressed:{}}});", point.x, point.y, buttons != 0));
         } else {
             view.eval_request(&self.live_page_call("pointerInput", &event), req);
         }
@@ -151,6 +168,13 @@ impl Browser {
     pub(super) fn pointer_result(&mut self, result: Result<String, String>) -> bool {
         let Some(op) = &mut self.agent.t.op else { return false };
         let Stage::Pointer(gesture) = &mut op.stage else { return false };
+        if gesture.verifying {
+            return match result {
+                Ok(value) if page_value(&value)["ok"] == true => self.advance_pointer(),
+                Ok(value) => self.pointer_failed(&page_error(&page_value(&value))),
+                Err(error) => self.pointer_failed(&format!("The page couldn't inspect the pointer target: {error}")),
+            };
+        }
         match result {
             Err(error) => return self.pointer_failed(&format!("The page couldn't move the pointer: {error}")),
             Ok(value) if !gesture.native && page_value(&value)["ok"] != true => return self.pointer_failed(&page_error(&page_value(&value))),
@@ -189,11 +213,17 @@ impl Browser {
 
     /// Cancel a held gesture whenever a run stops, is paused, or loses the page.
     pub(in crate::browser) fn release_pointer(&self, op: &Op) {
+        if let Stage::VerifyTouch { step, .. } = op.stage {
+            self.cancel_touch(op.tab, step);
+        }
+        if let Stage::Fill(fill) = &op.stage {
+            self.cancel_fill_pointer(op.tab, fill);
+        }
         let Stage::Pointer(gesture) = &op.stage else { return };
         let Some(view) = self.tab(op.tab).and_then(|t| t.view.as_ref()) else { return };
         if let Some(point) = gesture.held {
             if gesture.native {
-                let release = point.event("mouseReleased", gesture.button, 0, 0);
+                let release = json!({ "type": "mouseReleased", "x": -1, "y": -1, "button": gesture.button, "clickCount": 0 });
                 view.cdp("Input.dispatchMouseEvent", &release.to_string(), 0);
             } else {
                 view.eval(&self.live_page_call("pointerInput", &point.event("cancel", gesture.button, 0, 0)));

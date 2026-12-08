@@ -338,11 +338,18 @@ impl Browser {
         self.ui_dirty = true;
         let mut step = b.steps[b.next].clone();
         step["token"] = json!(b.token);
+        if step["do"] == "pointer" {
+            step["dispatch"] = b.targets[b.next]["dispatch"].clone();
+        }
         self.batch_set(b);
         match step["do"].as_str() {
-            Some("press") => self.op_script("focusEditable", json!({}), Stage::Locate),
+            Some("press") => self.op_script("focusEditable", json!({ "dispatch": true }), Stage::Locate),
             Some("pointer") => self.op_eval(&self.live_page_call("pointerLocate", &step), Stage::Locate),
-            _ => self.op_script("locate", ref_args(&step["ref"]), Stage::Locate),
+            _ => {
+                let mut args = ref_args(&step["ref"]);
+                args["dispatch"] = json!(tool_of(step["do"].as_str().unwrap_or_default()));
+                self.op_script("locate", args, Stage::Locate)
+            }
         }
     }
 
@@ -351,6 +358,20 @@ impl Browser {
         match stage {
             Stage::Locate if b.targets.is_empty() => self.batch_located(b, v),
             Stage::Locate => self.batch_touch(b, v),
+            Stage::VerifyTouch { name, input, loc, step } => {
+                if !super::touch_verified_result(step, &v) {
+                    if let Some(op) = &self.agent.t.op {
+                        self.cancel_touch(op.tab, step);
+                    }
+                    self.batch_touched(b, &json!({ "ok": false, "error": page_error(&v) }))
+                } else if matches!(step, super::TouchStep::BeforeHover | super::TouchStep::Dispatch)
+                    && matches!(name.as_str(), "check" | "uncheck") && v["checked"] == json!(name == "check")
+                {
+                    self.batch_touched(b, &json!({ "ok": true, "skipped": true }))
+                } else {
+                    self.touch_verified(&name, &input, loc, step)
+                }
+            }
             Stage::Touch(_) => self.batch_touched(b, &v),
             Stage::Run => self.batch_settled(b, v),
             stage => {
@@ -585,6 +606,9 @@ impl Browser {
 
     /// The page stopped answering mid-batch: say what ran.
     pub(super) fn batch_timeout(&mut self, mut b: Batch) -> bool {
+        if let Some(op) = &self.agent.t.op {
+            self.release_pointer(op);
+        }
         b.settling = None;
         b.ended.get_or_insert_with(|| format!("The page stopped answering at step {}", b.next + 1));
         self.batch_finish(b, false)

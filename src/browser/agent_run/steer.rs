@@ -18,7 +18,7 @@ use crate::{
     },
     browser::{
         Browser, TabId, UI_ORIGIN,
-        tools::{self, Act, Outcome, Stage},
+        tools::{self, Act, Outcome, Stage, TouchStep},
     },
 };
 
@@ -196,7 +196,10 @@ impl tools::Op {
     /// reads. A click or typing past that point finishes: cutting it could leave a half-typed
     /// field, and its result is useful. A batch (03) can be cut only before its first step acts.
     fn can_cut(&self) -> bool {
-        if matches!(self.stage, Stage::Aim { .. } | Stage::Pointer(_)) {
+        if matches!(self.stage, Stage::VerifyTouch { step: TouchStep::Pressed | TouchStep::Release, .. }) {
+            return false;
+        }
+        if matches!(self.stage, Stage::Aim { .. } | Stage::Pointer(_) | Stage::VerifyTouch { .. }) {
             return true;
         }
         match &self.act {
@@ -556,6 +559,8 @@ mod tests {
         assert!(op(Act::Screenshot, Stage::Hide(json!({}))).can_cut());
         assert!(op(touch(), Stage::Locate).can_cut(), "still looking at its target");
         assert!(!op(touch(), Stage::Touch(json!({}))).can_cut(), "clicking");
+        assert!(!op(touch(), Stage::VerifyTouch { name: "click".into(), input: Value::Null, loc: Value::Null, step: TouchStep::Release }).can_cut(),
+            "the mouse button is already down");
         assert!(!op(touch(), Stage::Settle { since: Instant::now(), summary: String::new(), url: String::new(), token: String::new() }).can_cut());
         assert!(!op(touch(), Stage::Changes { summary: String::new(), url: String::new(), detail: String::new() }).can_cut(), "it acted");
         assert!(op(Act::ReadList { input: json!({}), round: 0, taking: false, rows: Vec::new(), list: Value::Null }, Stage::Locate).can_cut(), "read_list scrolling");
