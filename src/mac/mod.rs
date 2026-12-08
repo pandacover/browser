@@ -646,6 +646,24 @@ fn wry_rect(r: Rect) -> wry::Rect {
     }
 }
 
+/// WKWebView's desktop default lacks the Safari version and product tokens. Some sites,
+/// including Google Images, use those tokens to select the full desktop experience.
+fn safari_user_agent() -> Option<&'static str> {
+    static USER_AGENT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    USER_AGENT.get_or_init(|| {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::NSBundle;
+
+        let url = NSWorkspace::sharedWorkspace().URLForApplicationWithBundleIdentifier(&NSString::from_str("com.apple.Safari"))?;
+        let safari = NSBundle::bundleWithURL(&url)?;
+        let version = safari.objectForInfoDictionaryKey(&NSString::from_str("CFBundleShortVersionString"))?;
+        let version = version.downcast::<NSString>().ok()?.to_string();
+        Some(format!(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{version} Safari/605.1.15"
+        ))
+    }).as_deref()
+}
+
 fn ns_window_of(window: &Window) -> Retained<NSWindow> {
     unsafe { Retained::retain(window.ns_window() as *mut NSWindow) }.expect("a tao window has an NSWindow")
 }
@@ -914,6 +932,10 @@ impl Host {
             Store::Main => WebViewBuilder::new(),
             Store::Saved { id, .. } => WebViewBuilder::new().with_data_store_identifier(*id),
             Store::Temporary { .. } => WebViewBuilder::new().with_incognito(true),
+        };
+        let builder = match safari_user_agent() {
+            Some(user_agent) => builder.with_user_agent(user_agent),
+            None => builder,
         };
         let webview = builder
             .with_bounds(wry_rect(Rect { left: 0, top: 0, right: 200, bottom: 200 }))
@@ -1291,6 +1313,9 @@ pub struct View(Rc<ViewInner>);
 impl View {
     fn new(webview: WebView, tab: Option<TabId>) -> View {
         let wk = webview.webview();
+        // The browser lays out every child in a flipped pane. Wry's flexible Y margin can
+        // move a child after layout when its pane grows (notably the command bar and split).
+        wk.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
         let observer = tab.map(|id| PageObserver::new(wk.clone(), id));
         if let Some(id) = tab {
             TAB_VIEWS.with(|t| t.borrow_mut().push((Retained::as_ptr(&wk) as usize, id)));
@@ -1330,7 +1355,7 @@ impl View {
 
     /// Bounds relative to the webview's pane.
     pub fn set_bounds(&self, r: Rect) {
-        let _ = self.0.webview.set_bounds(wry_rect(r));
+        self.0.wk.setFrame(ns_rect(r));
     }
 
     pub fn set_visible(&self, visible: bool) {

@@ -63,6 +63,7 @@ use crate::{
     platform::{self, AGENT_URL, COMMAND_URL, Host, NEW_TAB_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
     session,
     theme::{Palette, Rgb},
+    update::{self, Updater},
 };
 
 /// Gap around the page card, in device-independent pixels. None: the card sits flush against
@@ -103,6 +104,8 @@ const TIMER_SWAP: TimerId = 6;
 const SWAP_TIMEOUT_MS: u32 = 200;
 /// Checks the agent's page calls for timeouts while any are waiting.
 const TIMER_AGENT: TimerId = 7;
+const TIMER_UPDATE: TimerId = 8;
+const UPDATE_INTERVAL_MS: u32 = 30 * 60 * 1000;
 /// Prefix of the message a page sends (through a script we run) once it has drawn a frame.
 pub const FRAME_MESSAGE: &str = "__browser_frame_";
 /// What the agent's page script posts when the user clicks or types in the page (07). Any page
@@ -270,6 +273,7 @@ pub enum Event {
     ContextAsk(TabId, Value),
     /// From a worker thread (a model request, a sign-in).
     Agent(WorkerEvent),
+    Update(update::Report),
     /// A download in a tab started, or ended.
     Download(Download),
     /// The folder the user picked to share with the agent (None: cancelled).
@@ -503,6 +507,7 @@ thread_local! {
 
 /// Events from worker threads, moved into `QUEUE` when the UI thread drains it.
 static WORKER_QUEUE: Mutex<VecDeque<WorkerEvent>> = Mutex::new(VecDeque::new());
+static UPDATE_QUEUE: Mutex<VecDeque<update::Report>> = Mutex::new(VecDeque::new());
 
 /// Queue an event for the UI thread. Safe to call from any webview callback.
 pub fn post(event: Event) {
@@ -522,10 +527,20 @@ pub fn agent_busy() -> bool {
     AGENT_BUSY.get()
 }
 
+pub fn post_update(event: update::Report) {
+    if let Ok(mut queue) = UPDATE_QUEUE.lock() {
+        queue.push_back(event);
+    }
+    platform::wake_any_thread();
+}
+
 pub fn drain_events() {
     let from_workers: Vec<WorkerEvent> = WORKER_QUEUE.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
     if !from_workers.is_empty() {
         QUEUE.with(|q| q.borrow_mut().extend(from_workers.into_iter().map(Event::Agent)));
+    }
+    if let Ok(mut updates) = UPDATE_QUEUE.lock() {
+        QUEUE.with(|q| q.borrow_mut().extend(updates.drain(..).map(Event::Update)));
     }
     let heard = crate::voice::drain();
     if !heard.is_empty() {
@@ -590,6 +605,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         ui: None,
         ui_ready: false,
         ui_dirty: true,
+        updater: Updater::new(),
         command: None,
         command_ready: false,
         command_open: false,
@@ -673,6 +689,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
     browser.saved_session = browser.session_json();
     browser.host.set_timer(TIMER_SUSPEND, SUSPEND_CHECK_MS);
     browser.host.set_timer(TIMER_SESSION, SESSION_SAVE_MS);
+    browser.host.set_timer(TIMER_UPDATE, 8000);
     browser.routines_start();
     BROWSER.with(|b| *b.borrow_mut() = Some(browser));
 
@@ -688,6 +705,7 @@ pub fn shutdown() {
                 session::save_library(&mut browser.library);
                 browser.agent.save_chats(true);
                 browser.agent.shutdown();
+                browser.updater.apply(false);
                 browser.close_all();
             }
         }
@@ -878,6 +896,7 @@ pub struct Browser {
     ui: Option<View>,
     ui_ready: bool,
     ui_dirty: bool,
+    updater: Updater,
     /// The command bar (Ctrl+T / Ctrl+L), a separate webview floating over the page.
     command: Option<View>,
     command_ready: bool,
@@ -1005,6 +1024,10 @@ impl Browser {
             Event::PageSelection(id, json) => self.on_page_selection(id, &json),
             Event::ContextAsk(id, what) => self.on_context_ask(id, &what),
             Event::Agent(ev) => self.on_worker(ev),
+            Event::Update(event) => {
+                self.updater.receive(event);
+                self.ui_dirty = true;
+            }
             Event::Download(d) => self.on_download(d),
             Event::FolderPicked(path) => self.on_folder_picked(path),
             Event::Voice(input) => self.on_voice_input(input),
@@ -1242,6 +1265,15 @@ impl Browser {
             "clearToday" => self.clear_today(),
             "toggleBookmark" => self.run(Command::ToggleBookmark),
             "openArchive" => self.open_command_bar(CommandMode::Archive),
+            "checkUpdate" | "downloadUpdate" | "restartForUpdate" => {
+                match msg["cmd"].as_str().unwrap_or_default() {
+                    "checkUpdate" => self.updater.check(true),
+                    "downloadUpdate" => self.updater.download(),
+                    _ if self.updater.apply(true) => self.window_action(WindowAction::Close),
+                    _ => {}
+                }
+                self.ui_dirty = true;
+            }
             "switchSpace" => {
                 if let Some(space) = msg["space"].as_u64() {
                     self.switch_space(space as SpaceId);
@@ -1745,6 +1777,7 @@ impl Browser {
             "commandBar": self.command_shown,
             "fullscreen": self.fullscreen,
             "archiveCount": self.library.archive.len(),
+            "update": self.updater.snapshot(),
             // Tabs just archived for being left alone, said once on the Archive button.
             "archivedFlash": self.archived_flash.map_or(0, |(n, _)| n),
             // Where the card's toolbar starts when the sidebar slides out over it, relative
@@ -3134,6 +3167,10 @@ impl Browser {
                 self.finish_swap();
             }
             TIMER_AGENT => self.agent_tick(),
+            TIMER_UPDATE => {
+                self.host.set_timer(TIMER_UPDATE, UPDATE_INTERVAL_MS);
+                self.updater.check(false);
+            }
             voice_run::TIMER_VOICE => self.voice_tick(),
             agent_run::TIMER_ROUTINES => self.routines_tick(),
             _ => {}

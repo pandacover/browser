@@ -2,13 +2,21 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Embedded in the macOS binary by build.rs (the __TEXT,__info_plist section), so the system
      has the reasons to show when the browser first asks for the microphone and for speech
-     recognition (voice, src/voice/mac.rs). Copy it into an app bundle when there is one. -->
+     recognition (voice, src/voice/mac.rs). Packaging also uses it in the app bundle. -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
 	<string>browser.app</string>
 	<key>CFBundleName</key>
 	<string>Browser</string>
+	<key>CFBundleExecutable</key>
+	<string>browser</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>NSMicrophoneUsageDescription</key>

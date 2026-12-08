@@ -77,6 +77,17 @@
       <div id="list-fill" title="Double-click for a new tab"></div>
     </div>
 
+    <div id="update-control" hidden>
+      <button id="update-row" aria-describedby="update-popover">
+        <span id="update-icon" aria-hidden="true"></span>
+        <span id="update-label"></span>
+      </button>
+      <div id="update-popover" role="tooltip">
+        <strong id="update-detail"></strong>
+        <p id="update-notes"></p>
+        <p id="update-help"></p>
+      </div>
+    </div>
     <footer id="footer">
       <button id="archive" title="Archived tabs" aria-label="Archive">
         <svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="3.25" rx="1"/><path d="M3 6.25v5.5a1.25 1.25 0 0 0 1.25 1.25h7.5A1.25 1.25 0 0 0 13 11.75v-5.5M6.5 8.75h3"/></svg>
@@ -88,6 +99,18 @@
         <svg viewBox="0 0 16 16"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>
       </button>
     </footer>
+
+    <dialog id="updates" aria-labelledby="updates-title">
+      <h2 id="updates-title">Browser updates</h2>
+      <p id="updates-version"></p>
+      <p id="updates-summary" aria-live="polite"></p>
+      <p id="updates-notes" hidden></p>
+      <p id="updates-error" role="alert" hidden></p>
+      <div class="update-actions">
+        <form method="dialog"><button id="updates-close">Close</button></form>
+        <button id="updates-action"></button>
+      </div>
+    </dialog>
 
     <div id="resize-handle" title="Drag to resize the sidebar"></div>
     <div id="menu" role="menu" hidden></div>

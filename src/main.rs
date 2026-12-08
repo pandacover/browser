@@ -14,6 +14,7 @@ mod outside;
 mod prompts;
 mod session;
 mod theme;
+mod update;
 mod voice;
 
 #[cfg(windows)]
@@ -28,6 +29,9 @@ mod platform;
 compile_error!("This browser runs on Windows (WebView2) and macOS (WebKit).");
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(success) = update::run_helper() {
+        std::process::exit(i32::from(!success));
+    }
     // `browser --mcp` and `browser --task …` (21) talk to the running browser and exit.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = outside::run_cli(&args) {

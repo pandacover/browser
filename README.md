@@ -20,6 +20,14 @@ searched from the command bar.
 
 ## Run
 
+Install the Windows x64 setup or drag Browser from the Apple Silicon disk image into
+Applications. Both are available from [GitHub releases](https://github.com/pandacover/browser/releases).
+Windows setup is unsigned. The Mac bundle is ad-hoc signed and isn’t notarized.
+
+Installed copies check for updates in the background. When the sidebar offers a new version,
+click it to download. Once it’s ready, choose **Restart to update** or quit normally to install
+it. The space selector’s **Updates…** menu shows the current version and lets you check manually.
+
 ```powershell
 cargo run                                # restores your last session (or opens a new tab)
 cargo run -- example.com github.com      # opens these URLs as tabs instead
@@ -468,9 +476,10 @@ resize it. With the sidebar hidden, touch the window's left edge to slide it out
 
 Every push to `main` and every pull request runs `.github/workflows/build.yml` on GitHub:
 a release build and `cargo test` on Windows x64 and macOS Apple Silicon, side by side. Each
-run keeps both builds (the binary with its `ui/` folder) as downloadable artifacts. Once both
+run keeps the installers and portable builds as downloadable artifacts. Once both
 builds pass on `main`, the workflow publishes any new version from `Cargo.toml` as a GitHub
-release with platform archives and SHA-256 checksums. Bump the package version in `Cargo.toml`
+release with the Windows setup file, Mac disk image and update bundle, portable archives, and
+SHA-256 checksums. Bump the package version in `Cargo.toml`
 and update `Cargo.lock` together to publish a new release.
 
 ```powershell
@@ -521,8 +530,5 @@ fullscreen checks (they take focus and briefly cover the screen).
   window in the space's color.
 - An app icon, waiting for a name.
 - Windows 11 snap layouts when hovering the maximize button (needs native caption buttons).
-- Packaging: a release build reads `ui/` from the source folder unless a `ui/` folder sits next to
-  the exe (or, on macOS, in the app bundle's `Contents/Resources`), so copy it there (or embed it)
-  before distributing. There's no `.app` bundle yet; `cargo run` starts the bare binary.
 - macOS: the missing pieces listed under "On macOS" above, and a live test pass on a Mac (the
   macOS code is compiled and its UI tested in WebKit, but hasn't been run on a Mac yet).
