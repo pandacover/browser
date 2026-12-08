@@ -19,7 +19,7 @@ use windows::{
         },
         Security::{
             Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-            GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
         Storage::FileSystem::{
             CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
@@ -252,8 +252,15 @@ fn token_sid(process: HANDLE) -> Option<String> {
         let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
         GetTokenInformation(token.0, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len).ok()?;
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut text = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
+        sid_text(user.User.Sid)
+    }
+}
+
+/// The caller keeps the SID returned by Windows alive for this conversion.
+unsafe fn sid_text(sid: PSID) -> Option<String> {
+    let mut text = PWSTR::null();
+    unsafe {
+        ConvertSidToStringSidW(sid, &mut text).ok()?;
         let s = text.to_string().ok();
         let _ = LocalFree(Some(HLOCAL(text.0.cast())));
         s
@@ -301,6 +308,39 @@ pub struct Access {
     pub local_only: bool,
 }
 
+/// Every entry grants the expected user, and there's at least one.
+#[cfg(test)]
+fn grants_only(sddl: &str, sid: &str) -> bool {
+    let aces: Vec<&str> = sddl.split('(').skip(1).map(|a| a.trim_end_matches(')')).collect();
+    !aces.is_empty() && aces.iter().all(|ace| {
+        ace.starts_with("A;") && ace.rsplit(';').next().is_some_and(|trustee| trustee == sid || trustee_sid(trustee).as_deref() == Some(sid))
+    })
+}
+
+/// Windows can render well-known trustees as SDDL aliases. Resolve them before comparing.
+#[cfg(test)]
+fn trustee_sid(trustee: &str) -> Option<String> {
+    use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+
+    let mut sid = PSID::default();
+    unsafe {
+        ConvertStringSidToSidW(&HSTRING::from(trustee), &mut sid).ok()?;
+        let text = sid_text(sid);
+        let _ = LocalFree(Some(HLOCAL(sid.0)));
+        text
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pipe_access_check_accepts_equivalent_sid_notation() {
+    let system = "S-1-5-18";
+    assert!(grants_only("D:P(A;;GA;;;SY)", system));
+    assert!(grants_only("D:P(A;;GA;;;S-1-5-18)", system));
+    assert!(!grants_only("D:P(A;;GA;;;SY)(A;;GR;;;BA)", system));
+    assert!(!grants_only("D:P", system));
+}
+
 /// Who the pipe lets in (its DACL as SDDL), and whether a network path reaches it.
 #[cfg(test)]
 pub fn access_report(l: &Listener) -> Access {
@@ -321,9 +361,7 @@ pub fn access_report(l: &Listener) -> Access {
         let _ = LocalFree(Some(HLOCAL(sd.0)));
         s
     };
-    // Every entry grants this user, and there's at least one.
-    let aces: Vec<&str> = sddl.split('(').skip(1).map(|a| a.trim_end_matches(')')).collect();
-    let only_current_user = !aces.is_empty() && aces.iter().all(|a| a.starts_with("A;") && a.rsplit(';').next() == Some(l.sid.as_str()));
+    let only_current_user = grants_only(&sddl, &l.sid);
     // The same pipe by a network path (\\localhost\pipe\…) is turned away.
     let net = l.name.to_string().replacen(r"\\.\", r"\\localhost\", 1);
     let wide = HSTRING::from(net);
