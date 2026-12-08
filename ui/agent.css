@@ -435,6 +435,20 @@ body.dock-mode, body.dock-mode html { background: var(--raised); }
 .ask .ask-note { margin: 0; padding: 8px 10px; border-radius: var(--r-l); background: var(--warn-tint); color: var(--text); font-size: var(--t-s); line-height: 1.45; }
 .ask .verifying { display: flex; gap: 8px; align-items: center; margin: 0; color: var(--text-soft); font-size: var(--t-s); }
 .ask .verifying .spin svg { width: 14px; height: 14px; animation: spin .9s linear infinite; }
+
+/* Other apps (21): the switch, the apps, setup to copy, and an app's card. */
+.outside .outside-note { margin: 4px 0 20px; }
+.outside-who { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.outside-who small { color: var(--muted); font-size: var(--t-s); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.outside-setup { display: flex; flex-direction: column; gap: 6px; padding: 10px 0; }
+.outside-setup + .outside-setup { border-top: 1px solid var(--line); }
+.outside-setup-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.outside-setup-head .btn-quiet { height: 28px; }
+.outside-setup > span { color: var(--muted); font-size: var(--t-s); }
+.outside-setup pre { margin: 0; padding: 10px 12px; border-radius: var(--r-l); background: var(--field); color: var(--text); font: 12px/1.45 "Cascadia Mono", Consolas, ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.outside-asks { display: flex; flex-direction: column; gap: 10px; padding: 10px 2px 0; }
+.outside-asks[hidden] { display: none; }
+.outside-ask .unverified { margin: 0; color: var(--muted); font-size: var(--t-s); overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .mcp-server + .mcp-server { border-top: 1px solid var(--line); }
 .mcp-row { min-height: 48px; }
 .mcp-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }

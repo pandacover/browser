@@ -51,6 +51,7 @@ cargo run
 | `src/browser/page_kind.rs` | What the page button knows about a page (Gmail threads for now; site skills plug in here) |
 | `src/browser/context.rs` | What a message points at besides its words (`@` mentions of tabs, spaces and bookmarks; a selection, link, image or item from a page) and the blocks the model gets for them, and the recent-history block |
 | `src/voice/` | Voice: the dictation state machine over a `Recognizer` trait (`mod.rs`, unit tested), SAPI on Windows (`win.rs`), the Speech framework and AVFAudio on macOS (`mac.rs`); `src/browser/voice_run.rs` connects it to the hotkey, the pages and the agent; `ui/dictation.js` fills the field. `macos/Info.plist` (embedded by build.rs) holds the reasons macOS shows for the microphone and speech recognition |
+| `src/outside/`, `src/browser/outside.rs` | Other apps using the browser (spec 21): the local channel (a named pipe, `channel_win.rs`; a Unix socket, `channel_unix.rs`), its line protocol, the server and the broker (approval, Allow once, rate limit), `clients.json`, the tools apps get, `browser --mcp` (an MCP server on stdio relaying to the running browser) and `browser --task`; `src/browser/outside.rs` runs apps' calls as tasks |
 | `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
 | `src/browser/files.rs` | The agent's files in the browser: saving, listing and reading files, uploading into a page's file input, the downloads it causes, the panel's outputs and shared folders |
 | `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
@@ -330,6 +331,19 @@ cargo run
   framework with on-device recognition on macOS); the microphone is the app's, never a web
   page's. The model menu turns on **Read answers aloud** and off **Send after speaking**
   (`voice.json` in the profile).
+- **Other apps** (off until turned on: model menu → **Let other apps use the browser…**): a
+  coding agent or a script on this computer can use the browser, with the user's approval. Set
+  one up with what the view shows, for example
+  `claude mcp add browser -- "C:\path\to\browser.exe" --mcp` for Claude Code (Codex and
+  Cursor get their config to copy). The first time an app calls, a card asks **Allow**,
+  **Allow once** or **Don't allow** (its name is unverified: any program can give one; the card
+  shows the program's path). An allowed app works as a background task named after it, in tabs
+  of its own in the Agent group, with the same questions, Undo, Stop and Esc as the agent; one
+  of the user's tabs only after **Share this tab**. It never gets `activate_tab`, uploads,
+  memory, or other tasks' tabs. `browser --task "…" [--json] [--timeout 300]` hands a whole task
+  to the agent and prints the answer (exit 0 done, 2 needs the user, 1 otherwise); `run_task`
+  does the same over MCP. Apps reach the browser only over a named pipe (Unix socket on macOS)
+  that only this user can open, never a network port; the list of apps is `clients.json`.
 
 ### Spaces, pinned tabs and the archive
 

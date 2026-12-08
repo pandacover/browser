@@ -32,6 +32,7 @@ mod agent_run;
 mod files;
 mod context;
 mod entry;
+mod outside;
 mod page_kind;
 mod profiles;
 mod profiles_run;
@@ -633,6 +634,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         closing: Vec::new(),
         profiles: Profiles::default(),
         agent: agent_run::AgentUi::load(),
+        outside: outside::OutsideUi::start(),
         voice: voice_run::VoiceUi::load(),
         archived_flash: None,
     };
@@ -946,6 +948,8 @@ pub struct Browser {
     profiles: Profiles,
     /// The agent, its panel and dock.
     agent: agent_run::AgentUi,
+    /// Other apps using the browser (21).
+    outside: outside::OutsideUi,
     voice: voice_run::VoiceUi,
     /// How many tabs were just archived for being left alone, and when.
     archived_flash: Option<(usize, Instant)>,

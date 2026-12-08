@@ -36,6 +36,13 @@ features = [
     "Win32_Media_Audio",
     "Win32_Media_Speech",
     "Win32_System_Com",
+    # The local channel other apps use (outside/channel_win.rs): a named pipe, overlapped I/O,
+    # the connecting process, and a console for `--task`.
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
@@ -43,6 +50,8 @@ features = [
     "Win32_System_WinRT",
     # Routines: local time through the system's own time zone conversion (agent/routines.rs).
     "Win32_System_Time",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Credentials",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

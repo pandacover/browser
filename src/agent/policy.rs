@@ -186,6 +186,9 @@ pub enum Approval {
     /// it waits for the user before its next step. Yes only lets that step go through its own
     /// checks.
     Flagged { site: String },
+    /// Let an app on this computer (spec 21) read and act in one of the user's own tabs: "Share
+    /// this tab with Claude Code?" (for that app's session).
+    ShareTab { app: String, tab: u32, title: String, origin: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]

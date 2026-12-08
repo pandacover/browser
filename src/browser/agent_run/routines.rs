@@ -79,7 +79,7 @@ impl AgentUi {
     pub(in crate::browser) fn routine_id(&self) -> Option<String> {
         match &self.t.origin {
             Origin::Routine(id) => Some(id.clone()),
-            Origin::User => None,
+            Origin::User | Origin::App { .. } => None,
         }
     }
 
@@ -100,7 +100,7 @@ impl AgentUi {
             .filter(|t| t.busy())
             .filter_map(|t| match &t.origin {
                 Origin::Routine(id) => Some(id.clone()),
-                Origin::User => None,
+                Origin::User | Origin::App { .. } => None,
             })
             .collect();
         for c in &self.routines.checks {

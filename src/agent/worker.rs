@@ -35,6 +35,8 @@ pub enum WorkerEvent {
     NotificationClicked(u64),
     /// Windows Hello or Touch ID answered (15), for that request's number.
     Verified { req: u64, result: super::vault::verify::Verified },
+    /// An app on this computer said something over the local channel (spec 21).
+    Outside(crate::outside::server::Event),
 }
 
 pub type Post = fn(WorkerEvent);

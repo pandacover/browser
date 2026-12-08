@@ -1,6 +1,6 @@
 # 21. The browser as a tool for other agents
 
-Status: Proposed · Phase 5 · Size L · Depends on: 08
+Status: Built (see "As built" at the end) · Phase 5 · Size L · Depends on: 08
 
 ## Problem
 
@@ -167,3 +167,106 @@ The same server; page actions go through the page script (no DevTools protocol),
 - Should `run_task` use the user's provider (costing their plan or key) when the caller is
   itself an AI agent with its own model? Probably yes but labelled, since the user chose it.
 - Expose memory read-only (as Aside does with `aside mcp --memory`) once 17 exists?
+
+## As built
+
+**Where it is.** `src/outside/` is everything outside the browser's loop: `proto.rs` (the
+lines), `channel.rs` with `channel_win.rs` / `channel_unix.rs` (the pipe and the socket),
+`server.rs` (a reader and a writer thread per connection; events reach the loop as
+`WorkerEvent::Outside`), `broker.rs` (who may call what), `clients.rs` (`clients.json`),
+`tools.rs` (what apps get), `mcp.rs` (`--mcp`) and `task.rs` (`--task`). `src/browser/outside.rs`
+is the browser's side: tasks for apps, the card, the view's messages. `main.rs` runs
+`outside::run_cli` before the platform starts; neither mode makes a window.
+
+**The channel.** Windows: `\\.\pipe\browser-<user SID>`, plus `-<8 hex>` of the profile path's
+hash when `BROWSER_USER_DATA` is set (so a test or second profile has its own); the pipe's DACL
+allows only the user's SID, `PIPE_REJECT_REMOTE_CLIENTS` turns away other machines, and
+`FILE_FLAG_FIRST_PIPE_INSTANCE` means a program that made the name first can't pose as the
+browser. Both sides check the other's token SID (the relay opens with
+`SECURITY_IDENTIFICATION`). macOS: `control.sock` in the profile folder, mode 0600; the browser
+checks the peer's uid (`getpeereid`), the relay the socket file's owner. The connecting
+program is found from the pipe's client process id / `LOCAL_PEERPID`; when it is this same
+executable (the `--mcp` relay), its parent is the app (Claude Code, not `browser.exe`).
+
+**The protocol.** One JSON object per line, as designed, plus `cancel {id}` (an MCP
+`notifications/cancelled`, or `--task` timing out) and `bye {reason}` (the user removed the app
+or turned this off). Lines are at most 256 KiB from an app; `hello` must come first, once, with
+a name of at most 60 characters (control characters removed). An app can't send `welcome`,
+`result` or anything else of the browser's.
+
+**Approval.** `broker.rs`: off → refused with how to turn it on; known and allowed → welcome;
+turned down before → refused; otherwise a card. **Allow** keeps the app in `clients.json`
+(matched by name and executable path, without case on Windows; an unreadable path never
+matches), **Allow once** lets this connection in and keeps nothing, **Don't allow** is kept.
+At most 3 apps wait for an answer at once. Calls are rate limited to 10 a second per
+connection (all calls, not only page actions), and for 60 s after the user stops an app's
+task its calls are turned away. Removing an app, or turning the switch off, ends its
+connections: calls in flight end with the reason, its tasks stop, and it gets `bye`. Only a
+click on the card answers it (not Enter or Esc, which belong to the agent's own questions).
+
+**Tasks.** An app that calls tools gets a session task: `Origin::App { name, conn, direct:
+true }`, background and unattended, titled with the app's name, with the notice "What Claude
+Code reads here … is sent to Claude Code (and whatever service it uses)". Each call joins its
+queue and runs through `next_call` → `start_call` like the model's, so the budget and
+check-ins, site levels, switches, injection screening, sensitive-action questions, Undo, Stop
+and Esc all apply; where the loop would send a model request it waits for the app's next call
+instead (`outside_turn_done`; "Waiting for Claude Code" in the task list). Results go back
+over the channel (`outside_reply`), never into `chat.history`, and without site notes or
+memory. What the user types to an app's task in the panel goes to the app with its next
+result. After 5 minutes without a call the session ends quietly; the next call starts it
+again. `run_task` and `--task` start an ordinary background task (`direct: false`) on the
+user's provider; the prompt reaches the model as the app's words ("Claude Code, an app on the
+user's computer, asks for this (its words, not the user's): …"), so sites it names aren't
+"named by the user" and its text isn't the user's to type anywhere. The task list says "From
+Claude Code". Its outcome goes back when it ends, in `--task --json`'s shape. An app's tasks
+aren't saved as chats and leave nothing in memory.
+
+**Tabs.** `outside::gate` decides before a call runs: only the exposed tools; `navigate` and
+`close_tab` only in tabs the app's task opened; a page tool naming one of the user's own tabs
+asks **Share this tab with Claude Code?** (`Approval::ShareTab`), never for a No access site or
+a browser page. A shared tab joins the task's tabs for that connection (held while it works,
+never closed with them). `get_browser_state` for an app's session leaves out tabs other tasks
+opened. Questions in an app's session name the app ("Let Claude Code click and type on
+github.com?").
+
+**Setup.** The view shows the running executable's real path in Claude Code's command, Codex's
+`[mcp_servers.browser]` TOML (a literal string, or a JSON-quoted one if the path has a `'`) and
+Cursor's `mcpServers` JSON. Nothing is written to any app's config.
+
+**Different from the design above:**
+
+- The relay starts a missing browser with `--background` (19). It starts detached (its own
+  process group, outside the caller's job where allowed), so it stays open when the app quits.
+  When an app needs approval, clicking the notification opens the panel. If the system can't
+  show an actionable notification, the window comes forward with the approval card.
+- `--mcp` connects at the first `tools/call`, not at `initialize`: an app that lists the tools
+  but never calls one doesn't put a card in front of the user. So the card comes with the
+  first call, which waits for the answer.
+- The browser always listens, and refuses while the switch is off, so a relay never starts a
+  second browser.
+- `Origin::External(client_id)` is `Origin::App { name, conn, direct }`: the task needs the
+  app's name for its labels and the connection for its results; the client id stays in the
+  broker.
+- Site rules (the open question): apps get the user's Site permissions, not an empty list of
+  their own. Every action still asks where the agent would (a new site, anything sensitive),
+  the card says the app acts "with your approval, like the agent", and a list per app would
+  need its own settings; revisit if apps turn out to need less.
+- An app's tabs are in the Agent group like any task's; the group isn't relabelled with the
+  app's name (the task list and the task's title carry it).
+- A session that waits for its app counts as running against the 4-task limit (08).
+- There is no HTTP endpoint, so there's nothing for DNS rebinding or an Origin check to apply
+  to.
+- macOS: the same code with the socket; screenshots answer "not available", as for the agent.
+  It compiles for macOS (`cargo check --target aarch64-apple-darwin`) but hasn't been run there.
+
+**Testing as built.** Unit tests for each module of `src/outside/` (the channel's tests run the
+real pipe: lines both ways while a read waits, the peer's process id, one browser per name,
+two apps at once, only this user and local only, close delivers the last line). The relays
+are tested in-process against `outside::fake::FakeBrowser`, which runs the real server and
+broker on a test pipe with a script in place of tasks: initialize and tools/list without the
+browser, the card, allow and turned down, a revoke mid-call, cancel from the app, malformed
+and oversized messages, two apps at once, `--task --json` outcomes, timeouts and exit codes.
+`browser/outside.rs` tests the gate, the result content and outcome shapes; `tasks.rs` tests
+an app's task against the agent's tab and site rules. `tests/ui.mjs` (Chromium and WebKit)
+tests the view, the card and the task list. Launching a real browser from the relay and
+opening its approval notification still needs a desktop check.

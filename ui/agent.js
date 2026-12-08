@@ -133,6 +133,7 @@ let noteWaiting = 0; // the save the host hasn't answered yet
 let sitesView = false; // Site permissions is open
 let siteSent = false; // a typed site went to the host; its answer clears the field (or says why not)
 let toolsView = false; // Tools and connections is open
+let outsideView = false; // Let other apps use the browser is open
 let addKind = ""; // which add form is open: "remote" | "local" | ""
 let serverSent = false; // a new server went to the host; its answer closes the form (or says why not)
 let openServer = ""; // the server whose tools are listed
@@ -623,6 +624,95 @@ function closeSites() {
   $("#input")?.focus();
 }
 
+// ------------------------------------------------------------------ other apps (21)
+
+/** "5 min ago", for an epoch time in seconds. */
+function agoSecs(t) {
+  const secs = Math.max(0, Math.floor(Date.now() / 1000) - t);
+  if (secs < 60) return "just now";
+  if (secs < 3600) return `${Math.floor(secs / 60)} min ago`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)} h ago`;
+  return `${Math.floor(secs / 86400)} d ago`;
+}
+
+const SETUP = [["claude", "Claude Code", "Run this in a terminal:"], ["codex", "Codex", "Add this to ~/.codex/config.toml:"], ["cursor", "Cursor", "Add this to ~/.cursor/mcp.json:"]];
+
+function renderOutside() {
+  const o = state.outside || { on: false, apps: [], asks: [], setup: {}, listening: true };
+  const box = $("#outside");
+  if (!box._built) {
+    box.innerHTML = `
+      <label class="switch outside-switch"><input type="checkbox" id="outside-on"><span>Let other apps use the browser</span></label>
+      <p id="outside-note" class="sites-note outside-note"></p>
+      <div id="outside-apps-box">
+        <h4>Connected apps</h4>
+        <div id="outside-apps" class="site-list"></div>
+      </div>
+      <h4>Set up an app</h4>
+      <div id="outside-setups"></div>
+      <p class="sites-note">Every question still comes here, and Stop or Esc stops what an app is doing. What an app reads is sent to that app and whatever service it uses.</p>
+      <div class="back-row"><button type="button" class="btn-quiet solo" data-act="closeOutside">Back to the chat</button></div>`;
+    box._built = true;
+  }
+  $("#outside-on").checked = !!o.on;
+  $("#outside-note").textContent = !o.on
+    ? "Off. Apps on this computer can't use your browser."
+    : o.listening === false
+      ? "Another window of this browser is taking apps' requests. Close it, then open this one again."
+      : "Apps on this computer can ask to use your browser. You approve each app once, and you see everything they do.";
+  $("#outside-apps-box").hidden = !o.on;
+  const line = (a) => `${!a.allowed ? "Not allowed" : a.connected ? "Using the browser now" : `Last used ${agoSecs(a.lastUsed)}`}${a.exe ? ` · ${a.exe}` : ""}`;
+  const rows = (o.apps || []).length
+    ? o.apps.map((a) => `<div class="site-row outside-app" data-app="${esc(a.id)}"><span class="outside-who"><span class="site-name">${esc(a.name)}</span><small>${esc(line(a))}</small></span><button type="button" class="remove" data-outside-remove="${esc(a.id)}" aria-label="Remove ${esc(a.name)}" title="Remove: it asks again next time">${I.x}</button></div>`).join("")
+    : '<p class="sites-empty">No apps yet. An app asks here the first time it wants to use the browser.</p>';
+  const list = $("#outside-apps");
+  if (list._html !== rows) {
+    list.innerHTML = rows;
+    list._html = rows;
+  }
+  const setups = SETUP.map(([k, name, how]) => `<div class="outside-setup" data-setup="${k}"><div class="outside-setup-head"><b>${name}</b><button type="button" class="btn-quiet solo" data-copy-setup="${k}">Copy</button></div><span>${how}</span><pre>${esc((o.setup || {})[k] || "")}</pre></div>`).join("");
+  const sbox = $("#outside-setups");
+  if (sbox._html !== setups) {
+    sbox.innerHTML = setups;
+    sbox._html = setups;
+  }
+}
+
+/** An app asking to use the browser: a card for each, over whatever the panel shows. Only a
+ *  click answers it (never Enter or Esc, which belong to the agent's own questions). */
+function renderOutsideAsks() {
+  const asks = (state.outside && state.outside.asks) || [];
+  const html = asks.map((a) => `<div class="ask outside-ask" role="alertdialog" aria-label="${esc(a.name)} wants to use your browser" data-conn="${a.id}">
+    <div class="ask-head"><span class="ico">${I.plug}</span><div><h3>${esc(a.name)} wants to use your browser</h3><p>It will see your open tabs and can read pages, and click and type with your approval, like the agent.</p></div></div>
+    <p class="unverified" title="Any program can give itself a name">Unverified name · ${esc(a.path || a.exe || "unknown program")}</p>
+    <div class="actions"><button class="btn-primary solo" data-outside-answer="allow">Allow</button><button class="btn-quiet solo" data-outside-answer="once">Allow once</button><button class="btn-quiet solo" data-outside-answer="deny">Don't allow</button></div>
+  </div>`).join("");
+  const box = $("#outside-asks");
+  if (box._html !== html) {
+    box.innerHTML = html;
+    box._html = html;
+  }
+  box.hidden = !asks.length;
+}
+
+function openOutside() {
+  closeVault();
+  outsideView = true;
+  sitesView = toolsView = routinesView = false;
+  render();
+}
+
+function closeOutside() {
+  outsideView = false;
+  render();
+  $("#input")?.focus();
+}
+
+async function copySetup(el) {
+  const text = ((state.outside && state.outside.setup) || {})[el.dataset.copySetup] || "";
+  if (await copyText(text)) el.textContent = "Copied";
+}
+
 // ------------------------------------------------------------------ tools and connections
 
 const STATUS = {
@@ -747,7 +837,7 @@ function renderTools() {
 function openTools() {
   closeVault();
   toolsView = true;
-  sitesView = false;
+  sitesView = outsideView = false;
   send("mcpRefresh");
   render();
 }
@@ -939,7 +1029,7 @@ function renderVault() {
 }
 
 function openVault() {
-  sitesView = toolsView = foldersView = routinesView = false;
+  sitesView = toolsView = foldersView = routinesView = outsideView = false;
   send("vaultOpen");
 }
 
@@ -961,21 +1051,23 @@ function renderPanel() {
   const setup = !!s.setup;
   // A new question needs the transcript: it shows over every other view.
   if (s.ask && s.ask.id !== lastAsk) {
-    sitesView = toolsView = false;
+    sitesView = toolsView = outsideView = false;
     foldersView = false;
     routinesView = false;
   }
   lastAsk = s.ask ? s.ask.id : 0;
   const sites = !setup && sitesView;
   const tools = !setup && toolsView;
-  const folders = !setup && !sites && !tools && foldersView;
-  const routines = !setup && !sites && !tools && !folders && routinesView;
-  const vault = !setup && !sites && !tools && !folders && !routines && !!s.vault && !s.ask;
-  const memory = !setup && !sites && !tools && !folders && !routines && !vault && !!s.memory && !s.ask;
-  const notes = !setup && !sites && !tools && !folders && !routines && !vault && !memory && !!s.notes && !s.ask;
+  const outside = !setup && !sites && !tools && outsideView;
+  const folders = !setup && !sites && !tools && !outside && foldersView;
+  const routines = !setup && !sites && !tools && !outside && !folders && routinesView;
+  const vault = !setup && !sites && !tools && !outside && !folders && !routines && !!s.vault && !s.ask;
+  const memory = !setup && !sites && !tools && !outside && !folders && !routines && !vault && !!s.memory && !s.ask;
+  const notes = !setup && !sites && !tools && !outside && !folders && !routines && !vault && !memory && !!s.notes && !s.ask;
   if (!notes) noteEdit = null;
   renderRoutineForm();
-  $("#title").textContent = setup ? "Agent" : sites ? "Site permissions" : tools ? "Tools and connections" : routines ? "Routines" : vault ? "Sign-ins" : memory ? "Memory" : s.chat.title || "Agent";
+  renderOutsideAsks();
+  $("#title").textContent = setup ? "Agent" : sites ? "Site permissions" : tools ? "Tools and connections" : outside ? "Other apps" : routines ? "Routines" : vault ? "Sign-ins" : memory ? "Memory" : s.chat.title || "Agent";
   // Another task needs the user: a mark on the task switcher.
   $("#chats").classList.toggle("attn", (s.tasks || []).some((t) => t.state === "needs" && !t.focused));
   // A new task can start while this one runs (it carries on in the task list).
@@ -983,12 +1075,13 @@ function renderPanel() {
   $("#setup").hidden = !setup;
   $("#sites").hidden = !sites;
   $("#tools").hidden = !tools;
+  $("#outside").hidden = !outside;
   $("#folders").hidden = !folders;
   $("#routines").hidden = !routines;
   $("#vault").hidden = !vault;
   $("#memory").hidden = !memory;
   $("#notes").hidden = !notes;
-  const view = setup || sites || tools || folders || routines || vault || memory || notes;
+  const view = setup || sites || tools || outside || folders || routines || vault || memory || notes;
   $("#transcript").hidden = view;
   // A worker (09) is read-only: no composer, a way back to its task instead.
   const worker = !view && s.worker;
@@ -1002,6 +1095,7 @@ function renderPanel() {
   if (setup) return renderSetup();
   if (sites) return renderSites();
   if (tools) return renderTools();
+  if (outside) return renderOutside();
   if (folders) return renderFolders();
   if (routines) return renderRoutines();
   if (vault) return renderVault();
@@ -1383,7 +1477,7 @@ function openRoutines() {
   closeMenu();
   closeVault();
   routinesView = true;
-  sitesView = toolsView = foldersView = false;
+  sitesView = toolsView = foldersView = outsideView = false;
   render();
 }
 
@@ -1601,11 +1695,12 @@ function modelMenu() {
   items.push("-", { label: "Site permissions…", icon: I.shield, run: () => {
     closeVault();
     sitesView = true;
-    toolsView = false;
+    toolsView = outsideView = false;
     render();
   } });
   items.push({ label: "Sign-ins the agent can use…", icon: I.key, run: openVault });
   items.push({ label: "Tools and connections…", icon: I.plug, run: openTools });
+  items.push({ label: "Let other apps use the browser…", icon: I.open, run: openOutside });
   items.push({ label: "Site notes", icon: I.read, run: () => {
     closeVault();
     send("notes");
@@ -1621,8 +1716,13 @@ function modelMenu() {
   openMenu($("#model"), items);
 }
 
-/** A task's line under its title in the task list. */
+/** A task's line under its title in the task list; one an app asked for says which. */
 function taskLine(t) {
+  const line = taskState(t);
+  return t.app && t.app !== t.title ? `From ${t.app} · ${line}` : line;
+}
+
+function taskState(t) {
   const ago = (secs) => (secs < 60 ? "just now" : secs < 3600 ? `${Math.floor(secs / 60)} min ago` : `${Math.floor(secs / 3600)} h ago`);
   const where = t.tab && t.tab.host ? ` · ${t.tab.host}` : "";
   const step = t.step ? ` · ${t.step[0].toUpperCase()}${t.step.slice(1)}` : "";
@@ -1787,6 +1887,10 @@ document.addEventListener("click", (e) => {
   else if (d.act === "vaultActivity") send("vaultActivity", { on: !(state.vault && state.vault.activity) });
   else if (d.act === "closeSites") closeSites();
   else if (d.act === "closeTools") closeTools();
+  else if (d.act === "closeOutside") closeOutside();
+  else if (d.outsideRemove) send("outsideRemove", { id: d.outsideRemove });
+  else if (d.outsideAnswer) send("outsideAnswer", { id: Number(el.closest("[data-conn]").dataset.conn), answer: d.outsideAnswer });
+  else if (d.copySetup) copySetup(el);
   else if (d.addKind) {
     addKind = addKind === d.addKind ? "" : d.addKind;
     render();
@@ -1952,6 +2056,7 @@ document.addEventListener("change", (e) => {
   else if (el.closest("#rform") && el.name === "kind") showKindFields();
   else if ("rall" in el.dataset) send("routinePauseAll", { on: el.checked });
   else if ("rlogin" in el.dataset) send("routineAtLogin", { on: el.checked });
+  else if (el.id === "outside-on") send("outsideOn", { on: el.checked });
   else if (server && "mcpOn" in el.dataset) send("mcpSet", { id: server, enabled: el.checked });
   else if (server && "mcpEvery" in el.dataset) send("mcpSet", { id: server, askEveryTime: el.checked });
   else if (server && el.dataset.mcpTool) send("mcpTool", { id: server, tool: el.dataset.mcpTool, on: el.checked });
@@ -2075,6 +2180,9 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "Escape" && toolsView && mode === "panel") {
     e.preventDefault();
     closeTools();
+  } else if (e.key === "Escape" && outsideView && mode === "panel") {
+    e.preventDefault();
+    closeOutside();
   } else if (e.key === "Escape" && routinesView && mode === "panel") {
     e.preventDefault();
     closeRoutines();
