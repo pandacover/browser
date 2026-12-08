@@ -197,10 +197,10 @@
     // Names of plain text leaves don't depend on computed styles. Dynamic labels, slots,
     // controls with property-backed names and shadow content are always read live.
     if (el.shadowRoot || el.childElementCount || tagOf(el) === "slot" || el.hasAttribute("aria-labelledby") ||
-        el.labels && el.labels.length || tagOf(el) === "input" || !index.roots.has(el.getRootNode())) return accName(el);
+        tagOf(el) === "input" || !index.roots.has(el.getRootNode())) return accName(el);
     if (index.names.has(el)) return index.names.get(el);
-    var name = accName(el);
-    if (index.nameCount < 20000) { index.names.set(el, name); index.nameCount++; }
+    var labels = labelsOf(el), name = accName(el, labels);
+    if ((!labels || !labels.length) && index.nameCount < 20000) { index.names.set(el, name); index.nameCount++; }
     return name;
   }
 
@@ -419,13 +419,20 @@
     try { return root.getElementById ? root.getElementById(id) : root.querySelector("#" + CSS.escape(id)); } catch (e) { return null; }
   }
 
-  function accName(el) {
+  function labelsOf(el) {
+    // A control without an ID can only have a label through containment. Avoid asking the
+    // engine to resolve labels for every plain control in a large list.
+    return "labels" in el && (el.id || el.assignedSlot || el.closest("label")) ? el.labels : null;
+  }
+
+  function accName(el, labels) {
     var t = tagOf(el), name = "";
     var ids = attr(el, "aria-labelledby").trim();
     if (ids) name = ids.split(/\s+/).map(function (id) { var e = byIdNear(el, id); return e ? textOf(e) : ""; }).join(" ");
     if (!collapse(name)) name = attr(el, "aria-label");
-    if (!collapse(name) && el.labels && el.labels.length) {
-      name = Array.prototype.map.call(el.labels, function (l) { return textOf(l); }).join(" ");
+    if (!collapse(name)) {
+      if (labels === undefined) labels = labelsOf(el);
+      if (labels && labels.length) name = Array.prototype.map.call(labels, function (l) { return textOf(l); }).join(" ");
     }
     if (!collapse(name) && t === "input") {
       var ty = String(el.type).toLowerCase();
@@ -543,7 +550,7 @@
     }
     visit(row);
     out = collapse(out);
-    return out || controls.map(accName).join(" ");
+    return out || controls.map(function (control) { return accName(control); }).join(" ");
   }
 
   // Fixed-size keys keep record history bounded even when titles and destinations are long.

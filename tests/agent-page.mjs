@@ -1553,6 +1553,29 @@ await check("find keeps cached discovery current across CSSOM, shadow attachment
   await P.page.context().close();
 });
 
+await check("find preserves explicit and implicit control labels when caching plain button names", async () => {
+  const P = await open("news.html");
+  await js(P, () => {
+    document.body.insertAdjacentHTML("beforeend",
+      '<label>Implicit flint<button type="button">Implicit button</button></label>' +
+      '<label for="named-button">Explicit jade</label><button id="named-button" type="button">Explicit button</button>' +
+      '<button class="label-fixture" type="button">Plain amber</button>');
+  });
+  const names = async (query) => (await okCall(P, "find", { query, role: "button" })).elements.map((button) => button.name);
+  eq(await names("Implicit flint"), ["Implicit flintImplicit button"]);
+  eq(await names("Explicit jade"), ["Explicit jade"]);
+  eq(await names("Plain amber"), ["Plain amber"]);
+  await js(P, () => {
+    const button = document.querySelector(".label-fixture");
+    const label = document.createElement("label");
+    label.textContent = "New quartz";
+    button.before(label);
+    label.append(button);
+  });
+  eq(await names("New quartz"), ["New quartzPlain amber"]);
+  await P.page.context().close();
+});
+
 await check("02: a 300k-character page is read in parts that fit together exactly; a big change re-collects", async () => {
   const P = await open("long.html");
   const full = await js(P, () => document.body.innerText.length);
