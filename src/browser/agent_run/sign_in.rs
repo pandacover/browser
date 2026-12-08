@@ -25,7 +25,7 @@ use crate::{
         worker::WorkerEvent,
     },
     browser::{
-        TabId, post_from_worker,
+        ProfileId, TabId, post_from_worker,
         tools::{Act, Done, Outcome, Stage, page_error, page_value},
     },
 };
@@ -411,11 +411,12 @@ impl Browser {
             return self.op_fail(m);
         }
         let now = vault_now();
+        let profile = self.tab(tab).and_then(|t| t.profile);
         let picked = {
             let vault = self.agent.vault.vault();
             let username = input["username"].as_str();
             let entry = match what {
-                What::SignIn => vault.pick(&url, username),
+                What::SignIn => vault.pick(&url, username, profile),
                 What::Code => vault.pick_code(&url),
                 What::Card => vault.card().ok_or_else(|| "No card is saved for the agent. Ask the user to fill in the payment details with ask_user_to.".to_string()),
             };
@@ -753,8 +754,14 @@ impl Browser {
             Purpose::Ask { .. } => None,
         });
         let vault = ui.vault.as_ref();
+        let supported = self.profile_support().profiles;
+        let profiles: Vec<Value> = self.profiles.iter()
+            .filter(|p| supported && !p.temporary)
+            .map(|p| json!({ "id": p.id, "name": p.name }))
+            .collect();
         json!({
             "entries": vault.map_or(json!([]), |v| v.panel_json(now)),
+            "profiles": profiles,
             "activity": ui.activity.then(|| vault.map_or(json!([]), |v| v.activity_json(now))),
             "error": ui.error,
             "notice": ui.notice,
@@ -800,6 +807,18 @@ impl Browser {
             }
             "vaultRemove" => {
                 ui.vault().remove(text("id"));
+                ui.notice.clear();
+            }
+            "vaultProfile" => {
+                let profile = match msg.get("profile") {
+                    Some(Value::Null) => Ok(None),
+                    Some(value) => value.as_u64().and_then(|id| ProfileId::try_from(id).ok())
+                        .filter(|&id| self.host.profile_support().profiles && self.profiles.get(id).is_some_and(|p| !p.temporary))
+                        .map(Some).ok_or("Choose a saved browser profile."),
+                    None => Err("Choose a saved browser profile."),
+                };
+                ui.error = profile.map_err(str::to_string)
+                    .and_then(|p| ui.vault().set_profile(text("id"), p)).err().unwrap_or_default();
                 ui.notice.clear();
             }
             "vaultPolicy" => {

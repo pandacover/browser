@@ -172,6 +172,7 @@ impl Browser {
                 view.post_json(&json!({ "type": "profileError", "text": e }).to_string());
             }
         }
+        self.agent.dirty = true;
         self.ui_dirty = true;
     }
 
@@ -191,7 +192,7 @@ impl Browser {
 
     /// Delete a saved profile: its tabs close (to the archive, like any closed tab), spaces
     /// that opened new tabs in it go back to main, then its data is cleared and its folder (or
-    /// macOS data store) removed. Saved sign-ins tied to it (15) should be untied at merge.
+    /// macOS data store) removed. Saved sign-ins are kept and untied from it.
     pub(super) fn delete_profile(&mut self, p: ProfileId) {
         let store = self.profiles.store(Some(p));
         if !matches!(store, Store::Saved { .. }) {
@@ -201,6 +202,7 @@ impl Browser {
             self.remove_tab(id, false);
         }
         self.profiles.remove(p);
+        self.agent.vault.vault().untie_profile(p);
         self.host.delete_profile(&store);
         self.ui_dirty = true;
     }

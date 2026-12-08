@@ -181,9 +181,10 @@ sign-in for this task" in the task's options), so it never changes the user's se
   `"new temporary"` or the task's own temporary profile ("Temporary 2"); another task's
   temporary profile is refused. Errors list the profiles. `get_browser_state` names a tab's
   profile only when it isn't main. `restore_archived` uses the space's default.
-- **Sign-ins (15)** were built in parallel; at the merge, `sign_in` should order entries with
-  `profiles::prefer_profile(entries, tab_profile, |e| e.profile)` and `delete_profile` should
-  untie entries tied to the deleted profile. Nothing calls `prefer_profile` yet.
+- **Sign-ins (15).** A saved login can prefer a saved profile from the Sign-ins view. In a
+  matching tab, `sign_in` tries that profile's logins first, then logins with no preferred
+  profile. It asks for the username if the match is ambiguous. Deleting a profile keeps its
+  saved logins and clears their preference.
 - **Not built:** Ctrl+Shift+T reopens a closed tab in the space's default profile, not the one
   it had. Nothing copies cookies into a temporary profile (open question).
 - **Tested:** `cargo test profiles` and the session and browser tests (round trip, temporary

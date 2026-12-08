@@ -1729,6 +1729,30 @@ await check("agent: Sign-ins opens from the menu and lists saved sign-ins and ca
   await page.close();
 });
 
+await check("agent: Sign-ins can assign a saved browser profile to a login and clear it again", async () => {
+  const page = await newPage("agent.html", 320, 760);
+  const profiles = [{ id: 3, name: "Work" }, { id: 5, name: "Client A" }];
+  const row = page.locator('.vault-row[data-entry="a1"]');
+  const profile = row.getByRole("combobox", { name: /Profile for/ });
+  await deliver(page, vaultState({ profiles }));
+  try {
+    eq(await profile.locator("option").allTextContents(), ["Any profile", "Work", "Client A"]);
+    eq(await page.locator('.vault-row[data-entry="c1"]').getByRole("combobox", { name: /Profile for/ }).count(), 0);
+    await profile.selectOption("3");
+    eq((await sent(page)).pop(), { cmd: "vaultProfile", id: "a1", profile: 3 });
+    const entries = vaultEntries.map((entry) => entry.id === "a1" ? { ...entry, profile: 3 } : entry);
+    await deliver(page, vaultState({ profiles, entries }));
+    eq(await profile.inputValue(), "3");
+    await profile.selectOption("");
+    eq((await sent(page)).pop(), { cmd: "vaultProfile", id: "a1", profile: null });
+    await deliver(page, vaultState({ profiles: profiles.slice(1) }));
+    eq(await profile.inputValue(), "");
+    eq(await profile.locator("option").allTextContents(), ["Any profile", "Client A"]);
+  } finally {
+    await page.close();
+  }
+});
+
 await check("agent: Always asks for Windows Hello first: the row waits, then shows why it didn't change", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, vaultState());

@@ -363,11 +363,9 @@ pub fn step_suffix(arg: Option<&str>, p: &Profiles, separate: bool) -> String {
     }
 }
 
-/// Spec 15's hook: saved sign-ins can be tied to a profile, and `sign_in` in a tab tries the
+/// Saved sign-ins can be tied to a profile, and `sign_in` in a tab tries the
 /// ones for that tab's profile first, then ones tied to none, then the rest. Stable within each
 /// group. `of(entry)` is the profile an entry is tied to.
-// Nothing calls it until 15's vault is merged.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn prefer_profile<T>(entries: &mut [T], tab: Option<ProfileId>, of: impl Fn(&T) -> Option<ProfileId>) {
     entries.sort_by_key(|e| match of(e) {
         p if p == tab => 0,

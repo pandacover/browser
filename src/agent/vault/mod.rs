@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::policy;
+use crate::browser::{ProfileId, prefer_profile};
 
 /// "Allow for this task" lasts this long at most (or until the task ends).
 pub const TASK_GRANT: u64 = 2 * 3600;
@@ -106,6 +107,8 @@ pub struct Entry {
     /// The account; for a card, its label ("Visa ·· 4242").
     pub username: String,
     pub kind: Kind,
+    /// A saved browser profile preferred for this login. None is available in any profile.
+    pub profile: Option<ProfileId>,
     pub policy: Use,
     pub added: u64,
     /// When it was last filled (0: never).
@@ -124,7 +127,7 @@ impl Entry {
             "id": self.id, "site": self.site, "origins": self.origins, "username": self.username,
             "kind": if self.kind == Kind::Card { "card" } else { "login" }, "policy": self.policy.name(),
             "added": self.added, "last_used": self.last_used, "always_since": self.always_since,
-            "lapsed": self.lapsed, "totp": self.totp,
+            "lapsed": self.lapsed, "totp": self.totp, "profile": self.profile,
         })
     }
 
@@ -150,6 +153,7 @@ impl Entry {
             origins,
             username: s("username").unwrap_or_default(),
             kind,
+            profile: if kind == Kind::Login { v["profile"].as_u64().and_then(|id| ProfileId::try_from(id).ok()) } else { None },
             policy,
             added: v["added"].as_u64().unwrap_or(0),
             last_used: v["last_used"].as_u64().unwrap_or(0),
@@ -487,6 +491,7 @@ impl Vault {
                 origins,
                 username: username.to_string(),
                 kind: Kind::Login,
+                profile: None,
                 policy: Use::Ask,
                 added: now,
                 last_used: 0,
@@ -521,6 +526,7 @@ impl Vault {
             origins: Vec::new(),
             username: card_label(&digits),
             kind: Kind::Card,
+            profile: None,
             policy: Use::Ask,
             added: now,
             last_used: 0,
@@ -609,6 +615,28 @@ impl Vault {
         self.entries.sort_by(|a, b| (a.kind == Kind::Card, &a.site, &a.username).cmp(&(b.kind == Kind::Card, &b.site, &b.username)));
     }
 
+    /// Set the preferred saved profile for a login. The caller validates that the profile exists.
+    pub fn set_profile(&mut self, id: &str, profile: Option<ProfileId>) -> Result<(), String> {
+        let entry = self.entries.iter_mut().find(|e| e.id == id && e.kind == Kind::Login).ok_or("That sign-in is no longer saved.")?;
+        if entry.profile != profile {
+            entry.profile = profile;
+            self.save();
+        }
+        Ok(())
+    }
+
+    /// Keep the saved logins when their browser profile is deleted.
+    pub fn untie_profile(&mut self, profile: ProfileId) {
+        let mut changed = false;
+        for entry in self.entries.iter_mut().filter(|e| e.profile == Some(profile)) {
+            entry.profile = None;
+            changed = true;
+        }
+        if changed {
+            self.save();
+        }
+    }
+
     // ------------------------------------------------------------ using it
 
     /// The logins the agent may use on a page (exact origin, not Never).
@@ -617,19 +645,21 @@ impl Vault {
         self.entries.iter().filter(|e| e.kind == Kind::Login && e.policy != Use::Never && e.origins.contains(&origin)).collect()
     }
 
-    /// The login for a page: the only one, or the one named. The error says what to do.
-    pub fn pick(&self, url: &str, username: Option<&str>) -> Result<&Entry, String> {
+    /// Find the named login or the unique login for the best matching profile.
+    pub fn pick(&self, url: &str, username: Option<&str>, tab_profile: Option<ProfileId>) -> Result<&Entry, String> {
         let site = policy::site_name(&policy::origin_of(url));
         if page_origin(url).is_none() {
             return Err(format!("Saved sign-ins are only filled on https pages, and {site} isn't one. Ask the user to sign in with ask_user_to."));
         }
-        let list = self.logins_for(url);
+        let mut list = self.logins_for(url);
+        prefer_profile(&mut list, tab_profile, |e| e.profile);
         let username = username.map(str::trim).filter(|u| !u.is_empty());
         let names = || list.iter().map(|e| if e.username.is_empty() { "(no username)".to_string() } else { e.username.clone() }).collect::<Vec<_>>().join(", ");
         match (list.as_slice(), username) {
             ([], _) => Err(format!("No sign-in for {site} is saved for the agent. Ask the user to sign in with ask_user_to.")),
             (_, Some(u)) => list.iter().copied().find(|e| e.username.eq_ignore_ascii_case(u)).ok_or_else(|| format!("No sign-in for {u} on {site} is saved. Saved: {}.", names())),
             ([one], None) => Ok(one),
+            ([first, second, ..], None) if first.profile != second.profile && (first.profile == tab_profile || first.profile.is_none()) => Ok(first),
             (_, None) => Err(format!("Several sign-ins for {site} are saved: {}. Call sign_in again with the username to use.", names())),
         }
     }
@@ -790,6 +820,7 @@ impl Vault {
                     "id": e.id, "site": e.site, "username": e.username,
                     "kind": if e.kind == Kind::Card { "card" } else { "login" },
                     "policy": e.policy.name(), "totp": e.totp, "lapsed": e.lapsed, "used": used_text(e.last_used, now),
+                    "profile": e.profile,
                 })
             })
             .collect();
@@ -951,22 +982,48 @@ mod tests {
     }
 
     #[test]
+    fn sign_in_prefers_the_tabs_profile_and_profile_deletion_keeps_the_login() {
+        let dir = temp_dir("profile");
+        let keyring = Memory::default();
+        let mut v = Vault::open(Some(&dir), Box::new(keyring.clone()), NOW);
+        let url = "https://github.com/login";
+        let personal = v.add_login("github.com", "personal", PW, "", NOW).unwrap();
+        let work = v.add_login("github.com", "work", PW, "", NOW).unwrap();
+        assert!(v.pick(url, None, None).unwrap_err().contains("Several sign-ins"));
+
+        v.set_profile(&work, Some(3)).unwrap();
+        let mut v = Vault::open(Some(&dir), Box::new(keyring.clone()), NOW);
+        assert_eq!(v.pick(url, None, Some(3)).unwrap().id, work);
+        assert_eq!(v.pick(url, None, None).unwrap().id, personal);
+        assert_eq!(v.pick(url, Some("personal"), Some(3)).unwrap().id, personal);
+
+        let second = v.add_login("github.com", "work-admin", PW, "", NOW).unwrap();
+        v.set_profile(&second, Some(3)).unwrap();
+        assert!(v.pick(url, None, Some(3)).unwrap_err().contains("work, work-admin, personal"));
+        v.untie_profile(3);
+        let v = Vault::open(Some(&dir), Box::new(keyring), NOW);
+        assert!(v.pick(url, None, Some(3)).unwrap_err().contains("personal, work, work-admin"));
+        assert_eq!(&*v.value(&work, Field::Password, NOW).unwrap(), PW);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn picking_the_account() {
         let (mut v, _) = vault();
-        assert!(v.pick("https://github.com/login", None).unwrap_err().contains("ask_user_to"));
+        assert!(v.pick("https://github.com/login", None, None).unwrap_err().contains("ask_user_to"));
         v.add_login("github.com", "octo-me", PW, "", NOW).unwrap();
-        assert_eq!(v.pick("https://github.com/login", None).unwrap().username, "octo-me");
-        assert!(v.pick("http://github.com/login", None).unwrap_err().contains("only filled on https"));
+        assert_eq!(v.pick("https://github.com/login", None, None).unwrap().username, "octo-me");
+        assert!(v.pick("http://github.com/login", None, None).unwrap_err().contains("only filled on https"));
         v.add_login("github.com", "octo-work", PW, "", NOW).unwrap();
-        let several = v.pick("https://github.com/login", None).unwrap_err();
+        let several = v.pick("https://github.com/login", None, None).unwrap_err();
         assert!(several.contains("octo-me") && several.contains("octo-work") && several.contains("username"), "{several}");
-        assert_eq!(v.pick("https://github.com/login", Some("OCTO-WORK")).unwrap().username, "octo-work");
-        assert!(v.pick("https://github.com/login", Some("someone")).unwrap_err().contains("Saved: octo-me, octo-work"));
+        assert_eq!(v.pick("https://github.com/login", Some("OCTO-WORK"), None).unwrap().username, "octo-work");
+        assert!(v.pick("https://github.com/login", Some("someone"), None).unwrap_err().contains("Saved: octo-me, octo-work"));
         // Never is invisible.
-        let work = v.pick("https://github.com/login", Some("octo-work")).unwrap().id.clone();
+        let work = v.pick("https://github.com/login", Some("octo-work"), None).unwrap().id.clone();
         v.set_policy(&work, Use::Never, false, NOW).unwrap();
-        assert_eq!(v.pick("https://github.com/login", None).unwrap().username, "octo-me");
-        assert!(v.pick("https://github.com/login", Some("octo-work")).is_err());
+        assert_eq!(v.pick("https://github.com/login", None, None).unwrap().username, "octo-me");
+        assert!(v.pick("https://github.com/login", Some("octo-work"), None).is_err());
     }
 
     #[test]
@@ -1126,7 +1183,7 @@ mod tests {
         assert_eq!(v.import(csv, NOW).unwrap(), "Imported 1 sign-in, updated 1 password, skipped 4 (not https, or missing a password).");
         assert_eq!(v.value(&id, Field::Password, NOW).unwrap().as_str(), "new,pass");
         assert_eq!(v.entry(&id).unwrap().policy, Use::Task, "an update keeps the setting");
-        let ex = v.pick("https://example.com/", None).unwrap();
+        let ex = v.pick("https://example.com/", None, None).unwrap();
         assert_eq!((ex.username.as_str(), ex.policy), ("ada \"the\" first", Use::Ask));
         assert_eq!(v.value(&ex.id.clone(), Field::Password, NOW).unwrap().as_str(), "pw2", "the first of two rows wins");
         assert_eq!(m.0.borrow().len(), 2);

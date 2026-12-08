@@ -40,6 +40,7 @@ mod tools;
 mod voice_run;
 
 pub use profiles::{ProfileId, Store, Support};
+pub(crate) use profiles::prefer_profile;
 pub use voice_run::VoiceInput;
 
 use std::{
