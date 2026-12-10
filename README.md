@@ -34,10 +34,12 @@ feed and open the release page. Installed builds can also download and install u
 
 Open **Settings → Import from Arc → Import from this computer** to copy supported data from
 Arc's local profile. You can also select an Arc backup folder, its `StorableSidebar.json`, or
-`Arc Data Export.md` from Arc's **Settings → Advanced → Export Data**. Spaces and tabs open
-in Browser's sidebar. Import brings over folder contents as individual tabs, puts Favorites
-in a separate space, and keeps Markdown links pinned. Local profiles also bring over archived
-tabs, bookmarks and browsing history within Browser's normal 90-day history window.
+`Arc Data Export.md` from Arc's **Settings → Advanced → Export Data**. Pinned tabs stay in
+their original spaces, and profile-wide Favorites become pins in each space using that Arc
+profile. Favorites for a profile with no space become bookmarks. Reimport the same Arc
+sidebar to add Favorites to spaces imported by an earlier version. Folder contents come
+over as individual tabs, and Markdown links are pinned. Local profiles also bring over
+archived tabs, bookmarks and browsing history within Browser's normal 90-day history window.
 
 In Arc, open `arc://password-manager/settings` and export your passwords to CSV. Select
 **Import password CSV…** in Browser to save supported HTTPS passwords to the encrypted
@@ -399,7 +401,12 @@ cargo run
 - The **archive** holds closed and archived tabs (the newest 500). The box button at the bottom of the
   sidebar searches it; Enter reopens one.
 
-### History and bookmarks
+### Library
+
+Open **Library** from the button at the top right of the sidebar. Search bookmarks and
+browsing history, remove bookmarks, check recent download status, and open the saved
+passwords manager. **Downloads → Open Downloads folder** also opens the system folder
+where you can find earlier files.
 
 Every new address a tab shows is a visit. Ctrl+D (or the star beside the omnibox) bookmarks the
 page. As you type, the command bar lists matching open tabs, then bookmarks and history: every
@@ -555,8 +562,6 @@ fullscreen checks (they take focus and briefly cover the screen).
   has no DevTools protocol here). Sign in with ChatGPT has been tested live (`live_` tests:
   every listed model, tool calls and screenshots, token refresh); the Anthropic API and an
   OpenAI key haven't, and the tools haven't run in a live window yet.
-- Downloads panel (WebView2's built-in download popup works) and a list for managing
-  bookmarks (for now: search for one, open it, press Ctrl+D).
 - Arc extras not done: folders, favorites (tiles shared by all spaces), a separate profile
   (logins) per space, more than two tabs in a split, dragging the split's divider, tinting the
   window in the space's color.

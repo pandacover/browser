@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; base-uri 'none'">
+  <title>Library</title>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="settings.css">
+  <link rel="stylesheet" href="library.css">
+  <script defer src="library.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Library</h1>
+    <nav aria-label="Library sections">
+      <button type="button" data-section="bookmarks" aria-pressed="true">Bookmarks</button>
+      <button type="button" data-section="downloads" aria-pressed="false">Downloads</button>
+      <button type="button" data-section="history" aria-pressed="false">History</button>
+      <button type="button" data-section="passwords" aria-pressed="false">Saved passwords</button>
+    </nav>
+    <section id="records" aria-label="Bookmarks">
+      <div class="actions list-controls">
+        <div class="search">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10 10 3.5 3.5"/></svg>
+          <input id="filter" type="search" maxlength="250" placeholder="Search bookmarks" aria-label="Search bookmarks">
+        </div>
+        <button id="downloads-folder" type="button" hidden>Open Downloads folder</button>
+      </div>
+      <p id="notice" role="status" hidden></p>
+      <p id="empty" role="status" hidden></p>
+      <ul id="entries"></ul>
+      <div id="pages" class="actions" hidden>
+        <span id="range" aria-live="polite"></span>
+        <button id="previous" type="button">Previous</button>
+        <button id="next" type="button">Next</button>
+      </div>
+    </section>
+    <section id="passwords" aria-label="Saved passwords" hidden>
+      <p>View and manage the sign-ins saved in Browser.</p>
+      <button id="manage-passwords" class="primary" type="button">Open saved passwords</button>
+    </section>
+  </main>
+</body>
+</html>

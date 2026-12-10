@@ -5,6 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use rusqlite::{Connection, OpenFlags};
@@ -58,6 +59,13 @@ pub(super) struct Space {
     pub tabs: Vec<(Page, bool)>,
     pub color: String,
     pub profile: Option<String>,
+    pub favorites: Vec<Favorites>,
+}
+
+#[derive(Clone)]
+pub(super) struct Favorites {
+    pub legacy_source: String,
+    pub pages: Arc<[Page]>,
 }
 
 fn read(path: &Path, limit: usize, bytes: &mut Vec<u8>) -> io::Result<()> {
@@ -119,13 +127,12 @@ pub(super) fn installed(now: u64) -> Result<Import, String> {
 pub(super) fn sidebar_file(path: &Path) -> Result<Import, String> {
     let raw = text(path).map_err(|e| format!("Couldn’t read the Arc export. {e}"))?;
     let raw = raw.trim_start_matches('\u{feff}').trim_start();
-    let spaces = if raw.starts_with('{') {
+    if raw.starts_with('{') {
         let value = serde_json::from_str(raw).map_err(|_| "That file isn’t valid Arc sidebar JSON.")?;
-        sidebar(&value)?
+        sidebar(&value)
     } else {
-        markdown(raw)?
-    };
-    Ok(Import { spaces, ..Import::default() })
+        Ok(Import { spaces: markdown(raw)?, ..Import::default() })
+    }
 }
 
 pub(super) fn folder(root: &Path, now: u64) -> Result<Import, String> {
@@ -137,7 +144,10 @@ pub(super) fn folder(root: &Path, now: u64) -> Result<Import, String> {
     if sidebar_path.is_file() {
         found = true;
         match read_json(&sidebar_path).and_then(|value| sidebar(&value)) {
-            Ok(spaces) => data.spaces = spaces,
+            Ok(sidebar) => {
+                data.spaces = sidebar.spaces;
+                data.bookmarks = sidebar.bookmarks;
+            }
             Err(_) => data.warnings.push("Couldn’t read the Arc sidebar.".into()),
         }
     }
@@ -244,7 +254,7 @@ fn profile_dir(profile: &Value) -> Option<&str> {
     profile.pointer("/custom/_0/directoryBasename").and_then(Value::as_str).filter(|name| !name.is_empty() && *name != "Default")
 }
 
-fn sidebar(value: &Value) -> Result<Vec<Space>, String> {
+fn sidebar(value: &Value) -> Result<Import, String> {
     let containers = &value["sidebar"]["containers"];
     let mut sections: Vec<_> = pairs(containers).filter(|(_, data)| data["items"].is_array()).collect();
     if sections.is_empty() {
@@ -252,24 +262,12 @@ fn sidebar(value: &Value) -> Result<Vec<Space>, String> {
     }
     // The global sidebar precedes standalone windows and Little Arc in Browser's space list.
     sections.sort_by_key(|(kind, _)| kind.get("global").is_none());
-    let mut result = Vec::new();
+    let mut result = Import::default();
+    let mut pending_favorites = Vec::new();
     for (index, (kind, section)) in sections.into_iter().enumerate() {
         let items: HashMap<_, _> = objects(&section["items"]).collect();
         let mut visited = HashSet::new();
-        let favorites = pairs(&section["topAppsContainerIDs"])
-            .filter_map(|(profile, id)| Some((profile_dir(profile).unwrap_or("Default"), id.as_str()?)));
-        for (profile, root) in favorites {
-            let mut space = Space {
-                source: format!("favorites:{profile}:{root}"),
-                name: if profile == "Default" { "Arc Favorites".into() } else { format!("Arc Favorites · {profile}") },
-                profile: (profile != "Default").then(|| profile.to_string()),
-                ..Space::default()
-            };
-            walk(root, true, &items, &mut visited, &mut space.tabs);
-            if !space.tabs.is_empty() {
-                result.push(space);
-            }
-        }
+        let first_space = result.spaces.len();
         for (id, saved) in objects(&section["spaces"]) {
             let roots = |label| {
                 ["newContainerIDs", "containerIDs"].into_iter().find_map(|key| {
@@ -284,12 +282,30 @@ fn sidebar(value: &Value) -> Result<Vec<Space>, String> {
                 profile: profile_dir(&saved["profile"]).map(str::to_string),
                 ..Space::default()
             };
+            let mut space_visited = HashSet::new();
             for (label, pinned) in [("pinned", true), ("unpinned", false)] {
                 if let Some(root) = roots(label) {
-                    walk(root, pinned, &items, &mut visited, &mut space.tabs);
+                    walk(root, pinned, &items, &mut space_visited, &mut space.tabs);
                 }
             }
-            result.push(space);
+            visited.extend(space_visited);
+            result.spaces.push(space);
+        }
+        let window_spaces = kind.get("global").is_none().then_some(first_space..result.spaces.len());
+        let favorites = pairs(&section["topAppsContainerIDs"])
+            .filter_map(|(profile, id)| Some((profile_dir(profile), id.as_str()?)));
+        for (profile, root) in favorites {
+            let mut tabs = Vec::new();
+            let mut favorite_visited = HashSet::new();
+            walk(root, true, &items, &mut favorite_visited, &mut tabs);
+            visited.extend(favorite_visited);
+            if !tabs.is_empty() {
+                let group = Favorites {
+                    legacy_source: format!("favorites:{}:{root}", profile.unwrap_or("Default")),
+                    pages: tabs.into_iter().map(|(page, _)| page).collect(),
+                };
+                pending_favorites.push((profile, window_spaces.clone(), group));
+            }
         }
         // Some standalone windows have tabs in the item array without any Space roots.
         if kind.get("global").is_none() {
@@ -298,8 +314,22 @@ fn sidebar(value: &Value) -> Result<Vec<Space>, String> {
                 walk(id, false, &items, &mut visited, &mut extra.tabs);
             }
             if !extra.tabs.is_empty() {
-                result.push(extra);
+                result.spaces.push(extra);
             }
+        }
+    }
+    for (profile, window_spaces, group) in pending_favorites {
+        let mut matched = false;
+        for (index, space) in result.spaces.iter_mut().enumerate() {
+            if space.source.starts_with("space:") && space.profile.as_deref() == profile
+                && window_spaces.as_ref().is_none_or(|range| range.contains(&index))
+            {
+                space.favorites.push(group.clone());
+                matched = true;
+            }
+        }
+        if !matched {
+            result.bookmarks.extend(group.pages.iter().cloned());
         }
     }
     Ok(result)
@@ -426,14 +456,19 @@ mod tests {
         let data = json!({ "sidebar": { "containers": [
             {"standalone":{"_0":"window"}}, {"items":[{"id":"extra","data":{"tab":{"savedURL":"https://window.example/"}}}]},
             {"global":{}}, {
-                "topAppsContainerIDs":[{"default":{}}, "favorites"],
+                "topAppsContainerIDs":[{"default":{}}, "favorites", {"custom":{"_0":{"directoryBasename":"Profile 2"}}}, "orphan-favorites"],
                 "spaces":["work", {"title":"Work", "newContainerIDs":[{"pinned":{}}, "pins", {"unpinned":{}}, "today"],
                     "profile":{"custom":{"_0":{"directoryBasename":"Profile 1"}}},
                     "customInfo":{"windowTheme":{"primaryColorPalette":{"midTone":{"red":0.356,"green":0.424,"blue":0.941}}}}
-                }, "home", {"title":"Home","containerIDs":["pinned","home-pins"]}],
+                }, "home", {"title":"Home","containerIDs":["pinned","home-pins"]},
+                   "personal", {"title":"Personal","containerIDs":["pinned","home-pins"]}],
                 "items":[
                     "favorites", {"childrenIds":["favorite"]},
                     "favorite", {"data":{"tab":{"savedURL":"https://favorite.example/"}}},
+                    "orphan-favorites", {"childrenIds":["orphan"]},
+                    "orphan", {"data":{"tab":{"savedURL":"https://orphan.example/"}}},
+                    "home-pins", {"childrenIds":["shared-pin"]},
+                    "shared-pin", {"data":{"tab":{"savedURL":"https://shared.example/"}}},
                     "folder", {"childrenIds":["pin","pins"]},
                     "pins", {"childrenIds":["folder"]},
                     "pin", {"title":"My pin","data":{"tab":{"savedURL":"https://pin.example/","savedTitle":"Site"}}},
@@ -443,17 +478,24 @@ mod tests {
                 ]
             }
         ] } });
-        let spaces = sidebar(&data).unwrap();
+        let imported = sidebar(&data).unwrap();
+        let spaces = imported.spaces;
         let names: Vec<_> = spaces.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["Arc Favorites", "Work", "Home", "Arc Window"]);
-        let work = &spaces[1];
+        assert_eq!(names, ["Work", "Home", "Personal", "Arc Window"]);
+        let work = &spaces[0];
         assert_eq!(work.profile.as_deref(), Some("Profile 1"));
         assert_eq!(work.color, "#5b6cf0");
         assert_eq!(
             work.tabs,
             [(Page::new("https://pin.example/", "My pin", ""), true), (Page::new("https://today.example/", "", ""), false)]
         );
-        assert!(spaces[2].tabs.is_empty());
+        assert!(work.favorites.is_empty());
+        for space in [&spaces[1], &spaces[2]] {
+            assert_eq!(space.favorites[0].legacy_source, "favorites:Default:favorites");
+            assert_eq!(space.favorites[0].pages[0].url, "https://favorite.example/");
+            assert_eq!(space.tabs, [(Page::new("https://shared.example/", "", ""), true)]);
+        }
+        assert_eq!(imported.bookmarks[0].url, "https://orphan.example/");
     }
 
     #[test]

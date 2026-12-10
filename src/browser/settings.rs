@@ -1,11 +1,11 @@
-use std::{collections::VecDeque, path::PathBuf, sync::{Arc, Mutex}, thread, vec};
+use std::{collections::{HashMap, HashSet, VecDeque}, path::PathBuf, sync::{Arc, Mutex}, thread, vec};
 
 use serde_json::{Value, json};
 
 use crate::library::{Archived, Library, Page, Visit};
 
 use super::{
-    Browser, Command, Event, QUEUE, SETTINGS_URL, Space, TIMER_ARC_IMPORT, Tab, TabId, WindowAction,
+    Browser, Command, Event, QUEUE, SETTINGS_URL, Space, SpaceId, TIMER_ARC_IMPORT, Tab, TabId, WindowAction,
     arc_import::{self, Import, Picker, Report},
     next_tab_id, now_secs, platform, profiles,
 };
@@ -55,10 +55,13 @@ struct ArcWork {
     warnings: Vec<String>,
     counts: [usize; 5],
     existing: usize,
+    legacy: HashMap<String, SpaceId>,
+    repairs: Vec<(SpaceId, arc_import::Favorites)>,
 }
 
 struct StagingSpace {
-    space: Space,
+    target: SpaceId,
+    new_space: Option<Space>,
     incoming: vec::IntoIter<(Page, bool)>,
     tabs: Vec<Tab>,
 }
@@ -113,10 +116,7 @@ impl Browser {
         match msg["cmd"].as_str().unwrap_or_default() {
             cmd @ ("checkUpdate" | "downloadUpdate" | "restartForUpdate") => self.on_update_command(cmd),
             "toggleSidebar" => self.run(Command::ToggleSidebar),
-            "managePasswords" => {
-                self.on_vault_message("vaultOpen", &Value::Null);
-                self.set_agent_open(true);
-            }
+            "managePasswords" => self.open_saved_passwords(),
             "importInstalledArc" if !self.settings.busy => {
                 self.settings.busy = true;
                 self.settings.arc = "Reading Arc data…".into();
@@ -200,6 +200,11 @@ impl Browser {
             warnings: data.warnings,
             counts: [0; 5],
             existing: 0,
+            legacy: self.spaces.iter().filter_map(|space| {
+                let source = space.arc_source.as_ref().filter(|source| source.starts_with("favorites:"))?;
+                Some((source.clone(), space.id))
+            }).collect(),
+            repairs: Vec::new(),
         });
         self.start_arc_merge();
     }
@@ -237,6 +242,8 @@ impl Browser {
         merge.merged.dirty |= self.library.dirty;
         self.library = merge.merged;
         work.counts[2..].copy_from_slice(&merge.counts);
+        self.library_changed("bookmarks");
+        self.library_changed("history");
         self.queue_library();
         self.settings.arc = "Adding Arc spaces and tabs…".into();
         self.send_settings();
@@ -251,49 +258,75 @@ impl Browser {
             if let Some(staging) = &mut work.staging {
                 if let Some((page, pinned)) = staging.incoming.next() {
                     let id = next_tab_id();
-                    let mut tab = Tab::new(id, page.url.clone(), page.title.clone(), page.favicon.clone(), true, staging.space.id);
+                    let mut tab = Tab::new(id, page.url.clone(), page.title.clone(), page.favicon.clone(), true, staging.target);
                     tab.recorded_url = page.url.clone();
                     tab.pin = pinned.then_some(page);
-                    tab.profile = staging.space.profile;
                     staging.tabs.push(tab);
                     continue;
                 }
                 let Some(mut finished) = work.staging.take() else { unreachable!() };
-                if finished.space.profile != self.profiles.existing(finished.space.profile) {
-                    finished.space.profile = None;
-                    for tab in &mut finished.tabs {
-                        tab.profile = None;
-                    }
+                if let Some(mut space) = finished.new_space {
+                    space.profile = self.profiles.existing(space.profile);
+                    space.active = finished.tabs.first().map(|t| t.id);
+                    self.spaces.push(space);
+                    work.counts[0] += 1;
+                } else {
+                    // Recheck live pins in case the user changed the target while tabs were staged.
+                    let existing: HashSet<_> = self.tabs.iter().filter(|tab| tab.space == finished.target)
+                        .filter_map(|tab| tab.pin.as_ref().map(|pin| pin.url.as_str())).collect();
+                    finished.tabs.retain(|tab| !existing.contains(tab.url.as_str()));
                 }
-                finished.space.active = finished.tabs.first().map(|t| t.id);
-                work.counts[0] += 1;
+                let Some(profile) = self.spaces.iter().find(|space| space.id == finished.target).map(|space| space.profile) else { continue };
+                for tab in &mut finished.tabs {
+                    tab.profile = profile;
+                }
                 work.counts[1] += finished.tabs.len();
-                self.spaces.push(finished.space);
                 self.tabs.append(&mut finished.tabs);
                 self.ui_dirty = true;
                 platform::wake();
                 continue;
             }
-            let Some(source) = work.spaces.next() else {
+            let Some(mut source) = work.spaces.next() else {
                 self.finish_arc_import(work);
                 return;
             };
-            if self.spaces.iter().any(|space| space.arc_source.as_deref() == Some(&source.source)) {
+            let existing = self.spaces.iter().find(|space| space.arc_source.as_deref() == Some(&source.source)).map(|space| space.id);
+            let (target, new_space) = if let Some(target) = existing {
                 work.existing += 1;
-                continue;
-            }
-            let profile = source.profile.and_then(|name| {
-                if !self.host.profile_support().profiles {
-                    return None;
+                source.tabs.clear();
+                source.favorites.retain(|group| work.legacy.contains_key(&group.legacy_source));
+                (target, None)
+            } else {
+                let profile = source.profile.and_then(|name| {
+                    if !self.host.profile_support().profiles {
+                        return None;
+                    }
+                    let name: String = format!("Arc · {name}").chars().take(profiles::MAX_PROFILE_NAME).collect();
+                    let existing = self.profiles.iter().find(|p| !p.temporary && p.name == name).map(|p| p.id);
+                    existing.or_else(|| self.profiles.add(&name).ok())
+                });
+                let mut space = self.new_space(source.name, source.color);
+                space.arc_source = Some(source.source);
+                space.profile = profile;
+                (space.id, Some(space))
+            };
+            let incoming = if source.favorites.is_empty() {
+                source.tabs
+            } else {
+                let mut pinned: HashSet<_> = source.tabs.iter().filter(|(_, pinned)| *pinned).map(|(page, _)| page.url.as_str()).collect();
+                if existing.is_some() {
+                    pinned.extend(self.tabs.iter().filter(|tab| tab.space == target)
+                        .filter_map(|tab| tab.pin.as_ref().map(|pin| pin.url.as_str())));
                 }
-                let name: String = format!("Arc · {name}").chars().take(profiles::MAX_PROFILE_NAME).collect();
-                let existing = self.profiles.iter().find(|p| !p.temporary && p.name == name).map(|p| p.id);
-                existing.or_else(|| self.profiles.add(&name).ok())
-            });
-            let mut space = self.new_space(source.name, source.color);
-            space.arc_source = Some(source.source);
-            space.profile = profile;
-            work.staging = Some(StagingSpace { space, incoming: source.tabs.into_iter(), tabs: Vec::new() });
+                let mut incoming: Vec<_> = source.favorites.iter().flat_map(|group| group.pages.iter())
+                    .filter(|page| pinned.insert(&page.url)).cloned().map(|page| (page, true)).collect();
+                incoming.append(&mut source.tabs);
+                incoming
+            };
+            work.repairs.extend(source.favorites.into_iter().filter(|group| work.legacy.contains_key(&group.legacy_source)).map(|group| (target, group)));
+            if new_space.is_some() || !incoming.is_empty() {
+                work.staging = Some(StagingSpace { target, new_space, incoming: incoming.into_iter(), tabs: Vec::new() });
+            }
         }
         self.settings.work = Some(work);
     }
@@ -301,6 +334,7 @@ impl Browser {
     fn finish_arc_import(&mut self, work: ArcWork) {
         self.host.kill_timer(TIMER_ARC_IMPORT);
         self.settings.busy = false;
+        self.repair_arc_favorites(&work);
         self.queue_session();
         let labels = [
             ("space", "spaces"),
@@ -324,6 +358,38 @@ impl Browser {
         }
         self.settings.arc = summary;
         self.send_settings();
+    }
+
+    /// On reimport, retire the old Favorites space once its original pins are in their
+    /// destinations. Keep tabs the user changed or opened, and any new tabs they added.
+    fn repair_arc_favorites(&mut self, work: &ArcWork) {
+        let mut copied: HashMap<SpaceId, HashSet<&str>> = HashMap::new();
+        for (target, group) in &work.repairs {
+            let pins: HashSet<_> = self.tabs.iter().filter(|tab| tab.space == *target)
+                .filter_map(|tab| tab.pin.as_ref().map(|pin| pin.url.as_str())).collect();
+            copied.entry(work.legacy[&group.legacy_source]).or_default()
+                .extend(group.pages.iter().map(|page| page.url.as_str()).filter(|url| pins.contains(url)));
+        }
+        for (legacy, urls) in copied.into_iter().filter(|(_, urls)| !urls.is_empty()) {
+            let Some(space) = self.spaces.iter().find(|space| space.id == legacy) else { continue };
+            let active = space.active;
+            self.tabs.retain(|tab| {
+                tab.space != legacy || self.active == Some(tab.id) || tab.view.is_some() || tab.creating
+                    || tab.group.is_some() || tab.color.is_some() || tab.profile != space.profile
+                    || tab.pin.as_ref().is_none_or(|pin| pin.url != tab.url || !urls.contains(pin.url.as_str()))
+            });
+            let has_tabs = self.tabs.iter().any(|tab| tab.space == legacy);
+            if !has_tabs && legacy != self.space && space.name.starts_with("Arc Favorites") && space.tab_groups.is_empty() {
+                self.spaces.retain(|space| space.id != legacy);
+            } else {
+                let active = active.filter(|id| self.tab(*id).is_some());
+                if let Some(space) = self.space_mut(legacy) {
+                    space.arc_source = None;
+                    space.active = active;
+                }
+            }
+            self.ui_dirty = true;
+        }
     }
 }
 

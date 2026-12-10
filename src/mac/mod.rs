@@ -88,6 +88,7 @@ pub const COMMAND_URL: &str = "browser://ui/command.html";
 pub const TOOLBAR_URL: &str = "browser://ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "browser://ui/newtab.html";
 pub const SETTINGS_URL: &str = "browser://ui/settings.html";
+pub const LIBRARY_URL: &str = "browser://ui/library.html";
 pub const AGENT_URL: &str = "browser://ui/agent.html";
 /// macOS resizes the window from its edges itself, over the webviews.
 pub const TOP_RESIZE_DIP: i32 = 0;
@@ -1251,6 +1252,7 @@ define_class!(
                 match source.to_string().as_str() {
                     NEW_TAB_URL => key.post(Event::NewTabMessage(id, body)),
                     SETTINGS_URL => key.post(Event::SettingsMessage(id, body)),
+                    LIBRARY_URL if message.frameInfo().isMainFrame() => key.post(Event::LibraryMessage(id, body)),
                     _ if body == USER_INPUT_MESSAGE => key.post(Event::TabUserInput(id)),
                     _ => {
                         if let Some(rest) = body.strip_prefix(ENTRY_MESSAGE).filter(|r| r.len() <= MAX_ENTRY_MESSAGE) {

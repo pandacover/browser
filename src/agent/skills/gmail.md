@@ -3,6 +3,8 @@ name: gmail
 title: Gmail
 match: ["https://mail.google.com/*"]
 ---
+Use the Gmail tools when the Google connection provides them. Use the steps below for the web page.
+
 Many emails: search, select all, then act once. Don't open emails one by one to sort them.
 
 Search
