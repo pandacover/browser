@@ -13,12 +13,9 @@
   </defs></svg>
 
   <aside id="sidebar">
-    <!-- 52 px, the height of the card toolbars, and the window's title bar:
-         [sidebar button | the current space, centred | spacer]. -->
+    <!-- On macOS the native window controls sit above this row. -->
     <header id="topbar">
-      <!-- 10 px in, centred in the row: the same spot as the card toolbar's sidebar button
-           (#toggle-sidebar in toolbar.html, shown while the sidebar is hidden), so the pointer
-           never has to move. -->
+      <!-- On Windows this lines up with the card toolbar's sidebar button when the sidebar is hidden. -->
       <button id="sidebar-toggle" class="icon-button" title="Hide sidebar (Ctrl+S)" aria-label="Hide sidebar">
         <svg viewBox="0 0 16 16"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.25"/><path d="M6 2.75v10.5"/></svg>
       </button>
@@ -29,7 +26,9 @@
         <svg class="chevron" viewBox="0 0 16 16"><path d="M5.25 6.75L8 9.5l2.75-2.75"/></svg>
       </button>
       <input id="space-rename" type="text" spellcheck="false" maxlength="40" aria-label="Space name" hidden>
-      <span></span>
+      <button id="open-library" class="icon-button" title="Library" aria-label="Library">
+        <svg viewBox="0 0 16 16"><rect x="2" y="3" width="3" height="10" rx=".65"/><rect x="5" y="3" width="3" height="10" rx=".65"/><path d="m9.6 3.7 2.8-.8 2.7 9.55-2.8.8z"/></svg>
+      </button>
     </header>
 
     <button id="search" title="Search tabs, or ask the agent (Ctrl+K)">

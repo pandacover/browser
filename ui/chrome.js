@@ -1137,6 +1137,7 @@ $("#new-tab").addEventListener("click", () => send("newTab"));
 $("#list-fill").addEventListener("dblclick", () => send("newTab"));
 $("#clear-today").addEventListener("click", () => send("clearToday"));
 archiveBtn.addEventListener("click", () => send("openArchive"));
+$("#open-library").addEventListener("click", () => send("openLibrary"));
 $("#new-space").addEventListener("click", newSpace);
 
 // Empty space in the top row starts a native window drag or toggles maximization.

@@ -31,6 +31,7 @@
 mod agent_run;
 mod arc_import;
 mod files;
+mod library_view;
 mod context;
 mod entry;
 mod outside;
@@ -66,7 +67,7 @@ use crate::{
     actions::SPACE_COLORS,
     agent::{files::DownloadState, worker::WorkerEvent},
     library::{Library, Page},
-    platform::{self, AGENT_URL, COMMAND_URL, Host, NEW_TAB_URL, SETTINGS_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
+    platform::{self, AGENT_URL, COMMAND_URL, Host, LIBRARY_URL, NEW_TAB_URL, SETTINGS_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
     session,
     theme::{Palette, Rgb},
     update::{self, Updater},
@@ -309,6 +310,7 @@ pub enum Event {
     /// The new tab page in this tab asked for something ("ask" the agent, "go" somewhere).
     NewTabMessage(TabId, String),
     SettingsMessage(TabId, String),
+    LibraryMessage(TabId, String),
     #[cfg(target_os = "macos")]
     LaunchUrls(Vec<String>),
     ArcPicked(ArcPicker, Option<PathBuf>),
@@ -1231,6 +1233,7 @@ impl Browser {
             Event::Script(req, result) => self.on_script(req, result),
             Event::NewTabMessage(id, msg) => self.on_new_tab_message(id, &msg),
             Event::SettingsMessage(id, msg) => self.on_settings_message(id, &msg),
+            Event::LibraryMessage(id, msg) => self.on_library_message(id, &msg),
             #[cfg(target_os = "macos")]
             Event::LaunchUrls(urls) => self.open_forwarded_urls(urls),
             Event::ArcPicked(picker, path) => self.on_arc_picked(picker, path),
@@ -1245,7 +1248,11 @@ impl Browser {
                 self.ui_dirty = true;
                 self.send_settings();
             }
-            Event::Download(d) => self.on_download(d),
+            Event::Download(d) => {
+                self.library.record_download(d.id, d.path.clone(), d.bytes, d.state.clone(), now_secs());
+                self.library_changed("downloads");
+                self.on_download(d);
+            }
             Event::FolderPicked(path) => self.on_folder_picked(path),
             Event::Voice(input) => self.on_voice_input(input),
             Event::TabUpdated(id) => self.refresh_tab(id),
@@ -1542,6 +1549,7 @@ impl Browser {
             "clearToday" => self.clear_today(),
             "toggleBookmark" => self.run(Command::ToggleBookmark),
             "openArchive" => self.open_command_bar(CommandMode::Archive),
+            "openLibrary" => self.open_library(),
             "openBrowserSettings" => self.run(Command::Settings),
             "checkUpdate" | "downloadUpdate" | "restartForUpdate" => self.on_update_command(msg["cmd"].as_str().unwrap_or_default()),
             "switchSpace" => {
@@ -3106,6 +3114,7 @@ impl Browser {
         if !self.agent.is_signin_tab(id) {
             if new_visit {
                 self.library.record_visit(page, now_secs());
+                self.library_changed("history");
             } else {
                 self.library.update_page(&page);
             }
@@ -3171,6 +3180,7 @@ impl Browser {
             Command::ToggleBookmark => {
                 if let Some(page) = self.active.and_then(|id| self.tab(id)).map(Tab::page) {
                     self.library.toggle_bookmark(page);
+                    self.library_changed("bookmarks");
                     self.ui_dirty = true;
                 }
             }

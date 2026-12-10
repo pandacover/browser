@@ -198,7 +198,14 @@ async function checkArcImport() {
   const appData = join(root, "arc-data");
   const arc = join(appData, "Arc");
   const defaultArc = join(arc, "User Data", "Default");
-  const profile = await profileWith("arc-import");
+  const favorite = "https://pin.example/pin-0";
+  const previous = seedSession([{ url: favorite, space: 2, pin: { url: favorite } }]);
+  previous.spaces[0].active = null;
+  previous.spaces.push(
+    { name: "Arc Favorites", arcSource: "favorites:Default:favorites", active: 0 },
+    { name: "Arc personal", arcSource: "space:personal" },
+  );
+  const profile = await profileWith("arc-import", previous);
   const library = join(profile, "library.json");
   // An existing directory at the snapshot path fails writes without changing
   // permissions or modifying any real profile.
@@ -206,8 +213,9 @@ async function checkArcImport() {
   await mkdir(defaultArc, { recursive: true });
   const pinned = Array.from({ length: 520 }, (_, i) => `pin-${i}`);
   const sidebar = { sidebar: { containers: [{ global: {} }, {
-    spaces: ["fixture", { title: "Arc fixture", newContainerIDs: [{ pinned: {} }, "pins"] }],
-    items: ["pins", { childrenIds: pinned }, ...pinned.flatMap((id) => [
+    topAppsContainerIDs: [{ default: {} }, "favorites"],
+    spaces: ["fixture", { title: "Arc fixture", newContainerIDs: [{ pinned: {} }, "pins"] }, "personal", { title: "Arc personal" }],
+    items: ["favorites", { childrenIds: ["pin-0"] }, "pins", { childrenIds: pinned }, ...pinned.flatMap((id) => [
       id, { data: { tab: { savedURL: `https://pin.example/${id}` } } },
     ])],
   }] } };
@@ -224,12 +232,15 @@ async function checkArcImport() {
     const button = 'document.querySelector("[data-command=importInstalledArc]")';
     await waitFor("the Arc import control", () => settings.eval(`!!${button} && !${button}.disabled`));
     await settings.eval(`${button}.click()`, true);
-    await waitFor("the Arc import summary", () => settings.eval('document.querySelector("#arc-status").textContent.includes("520 tabs")'));
+    await waitFor("the Arc import summary", () => settings.eval('document.querySelector("#arc-status").textContent.includes("521 tabs")'));
     const imported = await waitFor("all imported pins to save", async () => {
       const session = await readSession(profile);
-      return session.tabs.filter((tab) => tab.pin).length === pinned.length && session;
+      return session.tabs.filter((tab) => tab.pin).length === pinned.length + 1
+        && !session.spaces.some((space) => space.name === "Arc Favorites") && session;
     });
     assert.equal(imported.spaces.filter((space) => space.name === "Arc fixture").length, 1);
+    assert.deepEqual(imported.tabs.filter((tab) => tab.pin?.url === favorite).map((tab) => imported.spaces[tab.space].name).sort(),
+      ["Arc fixture", "Arc personal"]);
     await waitFor("a visible library save error", () => settings.eval(`
       !document.querySelector("#storage-error").hidden &&
       document.querySelector("#storage-error").textContent.includes("library.json")
@@ -240,8 +251,8 @@ async function checkArcImport() {
     await waitFor("the storage error to clear", () => settings.eval('document.querySelector("#storage-error").hidden'));
     await settings.eval(`${button}.click()`, true);
     await waitFor("the reimport to keep the previous space", () =>
-      settings.eval('document.querySelector("#arc-status").textContent.includes("Kept 1 previously imported space.")'));
-    assert.equal((await readSession(profile)).tabs.filter((tab) => tab.pin).length, pinned.length);
+      settings.eval('document.querySelector("#arc-status").textContent.includes("Kept 2 previously imported spaces.")'));
+    assert.equal((await readSession(profile)).tabs.filter((tab) => tab.pin).length, pinned.length + 1);
     console.log("ok   Arc import saves in batches, reports and retries failures, and keeps reimports idempotent");
   } finally {
     settings?.close();

@@ -75,6 +75,7 @@ pub const COMMAND_URL: &str = "https://browser.ui/command.html";
 pub const TOOLBAR_URL: &str = "https://browser.ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "https://browser.ui/newtab.html";
 pub const SETTINGS_URL: &str = "https://browser.ui/settings.html";
+pub const LIBRARY_URL: &str = "https://browser.ui/library.html";
 pub const AGENT_URL: &str = "https://browser.ui/agent.html";
 /// Strip along the top edge that resizes the window. Webviews start below it, because
 /// the window only sees the mouse where no webview covers it.
@@ -1519,7 +1520,7 @@ unsafe fn register_tab_events(key: TabViewId, view: &ICoreWebView2) -> Result<()
                     let mut source = PWSTR::null();
                     args.Source(&mut source)?;
                     let source = take_pwstr(source);
-                    if matches!(source.as_str(), NEW_TAB_URL | SETTINGS_URL) {
+                    if matches!(source.as_str(), NEW_TAB_URL | SETTINGS_URL | LIBRARY_URL) {
                         let msg = match text {
                             Some(t) => t,
                             None => {
@@ -1528,7 +1529,11 @@ unsafe fn register_tab_events(key: TabViewId, view: &ICoreWebView2) -> Result<()
                                 take_pwstr(json)
                             }
                         };
-                        let event = if source == SETTINGS_URL { Event::SettingsMessage(id, msg) } else { Event::NewTabMessage(id, msg) };
+                        let event = match source.as_str() {
+                            SETTINGS_URL => Event::SettingsMessage(id, msg),
+                            LIBRARY_URL => Event::LibraryMessage(id, msg),
+                            _ => Event::NewTabMessage(id, msg),
+                        };
                         key.post(event);
                     }
                 }

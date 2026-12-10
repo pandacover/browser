@@ -1177,6 +1177,56 @@ await check("updates: manual check, download progress and a confirmed restart", 
   await deliver(ui, baseState);
 });
 
+await check("Library opens from the sidebar and shows current downloads, bookmarks and saved passwords", async () => {
+  await ui.getByRole("button", { name: "Library" }).click();
+  eq(await lastSent(ui, "openLibrary"), { cmd: "openLibrary" });
+
+  const library = await newPage("library.html", 390, 640);
+  const list = () => lastSent(library, "list");
+  const show = async (rows, options = {}) => deliver(library, {
+    type: "libraryPage", request: (await list()).request, total: rows.length,
+    offset: 0, pageSize: 50, rows, ...options,
+  });
+  const bookmark = { title: "<em>Example</em>", url: "https://example.test/" };
+  eq((await list()).section, "bookmarks");
+  await show([bookmark], { total: 80, pageSize: 1 });
+  eq(await library.locator("li em").count(), 0);
+  await library.getByRole("button", { name: bookmark.title, exact: true }).click();
+  eq(await lastSent(library, "openPage"), { cmd: "openPage", url: bookmark.url });
+  await library.getByRole("button", { name: "Remove " + bookmark.title }).click();
+  eq(await lastSent(library, "removeBookmark"), { cmd: "removeBookmark", url: bookmark.url });
+  await library.getByRole("button", { name: "Next" }).click();
+  eq((await list()).offset, 1);
+
+  await library.getByRole("button", { name: "Downloads", exact: true }).click();
+  await library.getByRole("button", { name: "Open Downloads folder" }).click();
+  eq(await lastSent(library, "openDownloadsFolder"), { cmd: "openDownloadsFolder" });
+  const movie = { id: 10, name: "movie.mp4", path: "/Downloads/movie.mp4", state: "in_progress" };
+  const oldRequest = (await list()).request;
+  await show([movie]);
+  eq(await library.getByText("Downloading…").isVisible(), true);
+  eq(await library.getByRole("button", { name: /Show in folder/ }).count(), 0);
+  await deliver(library, { type: "libraryChanged", section: "downloads" });
+  eq((await list()).request > oldRequest, true);
+  await show([{ ...movie, state: "completed", open: true, size: "5 MB" }]);
+  await show([], { request: oldRequest });
+  await library.getByRole("button", { name: "Show in folder movie.mp4" }).click();
+  eq(await lastSent(library, "revealDownload"), { cmd: "revealDownload", id: 10 });
+  await library.getByRole("button", { name: "Open movie.mp4" }).click();
+  eq(await lastSent(library, "openDownload"), { cmd: "openDownload", id: 10 });
+
+  await library.getByRole("button", { name: "History", exact: true }).click();
+  await library.getByRole("searchbox", { name: "Search history" }).fill("example");
+  await library.waitForFunction(() => window.__sent.some((m) => m.cmd === "list" && m.section === "history" && m.query === "example"));
+  await show([]);
+  eq(await library.getByText("No matching results.").isVisible(), true);
+  await library.getByRole("button", { name: "Saved passwords", exact: true }).click();
+  await library.getByRole("button", { name: "Open saved passwords" }).click();
+  eq(await lastSent(library, "managePasswords"), { cmd: "managePasswords" });
+  eq(await library.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await library.close();
+});
+
 await check("Settings opens from the sidebar and uses the update and Arc import commands", async () => {
   await ui.click("#space-selector");
   await clickMenu("Settings…");
@@ -1655,9 +1705,6 @@ await check("macOS: the traffic lights instead of our window buttons, ⌘ shortc
   await mac.evaluate((d) => window.__deliver(d), baseState);
   const get = (fn, arg) => mac.evaluate(fn, arg);
   eq(await get(() => document.body.classList.contains("mac")), true);
-  // Room for the traffic lights on the left, and as much on the right so the name stays centred.
-  eq(await get(() => [getComputedStyle(document.querySelector("#topbar")).paddingLeft, getComputedStyle(document.querySelector("#topbar")).paddingRight]), ["60px", "60px"]);
-  eq(await get(() => Math.round(document.querySelector("#sidebar-toggle").getBoundingClientRect().left)), 70, "toggle after the traffic lights");
   eq(await get(() => document.querySelector("#new-tab kbd").textContent), "⌘T");
   eq(await get(() => [...document.querySelectorAll("#search kbd")].map((k) => k.textContent)), ["⌘", "K"]);
   eq(await get(() => document.querySelector("#sidebar-toggle").title), "Hide sidebar (⌘S)");
@@ -1667,6 +1714,28 @@ await check("macOS: the traffic lights instead of our window buttons, ⌘ shortc
   await mac.click('.tab[data-id="5"]', { button: "right" });
   eq(await get(() => [...document.querySelectorAll("#menu .menu-hint")].map((h) => h.textContent)), ["⌘⇧C", "⌘J", "⌃2", "⌘W"]);
   eq((await get(() => window.__sent))[0].cmd, "ready");
+  await mac.keyboard.press("Escape");
+
+  await deliver(mac, { ...baseState, spaces: [{ ...baseState.spaces[0], name: "A long name for a Browser space" }, baseState.spaces[1]] });
+  for (const width of [256, 200]) {
+    await mac.setViewportSize({ width, height: 800 });
+    const [toggle, selector, library] = await Promise.all(["#sidebar-toggle", "#space-selector", "#open-library"].map((s) => rect(mac, s)));
+    for (const control of [toggle, selector, library]) {
+      eq(control.top >= 52 && control.left >= 0 && control.right <= width, true, "inside the sidebar below the native title bar");
+    }
+    eq(toggle.right <= selector.left && selector.right <= library.left, true, "controls do not overlap");
+    eq((selector.left + selector.right) / 2, width / 2, "space stays centred");
+    eq([toggle.width, library.width], [32, 32]);
+    await mac.click("#sidebar-toggle");
+    eq((await sent(mac)).at(-1), { cmd: "toggleSidebar" });
+    await mac.click("#open-library");
+    eq((await sent(mac)).at(-1), { cmd: "openLibrary" });
+    await mac.click("#space-selector");
+    await clickMenu("Rename space", mac);
+    const rename = await rect(mac, "#space-rename");
+    eq([rename.left, rename.right, rename.top], [selector.left, selector.right, selector.top]);
+    await mac.keyboard.press("Escape");
+  }
   await mac.close();
 });
 

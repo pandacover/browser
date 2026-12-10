@@ -1,19 +1,22 @@
-//! History, bookmarks and archived tabs, kept in `library.json` in the profile, and the
-//! search over them that feeds the command bar. No WebView2 or Win32 here, so it is unit tested.
+//! History, bookmarks, archived tabs and download records, kept in the profile's `library.json`.
 
 use std::{
     borrow::Cow,
     cmp::{Ordering, Reverse},
     collections::{HashMap, HashSet},
     ops::{Deref, DerefMut},
+    path::PathBuf,
     sync::Arc,
 };
 
 use serde_json::{Value, json};
 
+use crate::agent::files::DownloadState;
+
 pub(crate) const MAX_HISTORY: usize = 10_000;
 pub(crate) const HISTORY_WINDOW: u64 = 90 * DAY;
 const MAX_ARCHIVE: usize = 500;
+const MAX_DOWNLOADS: usize = 500;
 /// Favicons are usually short URLs; the odd huge data: URI isn't worth keeping.
 const MAX_FAVICON_LEN: usize = 2048;
 const DAY: u64 = 24 * 60 * 60;
@@ -45,6 +48,16 @@ pub struct Archived {
     pub page: Page,
     /// When it was archived, in Unix seconds.
     pub at: u64,
+}
+
+#[derive(Clone)]
+pub struct SavedDownload {
+    pub id: u64,
+    run_id: Option<u64>,
+    pub path: PathBuf,
+    pub at: u64,
+    pub bytes: u64,
+    pub state: DownloadState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +93,8 @@ pub struct Library {
     pub bookmarks: Entries<Page>,
     /// Newest first.
     pub archive: Entries<Archived>,
+    /// Newest first.
+    pub downloads: Entries<SavedDownload>,
     /// Changed since it was last handed to the storage writer.
     pub dirty: bool,
 }
@@ -129,6 +144,7 @@ impl Library {
         Arc::ptr_eq(&self.history.0, &other.history.0)
             && Arc::ptr_eq(&self.bookmarks.0, &other.bookmarks.0)
             && Arc::ptr_eq(&self.archive.0, &other.archive.0)
+            && Arc::ptr_eq(&self.downloads.0, &other.downloads.0)
     }
 
     #[cfg(test)]
@@ -138,7 +154,7 @@ impl Library {
 
     pub fn parse(text: &str) -> Option<Library> {
         let v = serde_json::from_str::<Value>(text).ok()?;
-        let fields = ["history", "bookmarks", "archive"];
+        let fields = ["history", "bookmarks", "archive", "downloads"];
         if !fields.iter().any(|key| v.get(key).is_some())
             || fields.iter().any(|key| v.get(key).is_some_and(|value| !value.is_array()))
         {
@@ -158,6 +174,22 @@ impl Library {
                 .map(|e| Archived { page: page(e), at: e["at"].as_u64().unwrap_or(0) })
                 .filter(|e| ok(&e.page))
                 .collect(),
+            downloads: list("downloads").take(MAX_DOWNLOADS).enumerate().filter_map(|(index, e)| {
+                let state = match e["state"].as_str()? {
+                    "completed" => DownloadState::Completed,
+                    "interrupted" => DownloadState::Interrupted(s(&e["reason"])),
+                    "in_progress" => DownloadState::Interrupted("Browser closed before it finished".into()),
+                    _ => return None,
+                };
+                Some(SavedDownload {
+                    id: (MAX_DOWNLOADS - index) as u64,
+                    run_id: None,
+                    path: PathBuf::from(e["path"].as_str()?),
+                    at: e["at"].as_u64()?,
+                    bytes: e["bytes"].as_u64().unwrap_or(0),
+                    state,
+                })
+            }).collect(),
             dirty: false,
         })
     }
@@ -178,8 +210,33 @@ impl Library {
                 v["at"] = e.at.into();
                 v
             }).collect::<Vec<_>>(),
+            "downloads": self.downloads.iter().map(|e| json!({
+                "path": e.path.to_string_lossy(), "at": e.at, "bytes": e.bytes,
+                "state": e.state.name(),
+                "reason": match &e.state { DownloadState::Interrupted(reason) => reason, _ => "" },
+            })).collect::<Vec<_>>(),
         })
         .to_string()
+    }
+
+    pub fn record_download(&mut self, run_id: u64, path: PathBuf, bytes: u64, state: DownloadState, now: u64) {
+        if let Some(i) = self.downloads.iter().position(|d| d.run_id == Some(run_id)) {
+            let download = &mut self.downloads[i];
+            if !path.as_os_str().is_empty() {
+                download.path = path;
+            }
+            download.bytes = bytes;
+            download.state = state;
+        } else {
+            let id = self.downloads.first().map_or(1, |d| d.id + 1);
+            self.downloads.insert(0, SavedDownload { id, run_id: Some(run_id), path, at: now, bytes, state });
+        }
+        let mut count = 0;
+        self.downloads.retain(|download| {
+            count += 1;
+            count <= MAX_DOWNLOADS || download.state == DownloadState::InProgress
+        });
+        self.dirty = true;
     }
 
     // ------------------------------------------------------------ history
@@ -656,6 +713,25 @@ mod tests {
         assert_eq!(urls(&lib.search_archive("two", 10)), ["https://two.example/"]);
         lib.unarchive("https://one.example/");
         assert_eq!(urls(&lib.search_archive("", 10)), ["https://two.example/"]);
+    }
+
+    #[test]
+    fn downloads_update_in_place_and_survive_a_restart() {
+        let mut library = Library::from_json(r#"{"version":1,"bookmarks":[]}"#);
+        library.record_download(1, "movie.mp4".into(), 0, DownloadState::InProgress, NOW);
+        library.record_download(2, "other.pdf".into(), 0, DownloadState::InProgress, NOW + 1);
+        library.record_download(1, "movie (2).mp4".into(), 100, DownloadState::Completed, NOW + 2);
+        assert_eq!(library.downloads.len(), 2);
+        assert_eq!(library.downloads[1].at, NOW);
+
+        let mut restored = Library::from_json(&library.to_json());
+        assert_eq!(restored.downloads[0].state, DownloadState::Interrupted("Browser closed before it finished".into()));
+        assert_eq!(restored.downloads[1].state, DownloadState::Completed);
+        assert_eq!(restored.downloads[1].path, PathBuf::from("movie (2).mp4"));
+        assert_eq!(restored.downloads[1].bytes, 100);
+        restored.record_download(1, "new.mp4".into(), 0, DownloadState::InProgress, NOW + 3);
+        assert_eq!(restored.downloads.len(), 3, "the engine can reuse its download IDs after relaunch");
+        assert_ne!(restored.downloads[0].id, restored.downloads[2].id);
     }
 
     #[test]

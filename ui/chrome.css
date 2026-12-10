@@ -41,9 +41,12 @@ html, body {
 }
 /* Slid out over the page: the toggle follows the card's corner if the host says it moved. */
 body.peek #sidebar-toggle { transform: translate(var(--card-left, 0px), var(--card-top, 0px)); }
-/* macOS draws its window buttons (the traffic lights) at the top left: the row starts after them,
-   with as much room on the right, so the space stays centred. */
-body.mac #topbar { padding: 0 60px; }
+/* The AppKit title bar overlays the first row. The controls use the full sidebar width below it. */
+body.mac #topbar {
+  height: auto;
+  grid-template-rows: 52px 36px;
+}
+body.mac #topbar > * { grid-row: 2; }
 
 #space-selector {
   justify-self: center;

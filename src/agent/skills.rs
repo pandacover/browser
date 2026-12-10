@@ -12,7 +12,12 @@ use std::collections::HashSet;
 /// The longest note file, in characters.
 pub const MAX_NOTE: usize = 4000;
 
-const BUILT_IN: &[(&str, &str)] = &[("gmail", include_str!("skills/gmail.md"))];
+const BUILT_IN: &[(&str, &str)] = &[
+    ("gmail", include_str!("skills/gmail.md")),
+    ("google-drive", include_str!("skills/google-drive.md")),
+    ("google-maps", include_str!("skills/google-maps.md")),
+    ("youtube", include_str!("skills/youtube.md")),
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Skill {
@@ -262,6 +267,28 @@ mod tests {
         assert_eq!((g.title.as_str(), g.built_in), ("Gmail", true));
         assert!(g.body.contains("from:") && g.body.contains("Select all") && g.text.chars().count() <= MAX_NOTE);
         assert!(for_url(&b, "https://mail.google.com/mail/u/1/#search/from%3Astripe", &[]).is_some());
+    }
+
+    #[test]
+    fn common_site_notes_attach_only_on_their_own_pages() {
+        let all = built_ins();
+        for (url, name, tip) in [
+            ("https://drive.google.com/file/d/example/view", "google-drive", "single file"),
+            ("https://www.google.com/maps?output=classic", "google-maps", "Directions"),
+            ("https://www.google.com/maps/place/Seattle", "google-maps", "Directions"),
+            ("https://youtu.be/example", "youtube", "Show transcript"),
+        ] {
+            let mut sent = HashSet::new();
+            let mut text = String::new();
+            let skill = for_url(&all, url, &[]).unwrap();
+            assert_eq!(skill.name, name);
+            assert_eq!(attach(&mut text, url, &all, &[], &mut sent).as_deref(), Some(skill.title.as_str()));
+            assert!(text.contains(tip));
+            assert!(attach(&mut text, url, &all, &[], &mut sent).is_none());
+        }
+        for url in ["https://www.google.com/maps-other", "https://drive.google.com.example.org/", "https://www.google.com/search?q=maps"] {
+            assert!(for_url(&all, url, &[]).is_none(), "{url}");
+        }
     }
 
     #[test]
