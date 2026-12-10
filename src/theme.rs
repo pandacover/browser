@@ -14,6 +14,7 @@ pub struct Palette {
     pub panel: Rgb,
     /// The toolbar across the top of each page card. `--bar` in ui/tokens.css.
     pub toolbar: Rgb,
+    pub split_divider: Rgb,
 }
 
 impl Palette {
@@ -25,6 +26,7 @@ impl Palette {
                 page: (0x0a, 0x0a, 0x0a),
                 panel: (0x17, 0x17, 0x17),
                 toolbar: (0x0a, 0x0a, 0x0a),
+                split_divider: (0x48, 0x48, 0x48),
             }
         } else {
             Palette {
@@ -33,6 +35,7 @@ impl Palette {
                 page: (0xff, 0xff, 0xff),
                 panel: (0xff, 0xff, 0xff),
                 toolbar: (0xff, 0xff, 0xff),
+                split_divider: (0xcd, 0xcd, 0xcd),
             }
         }
     }

@@ -1,7 +1,5 @@
-//! The browser's side of profiles (16): which profile a new tab gets, moving a tab to another
-//! profile, the sidebar's menus (Open in profile, Profile for new tabs, Profiles), signing a
-//! profile out of everything or deleting it, the command bar's "Open in profile" actions, and
-//! the agent's `profile` parameter. The decisions themselves are in `profiles.rs`.
+//! The browser's profile stores, existing tab and space assignments, and the agent's
+//! `profile` parameter. The assignment rules are in `profiles.rs`.
 
 use serde_json::{Value, json};
 
@@ -10,9 +8,6 @@ use super::{
     context::SpaceId,
     profiles::{self, Choice, Opened, ProfileId, Store, Support},
 };
-
-/// The command bar's actions for the active tab ("Open in profile: Work") start with this.
-const ACTION_PREFIX: &str = "profile:";
 
 impl Browser {
     pub(super) fn profile_support(&self) -> Support {
@@ -205,39 +200,6 @@ impl Browser {
         self.agent.vault.vault().untie_profile(p);
         self.host.delete_profile(&store);
         self.ui_dirty = true;
-    }
-
-    // ------------------------------------------------------------ the command bar
-
-    /// "Open in profile: Work" and the like, for the active tab: every profile it isn't in.
-    pub(super) fn profile_actions(&self) -> Vec<Value> {
-        let support = self.profile_support();
-        let Some(tab) = self.active.and_then(|id| self.tab(id)) else { return Vec::new() };
-        if !support.profiles || self.agent.holder(tab.id).is_some() || self.agent.is_signin_tab(tab.id) {
-            return Vec::new();
-        }
-        let action = |name: String, label: String, detail: &str| json!({ "name": name, "label": label, "detail": detail, "keys": [] });
-        let mut out = Vec::new();
-        if tab.profile.is_some() {
-            out.push(action(format!("{ACTION_PREFIX}main"), "Open in profile: Main".into(), "this page with your usual sign-ins"));
-        }
-        for p in self.profiles.iter().filter(|p| !p.temporary && Some(p.id) != tab.profile) {
-            out.push(action(format!("{ACTION_PREFIX}{}", p.id), format!("Open in profile: {}", p.name), "this page with that profile's sign-ins"));
-        }
-        out.push(action(format!("{ACTION_PREFIX}temporary"), "Open in profile: Temporary".into(), "signed out; forgotten when closed"));
-        out
-    }
-
-    /// Runs one of `profile_actions`; false if `name` isn't one.
-    pub(super) fn run_profile_action(&mut self, name: &str) -> bool {
-        let Some(which) = name.strip_prefix(ACTION_PREFIX) else { return false };
-        let Some(id) = self.active else { return true };
-        let msg = match which.parse::<u64>() {
-            Ok(p) => json!({ "cmd": "openInProfile", "id": id, "profile": p }),
-            Err(_) => json!({ "cmd": "openInProfile", "id": id, "profile": which }),
-        };
-        self.on_profile_message(&msg);
-        true
     }
 
     // ------------------------------------------------------------ the agent

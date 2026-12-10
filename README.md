@@ -74,7 +74,7 @@ cargo run
 | `src/browser.rs` | The browser itself, the same on both systems: tabs, spaces, pinning, archiving, split view, layout and the sidebar slide, UI messaging, tab sleeping, fullscreen. Everything native goes through `platform::Host` (the window, its panes, timers) and `platform::View` (one webview) |
 | `src/browser/agent_run.rs` | The agent's side of the browser: its panel and dock, their messages, setup and sign-in, and the run loop (one tool call at a time, questions, undo, stop); `agent_run/connections.rs`: connected MCP servers in a chat and the Tools and connections view; `agent_run/sign_in.rs`: filling saved sign-ins, codes and cards, their questions and the Sign-ins view |
 | `src/browser/entry.rs` | Ways into the agent from a page: the selection pill and its quick actions (through `ui/page-entry.js`), Ctrl+Shift+J, the page's context menu (Windows) and the toolbar's page button |
-| `src/browser/profiles.rs` | Profiles (separate sign-ins per tab): the list, name and colour rules, which profile a new tab gets, the agent's `profile` parameter (unit tested); `profiles_run.rs` connects them to tabs, the sidebar's menus, the command bar and the agent |
+| `src/browser/profiles.rs` | Separate sign-in stores and the rules for assigning tabs to them (unit tested). `profiles_run.rs` connects the stores to tabs, spaces and the agent |
 | `src/browser/page_kind.rs` | What the page button knows about a page (Gmail threads for now; site skills plug in here) |
 | `src/browser/context.rs` | What a message points at besides its words (`@` mentions of tabs, spaces and bookmarks; a selection, link, image or item from a page) and the blocks the model gets for them, and the recent-history block |
 | `src/voice/` | Voice: the dictation state machine over a `Recognizer` trait (`mod.rs`, unit tested), SAPI on Windows (`win.rs`), the Speech framework and AVFAudio on macOS (`mac.rs`); `src/browser/voice_run.rs` connects it to the hotkey, the pages and the agent; `ui/dictation.js` fills the field. `macos/Info.plist` (embedded by build.rs) holds the reasons macOS shows for the microphone and speech recognition |
@@ -121,12 +121,11 @@ cargo run
   the UI as one JSON message, and the UI just renders it.
 - **UI → Rust:** `chrome.webview.postMessage(JSON.stringify({cmd, ...}))`. Commands:
   `navigate, back, forward, reload, stop, newTab, closeTab, activate, moveTab {id, to, pinned?}, reopenTab, toggleMute, focusContent, reloadUi`,
-  `pin, unpin, resetPin, setPinHere, clearToday, openArchive, toggleBookmark, splitWith {id}, separate, toggleSplit`,
+  `pin, unpin, resetPin, setPinHere, clearToday, openArchive, toggleBookmark, pickSplitTab {id}, separate`,
   `switchSpace, newSpace, renameSpace, spaceColor, deleteSpace, moveToSpace {id, space}`,
-  `openInProfile {id, profile: id | "main" | "temporary"}, newProfile {name, id?}, renameProfile {profile, name}, profileColor {profile, color}, clearProfile {profile}, deleteProfile {profile}, spaceProfile {space, profile}` for profiles (errors come back as `{type: "profileError", text}`),
   plus `openCommandBar, toggleSidebar, sidebarWidth, minimize, maximize, close, dragWindow` for the window,
   and `search` (the search row), `askAboutTab {id}` and `agentSite {id, level}` for the agent.
-  Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark, toggleSplit, toggleAgent, pageItem` (plus
+  Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark, pickSplitTab, toggleAgent, pageItem` (plus
   `ready, toggleSidebar, minimize, maximize, close, dragWindow, reloadUi`), and gets
   `{type: "state", tab, bookmarked, inactive, color, sidebarButton, windowButtons, sidebar, maximized, split, agent, running, pageItem}`
   for the tab in its card. The first card's toolbar has the sidebar button and the last one's
@@ -134,10 +133,12 @@ cargo run
   split view, the other side may be active), so Ctrl+L from either card edits that card's address.
   The command bar sends `present {height}`, `height`, `query {text, seq}` (answered with
   `{type: "suggestions", seq, items}`), `submit {url, newTab}`, `switchTab {id}`, `restore {url}`,
+  `splitWith {source, id}` and `separateSplit {source}` from the split picker,
   `ask {text, mentions?}` (to the agent), `composerItems {kind, query, seq}` and `promptUsed {id}` (its `/` and `@` menus), `runAction {name}` (one of the `actions` it was opened with) and `close`.
   The new tab page sends `{cmd: "ask" | "go", text}` (asking may add `mentions`), `composerItems` and `promptUsed`, and gets `{type: "ntp", tiles}` and `{type: "composerItems", …}`.
   Other web pages can only send what `ui/page-entry.js` posts (`"__agent_entry:"` + JSON: `sel`, `act`, `closed`), which is treated as untrusted: a pill's actions need its random token; and the agent page script's `{"type":"userInput"}`, which can only pause the agent in that page's own tab.
-- **Split view:** a second card pane sits right beside the first, a 1 DIP hairline apart (the window's color, so two pages or toolbars of the same color don't merge). The right-hand tab's webview is moved
+- **Split view:** an 8 DIP divider separates the two cards. Drag it to resize the panes or
+  double-click it to make them equal. The right-hand tab's webview is moved
   into it (on Windows, its host window is reparented with `SetParent`), and back when the split ends. A split shows whenever one of its
   tabs is the active tab; a click into the other side makes that side active (`GotFocus`), and so
   does using its toolbar. Each card has its own toolbar; the inactive side's address is dimmed.
@@ -273,7 +274,7 @@ cargo run
   store. Each asks every time unless you choose *Ask once per task* or *Always* (which need
   Windows Hello or Touch ID, and *Always* lapses after 30 days unused); a card asks every time.
   Read only and No access sites never get one. **Activity** lists every fill, refusal and no
-  for 30 days. Choose a preferred browser profile for a saved login in the Sign-ins view.
+  for 30 days. Existing sign-in assignments are preserved.
 - **Site permissions** (the model menu, or a tab's menu → Agent on this site): each site can be
   **Can act**, **Read only** or **No access** (never read, opened or acted on; its tabs' titles
   and paths aren't sent), or unset (ask). A site rule like `github.com` covers its subdomains;
@@ -386,11 +387,13 @@ cargo run
 ### Spaces, pinned tabs and the archive
 
 - Each **space** has its own pinned and today tabs and remembers which tab it showed. Its name,
-  centered at the top of the sidebar, is a selector: click it to switch spaces, rename this one
-  or make a new one. The dots at the bottom of the sidebar and Alt+1…9 switch too; **+** makes a
-  new one (then type its name). Right-click a dot (or the space name) to rename it, change its
-  color or delete it. Deleting a
-  space moves its tabs, pinned ones too, to the archive.
+  centered at the top of the sidebar, opens the Spaces menu. Use it to switch spaces, create one,
+  or rename, recolor or delete the current space. Alt+1…9 also switches spaces. Deleting a space
+  moves its tabs, including pinned tabs, to the archive.
+- **Split** in a card toolbar or **Split view** in a tab's sidebar menu opens a searchable list
+  of tabs in the same space. Choose a tab to display it beside the tab that opened the picker.
+  Drag the divider to resize the panes or double-click it to make them equal. Browser remembers
+  the split size when it restores the session. **Unsplit** is enabled when the tab is already split.
 - **Pinned tabs** sit above the line. Drag a tab across the line, use the pin button that shows
   when you hover a tab, or its right-click menu, to pin or unpin it. Pinning keeps the page it's on as the tab's own: closing a pinned tab (Ctrl+W)
   only unloads it, back to that page, and if you wander off, a button on the tab (and the menu)
@@ -404,15 +407,17 @@ cargo run
 ### Library
 
 Open **Library** from the button at the top right of the sidebar. Search bookmarks and
-browsing history, remove bookmarks, check recent download status, and open the saved
-passwords manager. **Downloads → Open Downloads folder** also opens the system folder
-where you can find earlier files.
+browsing history, check recent download status, and open the saved passwords manager.
+Use **Delete** to remove a bookmark, history entry, or download record. To delete several
+at once, check individual rows or use **Select page**, then choose **Delete selected**.
+**Downloads → Open Downloads folder** opens the system folder where you can find files.
 
 Every new address a tab shows is a visit. Ctrl+D (or the star beside the omnibox) bookmarks the
 page. As you type, the command bar lists matching open tabs, then bookmarks and history: every
 word must appear in the title or address; bookmarks, sites whose name starts with what you typed,
 and pages you visit often and recently rank higher. History keeps 90 days (at most 10,000 pages).
-All of it is kept in `library.json` in the profile folder, written at most every 10 seconds and on exit.
+Library records are kept in `library.json` in the profile folder. The browser queues deletions for
+saving immediately and saves routine changes every 10 seconds and on exit.
 
 ### Session
 

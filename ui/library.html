@@ -25,11 +25,15 @@
           <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10 10 3.5 3.5"/></svg>
           <input id="filter" type="search" maxlength="250" placeholder="Search bookmarks" aria-label="Search bookmarks">
         </div>
-        <button id="downloads-folder" type="button" hidden>Open Downloads folder</button>
+        <button id="downloads-folder" type="button" aria-label="Open Downloads folder" hidden>Open <span>Downloads</span> folder</button>
+      </div>
+      <div id="selection" class="actions" hidden>
+        <label><input id="select-page" type="checkbox"> Select page</label>
+        <button id="delete-selected" type="button" disabled>Delete selected</button>
       </div>
       <p id="notice" role="status" hidden></p>
       <p id="empty" role="status" hidden></p>
-      <ul id="entries"></ul>
+      <ul id="entries" role="list" tabindex="0" hidden></ul>
       <div id="pages" class="actions" hidden>
         <span id="range" aria-live="polite"></span>
         <button id="previous" type="button">Previous</button>
@@ -41,5 +45,12 @@
       <button id="manage-passwords" class="primary" type="button">Open saved passwords</button>
     </section>
   </main>
+  <dialog id="delete-dialog" aria-labelledby="delete-heading">
+    <h2 id="delete-heading"></h2>
+    <form method="dialog" class="actions">
+      <button value="cancel" autofocus>Cancel</button>
+      <button class="primary" value="delete">Delete</button>
+    </form>
+  </dialog>
 </body>
 </html>

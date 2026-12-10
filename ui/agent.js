@@ -65,7 +65,7 @@
 // promptUsed {id} | promptSave {name, text} | promptEdit {id, name, text} | promptDelete {id} |
 // promptImport {text} | historyAuto {on} | historyTold | detach {id} | vaultOpen | vaultClose |
 // vaultActivity {on} | vaultAdd {site, username, password, totp} | vaultAddCard {number, expiry, cvc, name} |
-// vaultImport {text} | vaultRemove {id} | vaultPolicy {id, policy} | vaultProfile {id, profile} | routineSave {id?, row?, draft:
+// vaultImport {text} | vaultRemove {id} | vaultPolicy {id, policy} | routineSave {id?, row?, draft:
 // {name, prompt, schedule, report, provider, model}} | routineCreate {row} | routineCancel {row} |
 // routineDelete {id} | routinePause {id, on} | routinePauseAll {on} | routineRun {id} |
 // routineAtLogin {on} | routineOpen {id}. approve's answer may also be "routine" (Always for this
@@ -1016,12 +1016,10 @@ function vaultRowHtml(e, v) {
   const sub = (card ? ["Card", e.used] : [e.username, e.totp && "6-digit codes", e.used]).filter(Boolean).join(" · ");
   const waiting = v.verifying === e.id;
   const opts = (card ? CARD_POLICIES : POLICIES).map(([val, l]) => `<option value="${val}"${val === e.policy ? " selected" : ""}>${l}</option>`).join("");
-  const profiles = !card && v.profiles?.length ? `<select class="vault-profile" data-vault-profile aria-label="Profile for ${esc(e.username || name)}">
-    <option value="">Any profile</option>${v.profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("")}</select>` : "";
   return `<div class="vault-row" data-entry="${esc(e.id)}">
     <div class="vault-who"><span class="site-name">${esc(name)}</span><small class="vault-sub">${esc(sub)}</small>${
       e.lapsed ? `<small class="lapsed">Not used for 30 days, so it asks again.</small>` : ""}${
-      waiting ? `<small class="verifying">Confirm it's you with ${esc(v.verifier)}…</small>` : ""}${profiles}</div>
+      waiting ? `<small class="verifying">Confirm it's you with ${esc(v.verifier)}…</small>` : ""}</div>
     <select data-vault-policy aria-label="When the agent may use ${esc(name)}"${waiting ? " disabled" : ""}>${opts}</select>
     <button type="button" class="remove" data-vault-remove="${esc(e.id)}" aria-label="Remove ${esc(name)}" title="Remove">${I.x}</button>
   </div>`;
@@ -1081,8 +1079,6 @@ function renderVault() {
     const e = list.find((x) => x.id === row.dataset.entry);
     if (!e) return;
     row.querySelector("[data-vault-policy]").value = e.policy;
-    const profile = row.querySelector("[data-vault-profile]");
-    if (profile) profile.value = v.profiles.some((p) => p.id === e.profile) ? String(e.profile) : "";
   });
   setHtml($("#vault-msg"), v.error
     ? `<div class="setup-error" role="alert">${esc(v.error)}</div>`
@@ -2218,8 +2214,7 @@ document.addEventListener("change", (e) => {
   const row = el.closest(".site-row");
   const server = el.closest(".mcp-server")?.dataset.server;
   const saved = el.closest(".vault-row");
-  if (saved && "vaultProfile" in el.dataset) send("vaultProfile", { id: saved.dataset.entry, profile: el.value ? Number(el.value) : null });
-  else if (saved && "vaultPolicy" in el.dataset) send("vaultPolicy", { id: saved.dataset.entry, policy: el.value });
+  if (saved && "vaultPolicy" in el.dataset) send("vaultPolicy", { id: saved.dataset.entry, policy: el.value });
   else if (el.id === "vault-import") importPasswords(el);
   else if (el.closest("#rform") && el.name === "kind") showKindFields();
   else if ("rall" in el.dataset) send("routinePauseAll", { on: el.checked });

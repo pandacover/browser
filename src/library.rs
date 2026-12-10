@@ -9,7 +9,9 @@ use std::{
     sync::Arc,
 };
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::agent::files::DownloadState;
 
@@ -33,6 +35,11 @@ impl Page {
         let favicon = if favicon.len() > MAX_FAVICON_LEN { "" } else { favicon };
         Page { url: url.to_string(), title: title.to_string(), favicon: favicon.to_string() }
     }
+
+    /// Keep selections within the message limit even when the page URLs are long.
+    pub fn library_key(&self) -> String {
+        URL_SAFE_NO_PAD.encode(Sha256::digest(self.url.as_bytes()))
+    }
 }
 
 #[derive(Clone)]
@@ -53,7 +60,6 @@ pub struct Archived {
 #[derive(Clone)]
 pub struct SavedDownload {
     pub id: u64,
-    run_id: Option<u64>,
     pub path: PathBuf,
     pub at: u64,
     pub bytes: u64,
@@ -95,6 +101,8 @@ pub struct Library {
     pub archive: Entries<Archived>,
     /// Newest first.
     pub downloads: Entries<SavedDownload>,
+    /// Download events can still arrive for records removed during this session.
+    removed_downloads: Arc<HashSet<u64>>,
     /// Changed since it was last handed to the storage writer.
     pub dirty: bool,
 }
@@ -119,6 +127,16 @@ impl<T> Deref for Entries<T> {
 
 impl<T: Clone> DerefMut for Entries<T> {
     fn deref_mut(&mut self) -> &mut Vec<T> { Arc::make_mut(&mut self.0) }
+}
+
+impl<T: Clone> Entries<T> {
+    fn remove_matching(&mut self, matches: impl Fn(&T) -> bool) -> bool {
+        if !self.iter().any(&matches) {
+            return false;
+        }
+        self.retain(|entry| !matches(entry));
+        true
+    }
 }
 
 impl<'a, T> IntoIterator for &'a Entries<T> {
@@ -183,13 +201,13 @@ impl Library {
                 };
                 Some(SavedDownload {
                     id: (MAX_DOWNLOADS - index) as u64,
-                    run_id: None,
                     path: PathBuf::from(e["path"].as_str()?),
                     at: e["at"].as_u64()?,
                     bytes: e["bytes"].as_u64().unwrap_or(0),
                     state,
                 })
             }).collect(),
+            removed_downloads: Arc::default(),
             dirty: false,
         })
     }
@@ -219,8 +237,13 @@ impl Library {
         .to_string()
     }
 
-    pub fn record_download(&mut self, run_id: u64, path: PathBuf, bytes: u64, state: DownloadState, now: u64) {
-        if let Some(i) = self.downloads.iter().position(|d| d.run_id == Some(run_id)) {
+    pub fn record_download(&mut self, run_id: u64, path: PathBuf, bytes: u64, state: DownloadState, now: u64) -> bool {
+        // The engine uses unique IDs within a session. Reserve the low IDs for restored records.
+        let id = MAX_DOWNLOADS as u64 + 1 + run_id;
+        if self.removed_downloads.contains(&id) {
+            return false;
+        }
+        if let Some(i) = self.downloads.iter().position(|d| d.id == id) {
             let download = &mut self.downloads[i];
             if !path.as_os_str().is_empty() {
                 download.path = path;
@@ -228,8 +251,7 @@ impl Library {
             download.bytes = bytes;
             download.state = state;
         } else {
-            let id = self.downloads.first().map_or(1, |d| d.id + 1);
-            self.downloads.insert(0, SavedDownload { id, run_id: Some(run_id), path, at: now, bytes, state });
+            self.downloads.insert(0, SavedDownload { id, path, at: now, bytes, state });
         }
         let mut count = 0;
         self.downloads.retain(|download| {
@@ -237,9 +259,27 @@ impl Library {
             count <= MAX_DOWNLOADS || download.state == DownloadState::InProgress
         });
         self.dirty = true;
+        true
+    }
+
+    pub fn remove_downloads(&mut self, ids: &HashSet<u64>) -> bool {
+        let removed: Vec<_> = self.downloads.iter().filter(|d| ids.contains(&d.id)).map(|d| d.id).collect();
+        if removed.is_empty() {
+            return false;
+        }
+        Arc::make_mut(&mut self.removed_downloads).extend(removed);
+        self.downloads.retain(|d| !ids.contains(&d.id));
+        self.dirty = true;
+        true
     }
 
     // ------------------------------------------------------------ history
+
+    pub fn remove_history(&mut self, keys: &HashSet<&str>) -> bool {
+        let changed = self.history.remove_matching(|visit| keys.contains(visit.page.library_key().as_str()));
+        self.dirty |= changed;
+        changed
+    }
 
     /// A page was opened (a new URL in a tab).
     pub fn record_visit(&mut self, page: Page, now: u64) {
@@ -362,6 +402,12 @@ impl Library {
     }
 
     // ------------------------------------------------------------ bookmarks
+
+    pub fn remove_bookmarks(&mut self, keys: &HashSet<&str>) -> bool {
+        let changed = self.bookmarks.remove_matching(|page| keys.contains(page.library_key().as_str()));
+        self.dirty |= changed;
+        changed
+    }
 
     pub fn is_bookmarked(&self, url: &str) -> bool {
         self.bookmarks.iter().any(|b| b.url == url)
@@ -732,6 +778,56 @@ mod tests {
         restored.record_download(1, "new.mp4".into(), 0, DownloadState::InProgress, NOW + 3);
         assert_eq!(restored.downloads.len(), 3, "the engine can reuse its download IDs after relaunch");
         assert_ne!(restored.downloads[0].id, restored.downloads[2].id);
+    }
+
+    #[test]
+    fn library_deletion_persists_and_leaves_other_sections_intact() {
+        let mut lib = Library::default();
+        let first = page("https://first.example/", "First");
+        let second = page("https://second.example/", "Second");
+        for entry in [&first, &second] {
+            lib.toggle_bookmark(entry.clone());
+            lib.record_visit(entry.clone(), NOW);
+            lib.archive(entry.clone(), NOW);
+        }
+        lib.record_visit(first.clone(), NOW + 1);
+        lib.dirty = false;
+        let first_key = first.library_key();
+        let second_key = second.library_key();
+        let snapshot = lib.clone();
+        assert!(!lib.remove_bookmarks(&HashSet::from(["unknown"])));
+        assert!(lib.same_snapshot(&snapshot));
+        assert!(!lib.dirty);
+        assert!(lib.remove_bookmarks(&HashSet::from([first_key.as_str()])));
+        assert!(lib.dirty);
+        assert_eq!(lib.history.len(), 2);
+        assert!(lib.remove_history(&HashSet::from([first_key.as_str(), second_key.as_str()])));
+
+        let restored = Library::from_json(&lib.to_json());
+        assert!(!restored.is_bookmarked(&first.url));
+        assert!(restored.is_bookmarked(&second.url));
+        assert!(restored.history.is_empty());
+        assert_eq!(restored.archive.len(), 2);
+    }
+
+    #[test]
+    fn removed_downloads_stay_removed_after_late_events() {
+        let mut lib = Library::default();
+        lib.record_download(8, "finished.pdf".into(), 100, DownloadState::Completed, NOW);
+        lib.record_download(9, "working.pdf".into(), 0, DownloadState::InProgress, NOW);
+        lib.record_download(10, "newest.pdf".into(), 100, DownloadState::Completed, NOW);
+        let newest = lib.downloads[0].id;
+        let active = lib.downloads[1].id;
+        lib.dirty = false;
+        assert!(lib.remove_downloads(&HashSet::from([newest, active])));
+        assert!(lib.dirty);
+        assert!(!lib.record_download(9, "working.pdf".into(), 100, DownloadState::Completed, NOW));
+        assert!(lib.record_download(11, "another.pdf".into(), 0, DownloadState::InProgress, NOW));
+        assert!(!lib.remove_downloads(&HashSet::from([newest, active])));
+
+        let restored = Library::from_json(&lib.to_json());
+        let paths: Vec<_> = restored.downloads.iter().map(|d| d.path.to_str().unwrap()).collect();
+        assert_eq!(paths, ["another.pdf", "finished.pdf"]);
     }
 
     #[test]

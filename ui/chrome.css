@@ -289,9 +289,14 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
   box-shadow: 0 0 0 1px var(--line), 0 6px 16px rgba(0, 0, 0, 0.12);
   transition: none;
 }
-.tab.suspended:not(.active):not(.agent),
+.tab.inactive,
 .tab.aging:not(.active):not(.agent) { color: var(--muted); }
-.tab.suspended:not(.active) .favicon { opacity: 0.55; }
+.tab.inactive .tab-icon {
+  border-radius: 4px;
+  outline: 1px dashed var(--muted);
+  outline-offset: 2px;
+}
+.tab.inactive .favicon { opacity: 0.55; }
 .tab.entering { animation: tab-in 180ms var(--ease); }
 @keyframes tab-in { from { opacity: 0; transform: translateY(-4px); } }
 
@@ -310,26 +315,6 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
 .favicon.missing {
   content: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23a3a3a3' stroke-width='1.3'%3E%3Crect x='2.25' y='3.25' width='11.5' height='9.5' rx='2'/%3E%3Cpath d='M2.25 6.25h11.5'/%3E%3C/svg%3E");
 }
-/* The tab's profile (16): a small coloured initial on the favicon's corner. */
-.tab-profile {
-  position: absolute;
-  right: -5px;
-  bottom: -4px;
-  z-index: 1;
-  min-width: 12px;
-  height: 12px;
-  padding: 0 2px;
-  border-radius: 4px;
-  background: var(--profile, var(--muted));
-  box-shadow: 0 0 0 1.5px var(--strip);
-  color: #fff;
-  font-size: 8.5px;
-  font-weight: 700;
-  line-height: 12px;
-  text-align: center;
-  pointer-events: none;
-}
-.tab-profile[hidden] { display: none; }
 .spinner {
   display: none;
   position: absolute;
@@ -483,17 +468,6 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
 .tab.away:not(.agent) .tab-home { display: inline-flex; }
 .tab.active .tab-home { color: var(--muted); }
 
-/* A sleeping tab says so; hover and the active tab show the buttons instead. */
-.tab-state {
-  flex: none;
-  display: none;
-  margin-right: 6px;
-  color: var(--faint);
-  font-size: var(--t-xs);
-  font-weight: 400;
-}
-.tab.suspended:not(.active):not(.agent):not(.away):not(:hover) .tab-state { display: block; }
-
 /* ------------------------------------------------------------------ footer: archive, spaces */
 
 #update-control { position: relative; margin-bottom: 5px; }
@@ -584,34 +558,6 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
 #archive-count { color: var(--faint); font-weight: 400; }
 #archive-count:empty { display: none; }
 #archive.flash, #archive.flash #archive-count { color: var(--text); }
-#space-list {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-  gap: 0;
-  padding: 2px;
-  margin: -2px;
-  overflow: hidden;
-}
-.space-button,
-.space-add {
-  flex: none;
-  width: 26px;
-  height: 28px;
-  display: grid;
-  place-items: center;
-  border-radius: var(--r);
-  color: var(--muted);
-  font: 600 12px/1 var(--ui);
-  transition: background-color 120ms, color 120ms, box-shadow 120ms;
-}
-.space-button:hover,
-.space-add:hover { background: var(--hover); color: var(--text); }
-.space-button.current { background: var(--raised); color: var(--text); box-shadow: inset 0 0 0 1px var(--line), var(--shadow-sm); }
-.space-add svg { width: 15px; height: 15px; }
-
 /* ------------------------------------------------------------------ menus */
 
 #menu {
@@ -681,7 +627,7 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.75 8.25l2.75 2.75 5.75-6'/%3E%3C/svg%3E") center / contain no-repeat;
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.75 8.25l2.75 2.75 5.75-6'/%3E%3C/svg%3E") center / contain no-repeat;
 }
-/* A name typed in the menu (a new or renamed profile), and why it can't be used. */
+/* A tab group name typed in the menu, with validation feedback. */
 .menu-field { padding: 4px 4px 6px; }
 .menu-input {
   width: 100%;

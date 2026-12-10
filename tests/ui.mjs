@@ -219,20 +219,41 @@ await check("typing filters the actions and offers asking the agent (ask / runAc
   await deliver(bar, { type: "closed" });
 });
 
-await check("Open in profile… (16): the host's profile actions show for “open in profile” and run by name", async () => {
-  const profileActions = [
-    { name: "profile:main", label: "Open in profile: Main", detail: "this page with your usual sign-ins", keys: [] },
-    { name: "profile:3", label: "Open in profile: Client A", detail: "this page with that profile's sign-ins", keys: [] },
-    { name: "profile:temporary", label: "Open in profile: Temporary", detail: "signed out; forgotten when closed", keys: [] },
-  ];
-  await deliver(bar, { type: "open", mode: "current", text: "", active: 1, tabs, actions: [...actions, ...profileActions], suggestions: [] });
-  await type("open in profile");
-  const names = await bar.evaluate(() => items.filter((i) => i.kind === "action").map((i) => i.name));
-  eq(names, ["profile:main", "profile:3", "profile:temporary"]);
-  await type("open in profile client");
-  eq(await bar.evaluate(() => items.filter((i) => i.kind === "action").map((i) => i.name)), ["profile:3"]);
-  await bar.evaluate(() => { selected = items.findIndex((i) => i.name === "profile:3"); document.querySelector("#form").requestSubmit(); });
-  eq(await lastSent(bar, "runAction"), { cmd: "runAction", name: "profile:3" });
+await check("Split picker searches the entire list and pairs the chosen tab with its source", async () => {
+  const candidates = Array.from({ length: 24 }, (_, i) => ({
+    id: i + 2, title: i === 23 ? "Project Plan" : `Tab ${i + 2}`, url: `https://example.test/item/${i}`,
+  }));
+  const picker = { type: "open", mode: "split", active: 1, tabs: candidates };
+  const unsplit = bar.getByRole("button", { name: "Unsplit" });
+  await deliver(bar, picker);
+  eq(await bar.locator("#query").getAttribute("placeholder"), "Search tabs to split with");
+  eq(await bar.locator("#mic").isVisible(), false);
+  eq(await unsplit.isVisible(), true);
+  eq(await unsplit.isDisabled(), true);
+  eq(await bar.getByRole("option").count(), candidates.length);
+  eq(await bar.locator("#results").evaluate((el) => el.scrollHeight > el.clientHeight), true);
+  await bar.locator("#query").press("ArrowUp");
+  eq(await bar.locator(".result.selected .label").textContent(), "Project Plan");
+  eq(await bar.locator("#results").evaluate((el) => el.scrollTop > 0), true);
+  const before = (await sent(bar)).filter((m) => m.cmd === "query").length;
+  await type("pRoJeCt item/23");
+  eq(await bar.getByRole("option").count(), 1);
+  eq(await bar.locator(".result .label").textContent(), "Project Plan");
+  await bar.locator("#query").press("Enter");
+  eq(await lastSent(bar, "splitWith"), { cmd: "splitWith", source: 1, id: 25 });
+  eq((await sent(bar)).filter((m) => m.cmd === "query").length, before);
+  await deliver(bar, { type: "closed" });
+
+  await deliver(bar, { ...picker, active: 2, canSeparate: true, tabs: [] });
+  eq(await bar.getByText("No other tabs to split with in this space").isVisible(), true);
+  await type("missing");
+  eq(await bar.getByText("No matching tabs").isVisible(), true);
+  eq(await unsplit.isEnabled(), true);
+  await unsplit.click();
+  eq(await lastSent(bar, "separateSplit"), { cmd: "separateSplit", source: 2 });
+  await deliver(bar, { type: "closed" });
+  await deliver(bar, { ...picker, mode: "current" });
+  eq(await unsplit.isVisible(), false);
   await deliver(bar, { type: "closed" });
 });
 
@@ -428,7 +449,7 @@ await check("sidebar metadata updates one existing row and its menu data", async
   const originalOrder = await order();
   const updated = {
     id: 4, title: "Updated tab", url: "https://updated.example/",
-    loading: true, audible: true, profile: { name: "Work", initial: "W", color: "#e5484d" },
+    loading: true, audible: true,
   };
   const result = await ui.evaluate((tab) => {
     const row = document.querySelector('.tab[data-id="4"]');
@@ -440,10 +461,10 @@ await check("sidebar metadata updates one existing row and its menu data", async
     return [
       row === document.querySelector('.tab[data-id="4"]'), onlyTarget, row.hidden,
       row.classList.contains("split-partner"), row.classList.contains("loading"), row.classList.contains("audible"),
-      row.querySelector(".tab-title").textContent, row.querySelector(".tab-profile").textContent, findTab(4).url,
+      row.querySelector(".tab-title").textContent, findTab(4).url,
     ];
   }, updated);
-  eq(result, [true, true, true, true, true, true, "Updated tab", "W", "https://updated.example/"]);
+  eq(result, [true, true, true, true, true, true, "Updated tab", "https://updated.example/"]);
   eq(await order(), originalOrder);
   await deliver(ui, { type: "tabMetadata", space: 2, tabs: [{ ...updated, title: "Other space" }] });
   eq(await ui.locator('.tab[data-id="4"] .tab-title').textContent(), "Updated tab");
@@ -564,17 +585,16 @@ await check("sections: Pinned, Today with Archive N (only with today tabs), New 
 await check("space name, initial, color and switcher", async () => {
   eq(await ui.evaluate(() => [document.querySelector("#space-name").textContent, document.querySelector("#space-dot").textContent]), ["Home", "H"]);
   eq(await ui.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--space").trim()), "#5b6cf0");
-  eq(await ui.evaluate(() => [...document.querySelectorAll(".space-button")].map((b) => [b.textContent, b.classList.contains("current")])), [["H", true], ["W", false]]);
-  await ui.click(".space-button:nth-child(2)");
+  eq(await ui.locator("#footer button").count(), 1, "Archive is the only footer control");
+  await ui.click("#space-selector");
+  await clickMenu("Work");
   eq((await lastSent(ui, "switchSpace")).space, 2);
 });
 
-await check("switching spaces neither rebuilds the space buttons nor fades the list in", async () => {
-  await ui.evaluate(() => document.querySelectorAll(".space-button").forEach((b) => (b.__kept = true)));
+await check("switching spaces does not fade the list in", async () => {
   // Another space: all of its tabs are new to the list.
   await deliver(ui, { ...baseState, space: 2, active: 7, splitShown: false, tabs: [tab(6, { pinned: true }), tab(7)] });
-  eq(await ui.evaluate(() => [...document.querySelectorAll(".space-button")].map((b) => [!!b.__kept, b.classList.contains("current")])),
-    [[true, false], [true, true]], "buttons kept, current moved");
+  eq(await ui.locator("#space-name").textContent(), "Work");
   eq(await ui.evaluate(() => document.querySelectorAll(".tab.entering").length), 0, "tabs fading in");
   // A tab opened within the same space still animates in.
   await deliver(ui, { ...baseState, space: 2, active: 8, splitShown: false, tabs: [tab(6, { pinned: true }), tab(8), tab(7)] });
@@ -696,19 +716,18 @@ await check("tab menu opens from ⋯ (left click): split, pin, copy link, ask th
   eq((await lastSent(ui, "pin")).id, 5);
   await ui.click('.tab[data-id="5"] .tab-more');
   await clickMenu("Split view");
-  eq((await lastSent(ui, "splitWith")).id, 5);
+  eq(await lastSent(ui, "pickSplitTab"), { cmd: "pickSplitTab", id: 5 });
   await ui.click('.tab[data-id="5"] .tab-more');
   await clickMenu("Work");
   eq(await lastSent(ui, "moveToSpace"), { cmd: "moveToSpace", id: 5, space: 2 });
-  // The active tab's Split view toggles split view (Ctrl+\); right click opens the same menu.
+  // Either tab opens the picker with its own ID. Paired tabs can also separate.
   await ui.click('.tab[data-id="4"]', { button: "right" });
   eq((await menuLabels())[0], "Separate split view");
   await ui.keyboard.press("Escape");
   await deliver(ui, { ...baseState, splitShown: false, tabs: baseState.tabs.map((t) => ({ ...t, split: null })) });
   await ui.click('.tab[data-id="3"]', { button: "right" });
-  eq(await ui.evaluate(() => document.querySelector("#menu .menu-item .menu-hint").textContent), "Ctrl \\");
   await clickMenu("Split view");
-  eq((await sent(ui)).pop(), { cmd: "toggleSplit" });
+  eq((await sent(ui)).pop(), { cmd: "pickSplitTab", id: 3 });
   await deliver(ui, baseState);
 });
 
@@ -752,18 +771,21 @@ await check("tab menu: Agent on this site shows the site's level and sends the c
   await deliver(ui, baseState);
 });
 
-await check("tab states: Asleep (not on hover or the active tab), aging, and the Back pill", async () => {
+await check("tab states: inactive favicon, aging, and the Back pill", async () => {
   await deliver(ui, { ...baseState, tabs: [...baseState.tabs, tab(6, { suspended: true }), tab(7, { aging: true }), tab(8, { suspended: true, pinned: false })], active: 8 });
   await ui.mouse.move(0, 0);
   await settled(ui);
-  const stateText = (id) => ui.evaluate((id) => { const e = document.querySelector(`.tab[data-id="${id}"] .tab-state`); return __shown(e) ? e.textContent : null; }, id);
-  eq(await stateText(6), "Asleep");
-  eq(await stateText(8), null, "active");
+  const outline = (id) => ui.locator(`.tab[data-id="${id}"] .tab-icon`).evaluate((icon) => getComputedStyle(icon).outlineStyle);
+  eq(await outline(1), "dashed", "unloaded pinned tab");
+  eq(await outline(6), "dashed", "suspended tab");
+  eq(await outline(7), "none", "aging tab");
+  eq(await outline(8), "none", "active tab");
+  eq(await ui.locator('.tab[data-id="6"]').getAttribute("aria-description"), "Inactive tab");
   await ui.hover('.tab[data-id="6"] .tab-title');
-  eq(await stateText(6), null, "hovered");
+  eq(await outline(6), "dashed", "hovered");
   await ui.mouse.move(0, 0);
   const color = (id) => ui.evaluate((id) => getComputedStyle(document.querySelector(`.tab[data-id="${id}"]`)).color, id);
-  eq(await color(7), await color(6), "aging is muted like asleep");
+  eq(await color(7), await color(6), "aging is muted like inactive tabs");
   if ((await color(7)) === (await color(5))) throw new Error("aging tab not muted");
   // The Back pill on a pinned tab away from its page.
   eq(await ui.evaluate(() => { const e = document.querySelector('.tab[data-id="2"] .tab-home'); return __shown(e) && e.innerText.trim(); }), "Back");
@@ -833,9 +855,10 @@ await check("dragging within today keeps it unpinned (the e2e drag), also past a
   eq([m.id, m.pinned, m.to], [5, false, 0]);
 });
 
-await check("new space: the + button asks for one, then its name is edited", async () => {
+await check("new space: the top selector creates it and opens the name field", async () => {
   await deliver(ui, baseState);
-  await ui.click("#new-space");
+  await ui.click("#space-selector");
+  await clickMenu("New space");
   if (!(await lastSent(ui, "newSpace"))) throw new Error("not sent");
   await deliver(ui, { ...baseState, space: 3, spaces: [...baseState.spaces, { id: 3, name: "Space 3", color: "#30a46c" }] });
   eq(await ui.evaluate(() => !document.querySelector("#space-rename").hidden && document.activeElement.id), "space-rename");
@@ -846,16 +869,6 @@ await check("new space: the + button asks for one, then its name is edited", asy
   eq(await ui.evaluate(() => [document.querySelector("#space-name").textContent, document.querySelector("#space-dot").textContent]), ["Reading", "R"]);
 });
 
-await check("a space button's right-click menu: colours and delete (with confirm)", async () => {
-  ui.once("dialog", (d) => d.accept());
-  await ui.click(".space-button:nth-child(1)", { button: "right" });
-  eq(await ui.evaluate(() => document.querySelectorAll("#menu .swatch").length), 8);
-  await ui.click("#menu .swatch:nth-child(2)");
-  eq((await lastSent(ui, "spaceColor")).color, "#e5484d");
-  await ui.click(".space-button:nth-child(1)", { button: "right" });
-  await clickMenu("Delete space");
-  eq((await lastSent(ui, "deleteSpace")).space, 1);
-});
 
 await check("the Agent group: tabs background tasks opened, below today's, with its count, folding per space", async () => {
   const agentTabs = [tab(41, { task: 7, muted: true, agent: { state: "run", step: "Opening mail.google.com" } }), tab(42, { task: 7, muted: true })];
@@ -919,208 +932,19 @@ await check("an agent tab's menu: Keep this tab, Stop task, Close (and clicking 
   await deliver(ui, baseState);
 });
 
-// ------------------------------------------------------------------ sidebar: profiles (spec 16)
-const WORK = { id: 2, initial: "W", color: "#e5484d", name: "Work", temporary: false };
-const CLIENT = { id: 3, initial: "C", color: "#30a46c", name: "Client A", temporary: false };
-const TEMP = { id: 9, initial: "T", color: "#71717a", name: "Temporary 1", temporary: true };
-const profileState = (over = {}) => ({
-  ...baseState,
-  tabs: [tab(1, { pinned: true, unloaded: true }), tab(2, { pinned: true, awayFromPin: true }), tab(3, { split: "left", profile: WORK }),
-    tab(4, { split: "right" }), tab(5, { profile: TEMP })],
-  spaces: [{ id: 1, name: "Home", color: "#5b6cf0", profile: 2 }, { id: 2, name: "Work", color: "#e5484d", profile: null }],
-  profiles: [{ ...WORK, tabs: 1 }, { ...CLIENT, tabs: 0 }, { ...TEMP, tabs: 1 }],
-  profileSupport: { on: true, sharedTemporary: true },
-  ...over,
-});
-const badge = (id) => ui.evaluate((id) => {
-  const b = document.querySelector(`.tab[data-id="${id}"] .tab-profile`);
-  return b && __shown(b) ? { text: b.textContent, color: getComputedStyle(b).backgroundColor } : null;
-}, id);
-const menuHeadings = () => ui.evaluate(() => [...document.querySelectorAll("#menu .menu-heading")].map((h) => h.textContent));
-const checkedItems = () => ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item[aria-checked='true'] .menu-label")].map((l) => l.textContent));
-
-await check("profiles: a tab in another profile shows its coloured initial and the name in its tooltip; main tabs show none", async () => {
-  await addShown(ui);
-  await deliver(ui, profileState());
-  await settled(ui);
-  eq(await badge(3), { text: "W", color: "rgb(229, 72, 77)" });
-  eq(await badge(5), { text: "T", color: "rgb(113, 113, 122)" });
-  eq(await badge(4), null, "main: no badge");
-  eq(await ui.evaluate(() => document.querySelector('.tab[data-id="3"]').title), "Work · Tab 3");
-  eq(await ui.evaluate(() => document.querySelector('.tab[data-id="4"]').title), "Tab 4");
-  // The badge sits on the favicon, not over the title.
-  const fav = await rect(ui, '.tab[data-id="3"] .favicon'), b = await rect(ui, '.tab[data-id="3"] .tab-profile'), title = await rect(ui, '.tab[data-id="3"] .tab-title');
-  if (!(b.left < fav.right && b.right > fav.left && b.right <= title.left + 1)) throw new Error(JSON.stringify({ fav, b, title }));
-  // Moved back to main: the badge goes.
-  await deliver(ui, profileState({ tabs: [tab(3, { split: "left" }), tab(4), tab(5)] }));
-  eq(await badge(3), null);
-  eq(await ui.evaluate(() => document.querySelector('.tab[data-id="3"]').title), "Tab 3");
-});
-
-await check("profiles: the tab menu's Open in profile lists Main, the saved and temporary ones, New profile… and Temporary", async () => {
-  await deliver(ui, profileState());
-  await ui.click('.tab[data-id="4"]', { button: "right" });
-  const labels = await menuLabels();
-  eq(labels.includes("Open in profile"), true, JSON.stringify(labels));
-  eq(labels.indexOf("Open in profile") > labels.indexOf("Ask the agent"), true, "after Ask the agent");
-  await clickMenu("Open in profile");
-  eq(await menuHeadings(), ["Open in profile"]);
-  eq(await menuLabels(), ["Main", "Work", "Client A", "Temporary 1", "New profile…", "Temporary"]);
-  eq(await checkedItems(), ["Main"], "where it is now");
-  await clickMenu("Work");
-  eq(await lastSent(ui, "openInProfile"), { cmd: "openInProfile", id: 4, profile: 2 });
-  // From Work back to main; into a fresh temporary one.
+await check("existing profile metadata adds no sidebar controls or tab labels", async () => {
+  const profile = { id: 2, name: "Client A", initial: "C", color: "#e5484d" };
+  await deliver(ui, {
+    ...baseState, tabs: baseState.tabs.map((tab) => tab.id === 3 ? { ...tab, profile } : tab),
+    profiles: [profile], profileSupport: { on: true },
+  });
+  eq(await ui.locator('.tab[data-id="3"]').getAttribute("title"), "Tab 3");
   await ui.click('.tab[data-id="3"]', { button: "right" });
-  await clickMenu("Open in profile");
-  eq(await checkedItems(), ["Work"]);
-  await clickMenu("Main");
-  eq(await lastSent(ui, "openInProfile"), { cmd: "openInProfile", id: 3, profile: "main" });
-  await ui.click('.tab[data-id="3"]', { button: "right" });
-  await clickMenu("Open in profile");
-  await clickMenu("Temporary");
-  eq(await lastSent(ui, "openInProfile"), { cmd: "openInProfile", id: 3, profile: "temporary" });
-  // Clicking where it already is does nothing.
-  const before = (await sent(ui)).length;
-  await ui.click('.tab[data-id="3"]', { button: "right" });
-  await clickMenu("Open in profile");
-  await clickMenu("Work");
-  eq((await sent(ui)).length, before, "nothing sent");
-});
-
-await check("profiles: on a Mac a temporary profile that has a tab isn't offered for another", async () => {
-  await deliver(ui, profileState({ profileSupport: { on: true, sharedTemporary: false } }));
-  await ui.click('.tab[data-id="4"]', { button: "right" });
-  await clickMenu("Open in profile");
-  eq(await menuLabels(), ["Main", "Work", "Client A", "New profile…", "Temporary"]);
-  await ui.keyboard.press("Escape");
-});
-
-await check("profiles: New profile… asks for a name in the menu, checks it, and opens the tab there", async () => {
-  await deliver(ui, profileState());
-  await ui.click('.tab[data-id="4"]', { button: "right" });
-  await clickMenu("Open in profile");
-  await clickMenu("New profile…");
-  eq(await ui.evaluate(() => document.activeElement?.classList.contains("menu-input") && document.activeElement.placeholder), "Profile name");
-  const before = (await sent(ui)).length;
-  // Taken (case aside), or a word the agent uses: said in the menu, nothing sent.
-  for (const name of ["work", "Main", "Temporary 2", "   "]) {
-    await ui.evaluate(() => { const i = document.querySelector("#menu .menu-input"); i.value = ""; });
-    await ui.keyboard.type(name);
-    await ui.keyboard.press("Enter");
-    eq((await sent(ui)).length, before, `refused ${name}`);
-  }
-  eq(await ui.evaluate(() => document.querySelector("#menu .menu-error").textContent.length > 0), true, "says why");
-  await ui.evaluate(() => { document.querySelector("#menu .menu-input").value = ""; });
-  await ui.keyboard.type("Client B");
-  await ui.keyboard.press("Enter");
-  eq(await lastSent(ui, "newProfile"), { cmd: "newProfile", name: "Client B", id: 4 });
-  eq(await ui.evaluate(() => document.querySelector("#menu").hidden), true);
-  // Esc leaves it be.
-  await ui.click('.tab[data-id="4"]', { button: "right" });
-  await clickMenu("Open in profile");
-  await clickMenu("New profile…");
-  await ui.keyboard.type("Nope");
-  await ui.keyboard.press("Escape");
-  eq(await ui.evaluate(() => document.querySelector("#menu").hidden), true);
-  eq((await sent(ui)).filter((m) => m.cmd === "newProfile").length, 1);
-});
-
-await check("profiles: not offered for a tab a task works in, nor where profiles don't work", async () => {
-  await deliver(ui, profileState({ tabs: [tab(4, { agent: { state: "run", step: "reading" } })] }));
-  await ui.click('.tab[data-id="4"]', { button: "right" });
-  eq(await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].find((b) => b.textContent.includes("Open in profile"))?.disabled), true);
-  await ui.keyboard.press("Escape");
-  await deliver(ui, profileState({ profileSupport: { on: false, sharedTemporary: false } }));
-  await ui.click('.tab[data-id="4"]', { button: "right" });
-  eq((await menuLabels()).includes("Open in profile"), false);
+  eq((await menuLabels()).some((label) => /profile/i.test(label)), false);
   await ui.keyboard.press("Escape");
   await ui.click("#space-selector");
-  eq((await menuLabels()).some((l) => /profile/i.test(l)), false, "no profile items in the space menu either");
+  eq((await menuLabels()).some((label) => /profile/i.test(label)), false);
   await ui.keyboard.press("Escape");
-  // An older host (no profiles at all).
-  await deliver(ui, baseState);
-  await ui.click('.tab[data-id="4"]', { button: "right" });
-  eq((await menuLabels()).includes("Open in profile"), false);
-  await ui.keyboard.press("Escape");
-});
-
-await check("profiles: a space's Profile for new tabs (saved profiles only), from its menu and the selector", async () => {
-  await deliver(ui, profileState());
-  await ui.click("#space-selector");
-  const item = await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].map((b) => b.innerText.replace(/\s+/g, " ").trim()).find((t) => t.startsWith("Profile for new tabs")));
-  eq(item, "Profile for new tabs Work", "says the current one");
-  await clickMenu("Profile for new tabs");
-  eq(await menuHeadings(), ["Profile for new tabs in Home"]);
-  eq(await menuLabels(), ["Main", "Work", "Client A"], "not temporary ones");
-  eq(await checkedItems(), ["Work"]);
-  await clickMenu("Main");
-  eq(await lastSent(ui, "spaceProfile"), { cmd: "spaceProfile", space: 1, profile: null });
-  // Another space's own menu (right click on its button).
-  await ui.click(".space-button:nth-child(2)", { button: "right" });
-  await clickMenu("Profile for new tabs");
-  eq(await checkedItems(), ["Main"]);
-  await clickMenu("Client A");
-  eq(await lastSent(ui, "spaceProfile"), { cmd: "spaceProfile", space: 2, profile: 3 });
-});
-
-await check("profiles: Profiles… manages them: rename, colour, Sign out of everything, Delete (after asking)", async () => {
-  await deliver(ui, profileState());
-  await ui.click("#space-selector");
-  await clickMenu("Profiles…");
-  eq(await menuHeadings(), ["Profiles"]);
-  eq(await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].map((b) => b.innerText.replace(/\s+/g, " ").trim())),
-    ["Work 1 tab", "Client A 0 tabs", "New profile…"], "saved ones, with their tab counts");
-  await clickMenu("Work");
-  eq(await menuHeadings(), ["Work", "Colour"]);
-  eq(await menuLabels(), ["Rename profile", "Sign out of everything", "Delete profile"]);
-  await ui.evaluate(() => document.querySelectorAll("#menu .swatch")[4].click());
-  eq(await lastSent(ui, "profileColor"), { cmd: "profileColor", profile: 2, color: "#8e4ec6" });
-  // Rename, in the menu.
-  await ui.click("#space-selector");
-  await clickMenu("Profiles…");
-  await clickMenu("Work");
-  await clickMenu("Rename profile");
-  eq(await ui.evaluate(() => document.activeElement?.value), "Work");
-  await ui.keyboard.press("Control+A");
-  await ui.keyboard.type("Client A");
-  await ui.keyboard.press("Enter");
-  eq(await lastSent(ui, "renameProfile"), undefined, "another profile's name");
-  await ui.evaluate(() => { document.querySelector("#menu .menu-input").value = ""; });
-  await ui.keyboard.type("Office");
-  await ui.keyboard.press("Enter");
-  eq(await lastSent(ui, "renameProfile"), { cmd: "renameProfile", profile: 2, name: "Office" });
-  // Sign out and Delete ask first; No sends nothing.
-  const dialogs = [];
-  let answer = false;
-  const onDialog = (d) => { dialogs.push(d.message()); answer ? d.accept() : d.dismiss(); };
-  ui.on("dialog", onDialog);
-  for (const [label, cmd] of [["Sign out of everything", "clearProfile"], ["Delete profile", "deleteProfile"]]) {
-    for (const yes of [false, true]) {
-      answer = yes;
-      await ui.click("#space-selector");
-      await clickMenu("Profiles…");
-      await clickMenu("Work");
-      await clickMenu(label);
-      eq(await lastSent(ui, cmd), yes ? { cmd, profile: 2 } : undefined, `${label} ${yes}`);
-    }
-  }
-  ui.off("dialog", onDialog);
-  eq(dialogs.length, 4);
-  if (!dialogs[0].includes("Work") || !/signed out/i.test(dialogs[0])) throw new Error(dialogs[0]);
-  if (!dialogs[2].includes("Work") || !dialogs[2].includes("1 tab")) throw new Error(dialogs[2]);
-  // New profile… from here makes one without moving a tab.
-  await ui.click("#space-selector");
-  await clickMenu("Profiles…");
-  await clickMenu("New profile…");
-  await ui.keyboard.type("Japan");
-  await ui.keyboard.press("Enter");
-  eq(await lastSent(ui, "newProfile"), { cmd: "newProfile", name: "Japan" });
-});
-
-await check("profiles: the host's refusal shows for a few seconds", async () => {
-  await deliver(ui, profileState());
-  await deliver(ui, { type: "profileError", text: "There's already a profile named “Work”." });
-  eq(await ui.evaluate(() => { const n = document.querySelector("#notice"); return __shown(n) ? [n.textContent, n.getAttribute("role")] : null; }), ["There's already a profile named “Work”.", "alert"]);
   await deliver(ui, baseState);
 });
 
@@ -1187,16 +1011,33 @@ await check("Library opens from the sidebar and shows current downloads, bookmar
     type: "libraryPage", request: (await list()).request, total: rows.length,
     offset: 0, pageSize: 50, rows, ...options,
   });
-  const bookmark = { title: "<em>Example</em>", url: "https://example.test/" };
+  const bookmark = { title: "<em>Example</em>", url: "https://example.test/", key: "example" };
+  const bookmarks = [bookmark, ...Array.from({ length: 19 }, (_, i) => ({ title: `Example ${i}`, url: `https://example.test/${i}`, key: String(i) }))];
   eq((await list()).section, "bookmarks");
-  await show([bookmark], { total: 80, pageSize: 1 });
+  await show(bookmarks, { total: 80, pageSize: 20 });
   eq(await library.locator("li em").count(), 0);
   await library.getByRole("button", { name: bookmark.title, exact: true }).click();
   eq(await lastSent(library, "openPage"), { cmd: "openPage", url: bookmark.url });
-  await library.getByRole("button", { name: "Remove " + bookmark.title }).click();
-  eq(await lastSent(library, "removeBookmark"), { cmd: "removeBookmark", url: bookmark.url });
+  const entries = library.locator("#entries");
+  const scrollTop = () => entries.evaluate((list) => list.scrollTop);
+  const controls = () => Promise.all(["nav", "#filter", "#pages"].map((selector) => rect(library, selector)));
+  const beforeScroll = await controls();
+  await entries.focus();
+  await library.keyboard.press("End");
+  await library.waitForFunction(() => {
+    const list = document.querySelector("#entries");
+    return list.scrollTop > 0 && list.scrollHeight - list.clientHeight - list.scrollTop < 1;
+  });
+  eq(await controls(), beforeScroll, "section tabs, search and pagination stay in place");
+  eq(await library.evaluate(() => document.scrollingElement.scrollHeight <= innerHeight), true, "only the entries can scroll");
+  await entries.evaluate((list) => { list.scrollTop = 120; });
+  await deliver(library, { type: "libraryChanged", section: "bookmarks" });
+  await show(bookmarks, { total: 80, pageSize: 20 });
+  eq(await scrollTop(), 120, "refresh keeps the scroll position");
   await library.getByRole("button", { name: "Next" }).click();
-  eq((await list()).offset, 1);
+  eq((await list()).offset, 20);
+  await show(bookmarks, { total: 80, offset: 20, pageSize: 20 });
+  eq(await scrollTop(), 0, "a new page starts at the top");
 
   await library.getByRole("button", { name: "Downloads", exact: true }).click();
   await library.getByRole("button", { name: "Open Downloads folder" }).click();
@@ -1214,6 +1055,10 @@ await check("Library opens from the sidebar and shows current downloads, bookmar
   eq(await lastSent(library, "revealDownload"), { cmd: "revealDownload", id: 10 });
   await library.getByRole("button", { name: "Open movie.mp4" }).click();
   eq(await lastSent(library, "openDownload"), { cmd: "openDownload", id: 10 });
+  await library.setViewportSize({ width: 260, height: 245 });
+  await show(Array.from({ length: 20 }, (_, i) => ({ ...movie, id: i })), { total: 80, pageSize: 20 });
+  eq(await entries.evaluate((list) => list.clientHeight >= 32 && list.scrollHeight > list.clientHeight), true, "downloads can scroll in a short pane");
+  eq((await rect(library, "#pages")).bottom <= 245, true, "pagination fits in a short pane");
 
   await library.getByRole("button", { name: "History", exact: true }).click();
   await library.getByRole("searchbox", { name: "Search history" }).fill("example");
@@ -1224,6 +1069,67 @@ await check("Library opens from the sidebar and shows current downloads, bookmar
   await library.getByRole("button", { name: "Open saved passwords" }).click();
   eq(await lastSent(library, "managePasswords"), { cmd: "managePasswords" });
   eq(await library.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await library.close();
+});
+
+await check("Library deletes individual and selected records after confirmation", async () => {
+  const library = await newPage("library.html", 440, 640);
+  const list = () => lastSent(library, "list");
+  const show = async (rows, options = {}) => deliver(library, {
+    type: "libraryPage", request: (await list()).request, total: rows.length,
+    offset: 0, pageSize: 50, rows, ...options,
+  });
+  const refresh = async (section, rows, options) => {
+    await deliver(library, { type: "libraryChanged", section });
+    await show(rows, options);
+  };
+  const dialog = library.getByRole("dialog");
+  const selectPage = library.getByRole("checkbox", { name: "Select page" });
+  const confirm = async (expected) => {
+    await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+    await library.waitForFunction((command) => window.__sent.some((msg) => JSON.stringify(msg) === JSON.stringify(command)), expected);
+    eq(await lastSent(library, "deleteEntries"), expected);
+  };
+  const one = { title: "First", url: "https://first.test/", key: "first" };
+  const two = { title: "Second", url: "https://second.test/", key: "second" };
+
+  await show([one, two]);
+  await library.getByRole("button", { name: "Delete First" }).click();
+  eq(await dialog.getByRole("heading").textContent(), "Delete this bookmark?");
+  await library.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  eq(await lastSent(library, "deleteEntries"), undefined);
+  await library.getByRole("button", { name: "Delete First" }).click();
+  await confirm({ cmd: "deleteEntries", section: "bookmarks", keys: ["first"] });
+  await refresh("bookmarks", [two]);
+  eq(await library.getByRole("button", { name: "Delete First" }).count(), 0);
+
+  await library.getByRole("button", { name: "History", exact: true }).click();
+  await show([one, two], { total: 3, pageSize: 2 });
+  await library.getByRole("checkbox", { name: "Select First" }).check();
+  eq(await selectPage.evaluate((box) => box.indeterminate), true);
+  await refresh("history", [one, two], { total: 3, pageSize: 2 });
+  eq(await library.getByRole("checkbox", { name: "Select First" }).isChecked(), true);
+  await selectPage.check();
+  await library.getByRole("button", { name: "Next", exact: true }).click();
+  await show([{ title: "Third", url: "https://third.test/", key: "third" }], { total: 3, offset: 2, pageSize: 2 });
+  eq(await selectPage.isChecked(), false, "going to the next page clears selection");
+  await library.getByRole("button", { name: "Previous", exact: true }).click();
+  await show([one, two], { total: 3, pageSize: 2 });
+  await selectPage.check();
+  await library.getByRole("button", { name: "Delete selected (2)" }).click();
+  eq(await dialog.getByRole("heading").textContent(), "Delete 2 history entries?");
+  await confirm({ cmd: "deleteEntries", section: "history", keys: ["first", "second"] });
+
+  await library.getByRole("button", { name: "Downloads", exact: true }).click();
+  await show([{ id: 17, name: "Movie", state: "in_progress" }, { id: 18, name: "Report", state: "completed" }]);
+  await selectPage.check();
+  await library.getByRole("button", { name: "Delete selected (2)" }).click();
+  eq(await dialog.getByRole("heading").textContent(), "Delete 2 download records?");
+  await confirm({ cmd: "deleteEntries", section: "downloads", keys: [17, 18] });
+  await refresh("downloads", []);
+  eq(await selectPage.isVisible(), false);
+  eq(await library.getByText("New downloads will appear here.").isVisible(), true);
   await library.close();
 });
 
@@ -1292,23 +1198,12 @@ await check("toolbar shows its tab: site and muted path, history buttons, bookma
   await deliver(bar1, toolbarState);
 });
 
-await check("toolbar: a tab in another profile reads “Work · example.com” in the profile's colour", async () => {
-  const profile = { id: 2, initial: "W", color: "#e5484d", name: "Work", temporary: false };
+await check("toolbar displays the address without existing profile metadata", async () => {
+  const profile = { id: 2, initial: "W", color: "#e5484d", name: "Work" };
   await deliver(bar1, { ...toolbarState, tab: { ...toolbarState.tab, profile } });
-  const shown = () => bar1.evaluate(() => { const p = document.querySelector("#address-profile"); return getComputedStyle(p).display === "none" ? null : p.textContent; });
-  eq(await shown(), "Work · ");
-  eq(await bar1.evaluate(() => getComputedStyle(document.querySelector("#address-profile")).color), "rgb(229, 72, 77)");
-  eq(await bar1.evaluate(() => document.querySelector("#address-text").innerText), "Work · example.com/path?q=1");
-  eq(await bar1.evaluate(() => document.querySelector("#address").title), "Work · https://www.example.com/path?q=1 (Ctrl+L)");
-  // The profile comes before the site, which stays where the eye expects it.
-  const p = await rect(bar1, "#address-profile"), host = await rect(bar1, "#address-host");
-  if (!(p.right <= host.left + 1)) throw new Error(JSON.stringify([p, host]));
-  // A temporary one says so too; main says nothing.
-  await deliver(bar1, { ...toolbarState, tab: { ...toolbarState.tab, profile: { ...profile, name: "Temporary 1", color: "#71717a", temporary: true } } });
-  eq(await shown(), "Temporary 1 · ");
+  eq(await bar1.locator("#address-text").innerText(), "example.com/path?q=1");
+  eq(await bar1.locator("#address").getAttribute("title"), "https://www.example.com/path?q=1 (Ctrl+L)");
   await deliver(bar1, toolbarState);
-  eq(await shown(), null);
-  eq(await bar1.evaluate(() => document.querySelector("#address").title), "https://www.example.com/path?q=1 (Ctrl+L)");
 });
 
 await check("toolbar layout: sidebar button, nav buttons, omnibox with copy link inside, star, Split, Agent, window buttons", async () => {
@@ -1339,7 +1234,7 @@ await check("toolbar buttons send their commands, Split and Agent included", asy
   await bar1.evaluate(() => (window.__sent.length = 0));
   for (const sel of ["#toggle-sidebar", "#back", "#reload", "#address", "#bookmark", "#split", "#agent-button", "#win-min", "#win-max", "#win-close"]) await bar1.click(sel);
   eq((await sent(bar1)).map((m) => m.cmd),
-    ["toggleSidebar", "back", "reload", "openCommandBar", "toggleBookmark", "toggleSplit", "toggleAgent", "minimize", "maximize", "close"]);
+    ["toggleSidebar", "back", "reload", "openCommandBar", "toggleBookmark", "pickSplitTab", "toggleAgent", "minimize", "maximize", "close"]);
 });
 
 await check("toolbar shows a retry action when a tab cannot open", async () => {
@@ -1534,9 +1429,11 @@ await check("every feature explains itself (no tooltips needed)", async () => {
   await word(side, "#search", /^Search tabs or ask\b/, "search");
   await word(side, "#clear-today", /^Archive \d+$/, "archive today");
   await word(side, "#archive", /^Archive\b/, "open archive");
-  await icon(side, "#new-space", "new space (+)");
   await word(side, "#new-tab", /^New tab\b/, "new tab");
-  await word(side, '.tab[data-id="6"] .tab-state', /^Asleep$/, "asleep marker");
+  const inactiveIcon = side.locator('.tab[data-id="6"] .tab-icon');
+  if (!(await inactiveIcon.evaluate((el) => __shown(el) && getComputedStyle(el).outlineStyle === "dashed"))) {
+    problems.push("inactive tab: no dashed favicon outline");
+  }
   await word(side, '.tab[data-id="2"] .tab-home', /^Back$/, "back to the pinned page");
   await word(side, '.tab[data-id="3"] .tab-sub', /^Agent · reading$/, "the agent's tab");
   await icon(side, '.tab[data-id="5"] .tab-more', "tab menu (⋯) on the active tab");
@@ -1561,6 +1458,7 @@ await check("every feature explains itself (no tooltips needed)", async () => {
   await side.mouse.move(0, 0);
   await side.click("#space-selector");
   await menuWord(/^Work Alt 2$/, "switch space (with its shortcut)");
+  await menuWord(/^New space$/, "new space");
   await menuWord(/^Rename space$/, "rename space");
   await menuWord(/^Delete space$/, "delete space");
   if (!(await side.evaluate(() => __shown(document.querySelector("#menu .menu-heading")) && document.querySelector("#menu .menu-heading").innerText === "Colour"
@@ -1708,7 +1606,6 @@ await check("macOS: the traffic lights instead of our window buttons, ⌘ shortc
   eq(await get(() => document.querySelector("#new-tab kbd").textContent), "⌘T");
   eq(await get(() => [...document.querySelectorAll("#search kbd")].map((k) => k.textContent)), ["⌘", "K"]);
   eq(await get(() => document.querySelector("#sidebar-toggle").title), "Hide sidebar (⌘S)");
-  eq(await get(() => document.querySelector(".space-button").title), "Home (⌃1)");
   eq(await get(() => document.querySelector('.tab[data-id="5"] .tab-close').title), "Close tab (⌘W)");
   eq(await get(() => document.querySelector('.tab[data-id="3"] .tab-split').title), "In split view (⌘\\)");
   await mac.click('.tab[data-id="5"]', { button: "right" });
@@ -1751,7 +1648,7 @@ await check("macOS: the card toolbar's hints use ⌘", async () => {
   eq(await get(() => document.querySelector("#forward").title), "Forward (⌘])");
   eq(await get(() => document.querySelector("#reload").title), "Reload (⌘R)");
   eq(await get(() => document.querySelector("#toggle-sidebar").title), "Show sidebar (⌘S)");
-  eq(await get(() => document.querySelector("#split").title), "Split view (⌘\\)");
+  eq(await get(() => document.querySelector("#split").title), "Choose a tab to split with");
   eq(await get(() => document.querySelector("#agent-button").title), "Open the agent (⌘J)");
   eq(await get(() => getComputedStyle(document.querySelector("#window-controls")).display), "none", "traffic lights instead");
   eq(await get(() => document.querySelector("#bookmark").title), "Remove bookmark (⌘D)");
@@ -2093,28 +1990,15 @@ await check("agent: Sign-ins opens from the menu and lists saved sign-ins and ca
   await page.close();
 });
 
-await check("agent: Sign-ins can assign a saved browser profile to a login and clear it again", async () => {
+await check("agent: Sign-ins shows existing logins without profile controls", async () => {
   const page = await newPage("agent.html", 320, 760);
-  const profiles = [{ id: 3, name: "Work" }, { id: 5, name: "Client A" }];
+  const entries = vaultEntries.map((entry) => entry.id === "a1" ? { ...entry, profile: 3 } : entry);
+  await deliver(page, vaultState({ entries, profiles: [{ id: 3, name: "Work" }] }));
   const row = page.locator('.vault-row[data-entry="a1"]');
-  const profile = row.getByRole("combobox", { name: /Profile for/ });
-  await deliver(page, vaultState({ profiles }));
-  try {
-    eq(await profile.locator("option").allTextContents(), ["Any profile", "Work", "Client A"]);
-    eq(await page.locator('.vault-row[data-entry="c1"]').getByRole("combobox", { name: /Profile for/ }).count(), 0);
-    await profile.selectOption("3");
-    eq((await sent(page)).pop(), { cmd: "vaultProfile", id: "a1", profile: 3 });
-    const entries = vaultEntries.map((entry) => entry.id === "a1" ? { ...entry, profile: 3 } : entry);
-    await deliver(page, vaultState({ profiles, entries }));
-    eq(await profile.inputValue(), "3");
-    await profile.selectOption("");
-    eq((await sent(page)).pop(), { cmd: "vaultProfile", id: "a1", profile: null });
-    await deliver(page, vaultState({ profiles: profiles.slice(1) }));
-    eq(await profile.inputValue(), "");
-    eq(await profile.locator("option").allTextContents(), ["Any profile", "Client A"]);
-  } finally {
-    await page.close();
-  }
+  eq(await row.isVisible(), true);
+  eq(await row.getByRole("combobox", { name: /When the agent may use/ }).count(), 1);
+  eq(await row.getByRole("combobox", { name: /Profile for/ }).count(), 0);
+  await page.close();
 });
 
 await check("agent: Always asks for Windows Hello first: the row waits, then shows why it didn't change", async () => {

@@ -17,7 +17,6 @@ const pageError = $("#page-error");
 const address = $("#address");
 const addressText = $("#address-text");
 const addressHost = $("#address-host");
-const addressProfile = $("#address-profile");
 const addressPath = $("#address-path");
 const siteIcon = $("#site-icon");
 const copyBtn = $("#copy-link");
@@ -113,11 +112,7 @@ function render() {
   setText(addressHost, hostText);
   setText(addressPath, pathText);
   addressText.classList.toggle("empty", !hostText && !error);
-  // A tab in another profile (16) says which, before its site.
-  const profile = hostText ? tab?.profile?.name || "" : "";
-  setText(addressProfile, profile ? `${profile} · ` : "");
-  if (addressProfile.style.getPropertyValue("--profile") !== (tab?.profile?.color || "")) addressProfile.style.setProperty("--profile", tab?.profile?.color || "");
-  setTitle(address, `${profile ? `${profile} · ` : ""}${url || "Search or enter address"} (${keys("Ctrl+L")})`);
+  setTitle(address, `${url || "Search or enter address"} (${keys("Ctrl+L")})`);
   setDisabled(copyBtn, !url);
   setDisabled(bookmarkBtn, !url);
   bookmarkBtn.classList.toggle("on", !!state.bookmarked);
@@ -165,7 +160,7 @@ reloadBtn.addEventListener("click", () => send(reloadBtn.classList.contains("loa
 retryBtn.addEventListener("click", () => send("reload"));
 address.addEventListener("click", () => send("openCommandBar"));
 bookmarkBtn.addEventListener("click", () => send("toggleBookmark"));
-splitBtn.addEventListener("click", () => send("toggleSplit"));
+splitBtn.addEventListener("click", () => send("pickSplitTab"));
 agentBtn.addEventListener("click", () => send("toggleAgent"));
 pageBtn.addEventListener("click", () => send("pageItem"));
 

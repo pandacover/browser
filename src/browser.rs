@@ -90,9 +90,9 @@ const TOOLBAR_HEIGHT_DIP: i32 = 52;
 const AGENT_PANEL_DIP: i32 = 372;
 /// The smallest size a parked agent tab lays out at (`Browser::park_bounds`).
 const PARK_MIN_DIP: (i32, i32) = (1280, 800);
-/// The seam between the two cards of a split: the window's color shows through it as a
-/// hairline, so two pages (or toolbars) of the same color don't run into each other.
-const SPLIT_DIVIDER_DIP: i32 = 1;
+const SPLIT_DIVIDER_DIP: i32 = 8;
+const SPLIT_MIN_PANE_DIP: i32 = 200;
+const SPLIT_EVEN_RATIO: u16 = session::SPLIT_RATIO_SCALE / 2;
 /// Sidebar width in device-independent pixels; the user can drag its edge.
 const SIDEBAR_DEFAULT_DIP: i32 = 256;
 const SIDEBAR_MIN_DIP: i32 = 200;
@@ -254,6 +254,33 @@ impl Rect {
     }
 }
 
+/// Split pane widths can shrink on small windows while leaving room to drag the divider.
+fn split_min_width(available: i32, desired: i32) -> i32 {
+    desired.min((available / 3).max(1)).min(available / 2)
+}
+
+fn split_rects(full: Rect, divider: i32, minimum: i32, ratio: u16) -> [Rect; 2] {
+    let divider = divider.min((full.width() - 2).max(0));
+    let available = (full.width() - divider).max(0);
+    let scale = i64::from(session::SPLIT_RATIO_SCALE);
+    let min = split_min_width(available, minimum);
+    let left_width = ((i64::from(available) * i64::from(ratio) + scale / 2) / scale) as i32;
+    let seam = full.left + left_width.clamp(min, available - min);
+    [Rect { right: seam, ..full }, Rect { left: seam + divider, ..full }]
+}
+
+fn split_divider([left, right]: [Rect; 2]) -> Option<Rect> {
+    (left.width() > 0 && right.width() > 0 && left.right < right.left && left.height() > 0)
+        .then_some(Rect { left: left.right, right: right.left, ..left })
+}
+
+pub enum SplitResize {
+    Start(i32),
+    Drag(i32),
+    End,
+    Reset,
+}
+
 /// What a tab's webview reports about its page. Each field is `None` if it couldn't be read
 /// (or the platform can't tell).
 #[derive(Default)]
@@ -305,6 +332,7 @@ pub enum Event {
     Command(Command),
     CommandBarDeactivated,
     Resize,
+    SplitResize(SplitResize),
     /// A script or DevTools call for the agent finished: its request number and result (JSON).
     Script(u64, Result<String, String>),
     /// The new tab page in this tab asked for something ("ask" the agent, "go" somewhere).
@@ -432,6 +460,8 @@ enum CommandMode {
     Current,
     /// Search archived tabs and reopen one.
     Archive,
+    /// Pick a second tab to show beside this tab.
+    Split(TabId),
 }
 
 impl CommandMode {
@@ -440,6 +470,7 @@ impl CommandMode {
             CommandMode::NewTab => "newTab",
             CommandMode::Current => "current",
             CommandMode::Archive => "archive",
+            CommandMode::Split(_) => "split",
         }
     }
 }
@@ -551,6 +582,7 @@ fn session_snapshot(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space:
     let space_index = |id: SpaceId| space_indexes.get(&id).copied().unwrap_or(0);
     let page = |url: &str, title: &str, favicon: &str| session::SavedPage { url: url.into(), title: title.into(), favicon: favicon.into() };
     let (saved_profiles, next_profile) = profiles.to_saved();
+    let split_tabs = split.and_then(|s| Some((tab_index(s.left)?, tab_index(s.right)?)));
     session::Session {
         tabs: saved.into_iter().map(|t| session::SavedTab {
             page: page(saved_url(t), saved_title(t), &t.favicon),
@@ -571,7 +603,8 @@ fn session_snapshot(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space:
             collapsed_tab_groups: s.collapsed_tab_groups.clone(),
         }).collect(),
         space: space_index(space),
-        split: split.and_then(|s| Some((tab_index(s.left)?, tab_index(s.right)?))),
+        split: split_tabs,
+        split_ratio: split.filter(|_| split_tabs.is_some()).map(|s| s.ratio),
         profiles: saved_profiles,
         next_profile,
         ..Default::default()
@@ -729,6 +762,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         space: 0,
         next_space_id: 1,
         split: None,
+        split_resize_offset: None,
         closed: Vec::new(),
         library,
         library_saved_at: Instant::now(),
@@ -1048,6 +1082,7 @@ struct Space {
 struct Split {
     left: TabId,
     right: TabId,
+    ratio: u16,
 }
 
 impl Split {
@@ -1129,6 +1164,7 @@ pub struct Browser {
     space: SpaceId,
     next_space_id: SpaceId,
     split: Option<Split>,
+    split_resize_offset: Option<i32>,
     /// URLs of tabs closed by hand, for Ctrl+Shift+T.
     closed: Vec<String>,
     library: Library,
@@ -1249,8 +1285,9 @@ impl Browser {
                 self.send_settings();
             }
             Event::Download(d) => {
-                self.library.record_download(d.id, d.path.clone(), d.bytes, d.state.clone(), now_secs());
-                self.library_changed("downloads");
+                if self.library.record_download(d.id, d.path.clone(), d.bytes, d.state.clone(), now_secs()) {
+                    self.library_changed("downloads");
+                }
                 self.on_download(d);
             }
             Event::FolderPicked(path) => self.on_folder_picked(path),
@@ -1350,6 +1387,7 @@ impl Browser {
                 }
             }
             Event::Resize => self.on_resize(),
+            Event::SplitResize(action) => self.resize_split(action),
         }
     }
 
@@ -1544,6 +1582,11 @@ impl Browser {
                     self.split_with(id);
                 }
             }
+            "pickSplitTab" => {
+                if let Some(id) = id.filter(|&id| self.tab(id).is_some_and(|t| t.space == self.space && t.owner.is_none())) {
+                    self.open_command_bar(CommandMode::Split(id));
+                }
+            }
             "separate" => self.separate(),
             "toggleSplit" => self.run(Command::ToggleSplit),
             "clearToday" => self.clear_today(),
@@ -1682,7 +1725,12 @@ impl Browser {
                 }
                 return;
             }
-            "toggleSplit" => return self.run(Command::ToggleSplit),
+            "pickSplitTab" => {
+                if let Some(id) = self.pane_tab(pane).filter(|id| self.visible_tabs().contains(id)) {
+                    self.open_command_bar(CommandMode::Split(id));
+                }
+                return;
+            }
             "minimize" => return self.window_action(WindowAction::Minimize),
             "close" => return self.window_action(WindowAction::Close),
             "back" => Command::Back,
@@ -1750,8 +1798,6 @@ impl Browser {
                 "canBack": t.can_back,
                 "canForward": t.can_forward,
                 "newTab": t.url == NEW_TAB_URL || t.url.is_empty(),
-                // "Work · mail.google.com" (16).
-                "profile": self.profiles.badge(t.profile),
             })),
             "bookmarked": tab.is_some_and(|t| self.library.is_bookmarked(&t.url)),
             // The other card of a split on screen.
@@ -1786,7 +1832,13 @@ impl Browser {
             log(&format!("bad command bar message: {raw}"));
             return;
         };
-        match msg["cmd"].as_str().unwrap_or_default() {
+        let cmd = msg["cmd"].as_str().unwrap_or_default();
+        if matches!(self.command_mode, CommandMode::Split(_))
+            && !matches!(cmd, "ready" | "present" | "height" | "close" | "splitWith" | "separateSplit")
+        {
+            return;
+        }
+        match cmd {
             "ready" => {
                 self.command_ready = true;
                 self.voice_page_ready(crate::voice::Target::CommandBar);
@@ -1844,6 +1896,25 @@ impl Browser {
                 }
                 self.focus_content();
             }
+            "splitWith" | "separateSplit" => {
+                let CommandMode::Split(source) = self.command_mode else { return };
+                if !self.command_open || msg["source"].as_u64() != Some(u64::from(source)) {
+                    return;
+                }
+                self.close_command_bar(false);
+                if cmd == "separateSplit" {
+                    if self.split.is_some_and(|split| split.has(source)) && self.tab(source).is_some_and(|tab| tab.space == self.space) {
+                        self.activate(source);
+                        self.separate();
+                        return;
+                    }
+                } else if let Some(id) = msg["id"].as_u64().and_then(|id| TabId::try_from(id).ok())
+                    .filter(|&id| self.split_targets(source).iter().any(|tab| tab.id == id)) {
+                    self.split_tabs(source, id);
+                    return;
+                }
+                self.focus_content();
+            }
             "ask" => {
                 let text = msg["text"].as_str().unwrap_or_default().to_string();
                 self.close_command_bar(false);
@@ -1870,8 +1941,7 @@ impl Browser {
         }
     }
 
-    /// Ctrl+T (open the result in a new tab), Ctrl+L (edit the current address) or the
-    /// archive. The bar appears once its page answers "present".
+    /// Open the command bar, archive, or split picker. The bar appears after "present".
     fn open_command_bar(&mut self, mode: CommandMode) {
         if !self.command_ready {
             self.command_pending = Some(mode);
@@ -1881,6 +1951,26 @@ impl Browser {
             self.set_fullscreen(false);
         }
         let Some(view) = self.command.clone() else { return };
+        if let CommandMode::Split(source) = mode {
+            if self.tab(source).is_none_or(|tab| tab.space != self.space) {
+                return;
+            }
+            self.voice_gone(crate::voice::Target::CommandBar);
+            self.command_mode = mode;
+            self.place_command_bar();
+            let tabs: Vec<_> = self.split_targets(source).into_iter().map(|tab| {
+                let title = if tab.url == NEW_TAB_URL { "New tab" } else { tab.title.as_str() };
+                let url = if tab.url == NEW_TAB_URL { "" } else { tab.url.as_str() };
+                json!({ "id": tab.id, "title": title, "url": url, "favicon": tab.favicon })
+            }).collect();
+            view.post_json(&json!({
+                "type": "open", "mode": mode.name(), "active": source, "tabs": tabs,
+                "canSeparate": self.split.is_some_and(|split| split.has(source)),
+            }).to_string());
+            self.command_open = true;
+            self.host.set_timer(TIMER_PRESENT, PRESENT_TIMEOUT_MS);
+            return;
+        }
         let text = match self.active.and_then(|id| self.tab(id)) {
             Some(t) if mode == CommandMode::Current && t.url != NEW_TAB_URL => t.url.clone(),
             _ => String::new(),
@@ -1905,8 +1995,7 @@ impl Browser {
             "active": self.active,
             "tabs": tabs,
             "suggestions": self.suggestions(mode, if mode == CommandMode::Current { "" } else { &text }),
-            // "Open in profile: Work" (16) after the fixed actions.
-            "actions": tools::palette().into_iter().chain(self.profile_actions()).collect::<Vec<_>>(),
+            "actions": tools::palette(),
         });
         view.post_json(&message.to_string());
         self.command_open = true;
@@ -1976,9 +2065,15 @@ impl Browser {
         let (cw, ch) = (card.width(), card.height());
         let s = |v| self.host.scale(v);
         let w = s(COMMAND_WIDTH_DIP).min(cw - s(40)).max(s(200));
-        let h = s(self.command_height_dip).min(ch - s(40)).max(s(COMMAND_MIN_HEIGHT_DIP));
-        let (x, y) = (card.left + (cw - w) / 2, card.top + (ch / 6).max(s(24)));
-        let bounds = Rect { left: 0, top: 0, right: w, bottom: s(COMMAND_MAX_HEIGHT_DIP) };
+        let top = (ch / 6).max(s(24));
+        let max_height = if matches!(self.command_mode, CommandMode::Split(_)) {
+            (ch - top - s(16)).clamp(s(COMMAND_MIN_HEIGHT_DIP), s(COMMAND_MAX_HEIGHT_DIP))
+        } else {
+            s(COMMAND_MAX_HEIGHT_DIP)
+        };
+        let h = s(self.command_height_dip).min(ch - s(40)).clamp(s(COMMAND_MIN_HEIGHT_DIP), max_height);
+        let (x, y) = (card.left + (cw - w) / 2, card.top + top);
+        let bounds = Rect { left: 0, top: 0, right: w, bottom: max_height };
         self.host.place_command_bar(Rect { left: x, top: y, right: x + w, bottom: y + h }, self.command_shown);
         if bounds != self.command_bounds {
             if let Some(c) = &self.command {
@@ -2277,7 +2372,7 @@ impl Browser {
                 sp.collapsed_tab_groups = saved.collapsed_tab_groups.clone();
             }
         }
-        self.split = s.split.map(|(l, r)| Split { left: ids[l], right: ids[r] });
+        self.split = s.split.map(|(l, r)| Split { left: ids[l], right: ids[r], ratio: s.split_ratio.unwrap_or(SPLIT_EVEN_RATIO) });
         self.space = spaces[s.space];
         let order = self.space_order(self.space);
         let remembered = self.current_space().and_then(|sp| sp.active).filter(|id| order.contains(id));
@@ -2944,11 +3039,24 @@ impl Browser {
 
     // ---------------------------------------------------------------- split view
 
+    /// The other user tabs the source can split with, in sidebar order.
+    fn split_targets(&self, source: TabId) -> Vec<&Tab> {
+        let Some(tab) = self.tab(source).filter(|t| t.space == self.space) else { return Vec::new() };
+        let pair = self.split.filter(|split| split.has(source));
+        self.space_tabs(tab.space).into_iter().filter(|tab| {
+            tab.id != source && pair.is_none_or(|split| !split.has(tab.id))
+        }).collect()
+    }
+
     /// Show `other` beside the active tab.
     fn split_with(&mut self, other: TabId) {
         let Some(active) = self.active else { return };
-        let (Some(a), Some(o)) = (self.tab(active), self.tab(other)) else { return };
-        if other == active || a.space != o.space {
+        self.split_tabs(active, other);
+    }
+
+    fn split_tabs(&mut self, left: TabId, right: TabId) {
+        let (Some(a), Some(o)) = (self.tab(left), self.tab(right)) else { return };
+        if left == right || a.space != o.space {
             return;
         }
         let same_section = a.pin.is_some() == o.pin.is_some();
@@ -2959,16 +3067,17 @@ impl Browser {
         if let Some(old) = self.split.take() {
             self.place_in_pane(old.right);
         }
-        self.split = Some(Split { left: active, right: other });
+        self.split_resize_offset = None;
+        self.split = Some(Split { left, right, ratio: SPLIT_EVEN_RATIO });
         // Keep the pair together in the sidebar.
-        if same_section && let Some(from) = self.tabs.iter().position(|t| t.id == other) {
+        if same_section && let Some(from) = self.tabs.iter().position(|t| t.id == right) {
             let tab = self.tabs.remove(from);
-            let at = self.tabs.iter().position(|t| t.id == active).map_or(self.tabs.len(), |i| i + 1);
+            let at = self.tabs.iter().position(|t| t.id == left).map_or(self.tabs.len(), |i| i + 1);
             self.tabs.insert(at, tab);
         }
-        self.place_in_pane(active);
-        self.place_in_pane(other);
-        self.sync_views(&before);
+        self.place_in_pane(left);
+        self.place_in_pane(right);
+        self.set_active(Some(left), &before);
         self.focus_content();
     }
 
@@ -3288,21 +3397,49 @@ impl Browser {
     /// is on screen; in full screen only the active side shows, filling it.
     fn pane_rects(&self) -> [Rect; 2] {
         let full = self.content_rect();
-        let Some(active) = self.active.filter(|_| self.split_shown().is_some()) else {
+        let Some(split) = self.split_shown() else {
             return [full, Rect::default()];
         };
         if self.fullscreen {
             let mut rects = [Rect::default(); 2];
-            rects[self.pane_index(active)] = full;
+            rects[usize::from(self.active == Some(split.right))] = full;
             return rects;
         }
-        // Side by side, split by a hairline.
-        let divider = self.host.scale(SPLIT_DIVIDER_DIP).max(1);
-        let left_width = (full.width() - divider) / 2;
-        [
-            Rect { right: full.left + left_width, ..full },
-            Rect { left: full.left + left_width + divider, ..full },
-        ]
+        self.split_card_rects(full, split.ratio)
+    }
+
+    fn split_card_rects(&self, full: Rect, ratio: u16) -> [Rect; 2] {
+        split_rects(full, self.host.scale(SPLIT_DIVIDER_DIP), self.host.scale(SPLIT_MIN_PANE_DIP), ratio)
+    }
+
+    fn resize_split(&mut self, action: SplitResize) {
+        let Some(divider) = split_divider(self.pane_rects()).filter(|_| !self.minimized) else {
+            self.split_resize_offset = None;
+            return;
+        };
+        let ratio = match action {
+            SplitResize::Start(x) => {
+                self.split_resize_offset = Some(x - divider.left);
+                return;
+            }
+            SplitResize::Drag(x) => {
+                let Some(offset) = self.split_resize_offset else { return };
+                let full = self.content_rect();
+                let available = full.width() - divider.width();
+                let min = split_min_width(available, self.host.scale(SPLIT_MIN_PANE_DIP));
+                let width = (x - offset - full.left).clamp(min, available - min);
+                ((i64::from(width) * i64::from(session::SPLIT_RATIO_SCALE) + i64::from(available / 2)) / i64::from(available)) as u16
+            }
+            SplitResize::Reset => SPLIT_EVEN_RATIO,
+            SplitResize::End => {
+                self.split_resize_offset = None;
+                return;
+            }
+        };
+        if let Some(split) = self.split.as_mut().filter(|split| split.ratio != ratio) {
+            split.ratio = ratio;
+            self.layout();
+        }
     }
 
     /// The card the agent panel and the window buttons are in: the split's second card when one
@@ -3463,6 +3600,10 @@ impl Browser {
 
     fn layout(&mut self) {
         let rects = self.pane_rects();
+        let divider = split_divider(rects).filter(|_| !self.minimized);
+        if divider.is_none() {
+            self.split_resize_offset = None;
+        }
         // Outgoing tabs held on screen only cover the incoming ones while nothing moves.
         if self.swap_pending.is_some() && (self.minimized || rects != self.retiring_rects) {
             self.finish_swap();
@@ -3495,7 +3636,7 @@ impl Browser {
                 self.host.shape_pane(i, r.width(), r.height(), radius, rounded_corners(i, split, self.fullscreen));
             }
         }
-        self.host.move_panes(rects, split_pane_change, sidebar);
+        self.host.move_panes(rects, split_pane_change, divider, sidebar);
         self.place_agent();
         let size = (sidebar.width(), sidebar.height());
         if size != self.sidebar_size {
@@ -3513,11 +3654,9 @@ impl Browser {
     fn place_toolbars(&mut self, rects: &[Rect; 2]) {
         let height = self.host.scale(TOOLBAR_HEIGHT_DIP);
         let top = if self.fullscreen { -height } else { 0 };
-        let full = self.content_rect().width();
-        let divider = self.host.scale(SPLIT_DIVIDER_DIP).max(1);
-        let split_width = full - divider - (full - divider) / 2;
+        let split_rects = self.split_card_rects(self.content_rect(), self.split.map_or(SPLIT_EVEN_RATIO, |split| split.ratio));
         for (pane, r) in rects.iter().enumerate() {
-            let width = if r.right > r.left { r.width() } else { split_width };
+            let width = if r.right > r.left { r.width() } else { split_rects[pane].width() };
             let b = Rect { left: 0, top, right: width.max(0), bottom: top + height };
             if b != self.toolbar_bounds[pane]
                 && let Some(v) = &self.toolbars[pane]
@@ -3910,7 +4049,8 @@ mod tests {
 
     use super::{
         Rect, Space, Split, Tab, TabId, TabViewId, agent_run::AGENT_TAB_LINGER, expired_agent_tabs, forget_profile, idle_tabs,
-        park_changes, parse_rgb, profiles::Profiles, rounded_corners, saved_tabs, session_value, sidebar_order_matches, suspendable,
+        park_changes, parse_rgb, profiles::Profiles, rounded_corners, saved_tabs, session_value, sidebar_order_matches, split_divider, split_rects,
+        suspendable,
     };
     use crate::session;
 
@@ -3925,6 +4065,23 @@ mod tests {
                 t
             })
             .collect()
+    }
+
+    #[test]
+    fn split_divider_tracks_pane_sizes_and_leaves_room_in_narrow_windows() {
+        let full = Rect { left: 250, top: 4, right: 1258, bottom: 700 };
+        let [left, right] = split_rects(full, 8, 200, 6500);
+        assert_eq!((left.width(), right.width()), (650, 350));
+        assert_eq!(split_divider([left, right]), Some(Rect { left: 900, right: 908, ..full }));
+
+        let [left, right] = split_rects(full, 8, 200, 9900);
+        assert_eq!((left.width(), right.width()), (800, 200));
+
+        let narrow = Rect { right: 438, ..full };
+        let [left, right] = split_rects(narrow, 8, 200, 1000);
+        assert_eq!((left.width(), right.width()), (60, 120));
+        assert!(split_divider([left, right]).is_some());
+        assert_eq!(split_divider([full, Rect::default()]), None);
     }
 
     #[test]
@@ -4100,7 +4257,7 @@ mod tests {
         all[4].space = 2;
         // Space 1 opens new tabs in Work and was showing the temporary tab; space 2 in main.
         let spaces = vec![space(1, Some(2), Some(work)), space(2, Some(4), None)];
-        let v = session_value(&all, &spaces, Some(Split { left: 1, right: 3 }), 2, &p);
+        let v = session_value(&all, &spaces, Some(Split { left: 1, right: 3, ratio: 6500 }), 2, &p);
         let s = session::parse(&v.to_string()).unwrap();
         let got: Vec<(&str, Option<u32>, usize)> = s.tabs.iter().map(|t| (t.page.url.as_str(), t.profile, t.space)).collect();
         assert_eq!(
@@ -4115,6 +4272,7 @@ mod tests {
         );
         assert_eq!(s.spaces.iter().map(|sp| (sp.active, sp.profile)).collect::<Vec<_>>(), vec![(None, Some(work)), (Some(2), None)]);
         assert_eq!(s.split, Some((0, 1)));
+        assert_eq!(s.split_ratio, Some(6500));
         assert_eq!(s.space, 1);
         assert_eq!(s.profiles.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), vec!["Work", "Japan"]);
         // And back: the same profiles, and new ids still never clash.

@@ -16,18 +16,19 @@ use windows::{
             Gdi::{
                 AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
                 CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
-                FillRect, GetDC, HBRUSH, PAINTSTRUCT, ReleaseDC, SelectObject,
+                FillRect, GetDC, HBRUSH, MapWindowPoints, PAINTSTRUCT, ReleaseDC, SelectObject,
             },
         },
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture}, WindowsAndMessaging::*},
     },
     core::*,
 };
 
 use super::TOP_RESIZE_DIP;
-use crate::browser::{CARD_MARGIN_DIP, Corner};
+use crate::browser::{self, CARD_MARGIN_DIP, Corner, Event, SplitResize};
 
 const PANE_CLASS: PCWSTR = w!("BrowserPane");
+const DIVIDER_CLASS: PCWSTR = w!("BrowserSplitDivider");
 const POPUP_CLASS: PCWSTR = w!("BrowserPopup");
 
 pub fn scale(hwnd: HWND, dip: i32) -> i32 {
@@ -56,12 +57,59 @@ pub fn register_classes(instance: HINSTANCE, background: HBRUSH, popup_proc: WND
         lpszClassName: POPUP_CLASS,
         ..Default::default()
     };
-    for class in [&pane, &popup] {
+    let divider = WNDCLASSEXW {
+        lpszClassName: DIVIDER_CLASS,
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(divider_proc),
+        hCursor: unsafe { LoadCursorW(None, IDC_SIZEWE)? },
+        ..pane
+    };
+    for class in [&pane, &popup, &divider] {
         if unsafe { RegisterClassExW(class) } == 0 {
             return Err(Error::from_thread());
         }
     }
     Ok(())
+}
+
+pub fn create_split_divider(parent: HWND, color: (u8, u8, u8)) -> Result<HWND> {
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(), DIVIDER_CLASS, w!("Resize split panes"), WS_CHILD | WS_CLIPSIBLINGS,
+            0, 0, 0, 0, Some(parent), None, None, None,
+        )?
+    };
+    set_pane_color(hwnd, color);
+    Ok(hwnd)
+}
+
+extern "system" fn divider_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let post = |action| browser::post(Event::SplitResize(action));
+    unsafe {
+        let pointer_x = || {
+            let mut point = POINT { x: (lparam.0 & 0xffff) as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+            if let Ok(parent) = GetParent(hwnd) {
+                MapWindowPoints(Some(hwnd), Some(parent), std::slice::from_mut(&mut point));
+            }
+            point.x
+        };
+        match msg {
+            WM_LBUTTONDOWN => {
+                SetCapture(hwnd);
+                post(SplitResize::Start(pointer_x()));
+            }
+            WM_MOUSEMOVE if GetCapture() == hwnd => post(SplitResize::Drag(pointer_x())),
+            WM_LBUTTONUP if GetCapture() == hwnd => {
+                post(SplitResize::Drag(pointer_x()));
+                let _ = ReleaseCapture();
+            }
+            WM_LBUTTONDBLCLK => post(SplitResize::Reset),
+            WM_CAPTURECHANGED => post(SplitResize::End),
+            WM_CANCELMODE if GetCapture() == hwnd => { let _ = ReleaseCapture(); }
+            _ => return pane_proc(hwnd, msg, wparam, lparam),
+        }
+        LRESULT(0)
+    }
 }
 
 pub fn create_pane(parent: HWND) -> Result<HWND> {

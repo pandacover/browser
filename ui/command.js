@@ -21,6 +21,7 @@ const $ = (sel) => document.querySelector(sel);
 const box = $("#box");
 const query = $("#query");
 const results = $("#results");
+const separateSplit = $("#split-separate");
 
 const MAX_ITEMS = 10; // what fits in the bar's tallest window
 const MAX_TAB_RESULTS = 7;
@@ -44,7 +45,7 @@ const ICONS = {
   star: '<svg viewBox="0 0 16 16"><path d="M8 2.25l1.7 3.6 3.9.5-2.9 2.7.75 3.9L8 11.05 4.55 12.95l.75-3.9-2.9-2.7 3.9-.5z"/></svg>',
   history: '<svg viewBox="0 0 16 16"><path d="M2.75 8a5.25 5.25 0 1 0 1.54-3.71M2.75 2.75V5.5H5.5M8 5.25V8l2 1.5"/></svg>',
 };
-const PLACEHOLDERS = { archive: "Search archived tabs" };
+const PLACEHOLDERS = { archive: "Search archived tabs", split: "Search tabs to split with" };
 const PLACEHOLDER = "Search, go to a site, ask the agent, or run an action";
 
 // On macOS the shortcuts use ⌘ (⌃ for Alt); key chips are written the Windows way.
@@ -53,7 +54,7 @@ const MAC_CHIPS = { Ctrl: "⌘", Alt: "⌃", Shift: "⇧" };
 const chip = (key) => (MAC && MAC_CHIPS[key]) || key;
 
 let open = false;
-let mode = "current"; // "newTab": results open in a new tab; "current": in the active tab; "archive"
+let mode = "current";
 let tabs = [];
 let openUrls = new Set();
 let activeId = null;
@@ -72,7 +73,7 @@ let selected = 0;
 const composer = Composer.attach(query, {
   post: send,
   inline: box,
-  gate: (kind, text) => kind === "prompt" || text.trimStart().startsWith("@") || composer.hasMentions() || items[selected]?.kind === "ask",
+  gate: (kind, text) => mode !== "split" && (kind === "prompt" || text.trimStart().startsWith("@") || composer.hasMentions() || items[selected]?.kind === "ask"),
   onChange: () => update(),
   onMenu: (open) => {
     results.hidden = open;
@@ -85,6 +86,14 @@ host.addEventListener("message", (event) => {
   if (msg.type === "open") {
     open = true;
     mode = msg.mode;
+    box.dataset.mode = mode;
+    separateSplit.hidden = mode !== "split";
+    separateSplit.disabled = !msg.canSeparate;
+    if (mode === "split") {
+      dictation.reset();
+      voiceMsg = null;
+      renderVoice();
+    }
     tabs = msg.tabs || [];
     openUrls = new Set(tabs.map((tab) => tab.url));
     activeId = msg.active;
@@ -95,6 +104,7 @@ host.addEventListener("message", (event) => {
     resetQuery(initialText.trim());
     composer.setText(initialText);
     query.placeholder = PLACEHOLDERS[mode] || PLACEHOLDER;
+    query.setAttribute("aria-label", query.placeholder);
     update(true); // the host sent the suggestions for this text along with it
     query.focus();
     query.select();
@@ -111,7 +121,7 @@ host.addEventListener("message", (event) => {
     update(true);
   } else if (msg.type === "composerItems") {
     composer.receive(msg);
-  } else if (msg.type === "dictation") {
+  } else if (msg.type === "dictation" && mode !== "split") {
     voiceMsg = msg;
     dictation.update(msg);
     renderVoice();
@@ -206,7 +216,11 @@ function update(fromHost = false) {
   const keep = fromHost ? items[selected]?.key : null;
   items = [];
 
-  if (mode === "archive") {
+  if (mode === "split") {
+    items = tabs.filter((tab) => matches(words, tab.title, tab.url)).map((tab) => ({
+      ...tabItem(tab), label: tab.title || host_(tab.url) || "Loading…", verb: "Split with tab",
+    }));
+  } else if (mode === "archive") {
     const pages = text ? suggestions : emptySuggestions;
     for (const s of pages.filter((s) => matches(words, s.title, s.url)).slice(0, MAX_ITEMS)) {
       items.push({
@@ -271,9 +285,9 @@ function update(fromHost = false) {
       items.push(...found.slice(0, MAX_ITEMS - items.length).map((a) => actionItem(a, "Actions")));
     }
   }
-  while (items.length && !fitsHeight(items)) items.pop();
+  while (mode !== "split" && items.length && !fitsHeight(items)) items.pop();
   // The local rows respond immediately. Send only the latest edit after a short pause.
-  if (!fromHost && open && text !== lastQueryText) {
+  if (!fromHost && open && mode !== "split" && text !== lastQueryText) {
     const request = resetQuery(text);
     if (mode === "archive" || (text && text !== initialText.trim())) {
       queryTimer = setTimeout(() => {
@@ -284,6 +298,7 @@ function update(fromHost = false) {
   const kept = keep ? items.findIndex((i) => i.key === keep) : -1;
   selected = kept >= 0 ? kept : 0;
   render();
+  if (mode === "split") results.scrollTop = 0;
 }
 
 function keyChips(keys) {
@@ -313,6 +328,7 @@ function render() {
     const li = document.createElement("li");
     li.className = "result" + (i === selected ? " selected" : "");
     li.setAttribute("role", "option");
+    li.setAttribute("aria-selected", String(i === selected));
     const icon = document.createElement("span");
     icon.className = "icon";
     if (item.favicon) {
@@ -370,10 +386,11 @@ function render() {
     nodes.push(li);
   });
   results.replaceChildren(...nodes);
-  if (open && mode === "archive" && !items.length) {
+  if (open && !items.length && (mode === "archive" || mode === "split")) {
     const li = document.createElement("li");
     li.className = "empty";
-    li.textContent = query.value.trim() ? "No archived tabs match" : "Tabs you close, and today tabs left unused for 12 hours, show up here";
+    if (mode === "split") li.textContent = query.value.trim() ? "No matching tabs" : "No other tabs to split with in this space";
+    else li.textContent = query.value.trim() ? "No archived tabs match" : "Tabs you close, and today tabs left unused for 12 hours, show up here";
     results.append(li);
   }
   reportHeight();
@@ -382,8 +399,10 @@ function render() {
 function select(i) {
   if (i === selected || !items[i]) return;
   rowEls[selected]?.classList.remove("selected");
+  rowEls[selected]?.setAttribute("aria-selected", "false");
   selected = i;
   rowEls[selected].classList.add("selected");
+  rowEls[selected].setAttribute("aria-selected", "true");
   rowEls[selected].scrollIntoView({ block: "nearest" });
 }
 
@@ -396,12 +415,15 @@ function reportHeight() {
   }
 }
 
+new ResizeObserver(() => { if (open && mode === "split") reportHeight(); }).observe(box);
+
 // ------------------------------------------------------------------ actions
 
 function choose(item, background = false) {
   if (!item || !open) return;
   open = false;
-  if (item.kind === "tab") send("switchTab", { id: item.id });
+  if (mode === "split") send("splitWith", { source: activeId, id: item.id });
+  else if (item.kind === "tab") send("switchTab", { id: item.id });
   else if (item.kind === "archived") send("restore", { url: item.url });
   else if (item.kind === "ask") {
     const { mentions } = composer.value();
@@ -413,6 +435,19 @@ function choose(item, background = false) {
   else if (item.kind === "action") send("runAction", { name: item.name });
   else send("submit", { url: item.url, newTab: mode === "newTab" });
 }
+
+separateSplit.addEventListener("click", () => {
+  if (!open || mode !== "split" || separateSplit.disabled) return;
+  open = false;
+  send("separateSplit", { source: activeId });
+});
+separateSplit.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    open = false;
+    send("close");
+  }
+});
 
 // ------------------------------------------------------------------ voice
 

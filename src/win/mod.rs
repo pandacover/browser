@@ -460,6 +460,7 @@ pub struct Host {
     /// The page cards, clipped to rounded corners. Tab webviews live in the first, except the
     /// right-hand tab of a split, which lives in the second.
     panes: [HWND; 2],
+    split_divider: HWND,
     /// Round each card's corners (`frame::create_corner`), in `Corner::ALL` order.
     corners: [[HWND; 4]; 2],
     /// Which of each card's corners are rounded now.
@@ -486,6 +487,7 @@ impl Host {
         unsafe {
             let _ = ShowWindow(split_pane, SW_HIDE);
         }
+        let split_divider = frame::create_split_divider(hwnd, palette.split_divider)?;
         let corner = || frame::create_corner(hwnd);
         let corners = [[corner()?, corner()?, corner()?, corner()?], [corner()?, corner()?, corner()?, corner()?]];
         let sidebar_pane = frame::create_pane(hwnd)?;
@@ -496,6 +498,7 @@ impl Host {
             env: None,
             sidebar_pane,
             panes: [content_pane, split_pane],
+            split_divider,
             corners,
             rounded: [[false; 4]; 2],
             corner_size: 0,
@@ -874,10 +877,14 @@ impl Host {
 
     /// Move the card panes, their corners and the sidebar together; `split_change` shows or
     /// hides the second card.
-    pub fn move_panes(&self, cards: [Rect; 2], split_change: Option<bool>, sidebar: Rect) {
+    pub fn move_panes(&self, cards: [Rect; 2], split_change: Option<bool>, divider: Option<Rect>, sidebar: Rect) {
+        if divider.is_none() && unsafe { GetCapture() } == self.split_divider {
+            let _ = unsafe { ReleaseCapture() };
+        }
         let mut moves = vec![
             (self.panes[0], to_rect(cards[0]), Some(HWND_BOTTOM), None),
             (self.panes[1], to_rect(cards[1]), Some(HWND_BOTTOM), split_change),
+            (self.split_divider, to_rect(divider.unwrap_or_default()), None, Some(divider.is_some())),
         ];
         let size = self.corner_size;
         for (pane, card) in cards.iter().enumerate() {

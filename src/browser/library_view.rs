@@ -1,6 +1,6 @@
-//! The Library tab. Only its visible, built-in page can request records or open a download.
+//! The Library tab. Only its visible, built-in page can request or delete records or open a download.
 
-use std::cmp::Reverse;
+use std::{cmp::Reverse, collections::HashSet};
 
 use serde_json::{Value, json};
 
@@ -63,11 +63,7 @@ impl Browser {
                 self.open_tab(url.into(), true, None);
                 self.focus_content();
             }
-            "removeBookmark" if self.library.is_bookmarked(url) => {
-                self.library.toggle_bookmark(Page::new(url, "", ""));
-                self.library_changed("bookmarks");
-                self.ui_dirty = true;
-            }
+            "deleteEntries" => self.delete_library_entries(&msg),
             "openDownload" | "revealDownload" => {
                 let Some(key) = msg["id"].as_u64() else { return };
                 let Some(download) = self.library.downloads.iter().find(|d| d.id == key && d.state == DownloadState::Completed) else { return };
@@ -84,6 +80,31 @@ impl Browser {
         }
     }
 
+    fn delete_library_entries(&mut self, msg: &Value) {
+        let Some(keys) = msg["keys"].as_array().filter(|keys| (1..=PAGE_SIZE).contains(&keys.len())) else { return };
+        let section = msg["section"].as_str().unwrap_or_default();
+        let changed = match section {
+            "bookmarks" | "history" => {
+                let Some(keys) = keys.iter().map(Value::as_str).collect::<Option<HashSet<_>>>() else { return };
+                if section == "bookmarks" {
+                    self.library.remove_bookmarks(&keys)
+                } else {
+                    self.library.remove_history(&keys)
+                }
+            }
+            "downloads" => {
+                let Some(ids) = keys.iter().map(Value::as_u64).collect::<Option<HashSet<_>>>() else { return };
+                self.library.remove_downloads(&ids)
+            }
+            _ => return,
+        };
+        if changed {
+            self.queue_library();
+            self.ui_dirty |= section == "bookmarks";
+        }
+        self.library_changed(section);
+    }
+
     fn library_page(&self, msg: &Value) -> Value {
         let query = msg["query"].as_str().unwrap_or_default().to_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
@@ -95,7 +116,7 @@ impl Browser {
             let location = location.to_lowercase();
             words.iter().all(|word| title.contains(word) || location.contains(word))
         };
-        let page_json = |page: &Page| json!({ "url": page.url, "title": page.title });
+        let page_json = |page: &Page| json!({ "url": page.url, "title": page.title, "key": page.library_key() });
         let requested = msg["offset"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or_default();
         let (total, offset, rows) = match msg["section"].as_str().unwrap_or_default() {
             "bookmarks" => paginate(self.library.bookmarks.iter().filter(|p| matches(&p.title, &p.url)).collect(), requested, page_json),
