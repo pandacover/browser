@@ -137,8 +137,9 @@ cargo run
   `ask {text, mentions?}` (to the agent), `composerItems {kind, query, seq}` and `promptUsed {id}` (its `/` and `@` menus), `runAction {name}` (one of the `actions` it was opened with) and `close`.
   The new tab page sends `{cmd: "ask" | "go", text}` (asking may add `mentions`), `composerItems` and `promptUsed`, and gets `{type: "ntp", tiles}` and `{type: "composerItems", …}`.
   Other web pages can only send what `ui/page-entry.js` posts (`"__agent_entry:"` + JSON: `sel`, `act`, `closed`), which is treated as untrusted: a pill's actions need its random token; and the agent page script's `{"type":"userInput"}`, which can only pause the agent in that page's own tab.
-- **Split view:** an 8 DIP divider separates the two cards. Drag it to resize the panes or
-  double-click it to make them equal. The right-hand tab's webview is moved
+- **Split view:** a 4 DIP divider separates the two cards. Drag it to resize the panes or
+  double-click it to make them equal. On Windows, the divider previews the width during
+  the drag and the webviews resize on release. The right-hand tab's webview is moved
   into it (on Windows, its host window is reparented with `SetParent`), and back when the split ends. A split shows whenever one of its
   tabs is the active tab; a click into the other side makes that side active (`GotFocus`), and so
   does using its toolbar. Each card has its own toolbar; the inactive side's address is dimmed.
