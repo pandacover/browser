@@ -214,10 +214,15 @@ function update(fromHost = false) {
   const text = query.value.trim();
   const words = text.toLowerCase().split(/\s+/).filter(Boolean);
   const keep = fromHost ? items[selected]?.key : null;
+  const splitTabs = mode === "split" ? tabs.filter((tab) => matches(words, tab.title, tab.url)) : null;
+  // A query edit can leave the same candidates (for example, changing case). Keep the
+  // keyboard selection, scroll position, and existing rows when there's nothing to redraw.
+  if (!fromHost && splitTabs?.length && splitTabs.length === items.length &&
+      splitTabs.every((tab, i) => tab.id === items[i].id)) return;
   items = [];
 
-  if (mode === "split") {
-    items = tabs.filter((tab) => matches(words, tab.title, tab.url)).map((tab) => ({
+  if (splitTabs) {
+    items = splitTabs.map((tab) => ({
       ...tabItem(tab), label: tab.title || host_(tab.url) || "Loading…", verb: "Split with tab",
     }));
   } else if (mode === "archive") {
@@ -297,8 +302,8 @@ function update(fromHost = false) {
   }
   const kept = keep ? items.findIndex((i) => i.key === keep) : -1;
   selected = kept >= 0 ? kept : 0;
-  render();
   if (mode === "split") results.scrollTop = 0;
+  render();
 }
 
 function keyChips(keys) {
@@ -372,10 +377,12 @@ function render() {
     }
     const enter = document.createElement("span");
     enter.className = "enter-hint";
-    enter.textContent = item.verb;
+    const verb = document.createElement("span");
+    verb.className = "verb";
+    verb.textContent = item.verb;
     const kbd = document.createElement("kbd");
     kbd.textContent = "Enter";
-    enter.append(kbd);
+    enter.append(verb, kbd);
     li.append(enter);
     li.addEventListener("mousemove", () => select(i));
     li.addEventListener("mousedown", (e) => {
@@ -393,17 +400,17 @@ function render() {
     else li.textContent = query.value.trim() ? "No archived tabs match" : "Tabs you close, and today tabs left unused for 12 hours, show up here";
     results.append(li);
   }
-  reportHeight();
+  if (!open || mode !== "split") reportHeight();
 }
 
-function select(i) {
+function select(i, scroll = false) {
   if (i === selected || !items[i]) return;
   rowEls[selected]?.classList.remove("selected");
   rowEls[selected]?.setAttribute("aria-selected", "false");
   selected = i;
   rowEls[selected].classList.add("selected");
   rowEls[selected].setAttribute("aria-selected", "true");
-  rowEls[selected].scrollIntoView({ block: "nearest" });
+  if (scroll) rowEls[selected].scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 let lastHeight = 0;
@@ -535,8 +542,8 @@ query.addEventListener("keydown", (e) => {
   }
   if (!["Control", "Shift", "Alt", "Meta"].includes(e.key)) voiceEdit();
   if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !items.length) return;
-  if (e.key === "ArrowDown") select((selected + 1) % items.length);
-  else if (e.key === "ArrowUp") select((selected - 1 + items.length) % items.length);
+  if (e.key === "ArrowDown") select((selected + 1) % items.length, true);
+  else if (e.key === "ArrowUp") select((selected - 1 + items.length) % items.length, true);
   else if (e.key === "Escape") {
     open = false;
     send("close");

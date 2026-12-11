@@ -12,6 +12,8 @@
   const selectPage = $("#select-page");
   const deleteSelected = $("#delete-selected");
   const deleteDialog = $("#delete-dialog");
+  const previous = $("#previous");
+  const next = $("#next");
   const selected = new Set();
   const recordNames = { bookmarks: "bookmark", history: "history entry", downloads: "download record" };
   const pluralRecordNames = { bookmarks: "bookmarks", history: "history entries", downloads: "download records" };
@@ -28,6 +30,7 @@
   let request = 0;
   let update;
   let resetScroll = false;
+  let renderedRows;
   let deletion;
 
   const send = (cmd, detail) => bridge.postMessage(JSON.stringify({ cmd, ...detail }));
@@ -51,6 +54,7 @@
     $("#downloads-folder").hidden = section !== "downloads";
     $("#pages").hidden = notice.hidden = empty.hidden = entries.hidden = true;
     entries.replaceChildren();
+    renderedRows = undefined;
     resetPage();
     for (const item of nav.querySelectorAll("button")) item.setAttribute("aria-pressed", String(item === button));
     list();
@@ -72,8 +76,8 @@
     resetPage();
     list();
   }
-  $("#previous").addEventListener("click", () => goToPage(previousOffset));
-  $("#next").addEventListener("click", () => goToPage(nextOffset));
+  previous.addEventListener("click", () => goToPage(previousOffset));
+  next.addEventListener("click", () => goToPage(nextOffset));
 
   const checkboxes = () => entries.querySelectorAll("input[type=checkbox]");
   const keyFor = (item) => section === "downloads" ? String(item.id) : item.key;
@@ -88,7 +92,8 @@
     selectPage.checked = checked > 0 && checked === boxes.length;
     selectPage.indeterminate = checked > 0 && checked < boxes.length;
     deleteSelected.disabled = selected.size === 0;
-    deleteSelected.textContent = selected.size ? `Delete selected (${selected.size})` : "Delete selected";
+    const label = selected.size ? `Delete selected (${selected.size})` : "Delete selected";
+    if (deleteSelected.textContent !== label) deleteSelected.textContent = label;
   }
   function resetPage() {
     resetScroll = true;
@@ -134,9 +139,10 @@
     node.textContent = text;
     return node;
   }
-  function action(label, className, run, name = "") {
-    const button = element("button", label, className);
+  function action(label, control, run, name = "") {
+    const button = element("button", label, control === "open-page" ? "entry-title" : "");
     button.type = "button";
+    button.dataset.control = control;
     if (name) button.setAttribute("aria-label", label + " " + name);
     button.addEventListener("click", () => {
       notice.hidden = true;
@@ -152,19 +158,20 @@
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.value = keyFor(item);
+    checkbox.dataset.control = "select";
     checkbox.setAttribute("aria-label", "Select " + title);
     const summary = document.createElement("div");
     const buttons = element("div", "", "actions");
     if (download) {
       summary.append(element("span", title, "entry-title"));
       if (item.state === "completed") {
-        if (item.open) buttons.append(action("Open", "", () => send("openDownload", { id: item.id }), title));
-        buttons.append(action("Show in folder", "", () => send("revealDownload", { id: item.id }), title));
+        if (item.open) buttons.append(action("Open", "open-download", () => send("openDownload", { id: item.id }), title));
+        buttons.append(action("Show in folder", "reveal", () => send("revealDownload", { id: item.id }), title));
       }
     } else {
-      summary.append(action(title, "entry-title", () => send("openPage", { url: item.url })));
+      summary.append(action(title, "open-page", () => send("openPage", { url: item.url })));
     }
-    buttons.append(action("Delete", "", () => confirmDelete([checkbox.value]), title));
+    buttons.append(action("Delete", "delete", () => confirmDelete([checkbox.value]), title));
     if (location) {
       const address = element("div", location, "entry-location");
       address.title = location;
@@ -182,6 +189,23 @@
     li.append(checkbox, summary, buttons);
     return li;
   }
+
+  function renderRows(rows, active) {
+    const signature = JSON.stringify(rows);
+    if (signature === renderedRows) return;
+    renderedRows = signature;
+    const key = active.closest(".entry")?.querySelector("input").value;
+    const replacement = key === undefined ? -1 : rows.findIndex((item) => keyFor(item) === key);
+    entries.replaceChildren(...rows.map(row));
+    entries.hidden = rows.length === 0;
+    if (key !== undefined) {
+      const control = entries.children[replacement]?.querySelector(`[data-control="${active.dataset.control}"]`);
+      (control || (entries.hidden ? filter : entries)).focus({ preventScroll: true });
+    } else if (entries.hidden && active === entries) {
+      filter.focus({ preventScroll: true });
+    }
+  }
+
   bridge.addEventListener("message", ({ data }) => {
     if (typeof data === "string") data = JSON.parse(data);
     if (data.type === "libraryNotice") {
@@ -192,14 +216,13 @@
     if (data.type !== "libraryPage" || data.request !== request || section === "passwords") return;
     const newPage = resetScroll || data.offset !== offset;
     const scrollTop = newPage ? 0 : entries.scrollTop;
-    const focusesEntries = entries.contains(document.activeElement);
+    const active = document.activeElement;
     if (newPage) selected.clear();
     const keys = new Set(data.rows.map(keyFor));
     for (const key of selected) {
       if (!keys.has(key)) selected.delete(key);
     }
-    entries.replaceChildren(...data.rows.map(row));
-    entries.hidden = data.rows.length === 0;
+    renderRows(data.rows, active);
     updateSelection();
     empty.hidden = !entries.hidden;
     empty.textContent = filter.value.trim() ? "No matching results." : emptyCopy[section];
@@ -207,11 +230,13 @@
     nextOffset = offset + data.rows.length;
     previousOffset = Math.max(0, offset - data.pageSize);
     $("#range").textContent = `${offset + 1}–${nextOffset} of ${data.total}`;
-    $("#previous").disabled = offset === 0;
-    $("#next").disabled = nextOffset >= data.total;
+    previous.disabled = offset === 0;
+    next.disabled = nextOffset >= data.total;
     $("#pages").hidden = offset === 0 && nextOffset >= data.total;
     entries.scrollTop = scrollTop;
-    if (focusesEntries) (entries.hidden ? filter : entries).focus({ preventScroll: true });
+    if (newPage && (active === previous || active === next)) {
+      (entries.hidden ? filter : entries).focus({ preventScroll: true });
+    }
     resetScroll = false;
   });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) list(); });

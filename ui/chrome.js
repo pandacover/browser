@@ -711,17 +711,17 @@ function openMenu(at, items, owner = null) {
   owner?.setAttribute("aria-expanded", "true");
   // Keep it inside the sidebar.
   let x = at.x, y = at.y;
+  if (at.below) menu.style.width = `${innerWidth - 20}px`;
+  const width = menu.offsetWidth;
+  const height = menu.offsetHeight;
   if (at.below) {
     // Across the sidebar, under the row (above it if there's no room).
-    menu.style.width = `${innerWidth - 20}px`;
     const r = at.below.getBoundingClientRect();
-    const h = menu.getBoundingClientRect().height;
     x = 10;
-    y = r.bottom + 4 + h <= innerHeight - 6 ? r.bottom + 4 : r.top - 4 - h;
+    y = r.bottom + 4 + height <= innerHeight - 6 ? r.bottom + 4 : r.top - 4 - height;
   }
-  const r = menu.getBoundingClientRect();
-  menu.style.left = `${Math.max(6, Math.min(x, innerWidth - r.width - 6))}px`;
-  menu.style.top = `${Math.max(6, Math.min(y, innerHeight - r.height - 6))}px`;
+  menu.style.left = `${Math.max(6, Math.min(x, innerWidth - width - 6))}px`;
+  menu.style.top = `${Math.max(6, Math.min(y, innerHeight - height - 6))}px`;
   const field = menu.querySelector(".menu-input");
   if (field) {
     field.focus();
@@ -909,7 +909,7 @@ function openSpaceSelector() {
   if (state.update) items.push({ label: "Updates…", icon: updateIcons.ready, run: () => openUpdates() });
   openMenu(at, items, spaceSelector);
   // Centred under the selector (openMenu keeps it inside the sidebar).
-  const width = menu.getBoundingClientRect().width;
+  const width = menu.offsetWidth;
   menu.style.left = `${Math.max(6, Math.min(r.left + r.width / 2 - width / 2, innerWidth - width - 6))}px`;
 }
 

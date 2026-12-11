@@ -4,6 +4,7 @@ main {
   height: 100%;
   display: flex;
   flex-direction: column;
+  overflow-y: auto;
   padding-block: clamp(12px, 5vh, 64px) clamp(12px, 3vh, 24px);
 }
 h1 { margin-bottom: clamp(8px, 3vh, 22px); }
@@ -57,7 +58,7 @@ main > section { margin-top: clamp(8px, 3vh, 20px); }
 input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 input[type=checkbox]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #entries {
-  min-height: 0;
+  min-height: min(48px, 25vh);
   overflow-y: auto;
   overscroll-behavior-y: contain;
   list-style: none;
@@ -88,6 +89,7 @@ button.entry-title {
 }
 button.entry-title:hover:enabled { background: transparent; text-decoration: underline; }
 .entry-location { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.entry-status, #notice { overflow-wrap: anywhere; }
 .entry-location, .entry-status, #range { color: var(--muted); font-size: var(--t-xs); }
 #notice, #empty { margin-top: 16px; }
 #pages { justify-content: end; margin-top: clamp(6px, 2vh, 14px); }
@@ -100,11 +102,12 @@ button.entry-title:hover:enabled { background: transparent; text-decoration: und
   .entry > .actions { grid-column: 2; }
 }
 
-@media (max-height: 360px) {
+@media (max-width: 320px), (max-height: 360px) {
   main { padding: 10px clamp(8px, 4vw, 44px); }
   h1 { font-size: 26px; margin-bottom: 6px; }
   nav { gap: 4px; padding-bottom: 6px; }
-  .list-controls, #pages { flex-wrap: nowrap; gap: 4px; }
+  .list-controls, #selection, #pages { gap: 4px; }
+  .list-controls, #pages { flex-wrap: nowrap; }
   .list-controls .search { min-width: 0; }
   #downloads-folder { flex: none; white-space: nowrap; }
   nav button, .list-controls button, #selection button, #pages button, .entry .actions button {
@@ -113,14 +116,20 @@ button.entry-title:hover:enabled { background: transparent; text-decoration: und
     font-size: var(--t-xs);
     line-height: 1.2;
   }
+  #selection label, #notice { font-size: var(--t-xs); }
+  #notice { margin-top: 6px; }
   .entry { padding-block: 7px; row-gap: 4px; }
   #filter { min-height: 30px; padding-block: 4px; }
 }
 
-@media (max-height: 360px) and (max-width: 320px) {
+@media (max-width: 320px) {
   nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  nav button { padding-inline: 4px; }
+  nav button { padding-inline: 4px; overflow-wrap: anywhere; }
   #downloads-folder span { display: none; }
+}
+
+@media (max-width: 180px) {
+  .list-controls, #pages { flex-wrap: wrap; }
 }
 
 @media (max-height: 300px) and (max-width: 320px) {

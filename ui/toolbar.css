@@ -69,12 +69,14 @@ body.sidebar-button #toggle-sidebar { display: grid; }
 #reload.loading .reload-icon { display: none; }
 #reload[hidden], #retry-page[hidden] { display: none; }
 #retry-page { padding: 0 8px; }
+#retry-page svg { display: none; }
 
 /* ------------------------------------------------------------------ omnibox */
 
 #omnibox {
   position: relative;
   flex: 1;
+  container-type: inline-size;
   min-width: 60px;
   margin: 0 6px;
 }
@@ -141,13 +143,18 @@ body.inactive #address-host { color: var(--text-soft); }
 #copy-link.done .done-icon { display: block; }
 #copy-link.done .copy-icon { display: none; }
 
+@container (max-width: 115px) {
+  #address { gap: 6px; padding: 0 7px; }
+  #copy-link { display: none; }
+}
+
 #bookmark.on { color: var(--text); }
 #bookmark.on svg { fill: currentColor; }
 
 /* The page button (on pages a site skill knows). */
 #page-item[hidden] { display: none; }
 #page-item .word-label:empty { display: none; }
-#page-item.word { min-width: 0; max-width: 200px; }
+#page-item.word { flex-shrink: 1; max-width: 200px; }
 #page-item .word-label { overflow: hidden; text-overflow: ellipsis; }
 
 /* In split view: the Split button reads as on. */
@@ -234,24 +241,67 @@ body.maximized #win-max .max-icon { display: none; }
 
 /* ------------------------------------------------------------------ narrow cards (split view) */
 
-/* Narrower: Split loses its word, then the less used buttons go and Agent becomes an icon,
-   so the window buttons always fit. */
-@media (max-width: 640px) {
-  #split { width: 32px; padding: 0; justify-content: center; box-shadow: none; }
-  #split .word-label { display: none; }
-  #page-item.word { width: 32px; padding: 0; justify-content: center; box-shadow: none; }
-  #page-item .word-label { display: none; }
+/* Keep more room for the address and window controls as the cards get narrower. */
+@media (max-width: 720px) {
+  #page-item.word, #split, #agent-button {
+    width: 32px;
+    padding: 0;
+    justify-content: center;
+    box-shadow: none;
+  }
+  #page-item .word-label, #split .word-label, #agent-button .word-label { display: none; }
+  #agent-button .pulse { position: absolute; top: 6px; right: 6px; margin: 0; }
+}
+@media (max-width: 560px) {
+  #forward, #bookmark { display: none; }
 }
 @media (max-width: 480px) {
-  #forward, #bookmark { display: none; }
-  #agent-button { width: 32px; padding: 0; box-shadow: none; }
-  #agent-button .word-label { display: none; }
-  #agent-button .pulse { position: absolute; top: 6px; right: 6px; margin: 0; }
-  #agent-sep, #window-controls::before { margin: 0 2px; }
+  #toolbar { gap: 2px; padding-right: 6px; }
+  #omnibox { min-width: 32px; margin: 0; }
+  body.agent-button #agent-sep, #window-controls::before { display: none; }
+  #retry-page { padding: 0; justify-content: center; box-shadow: none; }
+  #retry-page .word-label { display: none; }
+  #retry-page svg { display: block; }
+  #window-controls .tb { min-width: 30px; }
 }
 @media (max-width: 380px) {
-  #reload, #split { display: none; }
-  #toolbar { gap: 2px; padding: 0 6px; }
-  #omnibox { margin: 0 2px; }
-  #window-controls .tb { min-width: 30px; }
+  #reload { display: none; }
+}
+@media (max-width: 340px) {
+  .tb { min-width: 28px; }
+  #split, #agent-button { width: 28px; }
+  #toggle-sidebar { min-width: 32px; }
+  #window-controls .tb { min-width: 26px; }
+}
+@media (max-width: 320px) {
+  body.sidebar-button.window-buttons:not(.mac) #page-item { display: none; }
+}
+@media (max-width: 290px) {
+  #page-item { display: none; }
+  body.sidebar-button.window-buttons:not(.mac) #back { display: none; }
+}
+@media (max-width: 255px) {
+  body.window-buttons:not(.mac) #back { display: none; }
+  body.sidebar-button.window-buttons:not(.mac) #agent-button { display: none; }
+}
+@media (max-width: 225px) {
+  body.window-buttons:not(.mac):has(#retry-page:not([hidden])) #agent-button { display: none; }
+}
+@media (max-width: 195px) {
+  body.window-buttons:not(.mac) #split, body.window-buttons:not(.mac) #agent-button { display: none; }
+}
+@media (max-width: 165px) {
+  body.sidebar-button #win-min, body.sidebar-button #win-max { display: none; }
+  body.window-buttons:not(.mac) #retry-page { display: none; }
+}
+@media (max-width: 135px) {
+  #win-min, #win-max { display: none; }
+  #toolbar { padding-inline: 4px; }
+}
+@media (max-width: 120px) {
+  #back, #split, body.agent-button #agent-button, #retry-page { display: none; }
+}
+@media (max-width: 75px) {
+  #omnibox { min-width: 0; }
+  #address { padding-inline: 2px; gap: 2px; overflow: hidden; }
 }

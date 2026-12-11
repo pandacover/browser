@@ -91,7 +91,8 @@ html, body {
 }
 .result .icon img { width: 16px; height: 16px; border-radius: 4px; }
 .result .label {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 58%;
   white-space: nowrap;
   overflow: hidden;
@@ -121,6 +122,13 @@ html, body {
 .result.selected .enter-hint { display: inline-flex; }
 .result.selected .keys,
 .result.selected .hint { display: none; }
+
+@media (max-width: 360px) {
+  #form { gap: 8px; padding-inline: 12px; }
+  .result { gap: 8px; }
+  .result .verb { display: none; }
+  .result .alt-action { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
 
 /* Archive mode with nothing to show. */
 .empty {

@@ -563,7 +563,7 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
 #menu {
   position: fixed;
   z-index: 10;
-  min-width: 200px;
+  min-width: min(200px, calc(100vw - 12px));
   max-width: calc(100vw - 12px);
   max-height: calc(100vh - 12px);
   overflow-y: auto;
@@ -611,6 +611,9 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
 }
 .menu-hint {
   flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--faint);
   font-size: var(--t-xs);
   word-spacing: 2px;

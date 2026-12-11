@@ -257,6 +257,39 @@ await check("Split picker searches the entire list and pairs the chosen tab with
   await deliver(bar, { type: "closed" });
 });
 
+await check("compact Split picker fits long results and scrolls only for keyboard navigation", async () => {
+  const compact = await newPage("command.html", 200, 204);
+  try {
+    const tabs = Array.from({ length: 24 }, (_, i) => ({
+      id: i + 2, title: `Tab ${i + 1} with a long descriptive title`, url: `https://example.test/item/${i}`,
+    }));
+    await deliver(compact, { type: "open", mode: "split", active: 1, canSeparate: true, tabs });
+    const input = compact.locator("#query");
+    const results = compact.locator("#results");
+    const viewport = () => results.evaluate((el) => [el.scrollWidth - el.clientWidth, el.scrollLeft, el.scrollTop]);
+    eq(await viewport(), [0, 0, 0], "no horizontal scrolling");
+    const fourth = await compact.getByRole("option").nth(3).boundingBox();
+    if (fourth.y >= 204 || fourth.y + fourth.height <= 204) throw new Error("the fourth result must be partially visible");
+    await compact.mouse.move(fourth.x + 16, fourth.y + 4);
+    eq(await compact.locator(".result.selected .label").textContent(), tabs[3].title);
+    eq(await viewport(), [0, 0, 0], "pointer selection stays put");
+
+    for (let i = 0; i < 4; i++) await input.press("ArrowUp");
+    eq(await compact.locator(".result.selected .label").textContent(), tabs.at(-1).title);
+    const scrolled = await viewport();
+    eq(scrolled[2] > 0, true, "keyboard selection scrolls vertically");
+    const selected = await compact.locator(".result.selected").elementHandle();
+    await input.fill(" TAB ");
+    eq(await selected.evaluate((el) => el.isConnected && el.classList.contains("selected")), true, "identical matches reuse rows and selection");
+    eq(await viewport(), scrolled, "identical matches keep scroll position");
+    eq(await compact.evaluate(() => document.activeElement.id), "query");
+    await input.press("Enter");
+    eq(await lastSent(compact, "splitWith"), { cmd: "splitWith", source: 1, id: tabs.at(-1).id });
+  } finally {
+    await compact.close();
+  }
+});
+
 await check("asking the agent has a second action, Run in the background (button or Alt+Enter)", async () => {
   await deliver(bar, { type: "open", mode: "current", text: "", active: 1, tabs, actions, suggestions: [] });
   await type("label my emails");
@@ -782,6 +815,23 @@ await check("tab menu opens from ⋯ (left click): split, pin, copy link, ask th
   await deliver(ui, baseState);
 });
 
+await check("sidebar menu fits at 200 px with a long tab group name", async () => {
+  const narrow = await newPage("chrome.html", 200, 314);
+  try {
+    const group = "A long tab group name that must fit";
+    await deliver(narrow, { ...baseState, tabGroups: [group], tabs: [tab(3, { group })] });
+    await settled(narrow);
+    await narrow.locator('.tab[data-id="3"]').click({ button: "right" });
+    await narrow.locator("#menu").evaluate((el) => Promise.all(el.getAnimations().map((anim) => anim.finished)));
+    const menu = await rect(narrow, "#menu");
+    eq(menu.left >= 6 && menu.right <= 194 && menu.top >= 6 && menu.bottom <= 308, true, "menu fits within sidebar margins");
+    eq(await narrow.locator("#menu").evaluate((el) => el.scrollWidth === el.clientWidth), true, "long group hint stays inside the menu");
+    eq((await menuLabels(narrow)).includes("Split view"), true);
+  } finally {
+    await narrow.close();
+  }
+});
+
 await check("pinned tab menu offers unpinning, going back to its page and removing it", async () => {
   await ui.click('.tab[data-id="2"]', { button: "right" });
   const labels = await menuLabels();
@@ -1123,6 +1173,45 @@ await check("Library opens from the sidebar and shows current downloads, bookmar
   await library.close();
 });
 
+await check("compact Library keeps records reachable and preserves row focus during refreshes", async () => {
+  const library = await newPage("library.html", 200, 245);
+  try {
+    const entries = library.locator("#entries");
+    const show = async (rows, offset = 0) => deliver(library, {
+      type: "libraryPage", request: (await lastSent(library, "list")).request,
+      total: 3, offset, pageSize: 2, rows,
+    });
+    const refresh = async (rows) => {
+      await deliver(library, { type: "libraryChanged", section: "downloads" });
+      await show(rows);
+    };
+    await library.getByRole("button", { name: "Downloads", exact: true }).click();
+    const first = { id: 1, name: "Movie", path: "/Downloads/movie.mp4", state: "completed", open: true };
+    const second = { id: 2, name: "Report", state: "interrupted", reason: `ERR_${"NETWORK".repeat(30)}` };
+    await show([first, second]);
+    await deliver(library, { type: "libraryNotice", text: "The Downloads folder is unavailable." });
+    eq(await entries.evaluate((el) => el.clientHeight >= 32 && el.scrollWidth === el.clientWidth), true, "a notice and long status leave a usable list");
+    eq(await library.locator("main").evaluate((el) => el.scrollWidth === el.clientWidth), true, "the page scrolls vertically only");
+
+    const reveal = library.getByRole("button", { name: "Show in folder Movie" });
+    await reveal.focus();
+    const initial = await reveal.elementHandle();
+    await refresh([first, second]);
+    eq(await initial.evaluate((el) => el === document.activeElement), true, "identical replies keep the focused control mounted");
+    await refresh([first, { ...second, state: "in_progress" }]);
+    eq(await reveal.evaluate((el) => el === document.activeElement), true, "a changed list keeps the equivalent control focused");
+    await reveal.press("Enter");
+    eq(await lastSent(library, "revealDownload"), { cmd: "revealDownload", id: 1 });
+
+    await library.getByRole("button", { name: "Next", exact: true }).press("Enter");
+    eq((await lastSent(library, "list")).offset, 2);
+    await show([{ id: 3, name: "Last file", state: "completed" }], 2);
+    eq(await entries.evaluate((el) => el === document.activeElement && el.scrollTop === 0), true, "keyboard pagination focuses the new list");
+  } finally {
+    await library.close();
+  }
+});
+
 await check("Library deletes individual and selected records after confirmation", async () => {
   const library = await newPage("library.html", 440, 640);
   const list = () => lastSent(library, "list");
@@ -1400,6 +1489,43 @@ await check("toolbar fits a narrow split card without overflowing", async () => 
   eq(await bar1.evaluate(() => getComputedStyle(document.querySelector("#agent-button")).display), "flex", "agent still reachable");
   await bar1.setViewportSize({ width: 1000, height: 52 });
   await deliver(bar1, toolbarState);
+});
+
+await check("compact toolbars keep visible controls within each card and a usable address field", async () => {
+  const narrow = await newPage("toolbar.html", 300, 52);
+  try {
+    const pageItem = { label: "Handle a page item with a very long description" };
+    const cases = [
+      [721, { pageItem }], [641, { pageItem }], [561, { pageItem }], [481, { pageItem }],
+      [381, { pageItem, sidebarButton: false }], [300, { pageItem, sidebarButton: false }],
+      [200, { pageItem, sidebarButton: false }],
+      [200, { sidebarButton: false, tab: { ...toolbarState.tab, error: "Could not open page" } }],
+      [160, { sidebarButton: false }],
+      [100, { sidebarButton: false, windowButtons: false, agentButton: false }],
+    ];
+    for (const [width, extra] of cases) {
+      await narrow.setViewportSize({ width, height: 52 });
+      await deliver(narrow, { ...toolbarState, split: true, agent: "busy", ...extra });
+      const cutOff = await narrow.evaluate(() => [...document.querySelectorAll("#toolbar button")].filter((btn) => {
+        const r = btn.getBoundingClientRect();
+        return r.width && (r.left < 0 || r.right > innerWidth);
+      }).map((btn) => btn.id));
+      eq(cutOff, [], `${width} px toolbar`);
+      eq((await rect(narrow, "#address-text")).width > 0, true, `${width} px toolbar has visible address text space`);
+    }
+
+    await narrow.setViewportSize({ width: 200, height: 52 });
+    await deliver(narrow, { ...toolbarState, sidebarButton: false, split: true });
+    await narrow.getByRole("button", { name: "Split view", exact: true }).click();
+    eq(await lastSent(narrow, "pickSplitTab"), { cmd: "pickSplitTab" });
+    await narrow.getByRole("button", { name: "Close", exact: true }).click();
+    eq(await lastSent(narrow, "close"), { cmd: "close" });
+    await deliver(narrow, { ...toolbarState, sidebarButton: false, tab: { ...toolbarState.tab, error: "Could not open page" } });
+    await narrow.getByRole("button", { name: "Retry", exact: true }).click();
+    eq(await lastSent(narrow, "reload"), { cmd: "reload" });
+  } finally {
+    await narrow.close();
+  }
 });
 
 await check("toolbar page button (spec 22): only on pages with an item; names it, or shows its icon; a click asks the host", async () => {
