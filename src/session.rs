@@ -10,6 +10,7 @@ use crate::prompts::Prompts;
 /// Folder under %LOCALAPPDATA% (Windows) or ~/Library/Application Support (macOS) that holds
 /// the profile.
 const APP_DIR: &str = "Browser";
+pub const SPLIT_RATIO_SCALE: u16 = 10_000;
 
 /// Where apps keep their data on this system.
 fn app_data_base() -> PathBuf {
@@ -97,6 +98,8 @@ pub struct Session {
     pub space: usize,
     /// Two tabs (indexes into `tabs`) side by side.
     pub split: Option<(usize, usize)>,
+    /// The left tab's share of the content width, in ten-thousandths.
+    pub split_ratio: Option<u16>,
     pub sidebar_width: Option<i32>,
     pub sidebar_docked: Option<bool>,
     /// Normal (restored) window rect in screen pixels, and whether it was maximized.
@@ -218,6 +221,9 @@ pub fn parse(text: &str) -> Option<Session> {
             _ => None,
         }
     });
+    let split_ratio = split.and_then(|_| v["splitRatio"].as_u64())
+        .filter(|&ratio| ratio > 0 && ratio < u64::from(SPLIT_RATIO_SCALE))
+        .map(|ratio| ratio as u16);
     let window = v["window"]["rect"].as_array().and_then(|r| {
         let n: Vec<i32> = r.iter().filter_map(|x| x.as_i64().map(|x| x as i32)).collect();
         (n.len() == 4).then(|| ([n[0], n[1], n[2], n[3]], v["window"]["maximized"].as_bool().unwrap_or(false)))
@@ -227,6 +233,7 @@ pub fn parse(text: &str) -> Option<Session> {
         space: index(&v["space"]).filter(|&i| i < space_count).unwrap_or(0),
         spaces,
         split,
+        split_ratio,
         sidebar_width: v["sidebarWidth"].as_i64().map(|w| w as i32),
         sidebar_docked: v["sidebarDocked"].as_bool(),
         window,
@@ -251,6 +258,7 @@ pub fn serialize(s: &Session) -> Value {
     let profiles = profiles_json(&s.profiles, s.next_profile);
     json!({
         "version": 2, "tabs": tabs, "spaces": spaces, "space": s.space, "split": s.split,
+        "splitRatio": s.split_ratio,
         "profiles": profiles["profiles"], "nextProfile": s.next_profile,
         "sidebarWidth": s.sidebar_width, "sidebarDocked": s.sidebar_docked,
         "window": s.window.map(|(rect, maximized)| json!({ "rect": rect, "maximized": maximized })),
@@ -381,6 +389,7 @@ mod tests {
         assert_eq!(s.tabs[0].last_used, 5);
         assert_eq!(s.tabs[3].space, 0, "unknown space falls back to the first");
         assert_eq!(s.split, Some((1, 2)));
+        assert_eq!(s.split_ratio, None, "older sessions have equal panes by default");
     }
 
     #[test]

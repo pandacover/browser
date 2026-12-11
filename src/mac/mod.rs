@@ -35,11 +35,11 @@ use objc2::{
     runtime::{AnyObject, NSObject, ProtocolObject, Sel},
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertSecondButtonReturn, NSApplication, NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+    NSAlert, NSAlertSecondButtonReturn, NSApplication, NSAutoresizingMaskOptions, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
     NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowButton,
 };
 use objc2_core_graphics::CGColor;
-use objc2_quartz_core::CACornerMask;
+use objc2_quartz_core::{CACornerMask, CALayer, CATransaction};
 use objc2_foundation::{
     NSData, NSDate, NSDictionary, NSError, NSHTTPURLResponse, NSKeyValueChangeKey, NSKeyValueObservingOptions,
     NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSUUID,
@@ -64,8 +64,8 @@ use wry::{
 
 use crate::{
     browser::{
-        self, Command, Corner, Corners, ENTRY_MESSAGE, Event, MAX_ENTRY_MESSAGE, PageState, ProfileId, Rect, Store, Support, Surface, TabId,
-        TabViewId, TimerId, USER_INPUT_MESSAGE, VoiceInput, WindowAction,
+        self, Command, Corner, Corners, ENTRY_MESSAGE, Event, MAX_ENTRY_MESSAGE, PageState, ProfileId, Rect, SPLIT_DIVIDER_HIT_DIP,
+        SplitResize, Store, Support, Surface, TabId, TabViewId, TimerId, USER_INPUT_MESSAGE, VoiceInput, WindowAction, split_hit_rect,
     },
     theme::{Palette, Rgb},
     voice,
@@ -95,6 +95,7 @@ pub const TOP_RESIZE_DIP: i32 = 0;
 /// Not used here: it waits for a message from the page, and tab pages get no message channel
 /// on macOS (`window.ipc` only exists in the UI webviews).
 pub const PRERENDER_HIDE: bool = false;
+pub const LIVE_SPLIT_RESIZE: bool = true;
 /// WKWebView has no way to mute a page, so agent tabs play sound (the Agent group says so).
 pub const CAN_MUTE: bool = false;
 /// Not used here either, for the same reason: the outgoing tab can't be held until the
@@ -236,6 +237,7 @@ pub fn run(urls: Vec<String>, hidden: bool) -> Result<(), Box<dyn std::error::Er
                 WindowEvent::Focused(false) => {
                     TALK_KEY.set(false);
                     browser::post(Event::Voice(VoiceInput::Blur));
+                    browser::post(Event::SplitResize(SplitResize::Cancel));
                 }
                 WindowEvent::CloseRequested => request_quit(),
                 _ => {}
@@ -594,6 +596,76 @@ define_class!(
     }
 );
 
+define_class!(
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "BrowserSplitDivider"]
+    #[ivars = Retained<CALayer>]
+    struct SplitDivider;
+
+    impl SplitDivider {
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            // The replacement cursor API is only available starting with macOS 15.
+            #[allow(deprecated)]
+            self.addCursorRect_cursor(self.bounds(), &NSCursor::resizeLeftRightCursor());
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let action = if event.clickCount() == 2 { SplitResize::Reset } else { SplitResize::Start(self.pointer_x(event)) };
+            browser::post(Event::SplitResize(action));
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            browser::post(Event::SplitResize(SplitResize::Drag(self.pointer_x(event))));
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            browser::post(Event::SplitResize(SplitResize::Finish(self.pointer_x(event))));
+        }
+    }
+);
+
+impl SplitDivider {
+    fn new(mtm: MainThreadMarker, parent: &NSView, (r, g, b): Rgb) -> Retained<Self> {
+        let line = CALayer::new();
+        let color = CGColor::new_srgb(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0);
+        line.setBackgroundColor(Some(&color));
+        let this = Self::alloc(mtm).set_ivars(line);
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        parent.addSubview(&this);
+        this.setWantsLayer(true);
+        if let Some(layer) = this.layer() {
+            layer.addSublayer(this.ivars());
+        }
+        this.setHidden(true);
+        this
+    }
+
+    fn place(&self, line: Rect) {
+        let hit = split_hit_rect(line, SPLIT_DIVIDER_HIT_DIP);
+        self.setFrame(ns_rect(hit));
+        let x = line.left - hit.left;
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.ivars().setFrame(ns_rect(Rect { left: x, top: 0, right: x + line.width(), bottom: line.height() }));
+        CATransaction::commit();
+    }
+
+    fn pointer_x(&self, event: &NSEvent) -> i32 {
+        let local = self.convertPoint_fromView(event.locationInWindow(), None);
+        (self.frame().origin.x + local.x).round() as i32
+    }
+}
+
 impl RootView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(());
@@ -802,6 +874,7 @@ pub struct Host {
     root: Retained<RootView>,
     /// The page cards; the second is the right side of a split.
     panes: [Retained<PaneView>; 2],
+    split_divider: Retained<SplitDivider>,
     sidebar: Retained<PaneView>,
     /// Draws the command bar's shadow, around `command`, which clips it to rounded corners.
     command_frame: Retained<PaneView>,
@@ -826,6 +899,7 @@ impl Host {
         // Added bottom to top: the sidebar stacks above the page so it can slide over it.
         let panes = [PaneView::new(mtm, &root, true), PaneView::new(mtm, &root, true)];
         panes[1].setHidden(true);
+        let split_divider = SplitDivider::new(mtm, &root, palette.split_divider);
         let sidebar = PaneView::new(mtm, &root, true);
         let dock = PaneView::new(mtm, &root, true);
         dock.set_radius(COMMAND_RADIUS);
@@ -846,6 +920,7 @@ impl Host {
             ns_window,
             root,
             panes,
+            split_divider,
             sidebar,
             command_frame,
             command,
@@ -1105,15 +1180,23 @@ impl Host {
 
     /// Move the card panes and the sidebar together; `split_change` shows or hides the
     /// second card.
-    pub fn move_panes(&self, cards: [Rect; 2], split_change: Option<bool>, sidebar: Rect) {
+    pub fn move_panes(&self, cards: [Rect; 2], split_change: Option<bool>, divider: Option<Rect>, sidebar: Rect) {
         for (pane, r) in self.panes.iter().zip(cards) {
             pane.setFrame(ns_rect(r));
         }
         if let Some(show) = split_change {
             self.panes[1].setHidden(!show);
         }
+        if let Some(r) = divider {
+            self.move_split_divider(r);
+        }
+        self.split_divider.setHidden(divider.is_none());
         self.sidebar.setFrame(ns_rect(sidebar));
         self.update_traffic_lights(sidebar.right >= TRAFFIC_LIGHTS_WIDTH);
+    }
+
+    pub fn move_split_divider(&self, line: Rect) {
+        self.split_divider.place(line);
     }
 
     /// One frame of the sidebar's slide.

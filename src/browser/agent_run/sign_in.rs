@@ -815,14 +815,8 @@ impl Browser {
             Purpose::Ask { .. } => None,
         });
         let vault = ui.vault.as_ref();
-        let supported = self.profile_support().profiles;
-        let profiles: Vec<Value> = self.profiles.iter()
-            .filter(|p| supported && !p.temporary)
-            .map(|p| json!({ "id": p.id, "name": p.name }))
-            .collect();
         json!({
             "entries": vault.map_or(json!([]), |v| v.panel_json(now)),
-            "profiles": profiles,
             "activity": ui.activity.then(|| vault.map_or(json!([]), |v| v.activity_json(now))),
             "error": ui.error,
             "notice": ui.notice,

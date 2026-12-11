@@ -303,7 +303,7 @@ await check("closed tabs go to the archive and come back from it", async () => {
   });
 });
 
-await check("split view shows two tabs side by side, Ctrl+\\ again separates them", async () => {
+await check("the toolbar's split picker pairs two tabs and uses either card as the source", async () => {
   const s = await state();
   const pageOf = async (tab) => {
     const target = (await targets()).find((t) => t.url === tab.url);
@@ -311,7 +311,15 @@ await check("split view shows two tabs side by side, Ctrl+\\ again separates the
   };
   const first = await pageOf(s.tabs.find((t) => t.id === s.active));
   const fullWidth = await first.eval("innerWidth");
-  await ui.eval("send('toggleSplit'); true");
+  await toolbar.eval("document.querySelector('#split').click(); true");
+  await waitFor("split picker open", barOpen);
+  const picker = await bar.eval("({ mode, source: activeId, ids: tabs.map(t => t.id) })");
+  if (picker.mode !== "split" || picker.source !== s.active || picker.ids.includes(s.active) || picker.ids.length !== s.tabs.length - 1) {
+    throw new Error(JSON.stringify(picker));
+  }
+  const target = s.tabs.find((t) => !t.newTab && !t.unloaded && picker.ids.includes(t.id));
+  if (!target) throw new Error("no second page for the split");
+  await bar.eval(`choose(items.find(item => item.id === ${target.id})); true`);
   await waitFor("split shown", async () => (await state()).splitShown);
   const pair = (await state()).tabs.filter((t) => t.split);
   if (pair.length !== 2) throw new Error(JSON.stringify(pair));
@@ -323,6 +331,12 @@ await check("split view shows two tabs side by side, Ctrl+\\ again separates the
     const t = await toolbarState(splitToolbar);
     return t.tab?.url === otherTab.url && t.inactive;
   });
+  await splitToolbar.eval("document.querySelector('#split').click(); true");
+  await waitFor("second card split picker", barOpen);
+  const second = await bar.eval("({ mode, source: activeId, ids: tabs.map(t => t.id) })");
+  if (second.mode !== "split" || second.source !== otherTab.id || second.ids.includes(s.active)) throw new Error(JSON.stringify(second));
+  await bar.eval("query.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'})); true");
+  await waitFor("split picker closed", barClosed);
   // Its buttons act on its own tab, which becomes the active one.
   await splitToolbar.eval("address.click(); true");
   await waitFor("command bar open", barOpen);

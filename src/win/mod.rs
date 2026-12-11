@@ -83,6 +83,8 @@ pub const TOP_RESIZE_DIP: i32 = 4;
 /// Before the sidebar hides, widen the page and wait until it has drawn at that size
 /// (`Browser::prerender_hide`); otherwise WebView2 flashes its background in the new strip.
 pub const PRERENDER_HIDE: bool = true;
+/// Moving the divider previews the new size. WebView2 gets its new bounds on release.
+pub const LIVE_SPLIT_RESIZE: bool = false;
 /// WebView2 can mute a page (agent tabs start muted).
 pub const CAN_MUTE: bool = true;
 /// A webview that is shown again has no picture until its page draws, and WebView2 fills it
@@ -460,6 +462,7 @@ pub struct Host {
     /// The page cards, clipped to rounded corners. Tab webviews live in the first, except the
     /// right-hand tab of a split, which lives in the second.
     panes: [HWND; 2],
+    split_divider: frame::SplitDivider,
     /// Round each card's corners (`frame::create_corner`), in `Corner::ALL` order.
     corners: [[HWND; 4]; 2],
     /// Which of each card's corners are rounded now.
@@ -486,6 +489,7 @@ impl Host {
         unsafe {
             let _ = ShowWindow(split_pane, SW_HIDE);
         }
+        let split_divider = frame::SplitDivider::new(hwnd, palette.split_divider)?;
         let corner = || frame::create_corner(hwnd);
         let corners = [[corner()?, corner()?, corner()?, corner()?], [corner()?, corner()?, corner()?, corner()?]];
         let sidebar_pane = frame::create_pane(hwnd)?;
@@ -496,6 +500,7 @@ impl Host {
             env: None,
             sidebar_pane,
             panes: [content_pane, split_pane],
+            split_divider,
             corners,
             rounded: [[false; 4]; 2],
             corner_size: 0,
@@ -874,11 +879,23 @@ impl Host {
 
     /// Move the card panes, their corners and the sidebar together; `split_change` shows or
     /// hides the second card.
-    pub fn move_panes(&self, cards: [Rect; 2], split_change: Option<bool>, sidebar: Rect) {
+    pub fn move_panes(&self, cards: [Rect; 2], split_change: Option<bool>, divider: Option<Rect>, sidebar: Rect) {
         let mut moves = vec![
             (self.panes[0], to_rect(cards[0]), Some(HWND_BOTTOM), None),
             (self.panes[1], to_rect(cards[1]), Some(HWND_BOTTOM), split_change),
         ];
+        let handle = self.split_divider.hwnd;
+        if let Some(hit) = divider.and_then(|line| self.split_divider.prepare_rect(line, self.hwnd)) {
+            moves.push((handle, to_rect(hit), None, Some(true)));
+        } else {
+            unsafe {
+                if GetCapture() == handle {
+                    let _ = ReleaseCapture();
+                }
+                // Keep the cached surface size while the divider is hidden.
+                let _ = ShowWindow(handle, SW_HIDE);
+            }
+        }
         let size = self.corner_size;
         for (pane, card) in cards.iter().enumerate() {
             let shown = card.width() >= 2 * size && card.height() >= 2 * size && size > 0;
@@ -897,6 +914,10 @@ impl Host {
         }
         moves.push((self.sidebar_pane, to_rect(sidebar), Some(HWND_TOP), None));
         frame::move_panes(&moves);
+    }
+
+    pub fn move_split_divider(&self, line: Rect) {
+        self.split_divider.move_to(line, self.hwnd);
     }
 
     /// One frame of the sidebar's slide, paced by the compositor.
@@ -1230,8 +1251,9 @@ impl View {
         };
         let (w, h) = (r.width().max(0), r.height().max(0));
         unsafe {
-            let _ = SetWindowPos(host, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            // Start the renderer resize before exposing any newly revealed part of the host.
             let _ = self.controller.native.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
+            let _ = SetWindowPos(host, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
     }
 

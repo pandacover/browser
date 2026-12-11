@@ -98,6 +98,9 @@ impl Browser {
         let now = Instant::now();
         match input {
             VoiceInput::Key(true) => {
+                if self.command_open && matches!(self.command_mode, super::CommandMode::Split(_)) {
+                    return;
+                }
                 // Auto-repeat is filtered out by the platform, so this is a new press.
                 self.voice.stop_speaking();
                 self.voice.key_held = true;

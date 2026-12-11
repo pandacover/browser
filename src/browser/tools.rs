@@ -1951,9 +1951,6 @@ impl Browser {
 
     /// An action picked in the command bar.
     pub(super) fn run_palette_action(&mut self, name: &str) {
-        if self.run_profile_action(name) {
-            return;
-        }
         let cmd = match name {
             "close_tab" => Command::CloseTab,
             "reopen_closed_tab" => Command::ReopenClosedTab,

@@ -90,13 +90,16 @@ const TOOLBAR_HEIGHT_DIP: i32 = 52;
 const AGENT_PANEL_DIP: i32 = 372;
 /// The smallest size a parked agent tab lays out at (`Browser::park_bounds`).
 const PARK_MIN_DIP: (i32, i32) = (1280, 800);
-/// The seam between the two cards of a split: the window's color shows through it as a
-/// hairline, so two pages (or toolbars) of the same color don't run into each other.
-const SPLIT_DIVIDER_DIP: i32 = 1;
+const SPLIT_DIVIDER_DIP: i32 = 4;
+pub const SPLIT_DIVIDER_HIT_DIP: i32 = 8;
+const SPLIT_MIN_PANE_DIP: i32 = 200;
+const SPLIT_EVEN_RATIO: u16 = session::SPLIT_RATIO_SCALE / 2;
 /// Sidebar width in device-independent pixels; the user can drag its edge.
 const SIDEBAR_DEFAULT_DIP: i32 = 256;
 const SIDEBAR_MIN_DIP: i32 = 200;
 const SIDEBAR_MAX_DIP: i32 = 420;
+/// Space to reserve beside a docked sidebar so the page and split cards have room.
+const CONTENT_MIN_WIDTH_DIP: i32 = 280;
 const TIMER_SUSPEND: TimerId = 1;
 /// Watches the cursor while the hidden sidebar is slid out.
 const TIMER_PEEK: TimerId = 2;
@@ -133,6 +136,7 @@ const SLIDE_HIDE: Duration = Duration::from_millis(170);
 const PEEK_LINGER: Duration = Duration::from_millis(300);
 /// Command bar size, in device-independent pixels (the height follows its content).
 const COMMAND_WIDTH_DIP: i32 = 680;
+const COMMAND_MIN_WIDTH_DIP: i32 = 200;
 const COMMAND_MIN_HEIGHT_DIP: i32 = 58;
 /// The command bar's webview is always this tall, so a longer list of results never has to
 /// be laid out again while it shows; the window around it just reveals more of it.
@@ -254,6 +258,147 @@ impl Rect {
     }
 }
 
+fn effective_sidebar_width(client_width: i32, preferred_dip: i32, scale: impl Fn(i32) -> i32) -> i32 {
+    // Keep the sidebar usable when both minimum widths can't fit, while leaving at least half
+    // the client to the page in very small restored windows.
+    let sidebar_min = scale(SIDEBAR_MIN_DIP).min(client_width / 2);
+    let sidebar_limit = (client_width - scale(CONTENT_MIN_WIDTH_DIP)).max(sidebar_min);
+    scale(preferred_dip).min(sidebar_limit)
+}
+
+/// The popup frame in client coordinates and the webview bounds inside it.
+fn command_bar_rects(card: Rect, height_dip: i32, split_picker: bool, scale: impl Fn(i32) -> i32) -> (Rect, Rect) {
+    let (cw, ch) = (card.width(), card.height());
+    let w = (cw - scale(40)).clamp(scale(COMMAND_MIN_WIDTH_DIP), scale(COMMAND_WIDTH_DIP)).min(cw);
+    let top = (ch / 6).max(scale(24));
+    let min_height = scale(COMMAND_MIN_HEIGHT_DIP).min(ch);
+    let max_height = if split_picker {
+        (ch - top - scale(16)).clamp(min_height, scale(COMMAND_MAX_HEIGHT_DIP))
+    } else {
+        scale(COMMAND_MAX_HEIGHT_DIP)
+    };
+    let h = scale(height_dip).min(ch - scale(40)).clamp(min_height, max_height).min(ch);
+    let x = card.left + (cw - w) / 2;
+    let y = card.top + top.min(ch - h);
+    (Rect { left: x, top: y, right: x + w, bottom: y + h }, Rect { left: 0, top: 0, right: w, bottom: max_height })
+}
+
+/// Split pane widths can shrink on small windows while leaving room to drag the divider.
+fn split_min_width(available: i32, desired: i32) -> i32 {
+    desired.min((available / 3).max(1)).min(available / 2)
+}
+
+fn split_rects(full: Rect, divider: i32, minimum: i32, ratio: u16) -> [Rect; 2] {
+    let divider = divider.min((full.width() - 2).max(0));
+    let available = (full.width() - divider).max(0);
+    let scale = i64::from(session::SPLIT_RATIO_SCALE);
+    let min = split_min_width(available, minimum);
+    let left_width = ((i64::from(available) * i64::from(ratio) + scale / 2) / scale) as i32;
+    let seam = full.left + left_width.clamp(min, available - min);
+    [Rect { right: seam, ..full }, Rect { left: seam + divider, ..full }]
+}
+
+fn split_divider([left, right]: [Rect; 2]) -> Option<Rect> {
+    (left.width() > 0 && right.width() > 0 && left.right < right.left && left.height() > 0)
+        .then_some(Rect { left: left.right, right: right.left, ..left })
+}
+
+/// The resize cursor and click target extend into the adjacent cards.
+pub fn split_hit_rect(line: Rect, hit_width: i32) -> Rect {
+    let extra = (hit_width - line.width()).max(0);
+    Rect { left: line.left - extra / 2, right: line.right + (extra - extra / 2), ..line }
+}
+
+pub enum SplitResize {
+    Start(i32),
+    Drag(i32),
+    Finish(i32),
+    Cancel,
+    Reset,
+}
+
+#[derive(Clone, Copy)]
+struct SplitGeometry {
+    full: Rect,
+    line: Rect,
+    minimum: i32,
+    ratio: u16,
+}
+
+#[derive(Clone, Copy)]
+struct SplitDrag {
+    start: SplitGeometry,
+    pointer: i32,
+    preview: Option<Rect>,
+}
+
+impl SplitDrag {
+    fn fits(self, geometry: SplitGeometry) -> bool {
+        self.start.full == geometry.full
+            && self.start.line.width() == geometry.line.width()
+            && self.start.minimum == geometry.minimum
+    }
+
+    fn ratio_at(self, x: i32) -> u16 {
+        let start_width = self.start.line.left - self.start.full.left;
+        let available = self.start.full.width() - self.start.line.width();
+        let min = split_min_width(available, self.start.minimum);
+        let width = (start_width + (x - self.pointer)).clamp(min, available - min);
+        if width == start_width {
+            // A click or a drag back to the starting seam preserves even a clamped saved ratio.
+            return self.start.ratio;
+        }
+        ((i64::from(width) * i64::from(session::SPLIT_RATIO_SCALE) + i64::from(available / 2)) / i64::from(available)) as u16
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum SplitResizeChange {
+    Divider(Rect),
+    Ratio(u16),
+}
+
+fn split_resize_change(
+    drag: &mut Option<SplitDrag>, geometry: SplitGeometry, action: SplitResize, live: bool,
+) -> Option<SplitResizeChange> {
+    let restore = if drag.is_some_and(|drag| !drag.fits(geometry)) {
+        drag.take().and_then(|drag| drag.preview).map(|_| SplitResizeChange::Divider(geometry.line))
+    } else {
+        None
+    };
+    if restore.is_some() && !matches!(action, SplitResize::Start(_) | SplitResize::Reset) {
+        return restore;
+    }
+    let ratio = match action {
+        SplitResize::Start(pointer) => {
+            *drag = Some(SplitDrag { start: geometry, pointer, preview: None });
+            return restore;
+        }
+        SplitResize::Drag(x) if !live => {
+            let drag = drag.as_mut()?;
+            let ratio = drag.ratio_at(x);
+            let line = split_divider(split_rects(geometry.full, geometry.line.width(), geometry.minimum, ratio))?;
+            return (drag.preview.replace(line).unwrap_or(geometry.line) != line).then_some(SplitResizeChange::Divider(line));
+        }
+        SplitResize::Drag(x) | SplitResize::Finish(x) => drag.as_ref()?.ratio_at(x),
+        SplitResize::Cancel => geometry.ratio,
+        SplitResize::Reset => SPLIT_EVEN_RATIO,
+    };
+    let preview = if matches!(action, SplitResize::Drag(_)) {
+        None
+    } else {
+        drag.take().and_then(|drag| drag.preview)
+    };
+    if ratio != geometry.ratio {
+        Some(SplitResizeChange::Ratio(ratio))
+    } else {
+        preview
+            .filter(|&line| line != geometry.line)
+            .map(|_| SplitResizeChange::Divider(geometry.line))
+            .or(restore)
+    }
+}
+
 /// What a tab's webview reports about its page. Each field is `None` if it couldn't be read
 /// (or the platform can't tell).
 #[derive(Default)]
@@ -305,6 +450,7 @@ pub enum Event {
     Command(Command),
     CommandBarDeactivated,
     Resize,
+    SplitResize(SplitResize),
     /// A script or DevTools call for the agent finished: its request number and result (JSON).
     Script(u64, Result<String, String>),
     /// The new tab page in this tab asked for something ("ask" the agent, "go" somewhere).
@@ -432,6 +578,8 @@ enum CommandMode {
     Current,
     /// Search archived tabs and reopen one.
     Archive,
+    /// Pick a second tab to show beside this tab.
+    Split(TabId),
 }
 
 impl CommandMode {
@@ -440,6 +588,7 @@ impl CommandMode {
             CommandMode::NewTab => "newTab",
             CommandMode::Current => "current",
             CommandMode::Archive => "archive",
+            CommandMode::Split(_) => "split",
         }
     }
 }
@@ -551,6 +700,7 @@ fn session_snapshot(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space:
     let space_index = |id: SpaceId| space_indexes.get(&id).copied().unwrap_or(0);
     let page = |url: &str, title: &str, favicon: &str| session::SavedPage { url: url.into(), title: title.into(), favicon: favicon.into() };
     let (saved_profiles, next_profile) = profiles.to_saved();
+    let split_tabs = split.and_then(|s| Some((tab_index(s.left)?, tab_index(s.right)?)));
     session::Session {
         tabs: saved.into_iter().map(|t| session::SavedTab {
             page: page(saved_url(t), saved_title(t), &t.favicon),
@@ -571,7 +721,8 @@ fn session_snapshot(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space:
             collapsed_tab_groups: s.collapsed_tab_groups.clone(),
         }).collect(),
         space: space_index(space),
-        split: split.and_then(|s| Some((tab_index(s.left)?, tab_index(s.right)?))),
+        split: split_tabs,
+        split_ratio: split.filter(|_| split_tabs.is_some()).map(|s| s.ratio),
         profiles: saved_profiles,
         next_profile,
         ..Default::default()
@@ -729,6 +880,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         space: 0,
         next_space_id: 1,
         split: None,
+        split_drag: None,
         closed: Vec::new(),
         library,
         library_saved_at: Instant::now(),
@@ -1048,6 +1200,7 @@ struct Space {
 struct Split {
     left: TabId,
     right: TabId,
+    ratio: u16,
 }
 
 impl Split {
@@ -1080,12 +1233,29 @@ fn frame_signal_script(nonce: u32) -> String {
 #[derive(Clone, Copy)]
 struct Slide {
     start: Instant,
+    duration: Duration,
     showing: bool,
+    from_hidden: f32,
 }
 
 impl Slide {
-    fn duration(&self) -> Duration {
-        if self.showing { SLIDE_SHOW } else { SLIDE_HIDE }
+    fn toward(now: Instant, showing: bool, previous: Option<Self>) -> Self {
+        let target = if showing { 0.0 } else { 1.0 };
+        let from_hidden = previous.map_or(1.0 - target, |slide| slide.hidden_fraction(now));
+        let full_duration = if showing { SLIDE_SHOW } else { SLIDE_HIDE };
+        // Cover a shorter distance in less time when the user reverses the slide.
+        let duration = full_duration.mul_f32((target - from_hidden).abs());
+        Self { start: now, duration, showing, from_hidden }
+    }
+
+    fn hidden_fraction(&self, now: Instant) -> f32 {
+        let target = if self.showing { 0.0 } else { 1.0 };
+        let elapsed = now.duration_since(self.start);
+        if elapsed >= self.duration {
+            return target;
+        }
+        let t = elapsed.as_secs_f32() / self.duration.as_secs_f32();
+        target + (self.from_hidden - target) * (1.0 - t).powi(3) // ease-out cubic
     }
 }
 
@@ -1129,6 +1299,7 @@ pub struct Browser {
     space: SpaceId,
     next_space_id: SpaceId,
     split: Option<Split>,
+    split_drag: Option<SplitDrag>,
     /// URLs of tabs closed by hand, for Ctrl+Shift+T.
     closed: Vec<String>,
     library: Library,
@@ -1249,8 +1420,9 @@ impl Browser {
                 self.send_settings();
             }
             Event::Download(d) => {
-                self.library.record_download(d.id, d.path.clone(), d.bytes, d.state.clone(), now_secs());
-                self.library_changed("downloads");
+                if self.library.record_download(d.id, d.path.clone(), d.bytes, d.state.clone(), now_secs()) {
+                    self.library_changed("downloads");
+                }
                 self.on_download(d);
             }
             Event::FolderPicked(path) => self.on_folder_picked(path),
@@ -1350,6 +1522,7 @@ impl Browser {
                 }
             }
             Event::Resize => self.on_resize(),
+            Event::SplitResize(action) => self.resize_split(action),
         }
     }
 
@@ -1544,6 +1717,11 @@ impl Browser {
                     self.split_with(id);
                 }
             }
+            "pickSplitTab" => {
+                if let Some(id) = id.filter(|&id| self.tab(id).is_some_and(|t| t.space == self.space && t.owner.is_none())) {
+                    self.open_command_bar(CommandMode::Split(id));
+                }
+            }
             "separate" => self.separate(),
             "toggleSplit" => self.run(Command::ToggleSplit),
             "clearToday" => self.clear_today(),
@@ -1608,8 +1786,11 @@ impl Browser {
             "toggleSidebar" => self.run(Command::ToggleSidebar),
             "sidebarWidth" => {
                 if let Some(w) = msg["width"].as_f64() {
-                    self.sidebar_width_dip = (w as i32).clamp(SIDEBAR_MIN_DIP, SIDEBAR_MAX_DIP);
-                    self.layout();
+                    let width = (w as i32).clamp(SIDEBAR_MIN_DIP, SIDEBAR_MAX_DIP);
+                    if width != self.sidebar_width_dip {
+                        self.sidebar_width_dip = width;
+                        self.layout();
+                    }
                 }
             }
             "minimize" => self.window_action(WindowAction::Minimize),
@@ -1682,7 +1863,12 @@ impl Browser {
                 }
                 return;
             }
-            "toggleSplit" => return self.run(Command::ToggleSplit),
+            "pickSplitTab" => {
+                if let Some(id) = self.pane_tab(pane).filter(|id| self.visible_tabs().contains(id)) {
+                    self.open_command_bar(CommandMode::Split(id));
+                }
+                return;
+            }
             "minimize" => return self.window_action(WindowAction::Minimize),
             "close" => return self.window_action(WindowAction::Close),
             "back" => Command::Back,
@@ -1750,8 +1936,6 @@ impl Browser {
                 "canBack": t.can_back,
                 "canForward": t.can_forward,
                 "newTab": t.url == NEW_TAB_URL || t.url.is_empty(),
-                // "Work · mail.google.com" (16).
-                "profile": self.profiles.badge(t.profile),
             })),
             "bookmarked": tab.is_some_and(|t| self.library.is_bookmarked(&t.url)),
             // The other card of a split on screen.
@@ -1786,7 +1970,13 @@ impl Browser {
             log(&format!("bad command bar message: {raw}"));
             return;
         };
-        match msg["cmd"].as_str().unwrap_or_default() {
+        let cmd = msg["cmd"].as_str().unwrap_or_default();
+        if matches!(self.command_mode, CommandMode::Split(_))
+            && !matches!(cmd, "ready" | "present" | "height" | "close" | "splitWith" | "separateSplit")
+        {
+            return;
+        }
+        match cmd {
             "ready" => {
                 self.command_ready = true;
                 self.voice_page_ready(crate::voice::Target::CommandBar);
@@ -1844,6 +2034,25 @@ impl Browser {
                 }
                 self.focus_content();
             }
+            "splitWith" | "separateSplit" => {
+                let CommandMode::Split(source) = self.command_mode else { return };
+                if !self.command_open || msg["source"].as_u64() != Some(u64::from(source)) {
+                    return;
+                }
+                self.close_command_bar(false);
+                if cmd == "separateSplit" {
+                    if self.split.is_some_and(|split| split.has(source)) && self.tab(source).is_some_and(|tab| tab.space == self.space) {
+                        self.activate(source);
+                        self.separate();
+                        return;
+                    }
+                } else if let Some(id) = msg["id"].as_u64().and_then(|id| TabId::try_from(id).ok())
+                    .filter(|&id| self.split_targets(source).iter().any(|tab| tab.id == id)) {
+                    self.split_tabs(source, id);
+                    return;
+                }
+                self.focus_content();
+            }
             "ask" => {
                 let text = msg["text"].as_str().unwrap_or_default().to_string();
                 self.close_command_bar(false);
@@ -1870,8 +2079,7 @@ impl Browser {
         }
     }
 
-    /// Ctrl+T (open the result in a new tab), Ctrl+L (edit the current address) or the
-    /// archive. The bar appears once its page answers "present".
+    /// Open the command bar, archive, or split picker. The bar appears after "present".
     fn open_command_bar(&mut self, mode: CommandMode) {
         if !self.command_ready {
             self.command_pending = Some(mode);
@@ -1881,6 +2089,26 @@ impl Browser {
             self.set_fullscreen(false);
         }
         let Some(view) = self.command.clone() else { return };
+        if let CommandMode::Split(source) = mode {
+            if self.tab(source).is_none_or(|tab| tab.space != self.space) {
+                return;
+            }
+            self.voice_gone(crate::voice::Target::CommandBar);
+            self.command_mode = mode;
+            self.place_command_bar();
+            let tabs: Vec<_> = self.split_targets(source).into_iter().map(|tab| {
+                let title = if tab.url == NEW_TAB_URL { "New tab" } else { tab.title.as_str() };
+                let url = if tab.url == NEW_TAB_URL { "" } else { tab.url.as_str() };
+                json!({ "id": tab.id, "title": title, "url": url, "favicon": tab.favicon })
+            }).collect();
+            view.post_json(&json!({
+                "type": "open", "mode": mode.name(), "active": source, "tabs": tabs,
+                "canSeparate": self.split.is_some_and(|split| split.has(source)),
+            }).to_string());
+            self.command_open = true;
+            self.host.set_timer(TIMER_PRESENT, PRESENT_TIMEOUT_MS);
+            return;
+        }
         let text = match self.active.and_then(|id| self.tab(id)) {
             Some(t) if mode == CommandMode::Current && t.url != NEW_TAB_URL => t.url.clone(),
             _ => String::new(),
@@ -1905,8 +2133,7 @@ impl Browser {
             "active": self.active,
             "tabs": tabs,
             "suggestions": self.suggestions(mode, if mode == CommandMode::Current { "" } else { &text }),
-            // "Open in profile: Work" (16) after the fixed actions.
-            "actions": tools::palette().into_iter().chain(self.profile_actions()).collect::<Vec<_>>(),
+            "actions": tools::palette(),
         });
         view.post_json(&message.to_string());
         self.command_open = true;
@@ -1972,14 +2199,9 @@ impl Browser {
     /// Where the command bar goes: centered over the page card. While closed it waits out of
     /// sight at the same size, still rendering.
     fn place_command_bar(&mut self) {
-        let card = self.content_rect();
-        let (cw, ch) = (card.width(), card.height());
-        let s = |v| self.host.scale(v);
-        let w = s(COMMAND_WIDTH_DIP).min(cw - s(40)).max(s(200));
-        let h = s(self.command_height_dip).min(ch - s(40)).max(s(COMMAND_MIN_HEIGHT_DIP));
-        let (x, y) = (card.left + (cw - w) / 2, card.top + (ch / 6).max(s(24)));
-        let bounds = Rect { left: 0, top: 0, right: w, bottom: s(COMMAND_MAX_HEIGHT_DIP) };
-        self.host.place_command_bar(Rect { left: x, top: y, right: x + w, bottom: y + h }, self.command_shown);
+        let split_picker = matches!(self.command_mode, CommandMode::Split(_));
+        let (frame, bounds) = command_bar_rects(self.content_rect(), self.command_height_dip, split_picker, |dip| self.host.scale(dip));
+        self.host.place_command_bar(frame, self.command_shown);
         if bounds != self.command_bounds {
             if let Some(c) = &self.command {
                 self.command_bounds = bounds;
@@ -2277,7 +2499,7 @@ impl Browser {
                 sp.collapsed_tab_groups = saved.collapsed_tab_groups.clone();
             }
         }
-        self.split = s.split.map(|(l, r)| Split { left: ids[l], right: ids[r] });
+        self.split = s.split.map(|(l, r)| Split { left: ids[l], right: ids[r], ratio: s.split_ratio.unwrap_or(SPLIT_EVEN_RATIO) });
         self.space = spaces[s.space];
         let order = self.space_order(self.space);
         let remembered = self.current_space().and_then(|sp| sp.active).filter(|id| order.contains(id));
@@ -2944,11 +3166,24 @@ impl Browser {
 
     // ---------------------------------------------------------------- split view
 
+    /// The other user tabs the source can split with, in sidebar order.
+    fn split_targets(&self, source: TabId) -> Vec<&Tab> {
+        let Some(tab) = self.tab(source).filter(|t| t.space == self.space) else { return Vec::new() };
+        let pair = self.split.filter(|split| split.has(source));
+        self.space_tabs(tab.space).into_iter().filter(|tab| {
+            tab.id != source && pair.is_none_or(|split| !split.has(tab.id))
+        }).collect()
+    }
+
     /// Show `other` beside the active tab.
     fn split_with(&mut self, other: TabId) {
         let Some(active) = self.active else { return };
-        let (Some(a), Some(o)) = (self.tab(active), self.tab(other)) else { return };
-        if other == active || a.space != o.space {
+        self.split_tabs(active, other);
+    }
+
+    fn split_tabs(&mut self, left: TabId, right: TabId) {
+        let (Some(a), Some(o)) = (self.tab(left), self.tab(right)) else { return };
+        if left == right || a.space != o.space {
             return;
         }
         let same_section = a.pin.is_some() == o.pin.is_some();
@@ -2959,16 +3194,17 @@ impl Browser {
         if let Some(old) = self.split.take() {
             self.place_in_pane(old.right);
         }
-        self.split = Some(Split { left: active, right: other });
+        self.split_drag = None;
+        self.split = Some(Split { left, right, ratio: SPLIT_EVEN_RATIO });
         // Keep the pair together in the sidebar.
-        if same_section && let Some(from) = self.tabs.iter().position(|t| t.id == other) {
+        if same_section && let Some(from) = self.tabs.iter().position(|t| t.id == right) {
             let tab = self.tabs.remove(from);
-            let at = self.tabs.iter().position(|t| t.id == active).map_or(self.tabs.len(), |i| i + 1);
+            let at = self.tabs.iter().position(|t| t.id == left).map_or(self.tabs.len(), |i| i + 1);
             self.tabs.insert(at, tab);
         }
-        self.place_in_pane(active);
-        self.place_in_pane(other);
-        self.sync_views(&before);
+        self.place_in_pane(left);
+        self.place_in_pane(right);
+        self.set_active(Some(left), &before);
         self.focus_content();
     }
 
@@ -3268,8 +3504,8 @@ impl Browser {
 
     // ---------------------------------------------------------------- window
 
-    fn sidebar_width(&self) -> i32 {
-        self.host.scale(self.sidebar_width_dip)
+    fn sidebar_width(&self, client_width: i32) -> i32 {
+        effective_sidebar_width(client_width, self.sidebar_width_dip, |dip| self.host.scale(dip))
     }
 
     /// Where the page card goes, in window client coordinates.
@@ -3278,9 +3514,8 @@ impl Browser {
         if self.fullscreen {
             return rc;
         }
-        let left = if self.sidebar_docked { self.sidebar_width() } else { self.host.scale(RAIL_DIP) };
-        // Below the strip along the top that resizes the window.
-        let top = self.host.scale(self.sidebar_top_dip());
+        let left = if self.sidebar_docked { self.sidebar_width(rc.width()) } else { self.host.scale(RAIL_DIP).min(rc.width()) };
+        let top = self.sidebar_top(rc.height());
         Rect { left, top, right: rc.right, bottom: rc.bottom }
     }
 
@@ -3288,21 +3523,50 @@ impl Browser {
     /// is on screen; in full screen only the active side shows, filling it.
     fn pane_rects(&self) -> [Rect; 2] {
         let full = self.content_rect();
-        let Some(active) = self.active.filter(|_| self.split_shown().is_some()) else {
+        let Some(split) = self.split_shown() else {
             return [full, Rect::default()];
         };
         if self.fullscreen {
             let mut rects = [Rect::default(); 2];
-            rects[self.pane_index(active)] = full;
+            rects[usize::from(self.active == Some(split.right))] = full;
             return rects;
         }
-        // Side by side, split by a hairline.
-        let divider = self.host.scale(SPLIT_DIVIDER_DIP).max(1);
-        let left_width = (full.width() - divider) / 2;
-        [
-            Rect { right: full.left + left_width, ..full },
-            Rect { left: full.left + left_width + divider, ..full },
-        ]
+        self.split_card_rects(full, split.ratio)
+    }
+
+    fn split_card_rects(&self, full: Rect, ratio: u16) -> [Rect; 2] {
+        split_rects(full, self.host.scale(SPLIT_DIVIDER_DIP), self.host.scale(SPLIT_MIN_PANE_DIP), ratio)
+    }
+
+    fn split_geometry(&self, rects: [Rect; 2]) -> Option<SplitGeometry> {
+        let line = split_divider(rects).filter(|_| !self.minimized)?;
+        let full = Rect { right: rects[1].right, ..rects[0] };
+        Some(SplitGeometry { full, line, minimum: self.host.scale(SPLIT_MIN_PANE_DIP), ratio: self.split_shown()?.ratio })
+    }
+
+    fn resize_split(&mut self, action: SplitResize) {
+        let Some(geometry) = self.split_geometry(self.pane_rects()) else {
+            self.split_drag = None;
+            return;
+        };
+        match split_resize_change(&mut self.split_drag, geometry, action, platform::LIVE_SPLIT_RESIZE) {
+            Some(SplitResizeChange::Divider(line)) => self.host.move_split_divider(line),
+            Some(SplitResizeChange::Ratio(ratio)) => {
+                if let Some(split) = &mut self.split {
+                    split.ratio = ratio;
+                    let right = split.right;
+                    self.layout();
+                    // The right card's origin moved. Keep its webview popups and IME positioned.
+                    if let Some(view) = &self.toolbars[1] {
+                        view.notify_parent_moved();
+                    }
+                    if let Some(view) = self.tab(right).and_then(|tab| tab.view.as_ref()) {
+                        view.notify_parent_moved();
+                    }
+                }
+            }
+            None => {}
+        }
     }
 
     /// The card the agent panel and the window buttons are in: the split's second card when one
@@ -3340,7 +3604,7 @@ impl Browser {
             b.right -= self.agent_panel_width();
         }
         if self.hide_pending.is_some() && self.sidebar_docked && !self.fullscreen && self.split_shown().is_none() {
-            b.right += self.sidebar_width() - self.host.scale(RAIL_DIP);
+            b.right += r.left - self.host.scale(RAIL_DIP).min(r.right);
         }
         b
     }
@@ -3387,28 +3651,23 @@ impl Browser {
     /// just off the left edge, still rendering, so it can slide back without a blank frame.
     fn sidebar_rect(&self) -> Rect {
         let rc = self.host.client_rect();
-        let w = self.sidebar_width();
-        // Leaves a thin strip at the top so the window can be resized from there.
-        let top = self.host.scale(self.sidebar_top_dip());
-        let x = if self.fullscreen { -w } else { self.sidebar_x() };
+        let w = self.sidebar_width(rc.width());
+        let top = self.sidebar_top(rc.height());
+        let x = if self.fullscreen { -w } else { self.sidebar_x(w) };
         Rect { left: x, top, right: x + w, bottom: rc.bottom }
     }
 
     /// The thin strip above the sidebar left for resizing the window (none when it can't be).
-    fn sidebar_top_dip(&self) -> i32 {
-        if self.maximized || self.fullscreen { 0 } else { platform::TOP_RESIZE_DIP }
+    fn sidebar_top(&self, client_height: i32) -> i32 {
+        if self.maximized || self.fullscreen { 0 } else { self.host.scale(platform::TOP_RESIZE_DIP).min(client_height) }
     }
 
     /// Horizontal offset of the sidebar: 0 when out, -width when hidden, and in between while sliding.
-    fn sidebar_x(&self) -> i32 {
-        let w = self.sidebar_width() as f32;
+    fn sidebar_x(&self, width: i32) -> i32 {
         let Some(slide) = self.slide else {
-            return if self.sidebar_docked || self.peek { 0 } else { -(w as i32) };
+            return if self.sidebar_docked || self.peek { 0 } else { -width };
         };
-        let t = (slide.start.elapsed().as_secs_f32() / slide.duration().as_secs_f32()).min(1.0);
-        let eased = 1.0 - (1.0 - t).powi(3); // ease-out cubic
-        let hidden_fraction = if slide.showing { 1.0 - eased } else { eased };
-        -(w * hidden_fraction).round() as i32
+        -(width as f32 * slide.hidden_fraction(Instant::now())).round() as i32
     }
 
     /// Change where the sidebar is, sliding it if it has to come in or go out.
@@ -3424,20 +3683,13 @@ impl Browser {
         self.peek_left_at = None;
         if out != was_out {
             // Reversing mid-slide continues from where it is.
-            let start = match self.slide {
-                Some(s) => {
-                    let done = (s.start.elapsed().as_secs_f32() / s.duration().as_secs_f32()).min(1.0);
-                    let next = Slide { start: Instant::now(), showing: out };
-                    Instant::now() - next.duration().mul_f32(1.0 - done)
-                }
-                None => Instant::now(),
-            };
+            let slide = Slide::toward(Instant::now(), out, self.slide);
             // A slide already under way keeps its own chain of frames going; starting a second
             // would move the sidebar twice per screen refresh, and wait for each.
             if self.slide.is_none() {
                 self.host.request_animate();
             }
-            self.slide = Some(Slide { start, showing: out });
+            self.slide = Some(slide);
         }
         self.layout();
         self.ui_dirty = true;
@@ -3449,7 +3701,7 @@ impl Browser {
     /// One frame of the slide, paced by the screen so it moves on every refresh.
     pub fn animate(&mut self) {
         let Some(slide) = self.slide else { return };
-        if slide.start.elapsed() >= slide.duration() || self.minimized {
+        if slide.start.elapsed() >= slide.duration || self.minimized {
             self.slide = None;
             self.layout();
             self.ui_dirty = true;
@@ -3463,6 +3715,11 @@ impl Browser {
 
     fn layout(&mut self) {
         let rects = self.pane_rects();
+        let geometry = self.split_geometry(rects);
+        if self.split_drag.is_some_and(|drag| !geometry.is_some_and(|geometry| drag.fits(geometry))) {
+            self.split_drag = None;
+        }
+        let divider = geometry.map(|geometry| self.split_drag.and_then(|drag| drag.preview).unwrap_or(geometry.line));
         // Outgoing tabs held on screen only cover the incoming ones while nothing moves.
         if self.swap_pending.is_some() && (self.minimized || rects != self.retiring_rects) {
             self.finish_swap();
@@ -3495,7 +3752,7 @@ impl Browser {
                 self.host.shape_pane(i, r.width(), r.height(), radius, rounded_corners(i, split, self.fullscreen));
             }
         }
-        self.host.move_panes(rects, split_pane_change, sidebar);
+        self.host.move_panes(rects, split_pane_change, divider, sidebar);
         self.place_agent();
         let size = (sidebar.width(), sidebar.height());
         if size != self.sidebar_size {
@@ -3513,11 +3770,9 @@ impl Browser {
     fn place_toolbars(&mut self, rects: &[Rect; 2]) {
         let height = self.host.scale(TOOLBAR_HEIGHT_DIP);
         let top = if self.fullscreen { -height } else { 0 };
-        let full = self.content_rect().width();
-        let divider = self.host.scale(SPLIT_DIVIDER_DIP).max(1);
-        let split_width = full - divider - (full - divider) / 2;
+        let split_rects = self.split_card_rects(self.content_rect(), self.split.map_or(SPLIT_EVEN_RATIO, |split| split.ratio));
         for (pane, r) in rects.iter().enumerate() {
-            let width = if r.right > r.left { r.width() } else { split_width };
+            let width = if r.right > r.left { r.width() } else { split_rects[pane].width() };
             let b = Rect { left: 0, top, right: width.max(0), bottom: top + height };
             if b != self.toolbar_bounds[pane]
                 && let Some(v) = &self.toolbars[pane]
@@ -3581,7 +3836,7 @@ impl Browser {
         let rc = self.host.client_rect();
         let slack = self.host.scale(6);
         if self.peek {
-            let over_sidebar = x >= -slack && x < self.sidebar_width() + slack && y >= -slack && y < rc.bottom + slack;
+            let over_sidebar = x >= -slack && x < self.sidebar_width(rc.width()) + slack && y >= -slack && y < rc.bottom + slack;
             // Keep it out while a button is held (dragging a tab, resizing the sidebar).
             let button_down = self.host.left_button_down();
             if over_sidebar || button_down || self.command_open {
@@ -3909,8 +4164,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        Rect, Space, Split, Tab, TabId, TabViewId, agent_run::AGENT_TAB_LINGER, expired_agent_tabs, forget_profile, idle_tabs,
-        park_changes, parse_rgb, profiles::Profiles, rounded_corners, saved_tabs, session_value, sidebar_order_matches, suspendable,
+        Rect, SPLIT_DIVIDER_DIP, SPLIT_DIVIDER_HIT_DIP, SPLIT_EVEN_RATIO, Space, Split, SplitGeometry, SplitResize, SplitResizeChange,
+        Tab, TabId, TabViewId, agent_run::AGENT_TAB_LINGER, command_bar_rects, effective_sidebar_width, expired_agent_tabs, forget_profile,
+        idle_tabs, park_changes, parse_rgb, profiles::Profiles, rounded_corners, saved_tabs, session_value, sidebar_order_matches,
+        split_divider, split_hit_rect, split_rects, split_resize_change, suspendable,
     };
     use crate::session;
 
@@ -3925,6 +4182,150 @@ mod tests {
                 t
             })
             .collect()
+    }
+
+    #[test]
+    fn split_divider_tracks_pane_sizes_and_leaves_room_in_narrow_windows() {
+        let full = Rect { left: 250, top: 4, right: 1254, bottom: 700 };
+        let [left, right] = split_rects(full, SPLIT_DIVIDER_DIP, 200, 6500);
+        assert_eq!((left.width(), right.width()), (650, 350));
+        let line = split_divider([left, right]).unwrap();
+        assert_eq!(line, Rect { left: 900, right: 904, ..full });
+        assert_eq!(split_hit_rect(line, SPLIT_DIVIDER_HIT_DIP), Rect { left: 898, right: 906, ..full });
+
+        let [left, right] = split_rects(full, SPLIT_DIVIDER_DIP, 200, 9900);
+        assert_eq!((left.width(), right.width()), (800, 200));
+
+        let narrow = Rect { right: 434, ..full };
+        let [left, right] = split_rects(narrow, SPLIT_DIVIDER_DIP, 200, 1000);
+        assert_eq!((left.width(), right.width()), (60, 120));
+        assert!(split_divider([left, right]).is_some());
+        assert_eq!(split_divider([full, Rect::default()]), None);
+    }
+
+    fn split_geometry(ratio: u16) -> SplitGeometry {
+        let full = Rect { left: 250, top: 4, right: 1254, bottom: 700 };
+        let minimum = 200;
+        let line = split_divider(split_rects(full, SPLIT_DIVIDER_DIP, minimum, ratio)).unwrap();
+        SplitGeometry { full, line, minimum, ratio }
+    }
+
+    #[test]
+    fn windows_split_drag_previews_only_and_commits_the_release_position() {
+        let geometry = split_geometry(SPLIT_EVEN_RATIO);
+        let mut drag = None;
+        let mut resize = |action| split_resize_change(&mut drag, geometry, action, false);
+        // Start inside the wider hit target, just outside the painted line.
+        assert_eq!(resize(SplitResize::Start(748)), None);
+        for (x, left) in [(788, 790), (848, 850), (1200, 1050)] {
+            let line = Rect { left, right: left + 4, ..geometry.line };
+            assert_eq!(resize(SplitResize::Drag(x)), Some(SplitResizeChange::Divider(line)));
+            assert_eq!(resize(SplitResize::Drag(x)), None);
+        }
+        assert_eq!(resize(SplitResize::Finish(948)), Some(SplitResizeChange::Ratio(7000)));
+        assert_eq!(resize(SplitResize::Cancel), None);
+        assert_eq!(resize(SplitResize::Drag(1000)), None);
+    }
+
+    #[test]
+    fn cancel_and_return_to_start_restore_the_line_and_preserve_the_saved_ratio() {
+        let geometry = split_geometry(9900);
+        let mut drag = None;
+        let mut resize = |action| split_resize_change(&mut drag, geometry, action, false);
+        for end in [SplitResize::Cancel, SplitResize::Finish(1051)] {
+            assert_eq!(resize(SplitResize::Start(1051)), None);
+            assert!(matches!(resize(SplitResize::Drag(901)), Some(SplitResizeChange::Divider(_))));
+            assert_eq!(resize(end), Some(SplitResizeChange::Divider(geometry.line)));
+        }
+        assert_eq!(resize(SplitResize::Finish(900)), None);
+        assert_eq!(resize(SplitResize::Reset), Some(SplitResizeChange::Ratio(SPLIT_EVEN_RATIO)));
+    }
+
+    #[test]
+    fn live_split_drag_commits_as_it_moves() {
+        let mut drag = None;
+        assert_eq!(split_resize_change(&mut drag, split_geometry(5000), SplitResize::Start(750), true), None);
+        assert_eq!(split_resize_change(&mut drag, split_geometry(5000), SplitResize::Drag(850), true), Some(SplitResizeChange::Ratio(6000)));
+        assert_eq!(split_resize_change(&mut drag, split_geometry(6000), SplitResize::Finish(950), true), Some(SplitResizeChange::Ratio(7000)));
+        assert!(drag.is_none());
+    }
+
+    #[test]
+    fn changing_the_window_geometry_discards_a_pending_split_drag() {
+        let geometry = split_geometry(5000);
+        let mut drag = None;
+        split_resize_change(&mut drag, geometry, SplitResize::Start(750), false);
+        split_resize_change(&mut drag, geometry, SplitResize::Drag(850), false);
+
+        let full = Rect { right: 1054, ..geometry.full };
+        let line = split_divider(split_rects(full, SPLIT_DIVIDER_DIP, geometry.minimum, geometry.ratio)).unwrap();
+        let resized = SplitGeometry { full, line, ..geometry };
+        assert_eq!(split_resize_change(&mut drag, resized, SplitResize::Finish(850), false), Some(SplitResizeChange::Divider(line)));
+        assert!(drag.is_none());
+    }
+
+    #[test]
+    fn docked_sidebar_leaves_room_for_split_cards_and_recovers_its_preferred_width() {
+        let preferred_dip = 420;
+        for dpi in [96, 120, 144] {
+            let scale = |dip| dip * dpi / 96;
+            let client_width = scale(480);
+            let width = effective_sidebar_width(client_width, preferred_dip, scale);
+            assert_eq!(width, scale(200));
+            let content = Rect { left: width, top: scale(4), right: client_width, bottom: scale(320) };
+            let divider = scale(SPLIT_DIVIDER_DIP);
+            let [left, right] = split_rects(content, divider, scale(200), SPLIT_EVEN_RATIO);
+            assert_eq!(left.width() + right.width(), scale(280) - divider);
+            assert!(left.width().abs_diff(right.width()) <= 1);
+            assert_eq!(effective_sidebar_width(scale(600), preferred_dip, scale), scale(320));
+            assert_eq!(effective_sidebar_width(scale(700), preferred_dip, scale), scale(preferred_dip));
+            assert_eq!(effective_sidebar_width(scale(220), preferred_dip, scale), scale(110));
+        }
+    }
+
+    #[test]
+    fn command_popup_fits_narrow_and_short_content_in_both_modes() {
+        let docked = Rect { left: 200, top: 4, right: 480, bottom: 320 };
+        let cramped = Rect { left: 420, top: 4, right: 480, bottom: 80 };
+        let tiny = Rect { right: 421, bottom: 5, ..cramped };
+        for split_picker in [false, true] {
+            for (card, width) in [(docked, 240), (cramped, 60), (tiny, 1), (Rect::default(), 0)] {
+                let (frame, webview) = command_bar_rects(card, 520, split_picker, |dip| dip);
+                assert_eq!(frame.width(), width);
+                assert_eq!(frame.left, card.left + (card.width() - width) / 2);
+                assert!(frame.right <= card.right);
+                assert!(frame.top >= card.top && frame.bottom <= card.bottom);
+                assert!(frame.height() >= 58.min(card.height()));
+                assert_eq!(webview.width(), width);
+                assert!(webview.height() >= frame.height());
+            }
+        }
+    }
+
+    #[test]
+    fn command_popup_keeps_its_size_and_position_in_a_full_size_window() {
+        let card = Rect { left: 420, top: 4, right: 1280, bottom: 824 };
+        for split_picker in [false, true] {
+            let (frame, webview) = command_bar_rects(card, 300, split_picker, |dip| dip);
+            assert_eq!(frame, Rect { left: 510, top: 140, right: 1190, bottom: 440 });
+            assert_eq!(webview, Rect { left: 0, top: 0, right: 680, bottom: 520 });
+        }
+    }
+
+    #[test]
+    fn sidebar_slide_reverses_from_its_current_position() {
+        let start = Instant::now();
+        for showing in [true, false] {
+            let slide = super::Slide::toward(start, showing, None);
+            for elapsed in [Duration::ZERO, slide.duration / 4, slide.duration / 2, slide.duration] {
+                let turn = start + elapsed;
+                let prior = slide.hidden_fraction(turn);
+                let reversed = super::Slide::toward(turn, !showing, Some(slide));
+                assert!((reversed.hidden_fraction(turn) - prior).abs() < 0.0001, "showing={showing}, elapsed={elapsed:?}");
+                let end = reversed.hidden_fraction(turn + reversed.duration);
+                assert_eq!(end, if showing { 1.0 } else { 0.0 });
+            }
+        }
     }
 
     #[test]
@@ -4100,7 +4501,7 @@ mod tests {
         all[4].space = 2;
         // Space 1 opens new tabs in Work and was showing the temporary tab; space 2 in main.
         let spaces = vec![space(1, Some(2), Some(work)), space(2, Some(4), None)];
-        let v = session_value(&all, &spaces, Some(Split { left: 1, right: 3 }), 2, &p);
+        let v = session_value(&all, &spaces, Some(Split { left: 1, right: 3, ratio: 6500 }), 2, &p);
         let s = session::parse(&v.to_string()).unwrap();
         let got: Vec<(&str, Option<u32>, usize)> = s.tabs.iter().map(|t| (t.page.url.as_str(), t.profile, t.space)).collect();
         assert_eq!(
@@ -4115,6 +4516,7 @@ mod tests {
         );
         assert_eq!(s.spaces.iter().map(|sp| (sp.active, sp.profile)).collect::<Vec<_>>(), vec![(None, Some(work)), (Some(2), None)]);
         assert_eq!(s.split, Some((0, 1)));
+        assert_eq!(s.split_ratio, Some(6500));
         assert_eq!(s.space, 1);
         assert_eq!(s.profiles.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), vec!["Work", "Japan"]);
         // And back: the same profiles, and new ids still never clash.
