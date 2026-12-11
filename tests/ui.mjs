@@ -86,9 +86,12 @@ const browser = WEBKIT
   : await chromium.launch({ headless: true, executablePath: headlessShell() });
 console.log(`engine: ${WEBKIT ? "webkit" : "chromium"} ${browser.version()}`);
 const errors = [];
-const newPage = async (file, width, height, host = fakeHost) => {
+const setPlatform = (platform) => Object.defineProperty(Navigator.prototype, "platform", { get: () => platform });
+// Shared assertions exercise the Windows layout and shortcuts on both engines.
+const newPage = async (file, width, height, { host = fakeHost, platform = "Win32" } = {}) => {
   const page = await browser.newPage({ viewport: { width, height } });
   page.on("pageerror", (e) => errors.push(`${file}: ${e.message}`));
+  await page.addInitScript(setPlatform, platform);
   await page.addInitScript(host);
   await page.goto(UI + file);
   await page.evaluate(() => document.fonts.ready); // geometry with the real font (Inter)
@@ -1516,7 +1519,7 @@ await check("Settings groups appearance, updates, import and passwords in keyboa
   await clickMenu("Settings…");
   eq(await lastSent(ui, "openBrowserSettings"), { cmd: "openBrowserSettings" });
 
-  const settings = await newPage("settings.html", 460, 720, WEBKIT ? fakeSettingsIpc : fakeHost);
+  const settings = await newPage("settings.html", 460, 720, WEBKIT ? { host: fakeSettingsIpc, platform: "MacIntel" } : {});
   const category = (name) => settings.getByRole("tab", { name });
   const panel = (name) => settings.getByRole("tabpanel", { name });
   const focused = () => settings.evaluate(() => document.activeElement.id);
@@ -2126,13 +2129,8 @@ await check("Windows: our own window buttons and Ctrl shortcut hints", async () 
 });
 
 await check("macOS: the traffic lights instead of our window buttons, ⌘ shortcut hints", async () => {
-  const mac = await browser.newPage({ viewport: { width: 256, height: 800 } });
-  mac.on("pageerror", (e) => errors.push(`chrome.html (macOS): ${e.message}`));
-  await mac.addInitScript(() => Object.defineProperty(Navigator.prototype, "platform", { get: () => "MacIntel" }));
-  await mac.addInitScript(fakeHost);
-  await mac.goto(UI + "chrome.html");
-  await mac.evaluate((d) => window.__deliver(d), baseState);
-  await mac.evaluate(() => document.fonts.ready);
+  const mac = await newPage("chrome.html", 256, 800, { platform: "MacIntel" });
+  await deliver(mac, baseState);
   const get = (fn, arg) => mac.evaluate(fn, arg);
   eq(await get(() => document.body.classList.contains("mac")), true);
   eq(await get(() => document.querySelector("#new-tab kbd").textContent), "⌘T");
@@ -2166,12 +2164,8 @@ await check("macOS: the traffic lights instead of our window buttons, ⌘ shortc
 });
 
 await check("macOS: the card toolbar's hints use ⌘", async () => {
-  const mac = await browser.newPage({ viewport: { width: 1000, height: 30 } });
-  mac.on("pageerror", (e) => errors.push(`toolbar.html (macOS): ${e.message}`));
-  await mac.addInitScript(() => Object.defineProperty(Navigator.prototype, "platform", { get: () => "MacIntel" }));
-  await mac.addInitScript(fakeHost);
-  await mac.goto(UI + "toolbar.html");
-  await mac.evaluate((d) => window.__deliver(d), { ...toolbarState, tab: { ...toolbarState.tab, url: "https://t3.example/" } });
+  const mac = await newPage("toolbar.html", 1000, 30, { platform: "MacIntel" });
+  await deliver(mac, { ...toolbarState, tab: { ...toolbarState.tab, url: "https://t3.example/" } });
   const get = (fn) => mac.evaluate(fn);
   eq(await get(() => document.querySelector("#back").title), "Back (⌘[)");
   eq(await get(() => document.querySelector("#forward").title), "Forward (⌘])");
@@ -2187,12 +2181,8 @@ await check("macOS: the card toolbar's hints use ⌘", async () => {
 });
 
 await check("macOS: the command bar's key chips use ⌘ and ⌃", async () => {
-  const mac = await browser.newPage({ viewport: { width: 680, height: 640 } });
-  mac.on("pageerror", (e) => errors.push(`command.html (macOS): ${e.message}`));
-  await mac.addInitScript(() => Object.defineProperty(Navigator.prototype, "platform", { get: () => "MacIntel" }));
-  await mac.addInitScript(fakeHost);
-  await mac.goto(UI + "command.html");
-  await mac.evaluate((d) => window.__deliver(d), { type: "open", mode: "newTab", text: "", active: 1, tabs: [], suggestions: [], actions });
+  const mac = await newPage("command.html", 680, 640, { platform: "MacIntel" });
+  await deliver(mac, { type: "open", mode: "newTab", text: "", active: 1, tabs: [], suggestions: [], actions });
   eq(await mac.evaluate(() => [...document.querySelectorAll(".result")].map((r) => [...r.querySelectorAll(".keys kbd")].map((k) => k.textContent).join(""))), ["⌘J", "⌘\\", ""]);
   await mac.close();
 });
@@ -2202,6 +2192,7 @@ const macHost = readFileSync(new URL("../ui/mac-host.js", import.meta.url), "utf
 const macHostPage = async (file, width, height) => {
   const page = await browser.newPage({ viewport: { width, height } });
   page.on("pageerror", (e) => errors.push(`${file} (mac host): ${e.message}`));
+  await page.addInitScript(setPlatform, "MacIntel");
   await page.addInitScript(() => {
     window.__ipc = [];
     window.ipc = { postMessage: (m) => window.__ipc.push(m) };
@@ -4623,7 +4614,13 @@ await check("routines: the form (from Repeat… on a sent message, or New routin
   const v = (n) => page.evaluate((n) => document.querySelector(`#rform [name="${n}"]`).value, n);
   eq([await v("name"), await v("prompt"), await v("kind"), await v("at")], ["", "List unread email that needs a reply", "daily", "09:00"]);
   eq((await texts(page, "#rform h3"))[0], "New routine");
-  const save = async () => { await page.click("#rform button[type=submit]"); return (await sent(page)).filter((m) => m.cmd === "routineSave").pop(); };
+  const save = async () => {
+    const before = (await sent(page)).length;
+    await page.locator("#rsheet").evaluate((sheet) => Promise.all(sheet.getAnimations().map((animation) => animation.finished)));
+    await page.click("#rform button[type=submit]");
+    await page.waitForFunction((before) => window.__sent.slice(before).some((m) => m.cmd === "routineSave"), before, { timeout: 2000 });
+    return lastSent(page, "routineSave");
+  };
   let m = await save();
   eq(m, { cmd: "routineSave", draft: { name: "", prompt: "List unread email that needs a reply", schedule: { kind: "daily", at: "09:00" }, report: "changes", provider: "anthropic", model: "" } });
   eq(await shown(page, "#rsheet"), true, "open until the host says it's saved");
