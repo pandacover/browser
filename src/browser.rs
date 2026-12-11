@@ -98,6 +98,8 @@ const SPLIT_EVEN_RATIO: u16 = session::SPLIT_RATIO_SCALE / 2;
 const SIDEBAR_DEFAULT_DIP: i32 = 256;
 const SIDEBAR_MIN_DIP: i32 = 200;
 const SIDEBAR_MAX_DIP: i32 = 420;
+/// Space to reserve beside a docked sidebar so the page and split cards have room.
+const CONTENT_MIN_WIDTH_DIP: i32 = 280;
 const TIMER_SUSPEND: TimerId = 1;
 /// Watches the cursor while the hidden sidebar is slid out.
 const TIMER_PEEK: TimerId = 2;
@@ -134,6 +136,7 @@ const SLIDE_HIDE: Duration = Duration::from_millis(170);
 const PEEK_LINGER: Duration = Duration::from_millis(300);
 /// Command bar size, in device-independent pixels (the height follows its content).
 const COMMAND_WIDTH_DIP: i32 = 680;
+const COMMAND_MIN_WIDTH_DIP: i32 = 200;
 const COMMAND_MIN_HEIGHT_DIP: i32 = 58;
 /// The command bar's webview is always this tall, so a longer list of results never has to
 /// be laid out again while it shows; the window around it just reveals more of it.
@@ -253,6 +256,31 @@ impl Rect {
     pub fn height(&self) -> i32 {
         self.bottom - self.top
     }
+}
+
+fn effective_sidebar_width(client_width: i32, preferred_dip: i32, scale: impl Fn(i32) -> i32) -> i32 {
+    // Keep the sidebar usable when both minimum widths can't fit, while leaving at least half
+    // the client to the page in very small restored windows.
+    let sidebar_min = scale(SIDEBAR_MIN_DIP).min(client_width / 2);
+    let sidebar_limit = (client_width - scale(CONTENT_MIN_WIDTH_DIP)).max(sidebar_min);
+    scale(preferred_dip).min(sidebar_limit)
+}
+
+/// The popup frame in client coordinates and the webview bounds inside it.
+fn command_bar_rects(card: Rect, height_dip: i32, split_picker: bool, scale: impl Fn(i32) -> i32) -> (Rect, Rect) {
+    let (cw, ch) = (card.width(), card.height());
+    let w = (cw - scale(40)).clamp(scale(COMMAND_MIN_WIDTH_DIP), scale(COMMAND_WIDTH_DIP)).min(cw);
+    let top = (ch / 6).max(scale(24));
+    let min_height = scale(COMMAND_MIN_HEIGHT_DIP).min(ch);
+    let max_height = if split_picker {
+        (ch - top - scale(16)).clamp(min_height, scale(COMMAND_MAX_HEIGHT_DIP))
+    } else {
+        scale(COMMAND_MAX_HEIGHT_DIP)
+    };
+    let h = scale(height_dip).min(ch - scale(40)).clamp(min_height, max_height).min(ch);
+    let x = card.left + (cw - w) / 2;
+    let y = card.top + top.min(ch - h);
+    (Rect { left: x, top: y, right: x + w, bottom: y + h }, Rect { left: 0, top: 0, right: w, bottom: max_height })
 }
 
 /// Split pane widths can shrink on small windows while leaving room to drag the divider.
@@ -2171,20 +2199,9 @@ impl Browser {
     /// Where the command bar goes: centered over the page card. While closed it waits out of
     /// sight at the same size, still rendering.
     fn place_command_bar(&mut self) {
-        let card = self.content_rect();
-        let (cw, ch) = (card.width(), card.height());
-        let s = |v| self.host.scale(v);
-        let w = s(COMMAND_WIDTH_DIP).min(cw - s(40)).max(s(200));
-        let top = (ch / 6).max(s(24));
-        let max_height = if matches!(self.command_mode, CommandMode::Split(_)) {
-            (ch - top - s(16)).clamp(s(COMMAND_MIN_HEIGHT_DIP), s(COMMAND_MAX_HEIGHT_DIP))
-        } else {
-            s(COMMAND_MAX_HEIGHT_DIP)
-        };
-        let h = s(self.command_height_dip).min(ch - s(40)).clamp(s(COMMAND_MIN_HEIGHT_DIP), max_height);
-        let (x, y) = (card.left + (cw - w) / 2, card.top + top);
-        let bounds = Rect { left: 0, top: 0, right: w, bottom: max_height };
-        self.host.place_command_bar(Rect { left: x, top: y, right: x + w, bottom: y + h }, self.command_shown);
+        let split_picker = matches!(self.command_mode, CommandMode::Split(_));
+        let (frame, bounds) = command_bar_rects(self.content_rect(), self.command_height_dip, split_picker, |dip| self.host.scale(dip));
+        self.host.place_command_bar(frame, self.command_shown);
         if bounds != self.command_bounds {
             if let Some(c) = &self.command {
                 self.command_bounds = bounds;
@@ -3487,8 +3504,8 @@ impl Browser {
 
     // ---------------------------------------------------------------- window
 
-    fn sidebar_width(&self) -> i32 {
-        self.host.scale(self.sidebar_width_dip)
+    fn sidebar_width(&self, client_width: i32) -> i32 {
+        effective_sidebar_width(client_width, self.sidebar_width_dip, |dip| self.host.scale(dip))
     }
 
     /// Where the page card goes, in window client coordinates.
@@ -3497,9 +3514,8 @@ impl Browser {
         if self.fullscreen {
             return rc;
         }
-        let left = if self.sidebar_docked { self.sidebar_width() } else { self.host.scale(RAIL_DIP) };
-        // Below the strip along the top that resizes the window.
-        let top = self.host.scale(self.sidebar_top_dip());
+        let left = if self.sidebar_docked { self.sidebar_width(rc.width()) } else { self.host.scale(RAIL_DIP).min(rc.width()) };
+        let top = self.sidebar_top(rc.height());
         Rect { left, top, right: rc.right, bottom: rc.bottom }
     }
 
@@ -3588,7 +3604,7 @@ impl Browser {
             b.right -= self.agent_panel_width();
         }
         if self.hide_pending.is_some() && self.sidebar_docked && !self.fullscreen && self.split_shown().is_none() {
-            b.right += self.sidebar_width() - self.host.scale(RAIL_DIP);
+            b.right += r.left - self.host.scale(RAIL_DIP).min(r.right);
         }
         b
     }
@@ -3635,25 +3651,23 @@ impl Browser {
     /// just off the left edge, still rendering, so it can slide back without a blank frame.
     fn sidebar_rect(&self) -> Rect {
         let rc = self.host.client_rect();
-        let w = self.sidebar_width();
-        // Leaves a thin strip at the top so the window can be resized from there.
-        let top = self.host.scale(self.sidebar_top_dip());
-        let x = if self.fullscreen { -w } else { self.sidebar_x() };
+        let w = self.sidebar_width(rc.width());
+        let top = self.sidebar_top(rc.height());
+        let x = if self.fullscreen { -w } else { self.sidebar_x(w) };
         Rect { left: x, top, right: x + w, bottom: rc.bottom }
     }
 
     /// The thin strip above the sidebar left for resizing the window (none when it can't be).
-    fn sidebar_top_dip(&self) -> i32 {
-        if self.maximized || self.fullscreen { 0 } else { platform::TOP_RESIZE_DIP }
+    fn sidebar_top(&self, client_height: i32) -> i32 {
+        if self.maximized || self.fullscreen { 0 } else { self.host.scale(platform::TOP_RESIZE_DIP).min(client_height) }
     }
 
     /// Horizontal offset of the sidebar: 0 when out, -width when hidden, and in between while sliding.
-    fn sidebar_x(&self) -> i32 {
-        let w = self.sidebar_width() as f32;
+    fn sidebar_x(&self, width: i32) -> i32 {
         let Some(slide) = self.slide else {
-            return if self.sidebar_docked || self.peek { 0 } else { -(w as i32) };
+            return if self.sidebar_docked || self.peek { 0 } else { -width };
         };
-        -(w * slide.hidden_fraction(Instant::now())).round() as i32
+        -(width as f32 * slide.hidden_fraction(Instant::now())).round() as i32
     }
 
     /// Change where the sidebar is, sliding it if it has to come in or go out.
@@ -3822,7 +3836,7 @@ impl Browser {
         let rc = self.host.client_rect();
         let slack = self.host.scale(6);
         if self.peek {
-            let over_sidebar = x >= -slack && x < self.sidebar_width() + slack && y >= -slack && y < rc.bottom + slack;
+            let over_sidebar = x >= -slack && x < self.sidebar_width(rc.width()) + slack && y >= -slack && y < rc.bottom + slack;
             // Keep it out while a button is held (dragging a tab, resizing the sidebar).
             let button_down = self.host.left_button_down();
             if over_sidebar || button_down || self.command_open {
@@ -4151,9 +4165,9 @@ mod tests {
 
     use super::{
         Rect, SPLIT_DIVIDER_DIP, SPLIT_DIVIDER_HIT_DIP, SPLIT_EVEN_RATIO, Space, Split, SplitGeometry, SplitResize, SplitResizeChange,
-        Tab, TabId, TabViewId, agent_run::AGENT_TAB_LINGER, expired_agent_tabs, forget_profile, idle_tabs, park_changes, parse_rgb,
-        profiles::Profiles, rounded_corners, saved_tabs, session_value, sidebar_order_matches, split_divider, split_hit_rect,
-        split_rects, split_resize_change, suspendable,
+        Tab, TabId, TabViewId, agent_run::AGENT_TAB_LINGER, command_bar_rects, effective_sidebar_width, expired_agent_tabs, forget_profile,
+        idle_tabs, park_changes, parse_rgb, profiles::Profiles, rounded_corners, saved_tabs, session_value, sidebar_order_matches,
+        split_divider, split_hit_rect, split_rects, split_resize_change, suspendable,
     };
     use crate::session;
 
@@ -4248,6 +4262,54 @@ mod tests {
         let resized = SplitGeometry { full, line, ..geometry };
         assert_eq!(split_resize_change(&mut drag, resized, SplitResize::Finish(850), false), Some(SplitResizeChange::Divider(line)));
         assert!(drag.is_none());
+    }
+
+    #[test]
+    fn docked_sidebar_leaves_room_for_split_cards_and_recovers_its_preferred_width() {
+        let preferred_dip = 420;
+        for dpi in [96, 120, 144] {
+            let scale = |dip| dip * dpi / 96;
+            let client_width = scale(480);
+            let width = effective_sidebar_width(client_width, preferred_dip, scale);
+            assert_eq!(width, scale(200));
+            let content = Rect { left: width, top: scale(4), right: client_width, bottom: scale(320) };
+            let divider = scale(SPLIT_DIVIDER_DIP);
+            let [left, right] = split_rects(content, divider, scale(200), SPLIT_EVEN_RATIO);
+            assert_eq!(left.width() + right.width(), scale(280) - divider);
+            assert!(left.width().abs_diff(right.width()) <= 1);
+            assert_eq!(effective_sidebar_width(scale(600), preferred_dip, scale), scale(320));
+            assert_eq!(effective_sidebar_width(scale(700), preferred_dip, scale), scale(preferred_dip));
+            assert_eq!(effective_sidebar_width(scale(220), preferred_dip, scale), scale(110));
+        }
+    }
+
+    #[test]
+    fn command_popup_fits_narrow_and_short_content_in_both_modes() {
+        let docked = Rect { left: 200, top: 4, right: 480, bottom: 320 };
+        let cramped = Rect { left: 420, top: 4, right: 480, bottom: 80 };
+        let tiny = Rect { right: 421, bottom: 5, ..cramped };
+        for split_picker in [false, true] {
+            for (card, width) in [(docked, 240), (cramped, 60), (tiny, 1), (Rect::default(), 0)] {
+                let (frame, webview) = command_bar_rects(card, 520, split_picker, |dip| dip);
+                assert_eq!(frame.width(), width);
+                assert_eq!(frame.left, card.left + (card.width() - width) / 2);
+                assert!(frame.right <= card.right);
+                assert!(frame.top >= card.top && frame.bottom <= card.bottom);
+                assert!(frame.height() >= 58.min(card.height()));
+                assert_eq!(webview.width(), width);
+                assert!(webview.height() >= frame.height());
+            }
+        }
+    }
+
+    #[test]
+    fn command_popup_keeps_its_size_and_position_in_a_full_size_window() {
+        let card = Rect { left: 420, top: 4, right: 1280, bottom: 824 };
+        for split_picker in [false, true] {
+            let (frame, webview) = command_bar_rects(card, 300, split_picker, |dip| dip);
+            assert_eq!(frame, Rect { left: 510, top: 140, right: 1190, bottom: 440 });
+            assert_eq!(webview, Rect { left: 0, top: 0, right: 680, bottom: 520 });
+        }
     }
 
     #[test]
