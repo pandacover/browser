@@ -966,21 +966,39 @@ spaceRename.addEventListener("blur", () => endRename(true));
 // ------------------------------------------------------------------ sidebar resizing
 
 const handle = $("#resize-handle");
+let sidebarResize = null;
 handle.addEventListener("pointerdown", (e) => {
-  if (e.button !== 0) return;
+  if (e.button !== 0 || sidebarResize) return;
   handle.setPointerCapture(e.pointerId);
-  let pending = false;
-  const move = (ev) => {
-    if (pending) return;
-    pending = true;
-    requestAnimationFrame(() => {
-      pending = false;
-      send("sidebarWidth", { width: ev.clientX });
-    });
-  };
-  handle.addEventListener("pointermove", move);
-  handle.addEventListener("pointerup", () => handle.removeEventListener("pointermove", move), { once: true });
+  sidebarResize = { pointerId: e.pointerId, width: e.clientX, sentWidth: e.clientX, frame: null };
 });
+handle.addEventListener("pointermove", (e) => {
+  const drag = sidebarResize;
+  if (drag?.pointerId !== e.pointerId) return;
+  drag.width = e.clientX;
+  if (drag.frame !== null) return;
+  drag.frame = requestAnimationFrame(() => {
+    drag.frame = null;
+    if (drag.width === drag.sentWidth) return;
+    drag.sentWidth = drag.width;
+    send("sidebarWidth", { width: drag.width });
+  });
+});
+
+function endSidebarResize(e) {
+  const drag = sidebarResize;
+  if (drag?.pointerId !== e.pointerId) return;
+  if (drag.frame !== null) cancelAnimationFrame(drag.frame);
+  sidebarResize = null;
+  return drag;
+}
+
+handle.addEventListener("pointerup", (e) => {
+  const drag = endSidebarResize(e);
+  if (drag && e.clientX !== drag.sentWidth) send("sidebarWidth", { width: e.clientX });
+});
+handle.addEventListener("pointercancel", endSidebarResize);
+handle.addEventListener("lostpointercapture", endSidebarResize);
 
 // ------------------------------------------------------------------ buttons
 

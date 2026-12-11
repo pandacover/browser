@@ -435,6 +435,57 @@ const clickMenu = (label, page = ui) => page.evaluate((l) => [...document.queryS
 
 await check("sidebar says ready", async () => eq((await sent(ui))[0].cmd, "ready"));
 
+await check("sidebar resizing uses the latest pointer position and stops when capture ends", async () => {
+  const widths = await ui.evaluate(() => {
+    const handle = document.querySelector("#resize-handle");
+    const start = window.__sent.length;
+    const requestFrame = window.requestAnimationFrame;
+    const cancelFrame = window.cancelAnimationFrame;
+    const frames = new Map();
+    let nextFrame = 0;
+    window.requestAnimationFrame = (callback) => { frames.set(++nextFrame, callback); return nextFrame; };
+    window.cancelAnimationFrame = (id) => frames.delete(id);
+    handle.setPointerCapture = () => {}; // Synthetic pointer events cannot take native capture.
+    const pointer = (type, clientX, pointerId = 1) => handle.dispatchEvent(new PointerEvent(type, { pointerId, clientX }));
+    const frame = () => {
+      const callbacks = [...frames.values()];
+      frames.clear();
+      for (const callback of callbacks) callback();
+    };
+    try {
+      pointer("pointerdown", 254);
+      pointer("pointermove", 270);
+      pointer("pointermove", 290);
+      pointer("pointermove", 390, 2);
+      frame();
+      pointer("pointermove", 310);
+      pointer("pointerup", 330);
+      frame();
+
+      for (const end of ["pointercancel", "lostpointercapture"]) {
+        pointer("pointerdown", 330);
+        pointer("pointermove", 350);
+        pointer(end, 350);
+        pointer("pointermove", 360);
+        frame();
+      }
+      pointer("pointerdown", 330);
+      pointer("pointerup", 330);
+      frame();
+      pointer("pointerdown", 330);
+      pointer("pointermove", 340);
+      frame();
+      pointer("pointerup", 340);
+      return window.__sent.slice(start).filter((m) => m.cmd === "sidebarWidth").map((m) => m.width);
+    } finally {
+      delete handle.setPointerCapture;
+      window.requestAnimationFrame = requestFrame;
+      window.cancelAnimationFrame = cancelFrame;
+    }
+  });
+  eq(widths, [290, 330, 340]);
+});
+
 await check("pinned tabs sit above the today line, today tabs below", async () => {
   await deliver(ui, baseState);
   eq(await order(), ["1", "2", "today", "3", "4", "5"]);

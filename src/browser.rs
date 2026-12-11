@@ -1115,12 +1115,29 @@ fn frame_signal_script(nonce: u32) -> String {
 #[derive(Clone, Copy)]
 struct Slide {
     start: Instant,
+    duration: Duration,
     showing: bool,
+    from_hidden: f32,
 }
 
 impl Slide {
-    fn duration(&self) -> Duration {
-        if self.showing { SLIDE_SHOW } else { SLIDE_HIDE }
+    fn toward(now: Instant, showing: bool, previous: Option<Self>) -> Self {
+        let target = if showing { 0.0 } else { 1.0 };
+        let from_hidden = previous.map_or(1.0 - target, |slide| slide.hidden_fraction(now));
+        let full_duration = if showing { SLIDE_SHOW } else { SLIDE_HIDE };
+        // Cover a shorter distance in less time when the user reverses the slide.
+        let duration = full_duration.mul_f32((target - from_hidden).abs());
+        Self { start: now, duration, showing, from_hidden }
+    }
+
+    fn hidden_fraction(&self, now: Instant) -> f32 {
+        let target = if self.showing { 0.0 } else { 1.0 };
+        let elapsed = now.duration_since(self.start);
+        if elapsed >= self.duration {
+            return target;
+        }
+        let t = elapsed.as_secs_f32() / self.duration.as_secs_f32();
+        target + (self.from_hidden - target) * (1.0 - t).powi(3) // ease-out cubic
     }
 }
 
@@ -1651,8 +1668,11 @@ impl Browser {
             "toggleSidebar" => self.run(Command::ToggleSidebar),
             "sidebarWidth" => {
                 if let Some(w) = msg["width"].as_f64() {
-                    self.sidebar_width_dip = (w as i32).clamp(SIDEBAR_MIN_DIP, SIDEBAR_MAX_DIP);
-                    self.layout();
+                    let width = (w as i32).clamp(SIDEBAR_MIN_DIP, SIDEBAR_MAX_DIP);
+                    if width != self.sidebar_width_dip {
+                        self.sidebar_width_dip = width;
+                        self.layout();
+                    }
                 }
             }
             "minimize" => self.window_action(WindowAction::Minimize),
@@ -3542,10 +3562,7 @@ impl Browser {
         let Some(slide) = self.slide else {
             return if self.sidebar_docked || self.peek { 0 } else { -(w as i32) };
         };
-        let t = (slide.start.elapsed().as_secs_f32() / slide.duration().as_secs_f32()).min(1.0);
-        let eased = 1.0 - (1.0 - t).powi(3); // ease-out cubic
-        let hidden_fraction = if slide.showing { 1.0 - eased } else { eased };
-        -(w * hidden_fraction).round() as i32
+        -(w * slide.hidden_fraction(Instant::now())).round() as i32
     }
 
     /// Change where the sidebar is, sliding it if it has to come in or go out.
@@ -3561,20 +3578,13 @@ impl Browser {
         self.peek_left_at = None;
         if out != was_out {
             // Reversing mid-slide continues from where it is.
-            let start = match self.slide {
-                Some(s) => {
-                    let done = (s.start.elapsed().as_secs_f32() / s.duration().as_secs_f32()).min(1.0);
-                    let next = Slide { start: Instant::now(), showing: out };
-                    Instant::now() - next.duration().mul_f32(1.0 - done)
-                }
-                None => Instant::now(),
-            };
+            let slide = Slide::toward(Instant::now(), out, self.slide);
             // A slide already under way keeps its own chain of frames going; starting a second
             // would move the sidebar twice per screen refresh, and wait for each.
             if self.slide.is_none() {
                 self.host.request_animate();
             }
-            self.slide = Some(Slide { start, showing: out });
+            self.slide = Some(slide);
         }
         self.layout();
         self.ui_dirty = true;
@@ -3586,7 +3596,7 @@ impl Browser {
     /// One frame of the slide, paced by the screen so it moves on every refresh.
     pub fn animate(&mut self) {
         let Some(slide) = self.slide else { return };
-        if slide.start.elapsed() >= slide.duration() || self.minimized {
+        if slide.start.elapsed() >= slide.duration || self.minimized {
             self.slide = None;
             self.layout();
             self.ui_dirty = true;
@@ -4082,6 +4092,22 @@ mod tests {
         assert_eq!((left.width(), right.width()), (60, 120));
         assert!(split_divider([left, right]).is_some());
         assert_eq!(split_divider([full, Rect::default()]), None);
+    }
+
+    #[test]
+    fn sidebar_slide_reverses_from_its_current_position() {
+        let start = Instant::now();
+        for showing in [true, false] {
+            let slide = super::Slide::toward(start, showing, None);
+            for elapsed in [Duration::ZERO, slide.duration / 4, slide.duration / 2, slide.duration] {
+                let turn = start + elapsed;
+                let prior = slide.hidden_fraction(turn);
+                let reversed = super::Slide::toward(turn, !showing, Some(slide));
+                assert!((reversed.hidden_fraction(turn) - prior).abs() < 0.0001, "showing={showing}, elapsed={elapsed:?}");
+                let end = reversed.hidden_fraction(turn + reversed.duration);
+                assert_eq!(end, if showing { 1.0 } else { 0.0 });
+            }
+        }
     }
 
     #[test]
