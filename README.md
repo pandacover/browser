@@ -32,7 +32,7 @@ feed and open the release page. Installed builds can also download and install u
 
 ### Import from Arc
 
-Open **Settings → Import from Arc → Import from this computer** to copy supported data from
+Open **Settings → Import → Import from this computer** to copy supported data from
 Arc's local profile. You can also select an Arc backup folder, its `StorableSidebar.json`, or
 `Arc Data Export.md` from Arc's **Settings → Advanced → Export Data**. Pinned tabs stay in
 their original spaces, and profile-wide Favorites become pins in each space using that Arc
@@ -47,7 +47,14 @@ sign-in vault. **Manage sign-ins** opens the vault. Delete the CSV once you've v
 import. Sites require a fresh sign-in. Cookies, passkeys, extensions, and Arc-specific
 items such as Easels or Boosts stay in Arc.
 
+Build the browser UI with Node.js 22.12 or newer before running or packaging the app.
+Vite writes one independent script per webview into `ui/`. Run `npm --prefix browser-ui run watch`
+during UI development. After rebuilding, use Ctrl+Shift+F5 in the sidebar or toolbar to reload
+the window controls, and reload any built-in tabs you are editing.
+
 ```powershell
+npm --prefix browser-ui ci
+npm --prefix browser-ui run build
 cargo run                                # restores your last session (or opens a new tab)
 cargo run -- example.com github.com      # restores your workspace and opens these URLs
 cargo build --release                    # small exe, see target dir below
@@ -94,13 +101,14 @@ cargo run
 | `src/win/files.rs`, `src/mac/files.rs` | Downloads in tabs, the Downloads folder, the folder picker, opening a file or showing it in its folder |
 | `src/mac/mod.rs` | macOS: the window (tao), WebKit webviews (wry), pane views, the menu bar and its shortcuts (muda), timers |
 | `build.rs`, `app.manifest` | Embeds the Windows app manifest (OS compatibility, DPI awareness, modern dialogs) |
-| `ui/chrome.html` `.css` `.js` | Sidebar: the space selector (its title), pinned and today tabs with their hover buttons, tab and space menus, space dots, archive button (its own webview, at `https://browser.ui/` on Windows and `browser://ui/` on macOS) |
-| `ui/toolbar.html` `.css` `.js` | The toolbar across the top of a page card: the sidebar button (first card), back, forward, reload, the omnibox with copy link, the bookmark star, Split, the Agent button and the window buttons (last card). One webview per card (two in split view), each showing the tab in its card |
-| `ui/command.html` `.css` `.js` | Command bar (Ctrl+T / Ctrl+L): address or search, ask the agent, open tabs, actions, bookmarks and history; also the archive search |
+| `browser-ui/Sidebar.svelte`, `ui/chrome.css` | Sidebar: the space selector (its title), pinned and today tabs with their hover buttons, tab and space menus, space dots, archive button (its own webview, at `https://browser.ui/` on Windows and `browser://ui/` on macOS) |
+| `browser-ui/Toolbar.svelte`, `ui/toolbar.css` | The toolbar across the top of a page card: the sidebar button (first card), back, forward, reload, the omnibox with copy link, the bookmark star, Split, the Agent button and the window buttons (last card). One webview per card (two in split view), each showing the tab in its card |
+| `browser-ui/CommandBar.svelte`, `ui/command.css` | Command bar (Ctrl+T / Ctrl+L): address or search, ask the agent, open tabs, actions, bookmarks and history; also the archive search |
+| `browser-ui/Settings.svelte`, `browser-ui/Library.svelte` | Built-in settings and library views, with Bits UI controls |
 | `ui/address.js` | Turns typed text into a URL or search |
-| `ui/composer.js` `.css` | The composer's `/` (saved prompts) and `@` (mentions) menus and mention chips, shared by the agent panel, the command bar and the new tab page |
-| `ui/newtab.html` | New tab page: "Where to next?", one box to ask the agent or go to a site, and a few recent sites |
-| `ui/agent.html` `.css` `.js` | The agent: the panel beside the page, and the dock over the page while it works with the panel closed (one page, two modes) |
+| `browser-ui/ComposerContents.svelte`, `ui/composer.js` | The composer's `/` (saved prompts) and `@` (mentions) menus and mention chips, shared by the agent panel, the command bar and the new tab page |
+| `browser-ui/NewTab.svelte` | New tab page: "Where to next?", one box to ask the agent or go to a site, and a few recent sites |
+| `browser-ui/Agent.svelte`, `ui/agent.css` | The agent: the panel beside the page, and the dock over the page while it works with the panel closed (one page, two modes) |
 | `ui/agent-page.js` | Injected into web pages for the agent: reads the page, locates targets, types, scrolls, and draws the agent cursor, reading sweep, and edge glow |
 | `ui/page-entry.js` | Injected into web pages once they load: reports the selection and draws the selection pill and the quick-action card (closed shadow root) |
 | `ui/tokens.css`, `ui/fonts/` | Shared colors, type and spacing for every UI page; Inter (OFL), bundled |
@@ -527,9 +535,9 @@ and update `Cargo.lock` together to publish a new release.
 node tests/address.test.js
 cargo test                 # the MCP client's and Google connector's tests run fake servers with
                            # Node (tests/fixtures/mcp and google, on 127.0.0.1); skipped without Node
-node tests/ui.mjs          # sidebar and command bar in a headless Chromium, with a fake host
-$env:BROWSER_ENGINE="webkit"; node tests/ui.mjs   # the same in WebKit, the macOS engine
-                                                  # (npx playwright install webkit first)
+node browser-ui/node_modules/playwright-core/cli.js install --only-shell chromium webkit
+node tests/ui.mjs          # UI messages, interactions and accessibility in headless Chromium
+$env:BROWSER_ENGINE="webkit"; node tests/ui.mjs   # the same checks in WebKit
 node tests/agent-page.mjs  # the agent's page script on test pages (BROWSER_ENGINE=webkit too)
 
 # the agent against the real services, with the key or ChatGPT sign-in the browser saved

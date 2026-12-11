@@ -36,14 +36,35 @@ jobs:
             target: x86_64-pc-windows-msvc
             exe: browser.exe
             artifact: browser-windows-x64
+            ui-engine: chromium
           - name: macOS Apple Silicon
             os: macos-latest
             target: aarch64-apple-darwin
             exe: browser
             artifact: browser-macos-arm64
+            ui-engine: webkit
 
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build browser UI assets
+        shell: bash
+        run: |
+          npm --prefix browser-ui ci
+          npm --prefix browser-ui run check
+          npm --prefix browser-ui run build
+
+      - name: Test browser UI
+        shell: bash
+        env:
+          BROWSER_ENGINE: ${{ matrix.ui-engine }}
+        run: |
+          node browser-ui/node_modules/playwright-core/cli.js install --only-shell "$BROWSER_ENGINE"
+          node tests/ui.mjs
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -94,8 +115,14 @@ jobs:
           foreach ($attempt in 1..2) {
             $setup = Start-Process -FilePath $installer -ArgumentList '/S' -PassThru -Wait -WindowStyle Hidden
             if ($setup.ExitCode -ne 0) { throw "Setup exited with code $($setup.ExitCode)" }
-            if (!(Test-Path "$install/browser.exe") -or !(Test-Path "$install/ui/chrome.html")) {
-              throw 'Missing files after installing Browser'
+            if (!(Test-Path "$install/browser.exe")) { throw 'Missing Browser executable after installation' }
+            foreach ($surface in @('agent', 'chrome', 'command', 'library', 'newtab', 'settings', 'sidebar-toggle', 'toolbar')) {
+              if (!(Test-Path "$install/ui/$surface.html") -or !(Test-Path "$install/ui/$surface.bundle.js")) {
+                throw "Missing $surface UI files after installing Browser"
+              }
+            }
+            foreach ($surface in @('agent', 'settings')) {
+              if (!(Test-Path "$install/ui/$surface.bundle.css")) { throw "Missing $surface UI stylesheet" }
             }
             if ((Get-Content "$install/version" -Raw) -ne $env:VERSION) {
               throw 'Installed version does not match the release'
@@ -134,7 +161,11 @@ jobs:
           bytes=$(stat -f%z "$stage/Browser.zip")
           "$stage/browser" --apply-browser-update "$installed" "$next" "$digest" "$bytes" quit
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$installed/Contents/Info.plist")" == "$next" ]]
-          [[ -f "$installed/Contents/Resources/ui/chrome.html" ]]
+          ui="$installed/Contents/Resources/ui"
+          for surface in agent chrome command library newtab settings sidebar-toggle toolbar; do
+            [[ -s "$ui/$surface.html" && -s "$ui/$surface.bundle.js" ]]
+          done
+          [[ -s "$ui/settings.bundle.css" && -s "$ui/agent.bundle.css" ]]
 
       - uses: actions/upload-artifact@v4
         with:

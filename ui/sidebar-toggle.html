@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Sidebar toggle</title>
+  <link rel="stylesheet" href="tokens.css">
+  <style>
+    html, body { height: 100%; overflow: hidden; background: var(--chrome-background, var(--strip)); touch-action: pan-x pan-y; }
+    button {
+      display: grid;
+      place-items: center;
+      width: 100%;
+      height: 100%;
+      border-radius: var(--r);
+      color: var(--text-soft);
+      transition: background-color 120ms, color 120ms;
+    }
+    button:hover { background: var(--hover); color: var(--text); }
+    button:active { background: var(--pressed); }
+    button:focus-visible { outline-offset: -2px; }
+  </style>
+  <script src="sidebar-toggle.bundle.js" defer></script>
+</head>
+<body></body>
+</html>

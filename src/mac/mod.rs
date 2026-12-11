@@ -3,9 +3,9 @@
 //! The window keeps the native traffic lights over a transparent title bar, and its content
 //! reaches under them, so the sidebar's top row is the title bar. Inside the window a flipped
 //! root view holds the panes, like the child windows on Windows: the page card, the split's
-//! second card, the sidebar, and the command bar on top. Each pane is a layer-backed view (the
-//! cards clip to rounded corners), and each webview is a subview of its pane: a card holds its
-//! toolbar along the top and its tabs' webviews below it.
+//! second card, the sidebar, and the command bar on top. Each pane is a layer-backed view, and
+//! each webview is a subview of its pane. A card holds its toolbar along the top and its tabs'
+//! webviews below it, with an overlay rounding the top-left page corner.
 //!
 //! The UI pages talk to the host through `window.chrome.webview` like on Windows; a small
 //! script (`HOST_SHIM`) maps it onto wry's IPC. They're served from `browser://ui/`.
@@ -35,11 +35,11 @@ use objc2::{
     runtime::{AnyObject, NSObject, ProtocolObject, Sel},
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertSecondButtonReturn, NSApplication, NSAutoresizingMaskOptions, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+    NSAlert, NSAlertSecondButtonReturn, NSApplication, NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
     NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowButton,
 };
 use objc2_core_graphics::CGColor;
-use objc2_quartz_core::{CACornerMask, CALayer, CATransaction};
+use objc2_quartz_core::{CALayer, CATransaction};
 use objc2_foundation::{
     NSData, NSDate, NSDictionary, NSError, NSHTTPURLResponse, NSKeyValueChangeKey, NSKeyValueObservingOptions,
     NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSUUID,
@@ -64,7 +64,7 @@ use wry::{
 
 use crate::{
     browser::{
-        self, Command, Corner, Corners, ENTRY_MESSAGE, Event, MAX_ENTRY_MESSAGE, PageState, ProfileId, Rect, SPLIT_DIVIDER_HIT_DIP,
+        self, ChromeLayout, Command, ENTRY_MESSAGE, Event, MAX_ENTRY_MESSAGE, PageState, ProfileId, Rect, SPLIT_DIVIDER_HIT_DIP,
         SplitResize, Store, Support, Surface, TabId, TabViewId, TimerId, USER_INPUT_MESSAGE, VoiceInput, WindowAction, split_hit_rect,
     },
     theme::{Palette, Rgb},
@@ -85,6 +85,7 @@ const SCHEME: &str = "browser";
 pub const UI_ORIGIN: &str = "browser://ui/";
 pub const UI_URL: &str = "browser://ui/chrome.html";
 pub const COMMAND_URL: &str = "browser://ui/command.html";
+pub const SIDEBAR_TOGGLE_URL: &str = "browser://ui/sidebar-toggle.html";
 pub const TOOLBAR_URL: &str = "browser://ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "browser://ui/newtab.html";
 pub const SETTINGS_URL: &str = "browser://ui/settings.html";
@@ -92,9 +93,6 @@ pub const LIBRARY_URL: &str = "browser://ui/library.html";
 pub const AGENT_URL: &str = "browser://ui/agent.html";
 /// macOS resizes the window from its edges itself, over the webviews.
 pub const TOP_RESIZE_DIP: i32 = 0;
-/// Not used here: it waits for a message from the page, and tab pages get no message channel
-/// on macOS (`window.ipc` only exists in the UI webviews).
-pub const PRERENDER_HIDE: bool = false;
 pub const LIVE_SPLIT_RESIZE: bool = true;
 /// WKWebView has no way to mute a page, so agent tabs play sound (the Agent group says so).
 pub const CAN_MUTE: bool = false;
@@ -115,12 +113,8 @@ pub type Env = ();
 
 const MIN_WIDTH: f64 = 480.0;
 const MIN_HEIGHT: f64 = 320.0;
-/// The traffic lights sit in the sidebar's top row (52 points tall, see `#topbar` in
-/// ui/chrome.css), which leaves room for them on macOS. (21 centered them in the earlier 42
-/// point row; 5 more keeps them centered. Not yet looked at on a Mac.)
-const TRAFFIC_LIGHTS: (f64, f64) = (14.0, 26.0);
-/// The sidebar must be out at least this far for the traffic lights to show over it.
-const TRAFFIC_LIGHTS_WIDTH: i32 = 80;
+/// Window controls centered in the 30-point toolbar row.
+const TRAFFIC_LIGHTS: (f64, f64) = (14.0, 15.0);
 const COMMAND_RADIUS: f64 = 12.0;
 /// The sidebar slide moves at most this often.
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
@@ -435,6 +429,7 @@ fn build_menu() -> muda::Result<Menu> {
             &item("newTab", "New Tab", cmd, Code::KeyT),
             &item("reopenTab", "Reopen Closed Tab", cmd | Modifiers::SHIFT, Code::KeyT),
             &item("editAddress", "Open Location…", cmd, Code::KeyL),
+            &item("searchTabs", "Search Tabs…", cmd, Code::KeyK),
             &sep(),
             &item("closeTab", "Close Tab", cmd, Code::KeyW),
         ],
@@ -463,6 +458,9 @@ fn build_menu() -> muda::Result<Menu> {
             &item("askSelection", "Ask the Agent About the Selection", cmd | Modifiers::SHIFT, Code::KeyJ),
             &sep(),
             &item("reload", "Reload Page", cmd, Code::KeyR),
+            &item("zoomIn", "Zoom In", cmd, Code::Equal),
+            &item("zoomOut", "Zoom Out", cmd, Code::Minus),
+            &item("resetZoom", "Actual Size", cmd, Code::Digit0),
             &sep(),
             &item("toggleFullscreen", "Full Screen", cmd | Modifiers::CONTROL, Code::KeyF),
         ],
@@ -523,7 +521,7 @@ fn build_menu() -> muda::Result<Menu> {
 fn menu_command(id: &str) -> Option<Command> {
     use Command::*;
     Some(match id {
-        "newTab" => NewTab,
+        "newTab" | "searchTabs" => NewTab,
         "reopenTab" => ReopenClosedTab,
         "editAddress" => EditAddress,
         "closeTab" => CloseTab,
@@ -533,6 +531,9 @@ fn menu_command(id: &str) -> Option<Command> {
         "toggleAgent" => ToggleAgent,
         "askSelection" => AskSelection,
         "reload" => Reload,
+        "zoomIn" => ZoomIn,
+        "zoomOut" => ZoomOut,
+        "resetZoom" => ResetZoom,
         "toggleFullscreen" => ToggleFullscreen,
         "back" => Back,
         "forward" => Forward,
@@ -634,6 +635,59 @@ define_class!(
     }
 );
 
+define_class!(
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Cell<Rgb>]
+    #[name = "BrowserPageCorner"]
+    struct PageCorner;
+
+    impl PageCorner {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool { true }
+
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> { None }
+
+        #[unsafe(method(drawRect:))]
+        fn draw(&self, _rect: NSRect) {
+            let radius = self.bounds().size.width;
+            let control = radius * (1.0 - 0.552_284_75);
+            let path = NSBezierPath::bezierPath();
+            path.moveToPoint(NSPoint::new(0.0, 0.0));
+            path.lineToPoint(NSPoint::new(radius, 0.0));
+            path.curveToPoint_controlPoint1_controlPoint2(NSPoint::new(0.0, radius), NSPoint::new(control, 0.0), NSPoint::new(0.0, control));
+            path.closePath();
+            let (r, g, b) = self.ivars().get();
+            NSColor::colorWithSRGBRed_green_blue_alpha(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0).setFill();
+            path.fill();
+        }
+    }
+);
+
+impl PageCorner {
+    fn new(mtm: MainThreadMarker, parent: &NSView, color: Rgb) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Cell::new(color));
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        parent.addSubview(&this);
+        this.setWantsLayer(true);
+        this.setHidden(true);
+        this
+    }
+
+    fn place(&self, rect: Rect, color: Rgb) {
+        let shown = rect.width() > 0;
+        if shown {
+            let changed = self.frame().size.width != rect.width() as f64;
+            self.setFrame(ns_rect(rect));
+            if self.ivars().replace(color) != color || changed {
+                self.setNeedsDisplay(true);
+            }
+        }
+        self.setHidden(!shown);
+    }
+}
+
 impl SplitDivider {
     fn new(mtm: MainThreadMarker, parent: &NSView, (r, g, b): Rgb) -> Retained<Self> {
         let line = CALayer::new();
@@ -708,27 +762,6 @@ impl PaneView {
         if let Some(layer) = self.layer() {
             layer.setCornerRadius(radius);
             layer.setMasksToBounds(true);
-        }
-    }
-
-    /// Round only some corners (in `Corner::ALL` order). Left and right are the same either
-    /// way up; the cards only ever round a left pair, a right pair or all four, so whether the
-    /// layer counts y from the top or the bottom doesn't matter.
-    fn set_rounded_corners(&self, radius: f64, corners: Corners) {
-        self.set_radius(radius);
-        let mut mask = CACornerMask(0);
-        for (corner, on) in Corner::ALL.into_iter().zip(corners) {
-            if on {
-                mask |= match corner {
-                    Corner::TopLeft => CACornerMask::LayerMinXMinYCorner,
-                    Corner::TopRight => CACornerMask::LayerMaxXMinYCorner,
-                    Corner::BottomLeft => CACornerMask::LayerMinXMaxYCorner,
-                    Corner::BottomRight => CACornerMask::LayerMaxXMaxYCorner,
-                };
-            }
-        }
-        if let Some(layer) = self.layer() {
-            layer.setMaskedCorners(mask);
         }
     }
 }
@@ -836,6 +869,13 @@ fn install_click_monitor() {
             voice::set_speaking(false);
             browser::post(Event::Voice(VoiceInput::StopSpeaking));
         }
+        // Accept the plus character as well as the menu's unshifted Command–Equals.
+        if mods.difference(NSEventModifierFlags::Shift) == NSEventModifierFlags::Command
+            && e.charactersIgnoringModifiers().is_some_and(|key| key.to_string() == "+")
+        {
+            browser::post(Event::Command(Command::ZoomIn));
+            return null_mut();
+        }
         if e.keyCode() == ESCAPE_KEY_CODE && plain && browser::agent_busy() {
             browser::post(Event::Command(Command::StopAgent));
             return null_mut();
@@ -874,8 +914,11 @@ pub struct Host {
     root: Retained<RootView>,
     /// The page cards; the second is the right side of a split.
     panes: [Retained<PaneView>; 2],
+    page_corners: [Retained<PageCorner>; 2],
     split_divider: Retained<SplitDivider>,
     sidebar: Retained<PaneView>,
+    sidebar_color: Cell<Rgb>,
+    sidebar_toggle: Retained<PaneView>,
     /// Draws the command bar's shadow, around `command`, which clips it to rounded corners.
     command_frame: Retained<PaneView>,
     command: Retained<PaneView>,
@@ -899,8 +942,10 @@ impl Host {
         // Added bottom to top: the sidebar stacks above the page so it can slide over it.
         let panes = [PaneView::new(mtm, &root, true), PaneView::new(mtm, &root, true)];
         panes[1].setHidden(true);
+        let page_corners = [PageCorner::new(mtm, &root, palette.strip), PageCorner::new(mtm, &root, palette.strip)];
         let split_divider = SplitDivider::new(mtm, &root, palette.split_divider);
         let sidebar = PaneView::new(mtm, &root, true);
+        let sidebar_toggle = PaneView::new(mtm, &root, true);
         let dock = PaneView::new(mtm, &root, true);
         dock.set_radius(COMMAND_RADIUS);
         dock.set_color(palette.panel);
@@ -920,8 +965,11 @@ impl Host {
             ns_window,
             root,
             panes,
+            page_corners,
             split_divider,
             sidebar,
+            sidebar_color: Cell::new(palette.strip),
+            sidebar_toggle,
             command_frame,
             command,
             dock,
@@ -978,6 +1026,7 @@ impl Host {
     pub fn create_ui_view(&self, generation: u64, surface: Surface, ui_dir: &str, background: Rgb) -> Res<()> {
         let (parent, script) = match surface {
             Surface::Sidebar => (&self.sidebar, HOST_SHIM.to_string()),
+            Surface::SidebarToggle => (&self.sidebar_toggle, HOST_SHIM.to_string()),
             Surface::CommandBar => (&self.command, format!("{HOST_SHIM}\n{COMMAND_BLUR}")),
             // Along the top of its card, above the tab webviews there.
             Surface::Toolbar(pane) => (&self.panes[pane], HOST_SHIM.to_string()),
@@ -1173,14 +1222,10 @@ impl Host {
         self.panes[pane].set_color(rgb);
     }
 
-    /// Round card pane `pane`'s corners (in split view, only the ones away from the seam).
-    pub fn shape_pane(&mut self, pane: usize, _width: i32, _height: i32, radius: i32, corners: Corners) {
-        self.panes[pane].set_rounded_corners(radius as f64, corners);
-    }
-
-    /// Move the card panes and the sidebar together; `split_change` shows or hides the
-    /// second card.
-    pub fn move_panes(&self, cards: [Rect; 2], split_change: Option<bool>, divider: Option<Rect>, sidebar: Rect) {
+    /// Move the cards and browser chrome together. `split_change` shows or hides the second card.
+    pub fn move_panes(&self, cards: [Rect; 2], split_change: Option<bool>, divider: Option<Rect>, chrome: ChromeLayout) {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
         for (pane, r) in self.panes.iter().zip(cards) {
             pane.setFrame(ns_rect(r));
         }
@@ -1191,19 +1236,30 @@ impl Host {
             self.move_split_divider(r);
         }
         self.split_divider.setHidden(divider.is_none());
-        self.sidebar.setFrame(ns_rect(sidebar));
-        self.update_traffic_lights(sidebar.right >= TRAFFIC_LIGHTS_WIDTH);
+        for (corner, rect) in self.page_corners.iter().zip(chrome.page_corners) {
+            corner.place(rect, chrome.color);
+        }
+        if self.sidebar_color.replace(chrome.color) != chrome.color {
+            self.sidebar.set_color(chrome.color);
+        }
+        self.sidebar.setFrame(ns_rect(chrome.sidebar));
+        self.sidebar_toggle.setFrame(ns_rect(chrome.toggle));
+        CATransaction::commit();
     }
 
     pub fn move_split_divider(&self, line: Rect) {
         self.split_divider.place(line);
     }
 
-    /// One frame of the sidebar's slide.
-    pub fn slide_sidebar(&self, r: Rect) {
-        self.sidebar.setFrameOrigin(NSPoint::new(r.left as f64, r.top as f64));
-        self.update_traffic_lights(r.right >= TRAFFIC_LIGHTS_WIDTH);
+    pub fn move_sidebar_overlay(&self, rect: Rect) {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.sidebar.setFrameOrigin(NSPoint::new(rect.left as f64, rect.top as f64));
+        CATransaction::commit();
     }
+
+    /// The event loop paces animation in `request_animate`.
+    pub fn pace_animation(&self) {}
 
     /// Run `Browser::animate` again at the next frame.
     pub fn request_animate(&self) {
@@ -1212,7 +1268,7 @@ impl Host {
         }
     }
 
-    /// The traffic lights show over the sidebar, and hide with it (they'd sit over the page).
+    /// The native controls stay in place until the browser enters its content fullscreen.
     fn update_traffic_lights(&self, show: bool) {
         if self.traffic_lights_shown.replace(show) == show {
             return;
@@ -1597,7 +1653,10 @@ impl View {
     }
 
     /// Set up when it was made.
-    pub fn configure_ui(&self, _generation: u64, _surface: Surface, _ui_dir: &str, _background: Rgb) -> Res<()> {
+    pub fn configure_ui(&self, _generation: u64, surface: Surface, _ui_dir: &str, _background: Rgb) -> Res<()> {
+        if surface.is_window_chrome() {
+            unsafe { self.0.wk.setAllowsMagnification(false) };
+        }
         Ok(())
     }
 
@@ -1608,6 +1667,14 @@ impl View {
 
     pub fn navigate(&self, url: &str) -> Res<()> {
         self.0.webview.load_url(url).map_err(|e| e.to_string())
+    }
+
+    pub fn page_zoom(&self) -> f64 {
+        unsafe { self.0.wk.pageZoom() }
+    }
+
+    pub fn set_page_zoom(&self, zoom: f64) {
+        unsafe { self.0.wk.setPageZoom(zoom) };
     }
 
     pub fn reload(&self) {
@@ -1731,6 +1798,7 @@ mod tests {
     #[test]
     fn menu_items_map_to_commands() {
         assert!(matches!(menu_command("newTab"), Some(Command::NewTab)));
+        assert!(matches!(menu_command("searchTabs"), Some(Command::NewTab)));
         assert!(matches!(menu_command("toggleAgent"), Some(Command::ToggleAgent)));
         assert!(matches!(menu_command("askSelection"), Some(Command::AskSelection)));
         assert!(matches!(menu_command("tab:0"), Some(Command::SelectTab(0))));

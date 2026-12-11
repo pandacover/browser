@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::prompts::Prompts;
+use crate::{actions::pastel_color, prompts::Prompts};
 
 /// Folder under %LOCALAPPDATA% (Windows) or ~/Library/Application Support (macOS) that holds
 /// the profile.
@@ -89,6 +89,8 @@ pub struct SavedProfile {
     pub store: [u8; 16],
 }
 
+pub const INTERFACE_FONT_SCALES: [u16; 4] = [90, 100, 110, 125];
+
 #[derive(Debug, Default)]
 pub struct Session {
     pub tabs: Vec<SavedTab>,
@@ -102,6 +104,7 @@ pub struct Session {
     pub split_ratio: Option<u16>,
     pub sidebar_width: Option<i32>,
     pub sidebar_docked: Option<bool>,
+    pub interface_font_scale: Option<u16>,
     /// Normal (restored) window rect in screen pixels, and whether it was maximized.
     pub window: Option<([i32; 4], bool)>,
     /// Saved profiles, and the next profile id to give out (ids are never reused).
@@ -152,6 +155,7 @@ fn parse_tab_groups(value: &Value) -> Vec<String> {
 pub fn parse(text: &str) -> Option<Session> {
     let v: Value = serde_json::from_str(text).ok()?;
     let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let color = |v: &Value| v.as_str().map(|color| pastel_color(color).unwrap_or(color)).unwrap_or_default().to_string();
     let page = |v: &Value| SavedPage { url: s(&v["url"]), title: s(&v["title"]), favicon: s(&v["favicon"]) };
     let index = |v: &Value| v.as_u64().map(|i| i as usize);
 
@@ -161,7 +165,7 @@ pub fn parse(text: &str) -> Option<Session> {
         let id = p["id"].as_u64().filter(|&id| id > 0 && id <= u32::MAX as u64).map(|id| id as u32);
         let name = s(&p["name"]);
         if let Some(id) = id.filter(|id| !name.trim().is_empty() && !profiles.iter().any(|q| q.id == *id)) {
-            profiles.push(SavedProfile { id, name, color: s(&p["color"]), store: parse_store(p["store"].as_str().unwrap_or_default()) });
+            profiles.push(SavedProfile { id, name, color: color(&p["color"]), store: parse_store(p["store"].as_str().unwrap_or_default()) });
         }
     }
     let next_profile = v["nextProfile"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
@@ -175,7 +179,7 @@ pub fn parse(text: &str) -> Option<Session> {
             let collapsed_tab_groups = parse_tab_groups(&sp["collapsedTabGroups"]).into_iter()
                 .filter(|name| tab_groups.contains(name)).collect();
             SavedSpace {
-                name: s(&sp["name"]), color: s(&sp["color"]), active: index(&sp["active"]), profile: profile(&sp["profile"]),
+                name: s(&sp["name"]), color: color(&sp["color"]), active: index(&sp["active"]), profile: profile(&sp["profile"]),
                 arc_source: sp["arcSource"].as_str().map(str::to_string),
                 tab_groups, collapsed_tab_groups,
             }
@@ -196,7 +200,7 @@ pub fn parse(text: &str) -> Option<Session> {
             page: page(t),
             space,
             group: t["group"].as_str().and_then(|name| spaces[space].tab_groups.iter().find(|g| g.as_str() == name)).cloned(),
-            color: t["color"].as_str().filter(|color| crate::actions::SPACE_COLORS.contains(color)).map(str::to_owned),
+            color: t["color"].as_str().and_then(pastel_color).map(str::to_owned),
             pin: t["pin"].is_object().then(|| page(&t["pin"])).filter(|p| !p.url.is_empty()),
             last_used: t["lastUsed"].as_u64().unwrap_or(0),
             profile: profile(&t["profile"]),
@@ -236,6 +240,8 @@ pub fn parse(text: &str) -> Option<Session> {
         split_ratio,
         sidebar_width: v["sidebarWidth"].as_i64().map(|w| w as i32),
         sidebar_docked: v["sidebarDocked"].as_bool(),
+        interface_font_scale: v["interfaceFontScale"].as_u64().and_then(|v| u16::try_from(v).ok())
+            .filter(|scale| INTERFACE_FONT_SCALES.contains(scale)),
         window,
         profiles,
         next_profile,
@@ -261,6 +267,7 @@ pub fn serialize(s: &Session) -> Value {
         "splitRatio": s.split_ratio,
         "profiles": profiles["profiles"], "nextProfile": s.next_profile,
         "sidebarWidth": s.sidebar_width, "sidebarDocked": s.sidebar_docked,
+        "interfaceFontScale": s.interface_font_scale,
         "window": s.window.map(|(rect, maximized)| json!({ "rect": rect, "maximized": maximized })),
     })
 }
@@ -350,6 +357,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interface_font_scale_round_trips_and_older_sessions_use_the_default() {
+        let s = Session { interface_font_scale: Some(125), ..Default::default() };
+        let mut json = serialize(&s);
+        assert_eq!(parse(&json.to_string()).unwrap().interface_font_scale, Some(125));
+        json.as_object_mut().unwrap().remove("interfaceFontScale");
+        assert_eq!(parse(&json.to_string()).unwrap().interface_font_scale, None);
+        json["interfaceFontScale"] = serde_json::json!(500);
+        assert_eq!(parse(&json.to_string()).unwrap().interface_font_scale, None);
+    }
+
+    #[test]
     fn reads_the_first_format() {
         let s = parse(
             r#"{"version":1,"tabs":[{"url":"https://a.example/","title":"A","favicon":""},
@@ -374,7 +392,7 @@ mod tests {
             r##"{"version":2,"space":1,
                 "spaces":[{"name":"Home","color":"#5b6cf0","active":0},{"name":"Work","color":"#e5484d","active":2}],
                 "tabs":[{"url":"https://mail.example/inbox","title":"Inbox","favicon":"","space":0,
-                         "pin":{"url":"https://mail.example/","title":"Mail","favicon":"m"},"lastUsed":5},
+                         "pin":{"url":"https://mail.example/","title":"Mail","favicon":"m"},"lastUsed":5,"color":"#30a46c"},
                         {"url":"https://a.example/","space":1,"lastUsed":7},
                         {"url":"https://b.example/","space":1},
                         {"url":"https://c.example/","space":9}],
@@ -383,6 +401,8 @@ mod tests {
         .unwrap();
         assert_eq!(s.space, 1);
         assert_eq!(s.spaces[1].name, "Work");
+        assert_eq!(s.spaces[1].color, crate::actions::SPACE_COLORS[1]);
+        assert_eq!(s.tabs[0].color.as_deref(), Some(crate::actions::SPACE_COLORS[2]));
         assert_eq!(s.spaces[1].active, Some(2));
         let pin = s.tabs[0].pin.as_ref().unwrap();
         assert_eq!((pin.url.as_str(), pin.title.as_str()), ("https://mail.example/", "Mail"));
@@ -423,6 +443,7 @@ mod tests {
         assert_eq!(s.tabs.iter().map(|t| (t.page.url.as_str(), t.profile)).collect::<Vec<_>>(),
             vec![("https://mail.example/", Some(2)), ("https://a.example/", None), ("https://jp.example/", Some(5))]);
         assert_eq!(s.spaces[0].active, Some(1));
+        assert_eq!(s.profiles[0].color, crate::actions::SPACE_COLORS[1]);
         assert_eq!(s.spaces[1].active, Some(2));
         assert_eq!(s.split, Some((0, 1)));
         assert_eq!((s.spaces[0].profile, s.spaces[1].profile), (Some(2), None), "a space's default that's gone is main");
@@ -438,7 +459,7 @@ mod tests {
 
     #[test]
     fn profiles_json_round_trips() {
-        let saved = vec![SavedProfile { id: 3, name: "Client A".into(), color: "#8e4ec6".into(), store: [9; 16] }];
+        let saved = vec![SavedProfile { id: 3, name: "Client A".into(), color: crate::actions::SPACE_COLORS[4].into(), store: [9; 16] }];
         let json = profiles_json(&saved, 4);
         assert_eq!(json["nextProfile"], 4);
         let text = format!(r#"{{"tabs":[{{"url":"https://a/","profile":3}}],"profiles":{},"nextProfile":4}}"#, json["profiles"]);

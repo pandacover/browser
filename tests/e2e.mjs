@@ -46,7 +46,7 @@ async function waitFor(what, fn, timeout = 15000) {
   throw new Error(`timed out waiting for ${what} (last: ${JSON.stringify(last)})`);
 }
 
-const UI_PAGES = ["chrome.html", "command.html", "toolbar.html", "agent.html", "settings.html"].map((f) => `https://browser.ui/${f}`);
+const UI_PAGES = ["chrome.html", "command.html", "toolbar.html", "agent.html", "settings.html", "sidebar-toggle.html"].map((f) => `https://browser.ui/${f}`);
 const uiTarget = (await targets()).find((t) => t.url.startsWith(UI_PAGES[0]));
 const commandTarget = (await targets()).find((t) => t.url.startsWith(UI_PAGES[1]));
 // One toolbar per page card: the first card's, and the second (split view) card's.
@@ -69,8 +69,8 @@ const active = async () => {
   return s.tabs.find((t) => t.id === s.active);
 };
 // The host reports whether the command bar is on screen in the sidebar's state.
-const barOpen = async () => (await bar.eval("open")) && (await state()).commandBar;
-const barClosed = async () => !(await bar.eval("open")) && !(await state()).commandBar;
+const barOpen = async () => (await bar.eval("commandOpen")) && (await state()).commandBar;
+const barClosed = async () => !(await bar.eval("commandOpen")) && !(await state()).commandBar;
 /** Type into the command bar and press Enter. */
 const submitCommand = (text) =>
   bar.eval(`query.value = ${JSON.stringify(text)}; query.dispatchEvent(new Event('input'));
@@ -129,7 +129,7 @@ await check("Ctrl+L edits the current address and navigates the same tab", async
 });
 
 await check("the card's toolbar shows just the site", async () => {
-  const v = await toolbar.eval("addressText.textContent");
+  const v = await toolbar.eval("document.querySelector('#address-text').textContent");
   if (v !== "example.org") throw new Error(v);
 });
 
@@ -260,10 +260,10 @@ await check("a pinned tab sits above the line, and closing it only unloads it", 
 
 await check("the toolbar's star bookmarks the page and shows it", async () => {
   if ((await toolbarState()).bookmarked) throw new Error("already bookmarked");
-  await toolbar.eval("bookmarkBtn.click(); true");
+  await toolbar.eval("document.querySelector('#bookmark').click(); true");
   await waitFor("bookmarked", async () => (await toolbarState()).bookmarked);
-  if (!(await toolbar.eval("bookmarkBtn.classList.contains('on')"))) throw new Error("star not shown");
-  await toolbar.eval("bookmarkBtn.click(); true");
+  if (!(await toolbar.eval("document.querySelector('#bookmark').classList.contains('on')"))) throw new Error("star not shown");
+  await toolbar.eval("document.querySelector('#bookmark').click(); true");
   await waitFor("not bookmarked", async () => !(await toolbarState()).bookmarked);
 });
 
@@ -303,58 +303,232 @@ await check("closed tabs go to the archive and come back from it", async () => {
   });
 });
 
-await check("the toolbar's split picker pairs two tabs and uses either card as the source", async () => {
-  const s = await state();
+await check("toolbar Split previews either side, restores the layout on cancel, and pairs existing tabs", async () => {
+  const before = await state();
+  const tabLayout = (s) => JSON.stringify([s.active, s.tabs.map(({ id, split }) => [id, split])]);
   const pageOf = async (tab) => {
     const target = (await targets()).find((t) => t.url === tab.url);
     return Cdp.connect(target.webSocketDebuggerUrl);
   };
-  const first = await pageOf(s.tabs.find((t) => t.id === s.active));
-  const fullWidth = await first.eval("innerWidth");
-  await toolbar.eval("document.querySelector('#split').click(); true");
-  await waitFor("split picker open", barOpen);
-  const picker = await bar.eval("({ mode, source: activeId, ids: tabs.map(t => t.id) })");
-  if (picker.mode !== "split" || picker.source !== s.active || picker.ids.includes(s.active) || picker.ids.length !== s.tabs.length - 1) {
-    throw new Error(JSON.stringify(picker));
-  }
-  const target = s.tabs.find((t) => !t.newTab && !t.unloaded && picker.ids.includes(t.id));
-  if (!target) throw new Error("no second page for the split");
-  await bar.eval(`choose(items.find(item => item.id === ${target.id})); true`);
+  const source = await pageOf(before.tabs.find((t) => t.id === before.active));
+  const fullWidth = await source.eval("innerWidth");
+  const preview = async (toolbar, side, sourceId) => {
+    await toolbar.eval("document.querySelector('#split').click(); true");
+    await waitFor("split direction popover", async () => (await barOpen()) && (await bar.eval("mode")) === "splitSide");
+    await waitFor("compact anchored menu", async () => await bar.eval("innerWidth <= 176 && document.querySelector('#split-side').role === 'menu'"));
+    if ((await bar.eval("activeId")) !== sourceId) throw new Error("Wrong source tab");
+    await bar.eval(`document.querySelector('[data-split-side=${side}]').click(); true`);
+    await waitFor("split placeholder", async () => (await barOpen()) && (await bar.eval("box.classList.contains('split-preview')")));
+    if (await bar.eval("document.querySelector('#split-preview-heading').hidden")) throw new Error("Missing tab picker heading");
+    await waitFor("empty pane toolbar", async () => (await Promise.all(toolbars.map(toolbarState))).some((t) => t.placeholder && !t.tab));
+  };
+  await preview(toolbar, "left", before.active);
+  await waitFor("source narrows for placeholder", async () => (await source.eval("innerWidth")) < fullWidth * 0.6);
+  if (tabLayout(await state()) !== tabLayout(before)) throw new Error("The preview changed the sidebar tabs");
+  await bar.eval("document.querySelector('#split-cancel').click(); true");
+  await waitFor("cancel restores full width", async () => (await barClosed()) && (await source.eval("innerWidth")) === fullWidth);
+  if (tabLayout(await state()) !== tabLayout(before)) throw new Error("Cancel changed the original layout");
+
+  const background = before.tabs.find((t) => t.id !== before.active && !t.newTab && !t.unloaded);
+  if (!background) throw new Error("No background tab for the sidebar preview");
+  await ui.eval(`(() => {
+    document.querySelector('.tab[data-id="${background.id}"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 24, clientY: 80 }));
+    const left = [...document.querySelectorAll('#menu .menu-item')].find((item) => item.querySelector('.menu-label').textContent === 'Split left');
+    if (!left) throw new Error('Split left is absent from the sidebar menu');
+    left.click();
+  })(); true`);
+  await waitFor("sidebar previews the chosen background tab", async () => (await barOpen())
+    && (await bar.eval("activeId")) === background.id && (await toolbarState()).tab?.url === background.url);
+  await bar.eval("document.querySelector('#split-cancel').click(); true");
+  await waitFor("cancel restores the original tab", async () => (await barClosed()) && (await toolbarState()).tab?.url === before.tabs.find((t) => t.id === before.active).url);
+  if (tabLayout(await state()) !== tabLayout(before)) throw new Error("The sidebar preview changed the original layout");
+
+  await preview(toolbar, "right", before.active);
+  const ids = await bar.eval("items.filter(item => item.id != null).map(item => item.id)");
+  if (ids.includes(before.active) || ids.length !== before.tabs.length - 1) throw new Error(JSON.stringify(ids));
+  const target = before.tabs.find((t) => !t.newTab && !t.unloaded && ids.includes(t.id));
+  if (!target) throw new Error("No second page for the split");
+  await bar.eval(`document.querySelectorAll(".result")[items.findIndex(item => item.id === ${target.id})].dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); true`);
   await waitFor("split shown", async () => (await state()).splitShown);
-  const pair = (await state()).tabs.filter((t) => t.split);
-  if (pair.length !== 2) throw new Error(JSON.stringify(pair));
-  const otherTab = pair.find((t) => t.id !== s.active);
-  const other = await pageOf(otherTab);
-  await waitFor("both narrower", async () => (await first.eval("innerWidth")) < fullWidth * 0.6 && (await other.eval("innerWidth")) < fullWidth * 0.6);
-  // Each card has its own toolbar, showing its own tab; the other card's is marked inactive.
+  const split = await state();
+  if (split.tabs.find((t) => t.id === target.id)?.split !== "right") throw new Error("The tab was not added on the right");
+  const other = await pageOf(target);
+  await waitFor("both narrower", async () => (await source.eval("innerWidth")) < fullWidth * 0.6 && (await other.eval("innerWidth")) < fullWidth * 0.6);
   await waitFor("second card's toolbar", async () => {
     const t = await toolbarState(splitToolbar);
-    return t.tab?.url === otherTab.url && t.inactive;
+    return t.tab?.url === target.url && t.inactive;
   });
-  await splitToolbar.eval("document.querySelector('#split').click(); true");
-  await waitFor("second card split picker", barOpen);
-  const second = await bar.eval("({ mode, source: activeId, ids: tabs.map(t => t.id) })");
-  if (second.mode !== "split" || second.source !== otherTab.id || second.ids.includes(s.active)) throw new Error(JSON.stringify(second));
+
+  await preview(splitToolbar, "right", target.id);
   await bar.eval("query.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'})); true");
   await waitFor("split picker closed", barClosed);
-  // Its buttons act on its own tab, which becomes the active one.
-  await splitToolbar.eval("address.click(); true");
-  await waitFor("command bar open", barOpen);
-  if ((await state()).active !== otherTab.id) throw new Error("the second card's tab didn't become active");
-  if ((await bar.eval("query.value")) !== otherTab.url) throw new Error("the command bar isn't editing the second card's address");
+  if (tabLayout(await state()) !== tabLayout(split)) throw new Error("Cancel changed the existing split");
+
+  await preview(toolbar, "left", before.active);
+  await bar.eval(`document.querySelectorAll(".result")[items.findIndex(item => item.id === ${target.id})].dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); true`);
+  await waitFor("tabs reordered by splitting left", async () => {
+    const s = await state();
+    return s.active === before.active && s.tabs.find((t) => t.id === target.id)?.split === "left";
+  });
+  await toolbar.eval("address.click(); true");
+  await waitFor("left card's address", barOpen);
+  if ((await state()).active !== target.id || (await bar.eval("query.value")) !== target.url) throw new Error("The toolbar did not edit its own tab");
   await bar.eval("query.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'})); true");
   await waitFor("closed", barClosed);
-  // Back to the left side, so it's the one that fills the card once separated.
-  await ui.eval(`send('activate', {id: ${s.active}}); true`);
-  await waitFor("left side active", async () => (await state()).active === s.active);
+  await ui.eval(`send('activate', {id: ${before.active}}); true`);
+  await waitFor("source active", async () => (await state()).active === before.active);
   await ui.eval("send('separate'); true");
   await waitFor("separated", async () => !(await state()).splitShown && !(await state()).tabs.some((t) => t.split));
-  await waitFor("full width again", async () => (await first.eval("innerWidth")) === fullWidth);
-  first.close();
+  await waitFor("full width again", async () => (await source.eval("innerWidth")) === fullWidth);
+  source.close();
   other.close();
 });
 
-await check("spaces keep their own tabs", async () => {
+await check("the same sidebar button opens and closes the sidebar", async () => {
+  const target = (await targets()).find((t) => t.url === "https://browser.ui/sidebar-toggle.html");
+  if (!target) throw new Error("Sidebar button missing");
+  const toggle = await Cdp.connect(target.webSocketDebuggerUrl);
+  const click = () => toggle.eval("document.querySelector('#sidebar-toggle').click(); true");
+  const geometry = () => toggle.eval("[screenX, screenY, innerWidth, innerHeight]");
+  const before = await geometry();
+  if (before[2] !== 32 || before[3] !== 26) throw new Error(`Unexpected toggle size ${before.slice(2)}`);
+  if ((await toolbar.eval("innerHeight")) !== 30) throw new Error("Unexpected toolbar height");
+  const dockedWidth = await toolbar.eval("innerWidth");
+  const fullWidth = dockedWidth + (await ui.eval("sidebar.clientWidth"));
+  const cssColor = (cdp) => cdp.eval("getComputedStyle(document.body).backgroundColor");
+  const sameTint = async () => {
+    const color = await cssColor(ui);
+    return color === (await cssColor(toolbar)) && color === (await cssColor(toggle));
+  };
+  const initialColor = await cssColor(ui);
+  if (!(await sameTint())) throw new Error("The sidebar tint does not match the toolbar and toggle");
+  const snapshot = await state();
+  const original = snapshot.spaces.find((space) => space.id === snapshot.space).color;
+  const changeColor = (color) => ui.eval(`send('spaceColor', {space: state.space, color: ${JSON.stringify(color)}}); true`);
+  await changeColor(snapshot.colors.find((color) => color !== original));
+  await waitFor("space color updates the sidebar and toolbar", async () => (await cssColor(ui)) !== initialColor && (await sameTint()));
+  await changeColor(original);
+  await waitFor("original color restored", async () => (await cssColor(ui)) === initialColor && (await sameTint()));
+  const expanded = () => toggle.eval("document.querySelector('#sidebar-toggle').getAttribute('aria-expanded') === 'true'");
+  await toolbar.eval(`window.dockWidths = [];
+    window.recordDockWidth = () => dockWidths.push(innerWidth);
+    addEventListener('resize', recordDockWidth); true`);
+  await click();
+  await waitFor("sidebar hidden", async () => (await state()).sidebar === "hidden" && !(await expanded()));
+  await waitFor("toolbar fills the window edge to edge", async () => (await toolbar.eval("innerWidth")) === fullWidth);
+  if (JSON.stringify(await geometry()) !== JSON.stringify(before)) throw new Error("The sidebar button moved when closed");
+  await click();
+  await waitFor("sidebar open", async () => (await state()).sidebar === "docked" && (await expanded()));
+  await waitFor("toolbar resized exactly once per sidebar toggle", async () => {
+    const widths = await toolbar.eval("dockWidths.filter((width, i) => width !== dockWidths[i - 1])");
+    if (widths.some((width) => width !== fullWidth && width !== dockedWidth)) throw new Error(`Intermediate toolbar widths: ${widths}`);
+    return widths.length === 2 && widths[0] === fullWidth && widths[1] === dockedWidth;
+  });
+  await toolbar.eval("removeEventListener('resize', recordDockWidth); true");
+  if (JSON.stringify(await geometry()) !== JSON.stringify(before)) throw new Error("The sidebar button moved when opened");
+  toggle.close();
+});
+
+await check("Settings renders the native snapshot and applies the interface font across the window", async () => {
+  const current = (await state()).active;
+  await ui.eval("send('openBrowserSettings'); true");
+  const target = await waitFor("Settings tab", async () => (await targets()).find((t) => t.url === "https://browser.ui/settings.html"));
+  const settings = await Cdp.connect(target.webSocketDebuggerUrl);
+  try {
+    const trigger = "document.querySelector('#interface-font')";
+    const choose = async (value) => {
+      await settings.eval(`${trigger}.click(); true`);
+      const point = await waitFor("font-size option positioned", () => settings.eval(`
+        (() => {
+          const option = document.querySelector('#interface-font-options [data-value="${value}"]');
+          if (!option) return null;
+          const { left, width, top, height } = option.getBoundingClientRect();
+          const x = left + width / 2;
+          const y = top + height / 2;
+          return option.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+        })()
+      `));
+      await settings.send("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
+      await settings.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
+    };
+    const font = (cdp) => cdp.eval("getComputedStyle(document.body).fontSize");
+    await waitFor("interface settings ready", async () => settings.eval(`!${trigger}.disabled`));
+    await settings.eval(`
+      chrome.webview.addEventListener("message", ({ data }) => {
+        if (data?.type === "browserSettings") window.lastSettingsSnapshot = data;
+      });
+      chrome.webview.postMessage(JSON.stringify({ cmd: "ready" }));
+      true
+    `);
+    const snapshot = await waitFor("Rust Settings snapshot", () => settings.eval("window.lastSettingsSnapshot"));
+    if (typeof snapshot.update?.current !== "string" || typeof snapshot.sidebarDocked !== "boolean"
+        || ![90, 100, 110, 125].includes(snapshot.interfaceFontScale) || typeof snapshot.importBusy !== "boolean") {
+      throw new Error(`Unexpected Settings snapshot: ${JSON.stringify(snapshot)}`);
+    }
+    await waitFor("Settings renders the Rust payload", () => settings.eval(`
+      document.querySelector('#version').textContent === window.lastSettingsSnapshot.update.current
+        && document.querySelector('#sidebar').getAttribute('aria-checked') === String(window.lastSettingsSnapshot.sidebarDocked)
+        && ${trigger}.textContent.trim() === window.lastSettingsSnapshot.interfaceFontScale + '%'
+    `));
+    await waitFor("Settings uses the space's deeper tint", async () => {
+      const { chromeColor, surfaceColor } = await state();
+      return surfaceColor && surfaceColor !== chromeColor
+        && (await settings.eval("getComputedStyle(document.body).backgroundColor")) === surfaceColor;
+    });
+    const nextScale = snapshot.interfaceFontScale === 125 ? 110 : 125;
+    const matchesScale = async (scale) => {
+      const size = `${14 * scale / 100}px`;
+      return (await font(ui)) === size && (await font(toolbar)) === size && (await font(settings)) === size
+        && (await settings.eval(`window.lastSettingsSnapshot.interfaceFontScale === ${scale}
+          && ${trigger}.textContent.trim() === '${scale}%'`));
+    };
+    await choose(nextScale);
+    await waitFor("updated interface font", () => matchesScale(nextScale));
+    await choose(snapshot.interfaceFontScale);
+    await waitFor("original font restored", () => matchesScale(snapshot.interfaceFontScale));
+  } finally {
+    settings.close();
+    const settingsTab = (await state()).tabs.find((t) => t.url === "https://browser.ui/settings.html");
+    if (settingsTab) await ui.eval(`send('closeTab', {id: ${settingsTab.id}}); true`);
+    await ui.eval(`send('activate', {id: ${current}}); true`);
+    await waitFor("original tab active", async () => (await state()).active === current);
+  }
+});
+
+await check("Library and tab search use the current space's menu color", async () => {
+  const original = await state();
+  const current = original.active;
+  const originalColor = original.spaces.find((space) => space.id === original.space).color;
+  const setColor = (color) => ui.eval(`send('spaceColor', {space: ${original.space}, color: ${JSON.stringify(color)}}); true`);
+  const background = (page) => page.eval("getComputedStyle(document.body).backgroundColor");
+  await ui.eval("send('openLibrary'); true");
+  const target = await waitFor("Library tab", async () => (await targets()).find((t) => t.url === "https://browser.ui/library.html"));
+  const library = await Cdp.connect(target.webSocketDebuggerUrl);
+  try {
+    const { surfaceColor } = await state();
+    await waitFor("Library uses the space's deeper tint", async () => surfaceColor
+      && (await background(library)) === surfaceColor);
+    await ui.eval("document.querySelector('#search').click(); true");
+    await waitFor("tab search open", barOpen);
+    const color = await background(bar);
+    if (surfaceColor !== color) throw new Error(`Search background: ${color}`);
+    await setColor(original.colors.find((color) => color !== originalColor));
+    await waitFor("the open Library and tab search follow a new space color", async () => {
+      const updated = (await state()).surfaceColor;
+      return updated !== surfaceColor && (await background(library)) === updated && (await background(bar)) === updated;
+    });
+  } finally {
+    await setColor(originalColor);
+    await bar.eval("send('close'); true");
+    library.close();
+    const tab = (await state()).tabs.find((t) => t.url === target.url);
+    if (tab) await ui.eval(`send('closeTab', {id: ${tab.id}}); true`);
+    await ui.eval(`send('activate', {id: ${current}}); true`);
+    await waitFor("original tab active", async () => (await state()).active === current);
+  }
+});
+
+await check("a sidebar swipe previews another space and restores its own tabs when released", async () => {
   const home = await state();
   await ui.eval("send('newSpace'); true");
   await waitFor("new space", async () => {
@@ -364,7 +538,12 @@ await check("spaces keep their own tabs", async () => {
   const created = (await state()).space;
   await ui.eval(`send('renameSpace', {space: ${created}, name: 'E2E'}); true`);
   await waitFor("renamed", async () => (await state()).spaces.some((sp) => sp.name === "E2E"));
-  await ui.eval(`send('switchSpace', {space: ${home.space}}); true`);
+  const offset = await ui.eval(`(() => {
+    document.querySelector('#sidebar').dispatchEvent(new WheelEvent('wheel', {deltaX: -115, bubbles: true, cancelable: true}));
+    return { x: new DOMMatrix(getComputedStyle(document.querySelector('#space-track')).transform).m41,
+      tab: document.querySelector('#space-preview .tab.active')?.dataset.id };
+  })()`);
+  if (offset.x !== 115 || Number(offset.tab) !== home.active) throw new Error(`Preview: ${JSON.stringify(offset)}`);
   await waitFor("back home", async () => {
     const s = await state();
     return s.space === home.space && s.active === home.active && s.tabs.length === home.tabs.length;
@@ -431,12 +610,14 @@ if (!skipFocusStealing) await check("page fullscreen fills the screen and hides 
 });
 
 await check("sidebar width can be dragged within limits", async () => {
+  const backingWidth = await ui.eval("innerWidth");
   await ui.eval("send('sidebarWidth', {width: 1000}); true");
-  await waitFor("clamped to max", () => ui.eval("innerWidth === 420"));
+  await waitFor("clamped to max", () => ui.eval("sidebar.clientWidth === 420"));
   await ui.eval("send('sidebarWidth', {width: 10}); true");
-  await waitFor("clamped to min", () => ui.eval("innerWidth === 200"));
+  await waitFor("clamped to min", () => ui.eval("sidebar.clientWidth === 200"));
   await ui.eval("send('sidebarWidth', {width: 252}); true");
-  await waitFor("back to default", () => ui.eval("innerWidth === 252"));
+  await waitFor("back to default", () => ui.eval("sidebar.clientWidth === 252"));
+  if (await ui.eval("innerWidth") !== backingWidth) throw new Error("Resizing the sidebar changed its WebView width");
 });
 
 // Leaves the page thinking the pointer is over the tab list, so it runs after the hover tests.

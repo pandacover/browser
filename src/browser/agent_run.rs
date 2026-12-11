@@ -1605,6 +1605,10 @@ impl Browser {
             "outsideOn" | "outsideRemove" | "outsideAnswer" => self.outside_message(msg),
             "ready" => {
                 self.agent.ready[i] = true;
+                if let Some(view) = &self.agent.views[i] {
+                    self.apply_interface_font(view);
+                    self.apply_space_theme(view);
+                }
                 self.agent.sent[i].clear();
                 self.agent.dirty = true;
                 if i == 0 {

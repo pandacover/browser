@@ -50,7 +50,7 @@ use windows::core::{Error, Result};
 
 use crate::{
     browser::{
-        self, Command, Corner, Corners, ENTRY_MESSAGE, Event, FRAME_MESSAGE, MAX_ENTRY_MESSAGE, PageState, ProfileId, Rect, Store, Support,
+        self, ChromeLayout, Command, ENTRY_MESSAGE, Event, FRAME_MESSAGE, MAX_ENTRY_MESSAGE, PageState, ProfileId, Rect, Store, Support,
         Surface, TabId, TabViewId, TimerId, USER_INPUT_MESSAGE, VoiceInput, WindowAction,
     },
     session, voice,
@@ -72,6 +72,7 @@ const UI_HOST: &str = "browser.ui";
 pub const UI_ORIGIN: &str = "https://browser.ui/";
 pub const UI_URL: &str = "https://browser.ui/chrome.html";
 pub const COMMAND_URL: &str = "https://browser.ui/command.html";
+pub const SIDEBAR_TOGGLE_URL: &str = "https://browser.ui/sidebar-toggle.html";
 pub const TOOLBAR_URL: &str = "https://browser.ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "https://browser.ui/newtab.html";
 pub const SETTINGS_URL: &str = "https://browser.ui/settings.html";
@@ -80,9 +81,6 @@ pub const AGENT_URL: &str = "https://browser.ui/agent.html";
 /// Strip along the top edge that resizes the window. Webviews start below it, because
 /// the window only sees the mouse where no webview covers it.
 pub const TOP_RESIZE_DIP: i32 = 4;
-/// Before the sidebar hides, widen the page and wait until it has drawn at that size
-/// (`Browser::prerender_hide`); otherwise WebView2 flashes its background in the new strip.
-pub const PRERENDER_HIDE: bool = true;
 /// Moving the divider previews the new size. WebView2 gets its new bounds on release.
 pub const LIVE_SPLIT_RESIZE: bool = false;
 /// WebView2 can mute a page (agent tabs start muted).
@@ -459,18 +457,16 @@ pub struct Host {
     env: Option<Env>,
     /// Holds the sidebar's webview.
     sidebar_pane: HWND,
-    /// The page cards, clipped to rounded corners. Tab webviews live in the first, except the
-    /// right-hand tab of a split, which lives in the second.
+    sidebar_toggle_pane: HWND,
+    /// The page cards. Tab webviews live in the first, except the right-hand tab of a split,
+    /// which lives in the second.
     panes: [HWND; 2],
     split_divider: frame::SplitDivider,
-    /// Round each card's corners (`frame::create_corner`), in `Corner::ALL` order.
-    corners: [[HWND; 4]; 2],
-    /// Which of each card's corners are rounded now.
-    rounded: [Corners; 2],
-    /// The corner windows' size (the radius) they were last drawn at.
-    corner_size: i32,
-    /// The window's color, which the corners are drawn in.
-    corner_color: Rgb,
+    /// Overlays that round the top-left corner of each page.
+    page_corners: [HWND; 2],
+    corner_style: Cell<Option<(i32, Rgb)>>,
+    page_resize_edge: HWND,
+    resize_edge_style: Cell<Option<(i32, i32, Rgb)>>,
     command_popup: HWND,
     /// The agent's dock: a small card over the page while the agent works with its panel
     /// closed. A popup like the command bar, for the same rounded corners and shadow.
@@ -490,21 +486,23 @@ impl Host {
             let _ = ShowWindow(split_pane, SW_HIDE);
         }
         let split_divider = frame::SplitDivider::new(hwnd, palette.split_divider)?;
-        let corner = || frame::create_corner(hwnd);
-        let corners = [[corner()?, corner()?, corner()?, corner()?], [corner()?, corner()?, corner()?, corner()?]];
+        let page_corners = [frame::create_corner(hwnd)?, frame::create_corner(hwnd)?];
+        let page_resize_edge = frame::create_corner(hwnd)?;
         let sidebar_pane = frame::create_pane(hwnd)?;
+        let sidebar_toggle_pane = frame::create_pane(hwnd)?;
         let command_popup = frame::create_popup(hwnd, palette.dark)?;
         let dock_popup = frame::create_popup(hwnd, palette.dark)?;
         Ok(Host {
             hwnd,
             env: None,
             sidebar_pane,
+            sidebar_toggle_pane,
             panes: [content_pane, split_pane],
             split_divider,
-            corners,
-            rounded: [[false; 4]; 2],
-            corner_size: 0,
-            corner_color: palette.strip,
+            page_corners,
+            corner_style: Cell::new(None),
+            page_resize_edge,
+            resize_edge_style: Cell::new(None),
             command_popup,
             dock_popup,
             fullscreen: None,
@@ -648,6 +646,7 @@ impl Host {
     pub fn create_ui_view(&self, generation: u64, surface: Surface, _ui_dir: &str, _background: Rgb) -> Res<()> {
         let parent = match surface {
             Surface::Sidebar => self.sidebar_pane,
+            Surface::SidebarToggle => self.sidebar_toggle_pane,
             Surface::CommandBar => self.command_popup,
             // Along the top of its card, beside (never over) the tab host windows.
             Surface::Toolbar(pane) => self.panes[pane],
@@ -865,21 +864,10 @@ impl Host {
         frame::set_pane_color(self.panes[pane], rgb);
     }
 
-    /// Which of card pane `pane`'s corners are rounded, and how much. The corner windows that
-    /// round them move with the card in `move_panes`.
-    pub fn shape_pane(&mut self, pane: usize, _width: i32, _height: i32, radius: i32, corners: Corners) {
-        self.rounded[pane] = corners;
-        if radius != self.corner_size {
-            self.corner_size = radius;
-            for (hwnd, corner) in self.corners.iter().flat_map(|c| c.iter().zip(Corner::ALL)) {
-                frame::paint_corner(*hwnd, corner, radius, self.corner_color);
-            }
-        }
-    }
-
-    /// Move the card panes, their corners and the sidebar together; `split_change` shows or
-    /// hides the second card.
-    pub fn move_panes(&self, cards: [Rect; 2], split_change: Option<bool>, divider: Option<Rect>, sidebar: Rect) {
+    /// Move the cards and browser chrome together. `split_change` shows or hides the second card.
+    pub fn move_panes(&self, cards: [Rect; 2], split_change: Option<bool>, divider: Option<Rect>, chrome: ChromeLayout) {
+        // Match the sidebar document while a widened pane waits for its next WebView2 frame.
+        frame::set_pane_color(self.sidebar_pane, chrome.color);
         let mut moves = vec![
             (self.panes[0], to_rect(cards[0]), Some(HWND_BOTTOM), None),
             (self.panes[1], to_rect(cards[1]), Some(HWND_BOTTOM), split_change),
@@ -896,23 +884,23 @@ impl Host {
                 let _ = ShowWindow(handle, SW_HIDE);
             }
         }
-        let size = self.corner_size;
-        for (pane, card) in cards.iter().enumerate() {
-            let shown = card.width() >= 2 * size && card.height() >= 2 * size && size > 0;
-            for (i, corner) in Corner::ALL.into_iter().enumerate() {
-                let on = shown && self.rounded[pane][i];
-                let (x, y) = match corner {
-                    Corner::TopLeft => (card.left, card.top),
-                    Corner::TopRight => (card.right - size, card.top),
-                    Corner::BottomLeft => (card.left, card.bottom - size),
-                    Corner::BottomRight => (card.right - size, card.bottom - size),
-                };
-                let r = RECT { left: x, top: y, right: x + size, bottom: y + size };
-                // Their place in the stacking order (above the cards, below the sidebar) never changes.
-                moves.push((self.corners[pane][i], r, None, Some(on)));
+        if let Some(size) = chrome.page_corners.iter().map(|corner| corner.width()).find(|width| *width > 0) {
+            let style = (size, chrome.color);
+            if self.corner_style.replace(Some(style)) != Some(style) {
+                for hwnd in self.page_corners {
+                    frame::paint_corner(hwnd, size, chrome.color);
+                }
             }
         }
-        moves.push((self.sidebar_pane, to_rect(sidebar), Some(HWND_TOP), None));
+        for (hwnd, rect) in self.page_corners.into_iter().zip(chrome.page_corners) {
+            let shown = rect.width() > 0;
+            let size = self.corner_style.get().map_or(0, |(size, _)| size);
+            // Keep the layered bitmap at its current size while the corner is hidden.
+            let place = if shown { rect } else { Rect { left: 0, top: 0, right: size, bottom: size } };
+            moves.push((hwnd, to_rect(place), None, Some(shown)));
+        }
+        moves.push((self.sidebar_pane, to_rect(chrome.sidebar), Some(self.sidebar_toggle_pane), None));
+        moves.push((self.sidebar_toggle_pane, to_rect(chrome.toggle), Some(HWND_TOP), None));
         frame::move_panes(&moves);
     }
 
@@ -920,13 +908,35 @@ impl Host {
         self.split_divider.move_to(line, self.hwnd);
     }
 
-    /// One frame of the sidebar's slide, paced by the compositor.
-    pub fn slide_sidebar(&self, r: Rect) {
+    pub fn move_sidebar_overlay(&self, rect: Rect) {
         unsafe {
-            let _ = SetWindowPos(self.sidebar_pane, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            if DwmFlush().is_err() {
-                std::thread::sleep(Duration::from_millis(8));
+            let _ = SetWindowPos(self.sidebar_pane, None, rect.left, rect.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Cover the edge that WebView2 can leave white while replacing its resized surface.
+    pub fn cover_page_resize_edge(&self, rect: Rect, color: Rgb) {
+        let style = (rect.width(), rect.height(), color);
+        if self.resize_edge_style.get() != Some(style) {
+            if !frame::paint_solid(self.page_resize_edge, style.0, style.1, color) {
+                return;
             }
+            self.resize_edge_style.set(Some(style));
+        }
+        unsafe {
+            let _ = SetWindowPos(self.page_resize_edge, Some(HWND_TOP), rect.left, rect.top, 0, 0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+
+    pub fn uncover_page_resize_edge(&self) {
+        unsafe { let _ = ShowWindow(self.page_resize_edge, SW_HIDE); }
+    }
+
+    /// Wait for the compositor after the browser lays out an animation frame.
+    pub fn pace_animation(&self) {
+        if unsafe { DwmFlush() }.is_err() {
+            std::thread::sleep(Duration::from_millis(8));
         }
     }
 
@@ -1104,6 +1114,12 @@ impl View {
             let settings = view.Settings()?;
             settings.SetIsStatusBarEnabled(false)?;
             settings.SetIsZoomControlEnabled(false)?;
+            if surface.is_window_chrome() && let Ok(settings) = settings.cast::<ICoreWebView2Settings5>() {
+                settings.SetIsPinchZoomEnabled(false)?;
+            }
+            if surface == Surface::Sidebar && let Ok(settings) = settings.cast::<ICoreWebView2Settings6>() {
+                settings.SetIsSwipeNavigationEnabled(false)?;
+            }
             // The sidebar and toolbars send dragWindow to the host. WebView2's own drag
             // regions can hang the UI thread while repositioning their child windows.
             if !cfg!(debug_assertions) {
@@ -1223,6 +1239,16 @@ impl View {
         unsafe { self.view.Navigate(&HSTRING::from(url)) }.map_err(|e| e.to_string())
     }
 
+    pub fn page_zoom(&self) -> f64 {
+        let mut zoom = 1.0;
+        let _ = unsafe { self.controller.native.ZoomFactor(&mut zoom) };
+        zoom
+    }
+
+    pub fn set_page_zoom(&self, zoom: f64) {
+        let _ = unsafe { self.controller.native.SetZoomFactor(zoom) };
+    }
+
     pub fn reload(&self) {
         let _ = self.try_reload();
     }
@@ -1251,9 +1277,17 @@ impl View {
         };
         let (w, h) = (r.width().max(0), r.height().max(0));
         unsafe {
-            // Start the renderer resize before exposing any newly revealed part of the host.
-            let _ = self.controller.native.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
-            let _ = SetWindowPos(host, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            let mut client = RECT::default();
+            let resize = if GetClientRect(host, &mut client).is_ok() && client.right == w && client.bottom == h {
+                SWP_NOSIZE
+            } else {
+                // Start the renderer resize before exposing any newly revealed part of the host.
+                let _ = self.controller.native.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
+                SWP_NOCOPYBITS
+            };
+            let _ = SetWindowPos(
+                host, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | resize,
+            );
         }
     }
 
@@ -1759,7 +1793,7 @@ fn command_for_key(vk: VIRTUAL_KEY) -> Option<Command> {
     let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
     use Command::*;
     Some(match (ctrl, shift, alt, vk) {
-        (true, false, false, VK_T) => NewTab,
+        (true, false, false, VK_T | VK_K) => NewTab,
         (true, true, false, VK_T) => ReopenClosedTab,
         (true, false, false, VK_W) | (true, false, false, VK_F4) => CloseTab,
         (true, false, false, VK_L) | (false, false, true, VK_D) | (false, false, false, VK_F6) => EditAddress,
@@ -1778,6 +1812,9 @@ fn command_for_key(vk: VIRTUAL_KEY) -> Option<Command> {
         // The key left of Enter on US keyboards (backslash).
         (true, false, false, VK_OEM_5) => ToggleSplit,
         (true, false, false, VK_OEM_COMMA) => Settings,
+        (true, _, false, VK_OEM_PLUS | VK_ADD) => ZoomIn,
+        (true, false, false, VK_OEM_MINUS | VK_SUBTRACT) => ZoomOut,
+        (true, false, false, k) if k.0 == 0x30 || k == VK_NUMPAD0 => ResetZoom,
         (true, false, false, k) if (0x31..=0x38).contains(&k.0) => SelectTab((k.0 - 0x31) as usize),
         (true, false, false, k) if k.0 == 0x39 => SelectTab(usize::MAX),
         (false, false, true, k) if (0x31..=0x39).contains(&k.0) => SelectSpace((k.0 - 0x31) as usize),

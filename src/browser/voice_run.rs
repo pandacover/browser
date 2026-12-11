@@ -98,7 +98,7 @@ impl Browser {
         let now = Instant::now();
         match input {
             VoiceInput::Key(true) => {
-                if self.command_open && matches!(self.command_mode, super::CommandMode::Split(_)) {
+                if self.command_open && self.command_mode.is_split_picker() {
                     return;
                 }
                 // Auto-repeat is filtered out by the platform, so this is a new press.
