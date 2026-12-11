@@ -1,1 +1,4 @@
 /target
+/browser-ui/node_modules/
+/ui/*.bundle.css
+/ui/*.bundle.js

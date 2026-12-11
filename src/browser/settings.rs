@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet, VecDeque}, path::PathBuf, sync::{Arc, 
 
 use serde_json::{Value, json};
 
-use crate::library::{Archived, Library, Page, Visit};
+use crate::{library::{Archived, Library, Page, Visit}, session::INTERFACE_FONT_SCALES};
 
 use super::{
     Browser, Command, Event, QUEUE, SETTINGS_URL, Space, SpaceId, TIMER_ARC_IMPORT, Tab, TabId, WindowAction,
@@ -82,6 +82,7 @@ impl Browser {
             "type": "browserSettings",
             "update": self.updater.settings_snapshot(),
             "sidebarDocked": self.sidebar_docked,
+            "interfaceFontScale": self.interface_font_scale,
             "importBusy": self.settings.busy,
             "arcStatus": self.settings.arc,
             "passwordStatus": self.settings.passwords,
@@ -116,6 +117,13 @@ impl Browser {
         match msg["cmd"].as_str().unwrap_or_default() {
             cmd @ ("checkUpdate" | "downloadUpdate" | "restartForUpdate") => self.on_update_command(cmd),
             "toggleSidebar" => self.run(Command::ToggleSidebar),
+            "setInterfaceFont" => {
+                if let Some(scale) = msg["scale"].as_u64().and_then(|v| u16::try_from(v).ok())
+                    .filter(|scale| INTERFACE_FONT_SCALES.contains(scale))
+                {
+                    self.update_interface_font(scale);
+                }
+            }
             "managePasswords" => self.open_saved_passwords(),
             "importInstalledArc" if !self.settings.busy => {
                 self.settings.busy = true;

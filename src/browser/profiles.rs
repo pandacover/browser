@@ -419,10 +419,10 @@ mod tests {
         assert_eq!(p.rename(work, "office"), Ok(()), "its own name in other case is fine");
         assert!(p.rename(work, "Japan").is_err());
         assert!(p.rename(99, "Gone").is_err());
-        assert!(p.recolor(japan, "#30a46c"));
-        assert_eq!(p.get(japan).unwrap().color, "#30a46c");
+        assert!(p.recolor(japan, SPACE_COLORS[2]));
+        assert_eq!(p.get(japan).unwrap().color, SPACE_COLORS[2]);
         assert!(!p.recolor(japan, "red"), "only the space colours");
-        assert!(!p.recolor(99, "#30a46c"));
+        assert!(!p.recolor(99, SPACE_COLORS[2]));
         assert_eq!(p.find("JAPAN").map(|x| x.id), Some(japan));
         assert_eq!(p.find(" office ").map(|x| x.id), Some(work));
         assert!(p.find("Home").is_none());
@@ -452,7 +452,7 @@ mod tests {
         assert_eq!((pa.task, pb.task), (Some(7), None));
         assert_eq!(pa.color, TEMPORARY_COLOR);
         assert!(p.rename(a, "Keep me").is_err(), "a temporary profile keeps its name");
-        assert!(!p.recolor(a, "#30a46c"));
+        assert!(!p.recolor(a, SPACE_COLORS[2]));
         // The number is the lowest free one.
         p.remove(a);
         let again = p.add_temporary(None);
@@ -472,13 +472,13 @@ mod tests {
     #[test]
     fn session_round_trip_keeps_saved_profiles_and_drops_temporary_ones() {
         let (mut p, work, japan) = two();
-        p.recolor(japan, "#d6409f");
+        assert!(p.recolor(japan, SPACE_COLORS[6]));
         let temp = p.add_temporary(Some(3));
         let (saved, next) = p.to_saved();
         assert_eq!(saved.iter().map(|s| s.id).collect::<Vec<_>>(), vec![work, japan]);
         let back = Profiles::from_saved(&saved, next);
         assert_eq!(back.get(work), p.get(work));
-        assert_eq!(back.get(japan).unwrap().color, "#d6409f");
+        assert_eq!(back.get(japan).unwrap().color, SPACE_COLORS[6]);
         assert!(back.get(temp).is_none());
         // Through JSON, as session.rs writes and reads it.
         let json = crate::session::profiles_json(&saved, next);

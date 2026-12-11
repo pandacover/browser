@@ -64,10 +64,10 @@ use agent_run::TaskId;
 use profiles::{Opened, Profiles};
 
 use crate::{
-    actions::SPACE_COLORS,
+    actions::{SPACE_COLORS, pastel_color},
     agent::{files::DownloadState, worker::WorkerEvent},
     library::{Library, Page},
-    platform::{self, AGENT_URL, COMMAND_URL, Host, LIBRARY_URL, NEW_TAB_URL, SETTINGS_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
+    platform::{self, AGENT_URL, COMMAND_URL, Host, LIBRARY_URL, NEW_TAB_URL, SETTINGS_URL, SIDEBAR_TOGGLE_URL, TOOLBAR_URL, UI_ORIGIN, UI_URL, View},
     session,
     theme::{Palette, Rgb},
     update::{self, Updater},
@@ -78,14 +78,18 @@ use crate::{
 /// (Only the Windows frame reads it; on macOS the card has no margin to draw.)
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub const CARD_MARGIN_DIP: i32 = 0;
-/// Corner radius of the page card (none while it's flush). In split view only the outer
-/// corners would be rounded; the two cards meet square at the seam (`rounded_corners`).
-pub const CARD_RADIUS_DIP: i32 = 0;
-/// With the sidebar hidden, a strip this wide stays along the window's left edge: touching
-/// it slides the sidebar out.
-const RAIL_DIP: i32 = 6;
+/// The page's top-left corner, immediately below its toolbar.
+const PAGE_CORNER_RADIUS_DIP: i32 = 10;
+/// Hovering this close to the left edge reveals the sidebar without reserving layout space.
+const PEEK_EDGE_DIP: i32 = 4;
 /// Height of the toolbar across the top of each page card (`#toolbar` in ui/toolbar.css fills it).
-const TOOLBAR_HEIGHT_DIP: i32 = 52;
+const TOOLBAR_HEIGHT_DIP: i32 = 30;
+const SIDEBAR_TOGGLE_WIDTH_DIP: i32 = 32;
+const SIDEBAR_TOGGLE_HEIGHT_DIP: i32 = 26;
+// Window coordinates, shared by the open and closed sidebar. macOS leaves room for the traffic lights.
+const SIDEBAR_TOGGLE_LEFT_DIP: i32 = if cfg!(target_os = "macos") { 82 } else { 16 };
+/// Space for the window controls and sidebar toggle at the left edge of the toolbar.
+const TOOLBAR_FIXED_LEFT_DIP: i32 = if cfg!(target_os = "macos") { 118 } else { 52 };
 /// The agent panel, beside the page in the last card.
 const AGENT_PANEL_DIP: i32 = 372;
 /// The smallest size a parked agent tab lays out at (`Browser::park_bounds`).
@@ -101,14 +105,13 @@ const SIDEBAR_MAX_DIP: i32 = 420;
 /// Space to reserve beside a docked sidebar so the page and split cards have room.
 const CONTENT_MIN_WIDTH_DIP: i32 = 280;
 const TIMER_SUSPEND: TimerId = 1;
-/// Watches the cursor while the hidden sidebar is slid out.
+/// Watches the left edge and any temporary sidebar peek while the sidebar is undocked.
 const TIMER_PEEK: TimerId = 2;
 const TIMER_SESSION: TimerId = 3;
 /// Shows the command bar even if its page never confirmed it had drawn.
 const TIMER_PRESENT: TimerId = 4;
-/// Hides the sidebar even if the page never confirmed it had drawn at its new size.
-const TIMER_HIDE: TimerId = 5;
-const HIDE_TIMEOUT_MS: u32 = 150;
+#[cfg(windows)]
+const TIMER_PAGE_RESIZE_EDGE: TimerId = 5;
 /// Hides the outgoing tab even if the incoming one never confirmed it had drawn.
 const TIMER_SWAP: TimerId = 6;
 const SWAP_TIMEOUT_MS: u32 = 200;
@@ -127,11 +130,11 @@ pub const USER_INPUT_MESSAGE: &str = r#"{"type":"userInput"}"#;
 pub const ENTRY_MESSAGE: &str = "__agent_entry:";
 /// The longest such message passed on (selections are cut at 20,000 characters).
 pub const MAX_ENTRY_MESSAGE: usize = 256 * 1024;
-const PEEK_TICK_MS: u32 = 10;
+const PEEK_TICK_MS: u32 = 40;
+const PAGE_ZOOM_LEVELS: [f64; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 const SESSION_SAVE_MS: u32 = 2000;
 const PRESENT_TIMEOUT_MS: u32 = 250;
-const SLIDE_SHOW: Duration = Duration::from_millis(200);
-const SLIDE_HIDE: Duration = Duration::from_millis(170);
+const SIDEBAR_SLIDE_DURATION: Duration = Duration::from_millis(180);
 /// How long the cursor may stray outside the slid-out sidebar before it slides back.
 const PEEK_LINGER: Duration = Duration::from_millis(300);
 /// Command bar size, in device-independent pixels (the height follows its content).
@@ -176,33 +179,6 @@ const BACKGROUND_SCRIPT: &str = r#"(() => {
     (matchMedia("(prefers-color-scheme: dark)").matches &&
       /dark/.test(getComputedStyle(document.documentElement).colorScheme) ? "rgb(18, 18, 18)" : "rgb(255, 255, 255)");
 })()"#;
-
-/// A corner of a page card.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Corner {
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
-}
-
-impl Corner {
-    pub const ALL: [Corner; 4] = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight];
-}
-
-/// Which of a card's corners are rounded, in `Corner::ALL` order.
-pub type Corners = [bool; 4];
-
-/// A card's rounded corners: all four on its own; in split view only the ones away from the
-/// seam (the left card's left pair, the right card's right pair); none in full screen.
-pub fn rounded_corners(pane: usize, split: bool, fullscreen: bool) -> Corners {
-    match (fullscreen, split, pane) {
-        (true, _, _) => [false; 4],
-        (false, false, _) => [true; 4],
-        (false, true, 0) => [true, false, true, false],
-        (false, true, _) => [false, true, false, true],
-    }
-}
 
 pub type TabId = u32;
 
@@ -258,6 +234,31 @@ impl Rect {
     }
 }
 
+pub struct ChromeLayout {
+    pub sidebar: Rect,
+    pub toggle: Rect,
+    pub page_corners: [Rect; 2],
+    pub color: Rgb,
+}
+
+fn page_corner(card: Rect, toolbar: i32, radius: i32) -> Rect {
+    if radius == 0 || card.width() < radius || card.height() < toolbar + radius {
+        return Rect::default();
+    }
+    let top = card.top + toolbar;
+    Rect { left: card.left, top, right: card.left + radius, bottom: top + radius }
+}
+
+fn step_page_zoom(current: f64, zoom_in: bool) -> f64 {
+    // Treat tiny platform rounding differences as the same zoom level.
+    let epsilon = 0.001;
+    if zoom_in {
+        PAGE_ZOOM_LEVELS.into_iter().find(|&zoom| zoom > current + epsilon).unwrap_or(current)
+    } else {
+        PAGE_ZOOM_LEVELS.into_iter().rev().find(|&zoom| zoom < current - epsilon).unwrap_or(current)
+    }
+}
+
 fn effective_sidebar_width(client_width: i32, preferred_dip: i32, scale: impl Fn(i32) -> i32) -> i32 {
     // Keep the sidebar usable when both minimum widths can't fit, while leaving at least half
     // the client to the page in very small restored windows.
@@ -281,6 +282,29 @@ fn command_bar_rects(card: Rect, height_dip: i32, split_picker: bool, scale: imp
     let x = card.left + (cw - w) / 2;
     let y = card.top + top.min(ch - h);
     (Rect { left: x, top: y, right: x + w, bottom: y + h }, Rect { left: 0, top: 0, right: w, bottom: max_height })
+}
+
+/// Anchor the direction menu under the toolbar button and keep it within its card.
+fn split_menu_rects(card: Rect, from_right: i32, height: i32, scale: impl Fn(i32) -> i32) -> (Rect, Rect) {
+    let inset = scale(6).min(card.width() / 2);
+    let width = scale(176).min(card.width() - 2 * inset);
+    let top = (card.top + scale(TOOLBAR_HEIGHT_DIP + 4)).min(card.bottom);
+    let max_height = scale(114).min(card.bottom - top);
+    let left = (card.right - from_right.clamp(0, card.width()) - width)
+        .clamp(card.left + inset, card.right - inset - width);
+    let frame = Rect { left, top, right: left + width, bottom: top + scale(height).min(max_height) };
+    (frame, Rect { left: 0, top: 0, right: width, bottom: max_height })
+}
+
+/// The tab picker floats inside the empty page with room around it on every edge.
+fn split_preview_rects(card: Rect, height: i32, scale: impl Fn(i32) -> i32) -> (Rect, Rect) {
+    let inset = scale(20).min(card.width().min(card.height()) / 8);
+    let width = scale(520).min(card.width() - 2 * inset);
+    let max_height = scale(480).min(card.height() - 2 * inset);
+    let height = scale(height).min(max_height);
+    let left = card.left + (card.width() - width) / 2;
+    let top = card.top + (card.height() - height) / 2;
+    (Rect { left, top, right: left + width, bottom: top + height }, Rect { left: 0, top: 0, right: width, bottom: max_height })
 }
 
 /// Split pane widths can shrink on small windows while leaving room to drag the divider.
@@ -496,6 +520,7 @@ pub struct Download {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Surface {
     Sidebar,
+    SidebarToggle,
     CommandBar,
     /// The toolbar of card pane 0 or 1 (the right side of a split).
     Toolbar(usize),
@@ -505,13 +530,20 @@ pub enum Surface {
     AgentDock,
 }
 
-const UI_SURFACES: [Surface; 6] =
-    [Surface::Sidebar, Surface::CommandBar, Surface::Toolbar(0), Surface::Toolbar(1), Surface::Agent, Surface::AgentDock];
+const UI_SURFACES: [Surface; 7] = [
+    Surface::Sidebar, Surface::SidebarToggle, Surface::CommandBar, Surface::Toolbar(0),
+    Surface::Toolbar(1), Surface::Agent, Surface::AgentDock,
+];
 
 impl Surface {
+    pub fn is_window_chrome(self) -> bool {
+        matches!(self, Self::Sidebar | Self::SidebarToggle | Self::Toolbar(_))
+    }
+
     pub fn url(self) -> &'static str {
         match self {
             Surface::Sidebar => UI_URL,
+            Surface::SidebarToggle => SIDEBAR_TOGGLE_URL,
             Surface::CommandBar => COMMAND_URL,
             Surface::Toolbar(_) => TOOLBAR_URL,
             Surface::Agent | Surface::AgentDock => AGENT_URL,
@@ -534,6 +566,9 @@ pub enum Command {
     Reload,
     Back,
     Forward,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
     ToggleSidebar,
     ToggleFullscreen,
     /// Ctrl+D: bookmark the page, or remove its bookmark.
@@ -580,15 +615,44 @@ enum CommandMode {
     Archive,
     /// Pick a second tab to show beside this tab.
     Split(TabId),
+    /// The toolbar asks which side will hold the new pane.
+    SplitSide { source: TabId, from_right_dip: i32 },
+    /// A tab picker occupying an empty pane beside the source tab.
+    SplitPreview(TabId, SplitSide),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SplitSide {
+    Left,
+    Right,
+}
+
+impl SplitSide {
+    fn parse(side: &Value) -> Option<Self> {
+        match side.as_str()? {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    fn index(self) -> usize {
+        usize::from(self == Self::Right)
+    }
 }
 
 impl CommandMode {
+    fn is_split_picker(self) -> bool {
+        matches!(self, Self::Split(_) | Self::SplitSide { .. } | Self::SplitPreview(..))
+    }
+
     fn name(self) -> &'static str {
         match self {
             CommandMode::NewTab => "newTab",
             CommandMode::Current => "current",
             CommandMode::Archive => "archive",
-            CommandMode::Split(_) => "split",
+            CommandMode::Split(_) | CommandMode::SplitPreview(..) => "split",
+            CommandMode::SplitSide { .. } => "splitSide",
         }
     }
 }
@@ -859,6 +923,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         ui: None,
         ui_ready: false,
         ui_dirty: true,
+        space_surface_sent: None,
         sidebar_sent: Value::Null,
         updater: Updater::new(),
         settings: settings::State::default(),
@@ -894,16 +959,20 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         maximized: false,
         split_pane_shown: false,
         sidebar_size: (0, 0),
+        sidebar_width_sent: None,
         sidebar_docked: true,
         peek: false,
         slide: None,
         peek_left_at: None,
         peek_armed: true,
         sidebar_width_dip: SIDEBAR_DEFAULT_DIP,
+        interface_font_scale: 100,
+        sidebar_toggle: None,
+        sidebar_toggle_ready: false,
+        sidebar_toggle_sent: None,
         suspend_after,
         ui_dir: ui_dir(),
         submitted_session: None,
-        hide_pending: None,
         frame_nonce: 0,
         retiring: Vec::new(),
         swap_pending: None,
@@ -923,6 +992,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
             browser.sidebar_width_dip = w.clamp(SIDEBAR_MIN_DIP, SIDEBAR_MAX_DIP);
         }
         browser.sidebar_docked = s.sidebar_docked.unwrap_or(true);
+        browser.interface_font_scale = s.interface_font_scale.unwrap_or(100);
         if let Some((r, max)) = s.window {
             let rect = Rect { left: r[0], top: r[1], right: r[2], bottom: r[3] };
             if rect.width() > 200 && rect.height() > 200 && browser.host.restore_placement(rect) {
@@ -945,6 +1015,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
             browser.command_pending = Some(CommandMode::Current);
         }
     }
+    browser.update_peek_timer();
     browser.host.set_timer(TIMER_SUSPEND, SUSPEND_CHECK_MS);
     browser.host.set_timer(TIMER_SESSION, SESSION_SAVE_MS);
     if !cfg!(test) {
@@ -985,9 +1056,8 @@ pub fn shutdown() {
     });
 }
 
-/// The UI folder ships next to the exe (or, on macOS, in the app bundle's Resources folder);
-/// during development it's read straight from the source tree, so editing ui/*.html|css|js
-/// only needs a Ctrl+Shift+F5 (reload UI), not a rebuild.
+/// The UI folder ships next to the exe (or in the macOS bundle's Resources folder).
+/// Development builds read the same assets from ui/, including bundles built by browser-ui/.
 fn ui_dir() -> String {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     let shipped =
@@ -1230,32 +1300,29 @@ fn frame_signal_script(nonce: u32) -> String {
     )
 }
 
-#[derive(Clone, Copy)]
 struct Slide {
     start: Instant,
     duration: Duration,
-    showing: bool,
-    from_hidden: f32,
+    from: f32,
+    to: f32,
+    current: f32,
 }
 
 impl Slide {
-    fn toward(now: Instant, showing: bool, previous: Option<Self>) -> Self {
-        let target = if showing { 0.0 } else { 1.0 };
-        let from_hidden = previous.map_or(1.0 - target, |slide| slide.hidden_fraction(now));
-        let full_duration = if showing { SLIDE_SHOW } else { SLIDE_HIDE };
-        // Cover a shorter distance in less time when the user reverses the slide.
-        let duration = full_duration.mul_f32((target - from_hidden).abs());
-        Self { start: now, duration, showing, from_hidden }
+    fn new(start: Instant, from: f32, to: f32) -> Self {
+        Self { start, duration: SIDEBAR_SLIDE_DURATION.mul_f32((to - from).abs()), from, to, current: from }
     }
 
-    fn hidden_fraction(&self, now: Instant) -> f32 {
-        let target = if self.showing { 0.0 } else { 1.0 };
+    fn advance(&mut self, now: Instant) -> bool {
         let elapsed = now.duration_since(self.start);
         if elapsed >= self.duration {
-            return target;
+            self.current = self.to;
+            return true;
         }
         let t = elapsed.as_secs_f32() / self.duration.as_secs_f32();
-        target + (self.from_hidden - target) * (1.0 - t).powi(3) // ease-out cubic
+        let progress = t * t * (3.0 - 2.0 * t);
+        self.current = self.from + (self.to - self.from) * progress;
+        false
     }
 }
 
@@ -1269,6 +1336,7 @@ pub struct Browser {
     ui: Option<View>,
     ui_ready: bool,
     ui_dirty: bool,
+    space_surface_sent: Option<Rgb>,
     sidebar_sent: Value,
     updater: Updater,
     settings: settings::State,
@@ -1315,11 +1383,15 @@ pub struct Browser {
     /// The second card pane (the right side of a split) is shown.
     split_pane_shown: bool,
     sidebar_size: (i32, i32),
+    sidebar_width_sent: Option<(i32, i32)>,
+    sidebar_toggle: Option<View>,
+    sidebar_toggle_ready: bool,
+    sidebar_toggle_sent: Option<(&'static str, Rgb)>,
     /// Sidebar shown beside the page (false: hidden with Ctrl+S).
     sidebar_docked: bool,
     /// Hidden sidebar temporarily slid out over the page.
     peek: bool,
-    /// The sidebar is sliding in or out.
+    /// A hover peek is sliding over the page.
     slide: Option<Slide>,
     /// When the cursor left the slid-out sidebar.
     peek_left_at: Option<Instant>,
@@ -1327,13 +1399,11 @@ pub struct Browser {
     /// stops it from sliding straight out again.
     peek_armed: bool,
     sidebar_width_dip: i32,
+    interface_font_scale: u16,
     suspend_after: Duration,
     ui_dir: String,
     /// Fingerprint of the current session snapshot submitted to the writer.
     submitted_session: Option<u64>,
-    /// Hiding the sidebar is waiting for the page to draw at its wider size (the nonce of
-    /// the frame message it waits for).
-    hide_pending: Option<u32>,
     frame_nonce: u32,
     /// Outgoing tabs still on screen, over the incoming ones, until those have drawn.
     retiring: Vec<Retiring>,
@@ -1398,6 +1468,7 @@ impl Browser {
                 }
             }
             Event::UiMessage(Surface::Sidebar, msg) => self.on_ui_message(&msg),
+            Event::UiMessage(Surface::SidebarToggle, msg) => self.on_sidebar_toggle_message(&msg),
             Event::UiMessage(Surface::CommandBar, msg) => self.on_command_message(&msg),
             Event::UiMessage(Surface::Toolbar(pane), msg) => self.on_toolbar_message(pane, &msg),
             Event::UiMessage(surface @ (Surface::Agent | Surface::AgentDock), msg) => self.on_agent_message(surface, &msg),
@@ -1443,7 +1514,9 @@ impl Browser {
                 self.on_tab_navigating_for_agent(id);
                 // Until the new page says otherwise, assume the web's default white
                 // (pages without a background are drawn on this color).
-                let color = if uri.starts_with(UI_ORIGIN) { self.palette.page } else { WHITE };
+                let color = if matches!(uri.as_str(), SETTINGS_URL | LIBRARY_URL) {
+                    self.space_surface().unwrap_or(self.palette.page)
+                } else if uri.starts_with(UI_ORIGIN) { self.palette.page } else { WHITE };
                 self.set_tab_background(id, color);
                 self.refresh_tab(id);
             }
@@ -1460,9 +1533,15 @@ impl Browser {
                     view.eval_with_result(script, id, move |id, json| key.event(Event::TabFavicon(id, json)));
                 }
                 self.refresh_tab(id);
+                if let Some(tab) = self.tab(id) {
+                    self.apply_tab_interface_font(tab);
+                }
+                self.apply_tab_space_theme(id);
             }
             Event::TabBackground(id, css) => {
-                if let Some(color) = parse_rgb(&css) {
+                if self.tab(id).is_some_and(|tab| !matches!(tab.url.as_str(), SETTINGS_URL | LIBRARY_URL))
+                    && let Some(color) = parse_rgb(&css)
+                {
                     self.set_tab_background(id, color);
                 }
             }
@@ -1476,12 +1555,8 @@ impl Browser {
                 }
             }
             Event::TabFramed(msg) => {
-                let is = |nonce: Option<u32>| nonce.is_some_and(|n| msg == format!("{FRAME_MESSAGE}{n}"));
-                if is(self.swap_pending) {
+                if self.swap_pending.is_some_and(|nonce| msg == format!("{FRAME_MESSAGE}{nonce}")) {
                     self.finish_swap();
-                }
-                if is(self.hide_pending) {
-                    self.finish_hide();
                 }
             }
             Event::OpenInNewTab(url) => {
@@ -1530,11 +1605,81 @@ impl Browser {
 
     fn surface_color(&self, surface: Surface) -> Rgb {
         match surface {
-            Surface::Sidebar => self.palette.strip,
-            Surface::CommandBar => self.palette.panel,
-            Surface::Toolbar(_) => self.palette.toolbar,
+            Surface::Sidebar | Surface::SidebarToggle | Surface::Toolbar(_) => self.chrome_color(),
+            Surface::CommandBar | Surface::AgentDock => self.space_surface().unwrap_or(self.palette.panel),
             Surface::Agent => self.palette.page,
-            Surface::AgentDock => self.palette.panel,
+        }
+    }
+
+    fn apply_interface_font(&self, view: &View) {
+        let scale = f64::from(self.interface_font_scale) / 100.0;
+        // A tab's navigation may finish in another document before this script runs.
+        view.eval(&format!("if (location.href.startsWith({UI_ORIGIN:?})) document.documentElement.style.setProperty('--interface-font-scale', '{scale}')"));
+    }
+
+    fn apply_tab_interface_font(&self, tab: &Tab) {
+        if matches!(tab.url.as_str(), NEW_TAB_URL | SETTINGS_URL | LIBRARY_URL)
+            && let Some(view) = &tab.view
+        {
+            self.apply_interface_font(view);
+        }
+    }
+
+    fn update_interface_font(&mut self, scale: u16) {
+        if self.interface_font_scale == scale {
+            return;
+        }
+        self.interface_font_scale = scale;
+        for view in [&self.ui, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
+            self.apply_interface_font(view);
+        }
+        for tab in &self.tabs {
+            self.apply_tab_interface_font(tab);
+        }
+        self.send_settings();
+        self.queue_session();
+    }
+
+    fn chrome_color(&self) -> Rgb {
+        self.palette.space_chrome(self.current_space().map_or("", |space| &space.color))
+    }
+
+    fn space_surface(&self) -> Option<Rgb> {
+        self.current_space().and_then(|space| self.palette.space_surface(&space.color))
+    }
+
+    fn apply_space_theme(&self, view: &View) {
+        let color = self.space_surface().map(crate::theme::css_color);
+        let css = color.as_deref().unwrap_or_default();
+        view.eval(&format!("if (location.href.startsWith({UI_ORIGIN:?})) {{ const root = document.documentElement; root.style.setProperty('--space-surface', {css:?}); root.toggleAttribute('data-space-theme', {}); }}", color.is_some()));
+    }
+
+    fn apply_tab_space_theme(&mut self, id: TabId) {
+        let Some(tab) = self.tab(id).filter(|tab| matches!(tab.url.as_str(), SETTINGS_URL | LIBRARY_URL | NEW_TAB_URL)) else { return };
+        let Some(view) = tab.view.as_ref() else { return };
+        self.apply_space_theme(view);
+        if matches!(tab.url.as_str(), SETTINGS_URL | LIBRARY_URL) {
+            self.set_tab_background(id, self.space_surface().unwrap_or(self.palette.page));
+        }
+    }
+
+    fn sync_space_theme(&mut self) {
+        let color = self.space_surface();
+        if self.space_surface_sent == color {
+            return;
+        }
+        self.space_surface_sent = color;
+        if let Some(view) = &self.command {
+            view.set_background(color.unwrap_or(self.palette.panel));
+            self.apply_space_theme(view);
+        }
+        for view in self.agent.views.iter().flatten() {
+            self.apply_space_theme(view);
+        }
+        let ids: Vec<_> = self.tabs.iter().filter(|tab| matches!(tab.url.as_str(), SETTINGS_URL | LIBRARY_URL | NEW_TAB_URL))
+            .map(|tab| tab.id).collect();
+        for id in ids {
+            self.apply_tab_space_theme(id);
         }
     }
 
@@ -1557,6 +1702,10 @@ impl Browser {
             Surface::Sidebar => {
                 self.ui = Some(view);
                 self.sidebar_size = (0, 0);
+            }
+            Surface::SidebarToggle => {
+                self.sidebar_toggle = Some(view);
+                self.sidebar_toggle_ready = false;
             }
             Surface::CommandBar => {
                 self.command = Some(view);
@@ -1581,7 +1730,10 @@ impl Browser {
         if surface == Surface::CommandBar {
             self.close_command_bar(false);
         }
-        let views = [&self.ui, &self.command, &self.toolbars[0], &self.toolbars[1], &self.agent.views[0], &self.agent.views[1]];
+        let views = [
+            &self.ui, &self.sidebar_toggle, &self.command, &self.toolbars[0], &self.toolbars[1],
+            &self.agent.views[0], &self.agent.views[1],
+        ];
         if let Some(view) = UI_SURFACES.iter().zip(views).find_map(|(s, v)| (*s == surface).then_some(v.as_ref()).flatten()) {
             view.reload();
         }
@@ -1593,9 +1745,6 @@ impl Browser {
         self.env_ready = false;
         self.env_generation += 1;
         self.finish_swap();
-        if self.hide_pending.is_some() {
-            self.finish_hide();
-        }
         for outgoing in self.closing.drain(..) {
             outgoing.view.close();
         }
@@ -1625,6 +1774,9 @@ impl Browser {
         match msg["cmd"].as_str().unwrap_or_default() {
             "ready" => {
                 self.ui_ready = true;
+                if let Some(view) = &self.ui { self.apply_interface_font(view); }
+                self.sidebar_width_sent = None;
+                self.layout_sidebar_view(self.sidebar_rect());
                 self.ui_dirty = true;
                 self.sidebar_sent = Value::Null;
             }
@@ -1685,7 +1837,10 @@ impl Browser {
             "createTabGroup" | "setTabGroup" | "renameTabGroup" | "deleteTabGroup" | "setTabGroupCollapsed" => self.on_tab_group_message(&msg),
             "tabColor" => {
                 let color = match msg.get("color") {
-                    Some(Value::String(color)) if SPACE_COLORS.contains(&color.as_str()) => Some(color.clone()),
+                    Some(Value::String(color)) => {
+                        let Some(color) = pastel_color(color) else { return };
+                        Some(color.to_string())
+                    }
                     Some(Value::Null) => None,
                     _ => return,
                 };
@@ -1717,6 +1872,13 @@ impl Browser {
                     self.split_with(id);
                 }
             }
+            "previewSplit" => {
+                if let (Some(id), Some(side)) = (id, SplitSide::parse(&msg["side"]))
+                    && self.tab(id).is_some_and(|t| t.space == self.space && t.owner.is_none())
+                {
+                    self.open_command_bar(CommandMode::SplitPreview(id, side));
+                }
+            }
             "pickSplitTab" => {
                 if let Some(id) = id.filter(|&id| self.tab(id).is_some_and(|t| t.space == self.space && t.owner.is_none())) {
                     self.open_command_bar(CommandMode::Split(id));
@@ -1731,8 +1893,18 @@ impl Browser {
             "openBrowserSettings" => self.run(Command::Settings),
             "checkUpdate" | "downloadUpdate" | "restartForUpdate" => self.on_update_command(msg["cmd"].as_str().unwrap_or_default()),
             "switchSpace" => {
-                if let Some(space) = msg["space"].as_u64() {
-                    self.switch_space(space as SpaceId);
+                if let Some(space) = msg["space"].as_u64().and_then(|space| SpaceId::try_from(space).ok()) {
+                    if let Some(from) = msg["from"].as_u64() {
+                        let adjacent = self.spaces.iter().position(|s| s.id == self.space).zip(self.spaces.iter().position(|s| s.id == space))
+                            .is_some_and(|(from, to)| from.abs_diff(to) == 1);
+                        if from != u64::from(self.space) || !adjacent {
+                            if let Some(view) = &self.ui {
+                                view.post_json(r#"{"type":"spaceSwipeRejected"}"#);
+                            }
+                            return;
+                        }
+                    }
+                    self.switch_space(space);
                 }
             }
             "newSpace" => {
@@ -1749,11 +1921,8 @@ impl Browser {
                 }
             }
             "spaceColor" => {
-                let color = msg["color"].as_str().unwrap_or_default().to_string();
-                let space = msg["space"].as_u64().map(|s| s as SpaceId);
-                if let Some(sp) = space.and_then(|s| self.space_mut(s)).filter(|_| SPACE_COLORS.contains(&color.as_str())) {
-                    sp.color = color;
-                    self.ui_dirty = true;
+                if let (Some(space), Some(color)) = (msg["space"].as_u64(), msg["color"].as_str()) {
+                    self.set_space_color(space as SpaceId, color);
                 }
             }
             "deleteSpace" => {
@@ -1788,6 +1957,10 @@ impl Browser {
                 if let Some(w) = msg["width"].as_f64() {
                     let width = (w as i32).clamp(SIDEBAR_MIN_DIP, SIDEBAR_MAX_DIP);
                     if width != self.sidebar_width_dip {
+                        #[cfg(windows)]
+                        if self.sidebar_docked && width < self.sidebar_width_dip {
+                            self.cover_page_resize_edge();
+                        }
                         self.sidebar_width_dip = width;
                         self.layout();
                     }
@@ -1810,7 +1983,7 @@ impl Browser {
     /// Ctrl+Shift+F5 in any of the UI pages: load them all again from `ui/`.
     fn reload_ui(&mut self) {
         self.reset_ui();
-        for view in [&self.ui, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
+        for view in [&self.ui, &self.sidebar_toggle, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
             view.reload();
         }
     }
@@ -1818,13 +1991,14 @@ impl Browser {
     fn reset_ui(&mut self) {
         self.close_command_bar(false);
         self.ui_ready = false;
+        self.sidebar_toggle_ready = false;
         self.command_ready = false;
         self.toolbar_ready = [false; 2];
         self.agent.ready = [false; 2];
     }
 
     fn close_ui(&mut self) {
-        for slot in [&mut self.ui, &mut self.command].into_iter().chain(&mut self.toolbars).chain(&mut self.agent.views) {
+        for slot in [&mut self.ui, &mut self.sidebar_toggle, &mut self.command].into_iter().chain(&mut self.toolbars).chain(&mut self.agent.views) {
             if let Some(view) = slot.take() {
                 view.close();
             }
@@ -1843,6 +2017,7 @@ impl Browser {
         let command = match msg["cmd"].as_str().unwrap_or_default() {
             "ready" => {
                 self.toolbar_ready[pane] = true;
+                if let Some(view) = &self.toolbars[pane] { self.apply_interface_font(view); }
                 self.toolbar_sent[pane].clear();
                 self.ui_dirty = true;
                 return;
@@ -1853,8 +2028,6 @@ impl Browser {
                 return self.window_action(if self.maximized { WindowAction::Restore } else { WindowAction::Maximize });
             }
             "reloadUi" => return self.reload_ui(),
-            // The first card's toolbar has the sidebar button; the last one, the window's.
-            "toggleSidebar" => return self.run(Command::ToggleSidebar),
             "toggleAgent" => return self.toggle_agent(),
             "pageItem" => {
                 self.activate_pane(pane);
@@ -1865,7 +2038,13 @@ impl Browser {
             }
             "pickSplitTab" => {
                 if let Some(id) = self.pane_tab(pane).filter(|id| self.visible_tabs().contains(id)) {
-                    self.open_command_bar(CommandMode::Split(id));
+                    if self.command_open && matches!(self.command_mode, CommandMode::SplitSide { source, .. } if source == id) {
+                        self.close_command_bar(true);
+                    } else {
+                        let from_right_dip = msg["fromRight"].as_i64().and_then(|x| i32::try_from(x).ok())
+                            .unwrap_or_default().clamp(0, self.host.client_rect().width().max(0));
+                        self.open_command_bar(CommandMode::SplitSide { source: id, from_right_dip });
+                    }
                 }
                 return;
             }
@@ -1896,6 +2075,9 @@ impl Browser {
     /// of the split even while the split isn't on screen, so its toolbar is up to date (and
     /// drawn) by the time the split shows again.
     fn pane_tab(&self, pane: usize) -> Option<TabId> {
+        if let Some((source, _)) = self.split_preview() {
+            return (self.pane_index(source) == pane).then_some(source);
+        }
         match (pane, self.split_shown()) {
             (0, Some(s)) => Some(s.left),
             (0, None) => self.active,
@@ -1912,7 +2094,7 @@ impl Browser {
 
     /// In split view, make the side `id` is on the active tab.
     fn activate_split_side(&mut self, id: TabId) {
-        if self.active != Some(id) && self.split_shown().is_some_and(|s| s.has(id)) {
+        if self.split_preview().is_none() && self.active != Some(id) && self.split_shown().is_some_and(|s| s.has(id)) {
             self.active = Some(id);
             self.remember_active();
             self.update_window_title();
@@ -1927,6 +2109,8 @@ impl Browser {
         }
         let Some(view) = &self.toolbars[pane] else { return };
         let tab = self.pane_tab(pane).and_then(|id| self.tab(id));
+        let preview = self.split_preview().is_some();
+        let start_inset = self.toolbar_start_inset(pane);
         let state = json!({
             "type": "state",
             "tab": tab.map(|t| json!({
@@ -1939,13 +2123,16 @@ impl Browser {
             })),
             "bookmarked": tab.is_some_and(|t| self.library.is_bookmarked(&t.url)),
             // The other card of a split on screen.
-            "inactive": self.split_shown().is_some() && tab.map(|t| t.id) != self.active,
+            "inactive": !preview && self.split_shown().is_some() && tab.map(|t| t.id) != self.active,
             "color": self.current_space().map_or("", |s| s.color.as_str()),
-            // The sidebar button sits at the left end of the first card's toolbar while the
-            // sidebar is hidden (docked, it's in the sidebar's own top row, at the same spot);
-            // the agent and window buttons at the right end of the last card's.
-            "sidebarButton": pane == 0 && !self.sidebar_docked,
-            "windowButtons": pane == 1 || self.split_shown().is_none(),
+            "chromeColor": crate::theme::css_color(self.chrome_color()),
+            "surfaceColor": self.space_surface().map(crate::theme::css_color),
+            // The first card leaves room for the fixed toggle and the native macOS controls.
+            "sidebarButton": start_inset > 0,
+            "sidebarInset": start_inset,
+            "windowButtons": pane == self.last_pane(),
+            "placeholder": preview && tab.is_none(),
+            "splitMenu": self.command_shown && matches!(self.command_mode, CommandMode::SplitSide { source, .. } if tab.is_some_and(|t| t.id == source)),
             "agentButton": pane == self.last_pane(),
             "agent": self.agent_button_state(),
             // The agent is working in this card's tab.
@@ -1953,7 +2140,6 @@ impl Browser {
             "split": self.split_shown().is_some(),
             // The page button: {label} on pages a site skill knows (page_kind.rs).
             "pageItem": tab.map_or(Value::Null, |t| self.page_button(t.id)),
-            "sidebar": self.sidebar_mode(),
             "maximized": self.maximized,
         })
         .to_string();
@@ -1971,14 +2157,18 @@ impl Browser {
             return;
         };
         let cmd = msg["cmd"].as_str().unwrap_or_default();
-        if matches!(self.command_mode, CommandMode::Split(_))
-            && !matches!(cmd, "ready" | "present" | "height" | "close" | "splitWith" | "separateSplit")
+        if self.command_mode.is_split_picker()
+            && !matches!(cmd, "ready" | "present" | "height" | "close" | "splitWith" | "separateSplit" | "chooseSplitSide")
         {
             return;
         }
         match cmd {
             "ready" => {
                 self.command_ready = true;
+                if let Some(view) = &self.command {
+                    self.apply_interface_font(view);
+                    self.apply_space_theme(view);
+                }
                 self.voice_page_ready(crate::voice::Target::CommandBar);
                 if let Some(mode) = self.command_pending.take() {
                     self.open_command_bar(mode);
@@ -2034,21 +2224,45 @@ impl Browser {
                 }
                 self.focus_content();
             }
-            "splitWith" | "separateSplit" => {
-                let CommandMode::Split(source) = self.command_mode else { return };
+            "chooseSplitSide" => {
+                let CommandMode::SplitSide { source, .. } = self.command_mode else { return };
                 if !self.command_open || msg["source"].as_u64() != Some(u64::from(source)) {
                     return;
                 }
+                let Some(side) = SplitSide::parse(&msg["side"]) else { return };
+                if self.visible_tabs().contains(&source) {
+                    self.open_command_bar(CommandMode::SplitPreview(source, side));
+                } else {
+                    self.close_command_bar(true);
+                }
+            }
+            "splitWith" | "separateSplit" => {
+                let (source, side) = match self.command_mode {
+                    CommandMode::Split(source) | CommandMode::SplitSide { source, .. } => (source, None),
+                    CommandMode::SplitPreview(source, side) => (source, Some(side)),
+                    _ => return,
+                };
+                if !self.command_open || msg["source"].as_u64() != Some(u64::from(source)) {
+                    return;
+                }
+                let target = msg["id"].as_u64().and_then(|id| TabId::try_from(id).ok())
+                    .filter(|&id| self.split_targets(source, side.is_none()).iter().any(|tab| tab.id == id));
+                let mode = self.command_mode;
                 self.close_command_bar(false);
                 if cmd == "separateSplit" {
-                    if self.split.is_some_and(|split| split.has(source)) && self.tab(source).is_some_and(|tab| tab.space == self.space) {
+                    if side.is_none() && self.split.is_some_and(|split| split.has(source))
+                        && self.tab(source).is_some_and(|tab| tab.space == self.space)
+                    {
                         self.activate(source);
                         self.separate();
                         return;
                     }
-                } else if let Some(id) = msg["id"].as_u64().and_then(|id| TabId::try_from(id).ok())
-                    .filter(|&id| self.split_targets(source).iter().any(|tab| tab.id == id)) {
-                    self.split_tabs(source, id);
+                } else if let Some(target) = target {
+                    match mode {
+                        CommandMode::Split(_) | CommandMode::SplitPreview(_, SplitSide::Right) => self.split_tabs(source, target),
+                        CommandMode::SplitPreview(_, SplitSide::Left) => self.show_tab_pair(target, source, source),
+                        _ => self.focus_content(),
+                    }
                     return;
                 }
                 self.focus_content();
@@ -2081,6 +2295,9 @@ impl Browser {
 
     /// Open the command bar, archive, or split picker. The bar appears after "present".
     fn open_command_bar(&mut self, mode: CommandMode) {
+        if self.split_preview().is_some() {
+            self.close_command_bar(false);
+        }
         if !self.command_ready {
             self.command_pending = Some(mode);
             return;
@@ -2089,23 +2306,47 @@ impl Browser {
             self.set_fullscreen(false);
         }
         let Some(view) = self.command.clone() else { return };
-        if let CommandMode::Split(source) = mode {
+        let split_source = match mode {
+            CommandMode::Split(source) | CommandMode::SplitSide { source, .. } | CommandMode::SplitPreview(source, _) => Some(source),
+            _ => None,
+        };
+        if let Some(source) = split_source {
             if self.tab(source).is_none_or(|tab| tab.space != self.space) {
                 return;
             }
             self.voice_gone(crate::voice::Target::CommandBar);
+            let preview = matches!(mode, CommandMode::SplitPreview(..));
+            let show_source = preview && !self.visible_tabs().contains(&source);
+            let choose_side = matches!(mode, CommandMode::SplitSide { .. });
+            let tabs: Vec<_> = if choose_side { Vec::new() } else {
+                self.split_targets(source, !preview).into_iter().map(|tab| {
+                    let title = if tab.url == NEW_TAB_URL { "New tab" } else { tab.title.as_str() };
+                    let url = if tab.url == NEW_TAB_URL { "" } else { tab.url.as_str() };
+                    json!({ "id": tab.id, "title": title, "url": url, "favicon": tab.favicon })
+                }).collect()
+            };
             self.command_mode = mode;
-            self.place_command_bar();
-            let tabs: Vec<_> = self.split_targets(source).into_iter().map(|tab| {
-                let title = if tab.url == NEW_TAB_URL { "New tab" } else { tab.title.as_str() };
-                let url = if tab.url == NEW_TAB_URL { "" } else { tab.url.as_str() };
-                json!({ "id": tab.id, "title": title, "url": url, "favicon": tab.favicon })
-            }).collect();
-            view.post_json(&json!({
-                "type": "open", "mode": mode.name(), "active": source, "tabs": tabs,
-                "canSeparate": self.split.is_some_and(|split| split.has(source)),
-            }).to_string());
             self.command_open = true;
+            view.post_json(&json!({
+                "type": "open", "mode": mode.name(), "active": source, "tabs": tabs, "splitPreview": preview,
+                "canSeparate": !preview && self.split.is_some_and(|split| split.has(source)),
+            }).to_string());
+            if preview {
+                self.split_drag = None;
+                if show_source {
+                    self.ensure_webview(source);
+                }
+                self.layout();
+                if show_source && !self.minimized
+                    && let Some(view) = self.tab(source).filter(|tab| !tab.crashed).and_then(|tab| tab.view.as_ref())
+                {
+                    view.set_visible(true);
+                    view.set_memory_target(true);
+                }
+                self.ui_dirty = true;
+            } else {
+                self.place_command_bar();
+            }
             self.host.set_timer(TIMER_PRESENT, PRESENT_TIMEOUT_MS);
             return;
         }
@@ -2163,6 +2404,7 @@ impl Browser {
         if !self.command_open {
             return;
         }
+        let preview = self.split_preview();
         self.command_open = false;
         self.voice_gone(crate::voice::Target::CommandBar);
         if self.command_shown {
@@ -2170,6 +2412,20 @@ impl Browser {
             self.host.hide_command_window();
             self.place_command_bar();
             self.host.command_window_hidden();
+            self.ui_dirty = true;
+        }
+        if let Some((source, _)) = preview {
+            self.layout();
+            if !self.visible_tabs().contains(&source)
+                && let Some(view) = self.tab(source).and_then(|tab| tab.view.as_ref())
+            {
+                if self.agent.holder(source).is_some() {
+                    view.set_bounds(self.park_bounds(source));
+                } else {
+                    view.set_visible(false);
+                    view.set_memory_target(false);
+                }
+            }
             self.ui_dirty = true;
         }
         // Reset it while nobody can see it, ready for next time.
@@ -2199,8 +2455,21 @@ impl Browser {
     /// Where the command bar goes: centered over the page card. While closed it waits out of
     /// sight at the same size, still rendering.
     fn place_command_bar(&mut self) {
-        let split_picker = matches!(self.command_mode, CommandMode::Split(_));
-        let (frame, bounds) = command_bar_rects(self.content_rect(), self.command_height_dip, split_picker, |dip| self.host.scale(dip));
+        let (frame, bounds) = if let Some((source, _)) = self.split_preview() {
+            let pane = 1 - self.pane_index(source);
+            let mut card = self.pane_rects()[pane];
+            card.top += self.toolbar_height().min(card.height());
+            if pane == self.last_pane() {
+                card.right -= self.agent_panel_width();
+            }
+            split_preview_rects(card, self.command_height_dip, |dip| self.host.scale(dip))
+        } else if let CommandMode::SplitSide { source, from_right_dip } = self.command_mode {
+            let card = self.pane_rects()[self.pane_index(source)];
+            split_menu_rects(card, self.host.scale(from_right_dip), self.command_height_dip, |dip| self.host.scale(dip))
+        } else {
+            let split_picker = matches!(self.command_mode, CommandMode::Split(_));
+            command_bar_rects(self.content_rect(), self.command_height_dip, split_picker, |dip| self.host.scale(dip))
+        };
         self.host.place_command_bar(frame, self.command_shown);
         if bounds != self.command_bounds {
             if let Some(c) = &self.command {
@@ -2219,6 +2488,7 @@ impl Browser {
             return;
         }
         self.ui_dirty = false;
+        self.sync_space_theme();
         for pane in 0..2 {
             self.flush_toolbar(pane);
         }
@@ -2295,6 +2565,24 @@ impl Browser {
             .iter()
             .map(|s| json!({ "id": s.id, "name": s.name, "color": s.color, "profile": self.profiles.existing(s.profile) }))
             .collect();
+        let adjacent = self.spaces.iter().position(|s| s.id == self.space).map(|index| {
+            [index.checked_sub(1), index.checked_add(1)].into_iter().flatten()
+                .filter_map(|index| self.spaces.get(index)).map(|space| {
+                    let tabs = self.space_tabs(space.id);
+                    let active = Self::space_switch_target(space, &tabs);
+                    let agent_tabs = self.tabs.iter().filter(|tab| tab.space == space.id && tab.owner.is_some());
+                    json!({
+                        "id": space.id,
+                        "active": active,
+                        "chromeColor": crate::theme::css_color(self.palette.space_chrome(&space.color)),
+                        "surfaceColor": self.palette.space_surface(&space.color).map(crate::theme::css_color),
+                        "tabGroups": space.tab_groups,
+                        "collapsedTabGroups": space.collapsed_tab_groups,
+                        "tabs": tabs.into_iter().map(tab_json).collect::<Vec<_>>(),
+                        "agentTabs": agent_tabs.map(tab_json).collect::<Vec<_>>(),
+                    })
+                }).collect::<Vec<_>>()
+        }).unwrap_or_default();
         let mut state = json!({
             "type": "state",
             "active": self.active,
@@ -2303,6 +2591,10 @@ impl Browser {
             "agent": agent,
             "space": self.space,
             "spaces": spaces,
+            "adjacentSpaces": adjacent,
+            "colors": SPACE_COLORS,
+            "chromeColor": crate::theme::css_color(self.chrome_color()),
+            "surfaceColor": self.space_surface().map(crate::theme::css_color),
             "splitShown": self.split_shown().is_some(),
             // Profiles (16): the saved and temporary ones, and what this computer can do.
             "profiles": self.profiles_menu_json(),
@@ -2315,11 +2607,6 @@ impl Browser {
             "update": self.updater.snapshot(),
             // Tabs just archived for being left alone, said once on the Archive button.
             "archivedFlash": self.archived_flash.map_or(0, |(n, _)| n),
-            // Where the card's toolbar starts when the sidebar slides out over it, relative
-            // to the sidebar (in DIPs, which are CSS pixels): the slid-out sidebar draws the
-            // toolbar's sidebar button in the same spot, so it stays in view.
-            "cardLeft": 0,
-            "cardTop": 0,
         });
 
         if let Some(previous) = self.sidebar_sent["tabs"].as_array()
@@ -2345,6 +2632,30 @@ impl Browser {
         state["tabs"] = Value::Array(tabs.into_iter().map(tab_json).collect());
         view.post_json(&state.to_string());
         self.sidebar_sent = state;
+    }
+
+    fn on_sidebar_toggle_message(&mut self, raw: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(raw) else { return };
+        match msg["cmd"].as_str() {
+            Some("ready") => {
+                self.sidebar_toggle_ready = true;
+                self.sidebar_toggle_sent = None;
+                self.layout();
+            }
+            Some("toggleSidebar") => self.run(Command::ToggleSidebar),
+            Some("reloadUi") => self.reload_ui(),
+            _ => {}
+        }
+    }
+
+    fn update_sidebar_toggle(&mut self) {
+        let state = (self.sidebar_mode(), self.chrome_color());
+        if self.sidebar_toggle_ready && self.sidebar_toggle_sent != Some(state)
+            && let Some(view) = &self.sidebar_toggle
+        {
+            view.post_json(&json!({ "sidebar": state.0, "chromeColor": crate::theme::css_color(state.1) }).to_string());
+            self.sidebar_toggle_sent = Some(state);
+        }
     }
 
     fn sidebar_mode(&self) -> &'static str {
@@ -2656,13 +2967,16 @@ impl Browser {
         }
     }
 
-    /// Tabs on screen: the active tab, or both sides of its split (only the active one in
-    /// full screen).
+    /// Keep the current split or active tab rendering while a preview displays its source.
     fn visible_tabs(&self) -> Vec<TabId> {
-        match self.split_shown() {
+        let mut tabs = match self.split_shown() {
             Some(s) if !self.fullscreen => vec![s.left, s.right],
             _ => self.active.into_iter().collect(),
+        };
+        if let Some((source, _)) = self.split_preview() && !tabs.contains(&source) {
+            tabs.push(source);
         }
+        tabs
     }
 
     fn split_shown(&self) -> Option<Split> {
@@ -2700,6 +3014,9 @@ impl Browser {
     /// switch, closing a tab), the incoming one goes underneath and the outgoing one stays on
     /// screen until the incoming page says it has drawn (`finish_swap`), or `SWAP_TIMEOUT_MS`.
     fn sync_views(&mut self, before: &[TabId]) {
+        if self.split_preview().is_some() {
+            self.close_command_bar(false);
+        }
         let after = self.visible_tabs();
         for &id in &after {
             self.ensure_webview(id);
@@ -3040,7 +3357,7 @@ impl Browser {
             "" => format!("Space {}", n + 1),
             name => name.chars().take(MAX_SPACE_NAME).collect(),
         };
-        let color = if SPACE_COLORS.contains(&color.as_str()) { color } else { SPACE_COLORS[n % SPACE_COLORS.len()].to_string() };
+        let color = pastel_color(&color).unwrap_or(SPACE_COLORS[n % SPACE_COLORS.len()]).to_string();
         Space {
             id, name, color, tab_groups: Vec::new(), collapsed_tab_groups: Vec::new(), active: None, profile: None, arc_source: None,
         }
@@ -3078,20 +3395,33 @@ impl Browser {
         self.spaces.iter_mut().find(|s| s.id == id)
     }
 
+    fn set_space_color(&mut self, id: SpaceId, color: &str) -> Option<String> {
+        let color = pastel_color(color)?;
+        let space = self.space_mut(id)?;
+        let previous = std::mem::replace(&mut space.color, color.to_string());
+        if previous != color {
+            self.ui_dirty = true;
+            if self.space == id {
+                self.layout();
+            }
+        }
+        Some(previous)
+    }
+
     fn current_space(&self) -> Option<&Space> {
         self.spaces.iter().find(|s| s.id == self.space)
     }
 
+    fn space_switch_target(space: &Space, tabs: &[&Tab]) -> Option<TabId> {
+        space.active.filter(|&id| tabs.iter().any(|tab| tab.id == id))
+            .or_else(|| tabs.iter().find(|tab| !tab.unloaded()).map(|tab| tab.id))
+            .or_else(|| tabs.first().map(|tab| tab.id))
+    }
+
     /// Show another space, with the tab it showed last (an empty space gets a new tab page).
     fn switch_space(&mut self, space: SpaceId) {
-        if space == self.space || !self.spaces.iter().any(|s| s.id == space) {
-            return;
-        }
-        let order = self.space_order(space);
-        let remembered = self.spaces.iter().find(|s| s.id == space).and_then(|s| s.active).filter(|id| order.contains(id));
-        let target = remembered
-            .or_else(|| order.iter().copied().find(|&id| self.tab(id).is_some_and(|t| !t.unloaded())))
-            .or_else(|| order.first().copied());
+        let Some(destination) = self.spaces.iter().find(|s| s.id == space && s.id != self.space) else { return };
+        let target = Self::space_switch_target(destination, &self.space_tabs(space));
         match target {
             Some(id) => {
                 self.activate(id);
@@ -3167,9 +3497,9 @@ impl Browser {
     // ---------------------------------------------------------------- split view
 
     /// The other user tabs the source can split with, in sidebar order.
-    fn split_targets(&self, source: TabId) -> Vec<&Tab> {
+    fn split_targets(&self, source: TabId, exclude_companion: bool) -> Vec<&Tab> {
         let Some(tab) = self.tab(source).filter(|t| t.space == self.space) else { return Vec::new() };
-        let pair = self.split.filter(|split| split.has(source));
+        let pair = self.split.filter(|split| exclude_companion && split.has(source));
         self.space_tabs(tab.space).into_iter().filter(|tab| {
             tab.id != source && pair.is_none_or(|split| !split.has(tab.id))
         }).collect()
@@ -3182,6 +3512,13 @@ impl Browser {
     }
 
     fn split_tabs(&mut self, left: TabId, right: TabId) {
+        self.show_tab_pair(left, right, left);
+    }
+
+    fn show_tab_pair(&mut self, left: TabId, right: TabId, active: TabId) {
+        if self.split_preview().is_some() {
+            self.close_command_bar(false);
+        }
         let (Some(a), Some(o)) = (self.tab(left), self.tab(right)) else { return };
         if left == right || a.space != o.space {
             return;
@@ -3204,7 +3541,7 @@ impl Browser {
         }
         self.place_in_pane(left);
         self.place_in_pane(right);
-        self.set_active(Some(left), &before);
+        self.set_active(Some(active), &before);
         self.focus_content();
     }
 
@@ -3362,12 +3699,14 @@ impl Browser {
     }
 
     fn read_tab_background(&self, id: TabId) {
-        let Some((key, view)) = self.tab(id).and_then(|t| Some((t.view_id?, t.view.as_ref()?))) else { return };
+        let Some((key, view)) = self.tab(id).filter(|t| !matches!(t.url.as_str(), SETTINGS_URL | LIBRARY_URL))
+            .and_then(|t| Some((t.view_id?, t.view.as_ref()?))) else { return };
         view.eval_with_result(BACKGROUND_SCRIPT, id, move |id, css| key.event(Event::TabBackground(id, css)));
     }
 
     fn set_tab_background(&mut self, id: TabId, color: Rgb) {
-        let visible = self.visible_tabs().contains(&id);
+        let visible = self.visible_tabs().contains(&id)
+            && self.split_preview().is_none_or(|(source, _)| source == id);
         let Some(tab) = self.tab_mut(id) else { return };
         tab.background = color;
         if let Some(v) = &tab.view {
@@ -3380,6 +3719,9 @@ impl Browser {
     }
 
     fn run(&mut self, cmd: Command) {
+        if self.split_preview().is_some() {
+            self.close_command_bar(false);
+        }
         match cmd {
             Command::NewTab => self.open_command_bar(CommandMode::NewTab),
             Command::CloseTab => {
@@ -3437,15 +3779,22 @@ impl Browser {
                     view.forward();
                 }
             }
+            Command::ZoomIn | Command::ZoomOut | Command::ResetZoom => {
+                if let Some(view) = self.active_view() {
+                    let zoom = match cmd {
+                        Command::ResetZoom => 1.0,
+                        _ => step_page_zoom(view.page_zoom(), matches!(cmd, Command::ZoomIn)),
+                    };
+                    view.set_page_zoom(zoom);
+                }
+            }
             Command::ToggleSidebar => {
                 if self.fullscreen {
                     return;
                 }
                 if self.sidebar_docked {
-                    if self.hide_pending.is_none() && !self.prerender_hide() {
-                        self.set_sidebar(false, false);
-                        self.focus_content();
-                    }
+                    self.set_sidebar(false, false);
+                    self.focus_content();
                 } else {
                     // Pinning a slid-out sidebar leaves it where it is.
                     self.set_sidebar(true, false);
@@ -3508,21 +3857,52 @@ impl Browser {
         effective_sidebar_width(client_width, self.sidebar_width_dip, |dip| self.host.scale(dip))
     }
 
+    fn sidebar_reveal(&self) -> f32 {
+        self.slide.as_ref().map_or_else(|| self.sidebar_reveal_target(), |slide| slide.current)
+    }
+
+    fn toolbar_start_inset(&self, pane: usize) -> i32 {
+        if self.fullscreen || self.first_pane() != pane {
+            return 0;
+        }
+        let rc = self.host.client_rect();
+        let docked = if self.sidebar_docked { self.sidebar_width(rc.width()) } else { 0 };
+        let docked_dip = docked * 100 / self.host.scale(100);
+        (TOOLBAR_FIXED_LEFT_DIP - docked_dip).max(0)
+    }
+
     /// Where the page card goes, in window client coordinates.
     fn content_rect(&self) -> Rect {
         let rc = self.host.client_rect();
         if self.fullscreen {
             return rc;
         }
-        let left = if self.sidebar_docked { self.sidebar_width(rc.width()) } else { self.host.scale(RAIL_DIP).min(rc.width()) };
+        let docked = if self.sidebar_docked { self.sidebar_width(rc.width()) } else { 0 };
+        let left = rc.left + docked;
         let top = self.sidebar_top(rc.height());
         Rect { left, top, right: rc.right, bottom: rc.bottom }
+    }
+
+    /// The preview is a layout change only. The saved pair and active tab stay in place.
+    fn split_preview(&self) -> Option<(TabId, SplitSide)> {
+        match self.command_mode {
+            CommandMode::SplitPreview(source, side) if self.command_open => Some((source, side)),
+            _ => None,
+        }
     }
 
     /// The two card panes, in window client coordinates. The second is empty unless a split
     /// is on screen; in full screen only the active side shows, filling it.
     fn pane_rects(&self) -> [Rect; 2] {
         let full = self.content_rect();
+        if self.split_preview().is_some() {
+            let mut rects = self.split_card_rects(full, SPLIT_EVEN_RATIO);
+            // Keep the source webview in its native pane, moving the pane to the chosen side.
+            if self.first_pane() == 1 {
+                rects.swap(0, 1);
+            }
+            return rects;
+        }
         let Some(split) = self.split_shown() else {
             return [full, Rect::default()];
         };
@@ -3539,7 +3919,10 @@ impl Browser {
     }
 
     fn split_geometry(&self, rects: [Rect; 2]) -> Option<SplitGeometry> {
-        let line = split_divider(rects).filter(|_| !self.minimized)?;
+        if self.minimized || self.split_preview().is_some() {
+            return None;
+        }
+        let line = split_divider(rects)?;
         let full = Rect { right: rects[1].right, ..rects[0] };
         Some(SplitGeometry { full, line, minimum: self.host.scale(SPLIT_MIN_PANE_DIP), ratio: self.split_shown()?.ratio })
     }
@@ -3569,9 +3952,16 @@ impl Browser {
         }
     }
 
-    /// The card the agent panel and the window buttons are in: the split's second card when one
-    /// shows, otherwise the only one.
+    /// The physical pane on the left, which can change while the split picker is open.
+    fn first_pane(&self) -> usize {
+        self.split_preview().map_or(0, |(source, side)| usize::from(self.pane_index(source) == side.index()))
+    }
+
+    /// The rightmost visible pane holds the agent panel and the window buttons.
     fn last_pane(&self) -> usize {
+        if self.split_preview().is_some() {
+            return 1 - self.first_pane();
+        }
         usize::from(self.split_shown().is_some() && !self.fullscreen)
     }
 
@@ -3591,59 +3981,22 @@ impl Browser {
         if self.fullscreen { 0 } else { self.host.scale(TOOLBAR_HEIGHT_DIP) }
     }
 
-    /// Bounds for a tab's webview, relative to its pane: below the card's toolbar. While the
-    /// sidebar is about to hide, the page already has the wider size (the card clips it until
-    /// then).
+    /// Bounds for a tab's webview, relative to its pane and below the card's toolbar.
     fn tab_bounds(&self, id: TabId) -> Rect {
         let pane = self.pane_index(id);
         let r = self.pane_rects()[pane];
         let top = self.toolbar_height().min(r.height().max(0));
-        let mut b = Rect { left: 0, top, right: r.right - r.left, bottom: r.bottom - r.top };
+        let mut b = Rect { left: 0, top, right: r.width(), bottom: r.height() };
+        if self.split_preview().is_some_and(|(source, _)| source != id) {
+            // Keep the previous companion rendering just outside its pane during the preview.
+            b.left += r.width();
+            b.right += r.width();
+        }
         // The agent panel takes the right side of the last card.
         if pane == self.last_pane() {
             b.right -= self.agent_panel_width();
         }
-        if self.hide_pending.is_some() && self.sidebar_docked && !self.fullscreen && self.split_shown().is_none() {
-            b.right += r.left - self.host.scale(RAIL_DIP).min(r.right);
-        }
         b
-    }
-
-    /// Hiding the sidebar makes the page wider, and a webview takes a frame or two to draw at
-    /// a new size; meanwhile Windows shows its plain background in the new strip on the right,
-    /// a visible flash. So the page is widened first, while the card still clips it to its old
-    /// size, and the card grows (and the sidebar slides away) once the page says it has drawn.
-    /// Returns false if there's no page to wait for (or two, in split view: then both cards
-    /// just grow), or the platform doesn't need this.
-    fn prerender_hide(&mut self) -> bool {
-        if !platform::PRERENDER_HIDE {
-            return false;
-        }
-        let Some(id) = self.active.filter(|_| self.split_shown().is_none()) else { return false };
-        let Some(view) = self.tab(id).and_then(|t| t.view.clone()) else { return false };
-        self.frame_nonce += 1;
-        let nonce = self.frame_nonce;
-        self.hide_pending = Some(nonce);
-        let bounds = self.tab_bounds(id);
-        if let Some(tab) = self.tab_mut(id) {
-            if let Some(v) = &tab.view {
-                v.set_bounds(bounds);
-                tab.bounds = bounds;
-            }
-        }
-        view.eval(&frame_signal_script(nonce));
-        self.host.set_timer(TIMER_HIDE, HIDE_TIMEOUT_MS);
-        // Refresh the fill color too, in case the page changed since it loaded.
-        self.read_tab_background(id);
-        true
-    }
-
-    fn finish_hide(&mut self) {
-        self.host.kill_timer(TIMER_HIDE);
-        if self.hide_pending.take().is_some() && self.sidebar_docked && !self.fullscreen {
-            self.set_sidebar(false, false);
-            self.focus_content();
-        }
     }
 
     /// The sidebar's place. A slid-out sidebar uses exactly the same spot as the docked one,
@@ -3653,7 +4006,8 @@ impl Browser {
         let rc = self.host.client_rect();
         let w = self.sidebar_width(rc.width());
         let top = self.sidebar_top(rc.height());
-        let x = if self.fullscreen { -w } else { self.sidebar_x(w) };
+        let visible = (self.sidebar_reveal() * w as f32).round() as i32;
+        let x = rc.left + if self.fullscreen { -w } else { visible - w };
         Rect { left: x, top, right: x + w, bottom: rc.bottom }
     }
 
@@ -3662,55 +4016,75 @@ impl Browser {
         if self.maximized || self.fullscreen { 0 } else { self.host.scale(platform::TOP_RESIZE_DIP).min(client_height) }
     }
 
-    /// Horizontal offset of the sidebar: 0 when out, -width when hidden, and in between while sliding.
-    fn sidebar_x(&self, width: i32) -> i32 {
-        let Some(slide) = self.slide else {
-            return if self.sidebar_docked || self.peek { 0 } else { -width };
-        };
-        -(width as f32 * slide.hidden_fraction(Instant::now())).round() as i32
-    }
-
-    /// Change where the sidebar is, sliding it if it has to come in or go out.
+    /// Docking changes the page and all of its native child surfaces in one layout.
+    /// Only a peek moves independently over the existing page.
     fn set_sidebar(&mut self, docked: bool, peek: bool) {
+        let from = self.sidebar_reveal();
         let docked_changed = self.sidebar_docked != docked;
-        let was_out = match self.slide {
-            Some(s) => s.showing,
-            None => self.sidebar_docked || self.peek,
-        };
-        let out = docked || peek;
         self.sidebar_docked = docked;
         self.peek = peek;
         self.peek_left_at = None;
-        if out != was_out {
-            // Reversing mid-slide continues from where it is.
-            let slide = Slide::toward(Instant::now(), out, self.slide);
-            // A slide already under way keeps its own chain of frames going; starting a second
-            // would move the sidebar twice per screen refresh, and wait for each.
+        let to = self.sidebar_reveal_target();
+        if docked_changed {
+            self.slide = None;
+            #[cfg(windows)]
+            if !docked {
+                self.cover_page_resize_edge();
+            }
+        } else if from != to || self.slide.is_some() {
+            // A reversal starts from the last position we actually laid out.
             if self.slide.is_none() {
                 self.host.request_animate();
             }
-            self.slide = Some(slide);
+            self.slide = Some(Slide::new(Instant::now(), from, to));
         }
         self.layout();
         self.ui_dirty = true;
         if docked_changed {
+            for id in self.visible_tabs() {
+                self.read_tab_background(id);
+            }
+            self.peek_armed = docked;
+            self.update_peek_timer();
             self.send_settings();
+        }
+    }
+
+    fn sidebar_reveal_target(&self) -> f32 {
+        if self.sidebar_docked || self.peek { 1.0 } else { 0.0 }
+    }
+
+    #[cfg(windows)]
+    fn cover_page_resize_edge(&self) {
+        if self.minimized || self.fullscreen || self.agent.open {
+            return;
+        }
+        let pane = self.last_pane();
+        let Some(tab) = self.pane_tab(pane).and_then(|id| self.tab(id)).filter(|tab| tab.view.is_some()) else { return };
+        let card = self.pane_rects()[pane];
+        let top = card.top + self.toolbar_height();
+        let width = self.host.scale(4);
+        if card.bottom > top && card.width() >= width && width > 0 {
+            let edge = Rect { left: card.right - width, top, right: card.right, bottom: card.bottom };
+            self.host.cover_page_resize_edge(edge, tab.background);
+            self.host.set_timer(TIMER_PAGE_RESIZE_EDGE, 85);
         }
     }
 
     /// One frame of the slide, paced by the screen so it moves on every refresh.
     pub fn animate(&mut self) {
-        let Some(slide) = self.slide else { return };
-        if slide.start.elapsed() >= slide.duration || self.minimized {
+        let Some(slide) = &mut self.slide else { return };
+        let finished = self.minimized || slide.advance(Instant::now());
+        if finished {
             self.slide = None;
-            self.layout();
-            self.ui_dirty = true;
-            self.flush_ui_state();
-            return;
         }
-        let r = self.sidebar_rect();
-        self.host.slide_sidebar(r);
-        self.host.request_animate();
+        if !self.minimized {
+            self.host.move_sidebar_overlay(self.sidebar_rect());
+        }
+        if !finished {
+            self.host.pace_animation();
+            self.host.request_animate();
+        }
     }
 
     fn layout(&mut self) {
@@ -3727,8 +4101,12 @@ impl Browser {
         if self.minimized {
             return;
         }
-        let radius = if self.fullscreen { 0 } else { self.host.scale(CARD_RADIUS_DIP) };
+        let radius = if self.sidebar_docked && !self.fullscreen {
+            self.host.scale(PAGE_CORNER_RADIUS_DIP)
+        } else { 0 };
+        let corners = rects.map(|card| page_corner(card, self.toolbar_height(), radius));
         let sidebar = self.sidebar_rect();
+        let preview_source = self.split_preview().map(|(source, _)| source);
         let visible = self.visible_tabs();
         let bounds: Vec<Rect> = visible.iter().map(|&id| self.tab_bounds(id)).collect();
         let show_split_pane = rects[1].right > rects[1].left;
@@ -3743,25 +4121,51 @@ impl Browser {
                     tab.bounds = b;
                 }
             }
-            self.host.set_pane_color(tab.pane, tab.background);
+            if preview_source.is_none_or(|source| source == id) {
+                self.host.set_pane_color(tab.pane, tab.background);
+            }
+        }
+        if let Some(source) = preview_source {
+            self.host.set_pane_color(1 - self.pane_index(source), self.palette.page);
         }
         self.place_toolbars(&rects);
-        let split = self.split_shown().is_some();
-        for (i, r) in rects.iter().enumerate() {
-            if r.right > r.left {
-                self.host.shape_pane(i, r.width(), r.height(), radius, rounded_corners(i, split, self.fullscreen));
-            }
+        let width = self.host.scale(SIDEBAR_TOGGLE_WIDTH_DIP);
+        let height = self.host.scale(SIDEBAR_TOGGLE_HEIGHT_DIP);
+        let top = sidebar.top + (self.host.scale(TOOLBAR_HEIGHT_DIP) - height) / 2;
+        let left = if self.sidebar_toggle_ready && !self.fullscreen {
+            self.host.scale(SIDEBAR_TOGGLE_LEFT_DIP)
+        } else {
+            -width
+        };
+        let toggle = Rect { left, top, right: left + width, bottom: top + height };
+        if let Some(view) = &self.sidebar_toggle {
+            view.set_bounds(Rect { left: 0, top: 0, right: width, bottom: height });
         }
-        self.host.move_panes(rects, split_pane_change, divider, sidebar);
+        self.layout_sidebar_view(sidebar);
+        self.update_sidebar_toggle();
+        self.host.move_panes(rects, split_pane_change, divider, ChromeLayout {
+            sidebar, toggle, page_corners: corners, color: self.chrome_color(),
+        });
         self.place_agent();
-        let size = (sidebar.width(), sidebar.height());
-        if size != self.sidebar_size {
-            if let Some(ui) = &self.ui {
-                self.sidebar_size = size;
-                ui.set_bounds(Rect { left: 0, top: 0, right: size.0, bottom: size.1 });
-            }
-        }
         self.place_command_bar();
+    }
+
+    fn layout_sidebar_view(&mut self, sidebar: Rect) {
+        let Some(ui) = &self.ui else { return };
+        // Keep the sidebar's backing pixels available as its native pane clips to the drag width.
+        // Resizing the WebView on every pointer sample can expose a white renderer edge.
+        let backing_width = self.host.scale(SIDEBAR_MAX_DIP);
+        let backing_size = (backing_width, sidebar.height());
+        if backing_size != self.sidebar_size {
+            self.sidebar_size = backing_size;
+            ui.set_bounds(Rect { left: 0, top: 0, right: backing_width, bottom: sidebar.height() });
+        }
+        let width = (sidebar.width(), backing_width);
+        if self.ui_ready && self.sidebar_width_sent != Some(width) {
+            self.sidebar_width_sent = Some(width);
+            let fraction = f64::from(width.0) / f64::from(backing_width);
+            ui.post_json(&json!({ "type": "sidebarWidth", "fraction": fraction }).to_string());
+        }
     }
 
     /// Each card's toolbar along its top. They never hide (that would drop their picture):
@@ -3792,6 +4196,7 @@ impl Browser {
         }
         if minimized != self.minimized {
             self.minimized = minimized;
+            self.update_peek_timer();
             if minimized {
                 self.close_command_bar(false);
                 self.finish_swap();
@@ -3809,11 +4214,12 @@ impl Browser {
         self.flush_ui_state();
     }
 
-    /// Mouse over the window's own area (the margins around the page card). Touching the
-    /// left edge while the sidebar is hidden slides it out.
+    /// Tracking-area and native frame events can reveal the sidebar before the next poll.
     pub fn on_mouse_move(&mut self, x: i32) {
-        let hidden = !self.sidebar_docked && !self.peek && !self.fullscreen;
-        if hidden && self.peek_armed && x < self.host.scale(RAIL_DIP) {
+        if !self.sidebar_docked && !self.peek && !self.fullscreen && !self.command_open
+            && !self.minimized && self.peek_armed && (0..self.host.scale(PEEK_EDGE_DIP)).contains(&x)
+            && !self.host.left_button_down()
+        {
             self.set_peek(true);
             self.flush_ui_state();
         }
@@ -3827,31 +4233,34 @@ impl Browser {
             self.peek_armed = false;
         }
         self.set_sidebar(false, on);
-        self.host.set_timer(TIMER_PEEK, PEEK_TICK_MS);
     }
 
-    /// Slides the peeking sidebar back once the cursor has left it.
+    fn update_peek_timer(&self) {
+        if self.sidebar_docked || self.fullscreen || self.minimized {
+            self.host.kill_timer(TIMER_PEEK);
+        } else {
+            self.host.set_timer(TIMER_PEEK, PEEK_TICK_MS);
+        }
+    }
+
+    /// Check the edge even when a page webview covers it, and dismiss a peek when the mouse leaves.
     fn peek_tick(&mut self) {
         let (x, y) = self.host.cursor_pos();
         let rc = self.host.client_rect();
-        let slack = self.host.scale(6);
+        let in_height = y >= 0 && y < rc.bottom;
+        let edge = self.host.scale(PEEK_EDGE_DIP);
         if self.peek {
+            let slack = self.host.scale(6);
             let over_sidebar = x >= -slack && x < self.sidebar_width(rc.width()) + slack && y >= -slack && y < rc.bottom + slack;
-            // Keep it out while a button is held (dragging a tab, resizing the sidebar).
-            let button_down = self.host.left_button_down();
-            if over_sidebar || button_down || self.command_open {
+            if (over_sidebar && self.host.window_active()) || self.host.left_button_down() || self.command_open {
                 self.peek_left_at = None;
             } else if self.peek_left_at.get_or_insert_with(Instant::now).elapsed() >= PEEK_LINGER {
                 self.set_peek(false);
             }
         } else if !self.peek_armed {
-            // Re-arm once the cursor is away from the left edge.
-            let near_edge = x < 2 * self.host.scale(RAIL_DIP) && y >= 0 && y < rc.bottom && x >= 0;
-            self.peek_armed = !near_edge;
-        }
-
-        if !self.peek && self.peek_armed {
-            self.host.kill_timer(TIMER_PEEK);
+            self.peek_armed = !(in_height && (0..2 * edge).contains(&x));
+        } else if in_height && self.host.window_active() {
+            self.on_mouse_move(x);
         }
     }
 
@@ -3861,7 +4270,7 @@ impl Browser {
 
     pub fn on_move(&mut self) {
         // Keeps dropdowns, tooltips and IME windows positioned correctly.
-        for v in [&self.ui, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
+        for v in [&self.ui, &self.sidebar_toggle, &self.command].into_iter().chain(&self.toolbars).chain(&self.agent.views).flatten() {
             v.notify_parent_moved();
         }
         for id in self.visible_tabs() {
@@ -3906,8 +4315,8 @@ impl Browser {
             self.close_command_bar(false);
         }
         let before = self.visible_tabs();
-        self.hide_pending = None;
         self.fullscreen = on;
+        self.update_peek_timer();
         if on {
             self.peek = false;
             self.slide = None;
@@ -3943,14 +4352,15 @@ impl Browser {
                 }
                 self.refresh_storage_error();
             }
-            // These three should rarely fire: each means a page never said it had drawn.
+            // These should rarely fire: each means a page never said it had drawn.
             TIMER_PRESENT => {
                 log("command bar: no \"present\" from its page in time; showing it anyway");
                 self.show_command_bar();
             }
-            TIMER_HIDE => {
-                log("sidebar hide: the page never said it had drawn at its new size");
-                self.finish_hide();
+            #[cfg(windows)]
+            TIMER_PAGE_RESIZE_EDGE => {
+                self.host.kill_timer(TIMER_PAGE_RESIZE_EDGE);
+                self.host.uncover_page_resize_edge();
             }
             TIMER_SWAP => {
                 log("tab swap: the incoming tab never said it had drawn; taking the outgoing one away");
@@ -4076,7 +4486,7 @@ impl Browser {
         let (r, maximized) = self.host.placement();
         let maximized = maximized || self.maximized;
         let mut hash = session_hash(&self.tabs, &self.spaces, self.split, self.space, &self.profiles);
-        (r, maximized, self.sidebar_width_dip, self.sidebar_docked).hash(&mut hash);
+        (r, maximized, self.sidebar_width_dip, self.sidebar_docked, self.interface_font_scale).hash(&mut hash);
         let revision = hash.finish();
         if self.submitted_session == Some(revision) {
             return;
@@ -4084,6 +4494,7 @@ impl Browser {
         let mut value = session_snapshot(&self.tabs, &self.spaces, self.split, self.space, &self.profiles);
         value.sidebar_width = Some(self.sidebar_width_dip);
         value.sidebar_docked = Some(self.sidebar_docked);
+        value.interface_font_scale = Some(self.interface_font_scale);
         value.window = Some(([r.left, r.top, r.right, r.bottom], maximized));
         self.writer.session(value);
         self.submitted_session = Some(revision);
@@ -4166,7 +4577,7 @@ mod tests {
     use super::{
         Rect, SPLIT_DIVIDER_DIP, SPLIT_DIVIDER_HIT_DIP, SPLIT_EVEN_RATIO, Space, Split, SplitGeometry, SplitResize, SplitResizeChange,
         Tab, TabId, TabViewId, agent_run::AGENT_TAB_LINGER, command_bar_rects, effective_sidebar_width, expired_agent_tabs, forget_profile,
-        idle_tabs, park_changes, parse_rgb, profiles::Profiles, rounded_corners, saved_tabs, session_value, sidebar_order_matches,
+        idle_tabs, park_changes, parse_rgb, profiles::Profiles, saved_tabs, session_value, sidebar_order_matches,
         split_divider, split_hit_rect, split_rects, split_resize_change, suspendable,
     };
     use crate::session;
@@ -4314,16 +4725,18 @@ mod tests {
 
     #[test]
     fn sidebar_slide_reverses_from_its_current_position() {
+        use super::Slide;
+
         let start = Instant::now();
-        for showing in [true, false] {
-            let slide = super::Slide::toward(start, showing, None);
-            for elapsed in [Duration::ZERO, slide.duration / 4, slide.duration / 2, slide.duration] {
+        for (from, to) in [(0.0, 1.0), (1.0, 0.0)] {
+            let mut slide = Slide::new(start, from, to);
+            for elapsed in [Duration::ZERO, slide.duration / 4, slide.duration / 2] {
                 let turn = start + elapsed;
-                let prior = slide.hidden_fraction(turn);
-                let reversed = super::Slide::toward(turn, !showing, Some(slide));
-                assert!((reversed.hidden_fraction(turn) - prior).abs() < 0.0001, "showing={showing}, elapsed={elapsed:?}");
-                let end = reversed.hidden_fraction(turn + reversed.duration);
-                assert_eq!(end, if showing { 1.0 } else { 0.0 });
+                assert!(!slide.advance(turn));
+                let mut reversed = Slide::new(turn, slide.current, from);
+                assert_eq!(reversed.current, slide.current);
+                assert!(reversed.advance(turn + reversed.duration));
+                assert_eq!(reversed.current, from);
             }
         }
     }
@@ -4484,7 +4897,7 @@ mod tests {
         all[1].color = Some("invalid".into());
         let saved = session_value(&all, &[space(1, Some(1), None)], None, 1, &Profiles::default());
         let restored = session::parse(&saved.to_string()).unwrap();
-        assert_eq!(restored.tabs.iter().map(|t| t.color.as_deref()).collect::<Vec<_>>(), [Some("#30a46c"), None, None]);
+        assert_eq!(restored.tabs.iter().map(|t| t.color.as_deref()).collect::<Vec<_>>(), [Some(crate::actions::SPACE_COLORS[2]), None, None]);
     }
 
     #[test]
@@ -4564,13 +4977,21 @@ mod tests {
     }
 
     #[test]
-    fn split_cards_round_only_their_outer_corners() {
-        // Top-left, top-right, bottom-left, bottom-right.
-        assert_eq!(rounded_corners(0, false, false), [true; 4]);
-        assert_eq!(rounded_corners(0, true, false), [true, false, true, false]);
-        assert_eq!(rounded_corners(1, true, false), [false, true, false, true]);
-        assert_eq!(rounded_corners(0, false, true), [false; 4]);
-        assert_eq!(rounded_corners(1, true, true), [false; 4]);
+    fn page_corner_starts_below_the_toolbar() {
+        let card = Rect { left: 220, top: 4, right: 800, bottom: 600 };
+        assert_eq!(super::page_corner(card, 30, 10), Rect { left: 220, top: 34, right: 230, bottom: 44 });
+        assert_eq!(super::page_corner(card, 0, 0), Rect::default());
+        assert_eq!(super::page_corner(Rect { bottom: 40, ..card }, 30, 10), Rect::default());
+    }
+
+    #[test]
+    fn zoom_steps_from_current_level_and_respects_limits() {
+        assert_eq!(super::step_page_zoom(1.0, true), 1.1);
+        assert_eq!(super::step_page_zoom(1.10001, false), 1.0);
+        assert_eq!(super::step_page_zoom(2.5, true), 3.0);
+        assert_eq!(super::step_page_zoom(3.0, true), 3.0);
+        assert_eq!(super::step_page_zoom(4.0, true), 4.0);
+        assert_eq!(super::step_page_zoom(0.5, false), 0.5);
     }
 
     #[test]

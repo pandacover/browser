@@ -1,18 +1,16 @@
-/* Toolbar across the top of a page card (one per card; two in split view). Fills its own
-   webview: a 52 px strip (TOOLBAR_HEIGHT_DIP in src/browser.rs) with a 1 px line at the bottom.
-   --bar (tokens.css) must match Palette::toolbar in src/theme.rs (the webview's background
-   before it draws). */
+/* The toolbar and sidebar share --strip with Palette::strip in src/theme.rs. */
 
 html, body {
   height: 100%;
   overflow: hidden;
-  background: var(--bar);
+  background: var(--chrome-background, var(--strip));
+  touch-action: pan-x pan-y;
 }
 
-/* Toolbar buttons: 32 px, radius 10. */
+/* Keep the horizontal hit areas while fitting the compact row. */
 .tb {
   flex: none;
-  height: 32px;
+  height: var(--chrome-control-height);
   min-width: 32px;
   display: grid;
   place-items: center;
@@ -53,16 +51,27 @@ html, body {
   height: 100%;
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 0 10px;
-  /* The line between the toolbar and the page. */
-  box-shadow: inset 0 -1px 0 var(--line-soft);
+  gap: var(--toolbar-gap, 4px);
+  padding: 0 var(--toolbar-inset, 10px);
 }
 
-/* Only while the sidebar is hidden or slid out (the host says so). 10 px in, 10 px down: the
-   spot of the sidebar's own toggle. */
-#toggle-sidebar { display: none; }
-body.sidebar-button #toggle-sidebar { display: grid; }
+/* The first card leaves room for the fixed window-level sidebar toggle when closed. */
+.toolbar-side {
+  flex: 1 0 0;
+  min-width: max-content;
+  display: flex;
+  align-items: center;
+  gap: var(--toolbar-gap, 4px);
+}
+#toolbar-end { justify-content: flex-end; }
+body.sidebar-button #toolbar-start::before {
+  content: "";
+  flex: none;
+  width: max(0px, calc(var(--toolbar-start-inset, var(--toolbar-start, 52px)) - var(--toolbar-inset, 10px)));
+  margin-right: calc(-1 * var(--toolbar-gap, 4px));
+}
+body.mac { --toolbar-start: 118px; }
+body.placeholder :is(#toolbar-start button, #omnibox, #bookmark, #split) { visibility: hidden; }
 
 #reload .stop-icon { display: none; }
 #reload.loading .stop-icon { display: block; }
@@ -75,26 +84,25 @@ body.sidebar-button #toggle-sidebar { display: grid; }
 
 #omnibox {
   position: relative;
-  flex: 1;
+  flex: 0 1 224px;
+  min-width: 0;
   container-type: inline-size;
-  min-width: 60px;
-  margin: 0 6px;
 }
 
 #address {
   width: 100%;
-  height: 34px;
+  height: var(--chrome-control-height);
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 0 38px 0 12px;
   border-radius: var(--r);
-  background: var(--field);
+  background: transparent;
   text-align: left;
   color: var(--text-soft);
   transition: background-color 120ms;
 }
-#address:hover { background: var(--field-hover); }
+#address:hover { background: var(--hover); }
 
 #site-icon {
   flex: none;
@@ -124,11 +132,11 @@ body.inactive #address-host { color: var(--text-soft); }
 /* Sits inside the omnibox, at its right end; shows while the omnibox is hovered. */
 #copy-link {
   position: absolute;
-  top: 4px;
+  top: 2px;
   right: 4px;
-  width: 26px;
-  min-width: 26px;
-  height: 26px;
+  width: 24px;
+  min-width: 24px;
+  height: 22px;
   border-radius: var(--r-s);
   color: var(--muted);
   opacity: 0;
@@ -164,8 +172,8 @@ body.inactive #address-host { color: var(--text-soft); }
 
 #agent-sep, #agent-button { display: none; }
 body.agent-button #agent-sep { display: block; }
-body.agent-button #agent-button { display: flex; }
-#agent-button { position: relative; width: 118px; justify-content: center; padding: 0 10px; }
+body.agent-button #agent-button { display: grid; }
+#agent-button { position: relative; }
 #agent-button .pulse { display: none; }
 #agent-button[data-agent="busy"] .pulse { display: block; }
 #agent-button[data-agent="open"],
@@ -175,15 +183,16 @@ body.agent-button #agent-button { display: flex; }
 #agent-button[data-agent="attn"]:hover {
   box-shadow: none;
   border: 1px solid transparent;
-  background: linear-gradient(var(--bar), var(--bar)) padding-box, var(--grad) border-box;
+  background: linear-gradient(var(--chrome-background, var(--strip)), var(--chrome-background, var(--strip))) padding-box, var(--grad) border-box;
 }
 #agent-button[data-agent="attn"]:hover { background: linear-gradient(var(--field), var(--field)) padding-box, var(--grad) border-box; }
 
 .pulse {
-  flex: none;
+  position: absolute;
+  top: 5px;
+  right: 5px;
   width: 6px;
   height: 6px;
-  margin-left: 1px;
   border-radius: 50%;
   background: var(--grad);
   animation: pulse 1.6s ease-in-out infinite;
@@ -243,21 +252,19 @@ body.maximized #win-max .max-icon { display: none; }
 
 /* Keep more room for the address and window controls as the cards get narrower. */
 @media (max-width: 720px) {
-  #page-item.word, #split, #agent-button {
+  #page-item.word {
     width: 32px;
     padding: 0;
     justify-content: center;
     box-shadow: none;
   }
-  #page-item .word-label, #split .word-label, #agent-button .word-label { display: none; }
-  #agent-button .pulse { position: absolute; top: 6px; right: 6px; margin: 0; }
+  #page-item .word-label { display: none; }
 }
 @media (max-width: 560px) {
   #forward, #bookmark { display: none; }
 }
 @media (max-width: 480px) {
-  #toolbar { gap: 2px; padding-right: 6px; }
-  #omnibox { min-width: 32px; margin: 0; }
+  #toolbar { --toolbar-gap: 2px; --toolbar-inset: 6px; }
   body.agent-button #agent-sep, #window-controls::before { display: none; }
   #retry-page { padding: 0; justify-content: center; box-shadow: none; }
   #retry-page .word-label { display: none; }
@@ -269,8 +276,6 @@ body.maximized #win-max .max-icon { display: none; }
 }
 @media (max-width: 340px) {
   .tb { min-width: 28px; }
-  #split, #agent-button { width: 28px; }
-  #toggle-sidebar { min-width: 32px; }
   #window-controls .tb { min-width: 26px; }
 }
 @media (max-width: 320px) {
@@ -296,12 +301,27 @@ body.maximized #win-max .max-icon { display: none; }
 }
 @media (max-width: 135px) {
   #win-min, #win-max { display: none; }
-  #toolbar { padding-inline: 4px; }
+  #toolbar { --toolbar-inset: 4px; }
 }
 @media (max-width: 120px) {
   #back, #split, body.agent-button #agent-button, #retry-page { display: none; }
 }
 @media (max-width: 75px) {
-  #omnibox { min-width: 0; }
   #address { padding-inline: 2px; gap: 2px; overflow: hidden; }
+}
+
+@media (max-width: 350px) {
+  body.mac.sidebar-button #page-item { display: none; }
+}
+@media (max-width: 280px) {
+  body.mac.sidebar-button #back { display: none; }
+}
+@media (max-width: 220px) {
+  body.mac.sidebar-button #retry-page { display: none; }
+}
+@media (max-width: 190px) {
+  body.mac.sidebar-button #agent-button { display: none; }
+}
+@media (max-width: 160px) {
+  body.mac.sidebar-button #split { display: none; }
 }

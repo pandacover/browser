@@ -28,7 +28,7 @@ use windows::{
 
 use super::TOP_RESIZE_DIP;
 use crate::{
-    browser::{self, CARD_MARGIN_DIP, Corner, Event, Rect, SPLIT_DIVIDER_HIT_DIP, SplitResize, split_hit_rect},
+    browser::{self, CARD_MARGIN_DIP, Event, Rect, SPLIT_DIVIDER_HIT_DIP, SplitResize, split_hit_rect},
     theme::Rgb,
 };
 
@@ -253,9 +253,11 @@ extern "system" fn pane_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
                 let brush = CreateSolidBrush(COLORREF((color - 1) as u32));
-                FillRect(windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), &rc, brush);
+                let filled = FillRect(windows::Win32::Graphics::Gdi::HDC(wparam.0 as _), &rc, brush);
                 let _ = DeleteObject(brush.into());
-                return LRESULT(1);
+                if filled != 0 {
+                    return LRESULT(1);
+                }
             }
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -289,11 +291,11 @@ pub fn create_corner(parent: HWND) -> Result<HWND> {
 }
 
 /// Draw a corner window: `size` pixels square, `color` outside an arc of radius `size`.
-pub fn paint_corner(hwnd: HWND, corner: Corner, size: i32, color: (u8, u8, u8)) {
+pub fn paint_corner(hwnd: HWND, size: i32, color: (u8, u8, u8)) {
     if size <= 0 {
         return;
     }
-    let alpha = corner_mask(corner, size);
+    let alpha = corner_mask(size);
     paint_layered(hwnd, size, size, |pixels| {
         // Premultiplied BGRA.
         let (r, g, b) = color;
@@ -302,6 +304,11 @@ pub fn paint_corner(hwnd: HWND, corner: Corner, size: i32, color: (u8, u8, u8)) 
             *p = (a as u32) << 24 | m(r) << 16 | m(g) << 8 | m(b);
         }
     });
+}
+
+pub fn paint_solid(hwnd: HWND, width: i32, height: i32, (r, g, b): Rgb) -> bool {
+    let pixel = 0xff000000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
+    paint_layered(hwnd, width, height, |pixels| pixels.fill(pixel))
 }
 
 fn paint_layered(hwnd: HWND, width: i32, height: i32, fill: impl FnOnce(&mut [u32])) -> bool {
@@ -355,24 +362,18 @@ fn paint_layered(hwnd: HWND, width: i32, height: i32, fill: impl FnOnce(&mut [u3
 
 /// How much of each pixel (row by row, `size` square) lies outside the corner's arc, 0-255:
 /// the part the window's color covers. 4×4 samples per pixel smooth the edge.
-pub fn corner_mask(corner: Corner, size: i32) -> Vec<u8> {
+fn corner_mask(size: i32) -> Vec<u8> {
     const N: i32 = 4;
     let r = size as f32;
     let mut out = Vec::with_capacity((size * size) as usize);
     for y in 0..size {
         for x in 0..size {
             // Distance from the arc's center, which sits at the corner's inner end.
-            let (cx, cy) = match corner {
-                Corner::TopLeft => (r, r),
-                Corner::TopRight => (0.0, r),
-                Corner::BottomLeft => (r, 0.0),
-                Corner::BottomRight => (0.0, 0.0),
-            };
             let mut outside = 0;
             for sy in 0..N {
                 for sx in 0..N {
-                    let px = x as f32 + (sx as f32 + 0.5) / N as f32 - cx;
-                    let py = y as f32 + (sy as f32 + 0.5) / N as f32 - cy;
+                    let px = x as f32 + (sx as f32 + 0.5) / N as f32 - r;
+                    let py = y as f32 + (sy as f32 + 0.5) / N as f32 - r;
                     if px * px + py * py > r * r {
                         outside += 1;
                     }
@@ -391,21 +392,44 @@ pub fn move_panes(moves: &[(HWND, RECT, Option<HWND>, Option<bool>)]) {
     unsafe {
         let Ok(mut dwp) = BeginDeferWindowPos(moves.len() as i32) else { return };
         for &(pane, r, after, show) in moves {
-            let visibility = match show {
+            let visible = GetWindowLongPtrW(pane, GWL_STYLE) & WS_VISIBLE.0 as isize != 0;
+            let visibility = match show.filter(|&show| show != visible) {
                 Some(true) => SWP_SHOWWINDOW,
                 Some(false) => SWP_HIDEWINDOW,
                 None => SET_WINDOW_POS_FLAGS(0),
             };
+            let w = (r.right - r.left).max(0);
+            let h = (r.bottom - r.top).max(0);
+            let mut current = RECT::default();
+            let mut geometry = SET_WINDOW_POS_FLAGS(0);
+            if GetWindowRect(pane, &mut current).is_ok() {
+                let mut origin = POINT { x: current.left, y: current.top };
+                if let Ok(parent) = GetParent(pane) {
+                    MapWindowPoints(None, Some(parent), std::slice::from_mut(&mut origin));
+                }
+                if origin.x == r.left && origin.y == r.top {
+                    geometry |= SWP_NOMOVE;
+                }
+                if current.right - current.left == w && current.bottom - current.top == h {
+                    geometry |= SWP_NOSIZE;
+                }
+            }
+            if visibility.0 == 0 && geometry.contains(SWP_NOMOVE | SWP_NOSIZE) {
+                continue;
+            }
             let order = if after.is_none() { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
+            // Preserve the client pixels of panes that only move. Copying them during a resize
+            // can drag a white strip from the old edge ahead of WebView2's new frame.
+            let resize = if geometry.contains(SWP_NOSIZE) { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOCOPYBITS };
             match DeferWindowPos(
                 dwp,
                 pane,
                 after,
                 r.left,
                 r.top,
-                (r.right - r.left).max(0),
-                (r.bottom - r.top).max(0),
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | visibility | order,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | geometry | visibility | order | resize,
             ) {
                 Ok(next) => dwp = next,
                 Err(_) => return,
@@ -537,7 +561,6 @@ pub fn on_nchittest(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         } else if pt.y < margin {
             HTCAPTION
         } else {
-            // Left margin when the sidebar is hidden: hovering it reveals the sidebar.
             HTCLIENT
         };
         LRESULT(code as isize)
@@ -549,20 +572,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn corner_masks_cover_the_outside_of_the_arc() {
+    fn corner_mask_covers_the_outside_of_the_top_left_arc() {
         let size = 8;
-        let at = |m: &Vec<u8>, x: i32, y: i32| m[(y * size + x) as usize];
-        let tl = corner_mask(Corner::TopLeft, size);
-        assert_eq!(at(&tl, 0, 0), 255, "the very corner is the window's color");
-        assert_eq!(at(&tl, 7, 7), 0, "next to the card is see-through");
-        assert_eq!(at(&tl, 7, 0), 0, "the top edge, away from the corner, is the card's");
-        assert!(tl.iter().any(|&a| a > 0 && a < 255), "the edge is smooth");
-        // The others are mirror images.
-        let br = corner_mask(Corner::BottomRight, size);
-        assert_eq!(at(&br, 7, 7), 255);
-        assert_eq!(at(&br, 0, 0), 0);
-        assert_eq!(at(&corner_mask(Corner::TopRight, size), 7, 0), 255);
-        assert_eq!(at(&corner_mask(Corner::BottomLeft, size), 0, 7), 255);
-        assert_eq!(at(&tl, 2, 5), at(&br, 5, 2));
+        let mask = corner_mask(size);
+        let at = |x, y| mask[(y * size + x) as usize];
+        assert_eq!(at(0, 0), 255);
+        assert_eq!(at(7, 0), 0);
+        assert_eq!(at(0, 7), 0);
+        assert_eq!(at(7, 7), 0);
+        assert!((1..255).contains(&at(2, 1)));
     }
 }

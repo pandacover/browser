@@ -154,9 +154,8 @@
 
     const el = doc.createElement("div");
     el.className = o.inline ? "cmenu inline" : "cmenu";
-    el.setAttribute("role", "listbox");
     el.hidden = true;
-    (o.inline || doc.body).append(el);
+    (o.inline || o.portal || doc.body).append(el);
 
     const backdrop = doc.createElement("div");
     backdrop.className = "cbackdrop";
@@ -164,6 +163,8 @@
     input.parentNode.classList.add("c-host");
     input.parentNode.insertBefore(backdrop, input);
     input.classList.add("c-over");
+    const view = o.createView(el, backdrop);
+    let paintedText, paintedMentions;
 
     // ------------------------------------------------------------ chips
     const COPY = ["fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight", "letterSpacing", "wordSpacing", "textIndent", "textTransform",
@@ -180,16 +181,11 @@
       s.width = `${input.offsetWidth}px`;
       s.height = `${input.offsetHeight}px`;
       const text = input.value;
-      let html = "";
-      let at = 0;
-      for (const m of [...mentions].sort((a, b) => a.start - b.start)) {
-        html += esc(text.slice(at, m.start)) + `<mark>${esc(text.slice(m.start, m.end))}</mark>`;
-        at = m.end;
-      }
-      html += esc(text.slice(at)) + "​";
-      if (backdrop._html !== html) {
-        backdrop.innerHTML = html;
-        backdrop._html = html;
+      const signature = JSON.stringify(mentions.map(({ start, end }) => [start, end]));
+      if (text !== paintedText || signature !== paintedMentions) {
+        view.renderChips(text, mentions);
+        paintedText = text;
+        paintedMentions = signature;
       }
       backdrop.scrollTop = input.scrollTop;
       backdrop.scrollLeft = input.scrollLeft;
@@ -240,14 +236,7 @@
     function render() {
       const open = !!(menu && menu.list.length);
       if (open) {
-        let group = null;
-        let html = "";
-        menu.list.forEach((it, i) => {
-          if (it.group && it.group !== group) html += `<div class="cmh">${esc(it.group)}</div>`;
-          group = it.group || null;
-          html += `<button type="button" class="cmi${i === menu.sel ? " sel" : ""}" role="option" tabindex="-1" data-i="${i}"><span class="ci">${icon(it)}</span><span class="cl">${esc(it.label)}</span><span class="cs">${esc(it.sub)}</span></button>`;
-        });
-        el.innerHTML = html;
+        view.renderMenu(menu.list, menu.sel, icon);
         el.querySelector(".cmi.sel")?.scrollIntoView({ block: "nearest" });
       }
       const was = !el.hidden;

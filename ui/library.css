@@ -1,24 +1,17 @@
 html, body { height: 100%; overflow: hidden; }
-main {
-  max-width: 880px;
+.library-page {
   height: 100%;
+  grid-template-rows: minmax(0, 1fr);
+  align-items: stretch;
+  overflow-y: auto;
+  padding-bottom: clamp(12px, 3vh, 24px);
+}
+.library-page .section-nav { align-self: start; }
+.library-page .section-content {
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
-  padding-block: clamp(12px, 5vh, 64px) clamp(12px, 3vh, 24px);
 }
-h1 { margin-bottom: clamp(8px, 3vh, 22px); }
-
-nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  border-bottom: 1px solid var(--line);
-  padding-bottom: clamp(6px, 2vh, 14px);
-}
-nav button { background: transparent; border-color: transparent; }
-nav button[aria-pressed=true] { background: var(--field); border-color: var(--line); color: var(--text); }
-main > section { margin-top: clamp(8px, 3vh, 20px); }
 #records {
   flex: 1;
   min-height: 0;
@@ -55,8 +48,22 @@ main > section { margin-top: clamp(8px, 3vh, 20px); }
 #selection { justify-content: space-between; margin-top: clamp(6px, 2vh, 14px); }
 #selection[hidden] { display: none; }
 #selection label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
-input[type=checkbox]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button.record-checkbox {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  min-height: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--muted);
+  border-radius: 3px;
+  background: var(--field);
+  color: var(--on-ink);
+}
+button.record-checkbox[aria-checked=true],
+button.record-checkbox[aria-checked=mixed] { background: var(--ink); color: var(--on-ink); }
+button.record-checkbox:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #entries {
   min-height: min(48px, 25vh);
   overflow-y: auto;
@@ -102,10 +109,13 @@ button.entry-title:hover:enabled { background: transparent; text-decoration: und
   .entry > .actions { grid-column: 2; }
 }
 
+@media (max-width: 420px) {
+  .library-page { grid-template-rows: auto minmax(0, 1fr); gap: 12px; }
+}
+
 @media (max-width: 320px), (max-height: 360px) {
-  main { padding: 10px clamp(8px, 4vw, 44px); }
-  h1 { font-size: 26px; margin-bottom: 6px; }
-  nav { gap: 4px; padding-bottom: 6px; }
+  .library-page { padding: 10px clamp(8px, 4vw, 44px); }
+  .library-page h1 { font-size: 1.625rem; margin-bottom: 6px; }
   .list-controls, #selection, #pages { gap: 4px; }
   .list-controls, #pages { flex-wrap: nowrap; }
   .list-controls .search { min-width: 0; }
@@ -123,8 +133,9 @@ button.entry-title:hover:enabled { background: transparent; text-decoration: und
 }
 
 @media (max-width: 320px) {
-  nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  nav button { padding-inline: 4px; overflow-wrap: anywhere; }
+  .library-page { gap: 6px; }
+  .library-page nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .library-page nav button { padding-inline: 4px; overflow-wrap: anywhere; }
   #downloads-folder span { display: none; }
 }
 

@@ -93,7 +93,15 @@ impl Action {
     }
 }
 
-pub const SPACE_COLORS: [&str; 8] = ["#5b6cf0", "#e5484d", "#30a46c", "#f08c2e", "#8e4ec6", "#0d9fb8", "#d6409f", "#71717a"];
+pub const SPACE_COLORS: [&str; 8] = ["#b9c3f1", "#f2bfc6", "#b9dfce", "#f5d1b0", "#d9c2ef", "#b6dbe6", "#edc2de", "#ced3de"];
+pub(crate) const LEGACY_SPACE_COLORS: [&str; 8] = ["#5b6cf0", "#e5484d", "#30a46c", "#f08c2e", "#8e4ec6", "#0d9fb8", "#d6409f", "#71717a"];
+
+/// Preserve a saved color's place in the palette when restoring an older session.
+pub fn pastel_color(value: &str) -> Option<&'static str> {
+    SPACE_COLORS.into_iter().zip(LEGACY_SPACE_COLORS)
+        .find_map(|(pastel, legacy)| (value == pastel || value == legacy).then_some(pastel))
+}
+
 const TAB: Param = opt("tab_id", Ty::Int, "The tab (from get_browser_state). Leave out for the tab you're working in.");
 const TAB_REQ: Param = req("tab_id", Ty::Int, "The tab (from get_browser_state).");
 const SPACE: Param = req("space_id", Ty::Int, "The space (from get_browser_state).");
@@ -721,7 +729,7 @@ mod tests {
         assert!(validate(open, &json!({ "url": "x", "evil": 1 })).unwrap_err().contains("Unknown"));
         assert!(validate(open, &json!("x")).is_err());
         let color = find("set_space_color").unwrap();
-        assert!(validate(color, &json!({ "space_id": 1, "color": "#e5484d" })).is_ok());
+        assert!(validate(color, &json!({ "space_id": 1, "color": SPACE_COLORS[1] })).is_ok());
         assert!(validate(color, &json!({ "space_id": 1, "color": "red" })).is_err());
     }
 

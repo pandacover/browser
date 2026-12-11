@@ -23,17 +23,17 @@ html, body {
   outline: 0;
   background: none;
   color: var(--text);
-  font: 16px var(--ui);
+  font: 1rem var(--ui);
   caret-color: var(--text);
   user-select: text;
   -webkit-user-select: text;
 }
-#query::placeholder { color: var(--faint); }
+#query::placeholder { color: var(--muted); }
 
 /* Dictation (ui/dictation.js): what's still being heard shows grey in the ghost laid over the
    box, whose own text goes clear meanwhile. */
 .cmd-field { flex: 1; min-width: 0; height: 100%; position: relative; display: flex; }
-.cmd-ghost { position: absolute; inset: 0; display: flex; align-items: center; overflow: hidden; white-space: pre; pointer-events: none; font: 16px var(--ui); color: var(--text); }
+.cmd-ghost { position: absolute; inset: 0; display: flex; align-items: center; overflow: hidden; white-space: pre; pointer-events: none; font: 1rem var(--ui); color: var(--text); }
 .cmd-ghost .partial { color: var(--faint); }
 #query.ghosted { color: transparent; }
 #query[readonly] { caret-color: transparent; }
@@ -41,10 +41,58 @@ html, body {
 .mic:hover { background: var(--hover); color: var(--text); }
 .mic svg { width: 16px; height: 16px; }
 .mic.on { background: var(--close-hover); color: #fff; animation: mic-pulse 1.4s var(--ease) infinite; }
-#box[data-mode=split] .mic { display: none; }
-#split-separate { flex: none; padding: 6px 8px; border-radius: var(--r-s); color: var(--muted); font-size: var(--t-xs); }
-#split-separate:enabled:hover { background: var(--hover); color: var(--text); }
+#box[data-mode=split] .mic,
+#box[data-mode=splitSide] :is(#form, .command-results) { display: none; }
+
+#split-side { padding: 6px; }
+#split-side button {
+  width: 100%;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-inline: 10px;
+  border-radius: var(--r-s);
+  white-space: nowrap;
+  text-align: left;
+}
+#split-side button[hidden] { display: none; }
+#split-side button:hover, #split-side button:focus-visible { background: var(--field); }
+#split-side svg { width: 15px; height: 15px; color: var(--muted); }
+
+:is(#split-separate, #split-cancel) { flex: none; padding: 6px 8px; border-radius: var(--r-s); color: var(--muted); font-size: var(--t-xs); }
+:is(#split-separate, #split-cancel):enabled:hover { background: var(--hover); color: var(--text); }
 #split-separate:disabled { color: var(--faint); }
+
+#box.split-preview {
+  display: flex;
+  flex-direction: column;
+  max-height: 100vh;
+  padding: 16px 12px 8px;
+  border-radius: var(--r-xl);
+  background: var(--raised);
+}
+#split-preview-heading {
+  flex: none;
+  margin: 0 6px 12px;
+  font: 500 1.75rem/1.2 var(--display);
+  letter-spacing: -0.025em;
+}
+#box.split-preview #form {
+  flex: none;
+  height: 38px;
+  padding-inline: 10px 4px;
+  gap: 6px;
+  border-radius: var(--r);
+  background: var(--field);
+}
+#box.split-preview #query { font-size: var(--t); }
+#box.split-preview #query::placeholder { color: var(--muted); }
+#box.split-preview .result .enter-hint { display: none; }
+@media (max-width: 250px) {
+  #box.split-preview { padding-inline: 8px; }
+  #split-preview-heading { font-size: 1.3125rem; }
+}
 @keyframes mic-pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--close-hover) 45%, transparent); } 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--close-hover) 0%, transparent); } }
 .voice-bar { height: 30px; display: flex; align-items: center; gap: 7px; padding: 0 18px 8px 48px; margin-top: -6px; color: var(--muted); font-size: var(--t-s); white-space: nowrap; overflow: hidden; }
 .voice-bar[hidden] { display: none; }
@@ -62,6 +110,10 @@ html, body {
 }
 #results:empty, #results[hidden] { display: none; }
 #box[data-mode=split] #results { max-height: calc(100vh - 58px); overflow-y: auto; overscroll-behavior: contain; }
+#box.split-preview #results { max-height: none; min-height: 0; margin-top: 4px; padding: 4px 0 0; border: 0; }
+#box.split-preview .result .label { max-width: 100%; }
+#box.split-preview .result .detail { flex: 0 1 auto; }
+
 .cmenu.inline { border-top: 1px solid var(--line); box-shadow: none; padding: 6px; }
 
 .group {
@@ -136,3 +188,5 @@ html, body {
   color: var(--muted);
   font-size: var(--t-s);
 }
+
+.command-results { min-height: 0; display: contents; }

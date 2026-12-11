@@ -744,11 +744,12 @@ impl Browser {
                 if value.is_empty() {
                     return Outcome::Failed("Give a name.".into());
                 }
-                let Some(space) = self.space_mut(sp) else { return Outcome::Failed("There's no such space.".into()) };
                 let undo = if name == "rename_space" {
+                    let Some(space) = self.space_mut(sp) else { return Outcome::Failed("There's no such space.".into()) };
                     Undo::Rename(sp, std::mem::replace(&mut space.name, value))
                 } else {
-                    Undo::Color(sp, std::mem::replace(&mut space.color, value))
+                    let Some(previous) = self.set_space_color(sp, &value) else { return Outcome::Failed("Choose a color from the space palette.".into()) };
+                    Undo::Color(sp, previous)
                 };
                 self.ui_dirty = true;
                 ok_undo("Done.", undo)
@@ -892,9 +893,7 @@ impl Browser {
                 }
             }
             Undo::Color(sp, color) => {
-                if let Some(s) = self.space_mut(sp) {
-                    s.color = color;
-                }
+                self.set_space_color(sp, &color);
             }
             Undo::Restore(urls) => {
                 for url in urls {

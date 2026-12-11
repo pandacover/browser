@@ -359,7 +359,7 @@ fn space_color(space: &Value) -> String {
     while let Some(value) = nodes.pop() {
         let rgb = ["red", "green", "blue"].map(|key| value[key].as_f64().filter(|v| (0.0..=1.0).contains(v)));
         if let [Some(red), Some(green), Some(blue)] = rgb {
-            let nearest = crate::actions::SPACE_COLORS.iter().min_by_key(|color| {
+            let nearest = crate::actions::LEGACY_SPACE_COLORS.iter().enumerate().min_by_key(|(_, color)| {
                 [red, green, blue]
                     .into_iter()
                     .enumerate()
@@ -369,7 +369,7 @@ fn space_color(space: &Value) -> String {
                     })
                     .sum::<u32>()
             });
-            return nearest.copied().unwrap_or_default().into();
+            return nearest.map_or("", |(index, _)| crate::actions::SPACE_COLORS[index]).into();
         }
         nodes.extend(value.as_array().into_iter().flatten().rev());
         nodes.extend(value.as_object().into_iter().flat_map(|obj| obj.values()));
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(names, ["Work", "Home", "Personal", "Arc Window"]);
         let work = &spaces[0];
         assert_eq!(work.profile.as_deref(), Some("Profile 1"));
-        assert_eq!(work.color, "#5b6cf0");
+        assert_eq!(work.color, crate::actions::SPACE_COLORS[0]);
         assert_eq!(
             work.tabs,
             [(Page::new("https://pin.example/", "My pin", ""), true), (Page::new("https://today.example/", "", ""), false)]
