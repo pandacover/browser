@@ -90,7 +90,8 @@ const TOOLBAR_HEIGHT_DIP: i32 = 52;
 const AGENT_PANEL_DIP: i32 = 372;
 /// The smallest size a parked agent tab lays out at (`Browser::park_bounds`).
 const PARK_MIN_DIP: (i32, i32) = (1280, 800);
-const SPLIT_DIVIDER_DIP: i32 = 8;
+const SPLIT_DIVIDER_DIP: i32 = 4;
+pub const SPLIT_DIVIDER_HIT_DIP: i32 = 8;
 const SPLIT_MIN_PANE_DIP: i32 = 200;
 const SPLIT_EVEN_RATIO: u16 = session::SPLIT_RATIO_SCALE / 2;
 /// Sidebar width in device-independent pixels; the user can drag its edge.
@@ -274,11 +275,100 @@ fn split_divider([left, right]: [Rect; 2]) -> Option<Rect> {
         .then_some(Rect { left: left.right, right: right.left, ..left })
 }
 
+/// The resize cursor and click target extend into the adjacent cards.
+pub fn split_hit_rect(line: Rect, hit_width: i32) -> Rect {
+    let extra = (hit_width - line.width()).max(0);
+    Rect { left: line.left - extra / 2, right: line.right + (extra - extra / 2), ..line }
+}
+
 pub enum SplitResize {
     Start(i32),
     Drag(i32),
-    End,
+    Finish(i32),
+    Cancel,
     Reset,
+}
+
+#[derive(Clone, Copy)]
+struct SplitGeometry {
+    full: Rect,
+    line: Rect,
+    minimum: i32,
+    ratio: u16,
+}
+
+#[derive(Clone, Copy)]
+struct SplitDrag {
+    start: SplitGeometry,
+    pointer: i32,
+    preview: Option<Rect>,
+}
+
+impl SplitDrag {
+    fn fits(self, geometry: SplitGeometry) -> bool {
+        self.start.full == geometry.full
+            && self.start.line.width() == geometry.line.width()
+            && self.start.minimum == geometry.minimum
+    }
+
+    fn ratio_at(self, x: i32) -> u16 {
+        let start_width = self.start.line.left - self.start.full.left;
+        let available = self.start.full.width() - self.start.line.width();
+        let min = split_min_width(available, self.start.minimum);
+        let width = (start_width + (x - self.pointer)).clamp(min, available - min);
+        if width == start_width {
+            // A click or a drag back to the starting seam preserves even a clamped saved ratio.
+            return self.start.ratio;
+        }
+        ((i64::from(width) * i64::from(session::SPLIT_RATIO_SCALE) + i64::from(available / 2)) / i64::from(available)) as u16
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum SplitResizeChange {
+    Divider(Rect),
+    Ratio(u16),
+}
+
+fn split_resize_change(
+    drag: &mut Option<SplitDrag>, geometry: SplitGeometry, action: SplitResize, live: bool,
+) -> Option<SplitResizeChange> {
+    let restore = if drag.is_some_and(|drag| !drag.fits(geometry)) {
+        drag.take().and_then(|drag| drag.preview).map(|_| SplitResizeChange::Divider(geometry.line))
+    } else {
+        None
+    };
+    if restore.is_some() && !matches!(action, SplitResize::Start(_) | SplitResize::Reset) {
+        return restore;
+    }
+    let ratio = match action {
+        SplitResize::Start(pointer) => {
+            *drag = Some(SplitDrag { start: geometry, pointer, preview: None });
+            return restore;
+        }
+        SplitResize::Drag(x) if !live => {
+            let drag = drag.as_mut()?;
+            let ratio = drag.ratio_at(x);
+            let line = split_divider(split_rects(geometry.full, geometry.line.width(), geometry.minimum, ratio))?;
+            return (drag.preview.replace(line).unwrap_or(geometry.line) != line).then_some(SplitResizeChange::Divider(line));
+        }
+        SplitResize::Drag(x) | SplitResize::Finish(x) => drag.as_ref()?.ratio_at(x),
+        SplitResize::Cancel => geometry.ratio,
+        SplitResize::Reset => SPLIT_EVEN_RATIO,
+    };
+    let preview = if matches!(action, SplitResize::Drag(_)) {
+        None
+    } else {
+        drag.take().and_then(|drag| drag.preview)
+    };
+    if ratio != geometry.ratio {
+        Some(SplitResizeChange::Ratio(ratio))
+    } else {
+        preview
+            .filter(|&line| line != geometry.line)
+            .map(|_| SplitResizeChange::Divider(geometry.line))
+            .or(restore)
+    }
 }
 
 /// What a tab's webview reports about its page. Each field is `None` if it couldn't be read
@@ -762,7 +852,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         space: 0,
         next_space_id: 1,
         split: None,
-        split_resize_offset: None,
+        split_drag: None,
         closed: Vec::new(),
         library,
         library_saved_at: Instant::now(),
@@ -1181,7 +1271,7 @@ pub struct Browser {
     space: SpaceId,
     next_space_id: SpaceId,
     split: Option<Split>,
-    split_resize_offset: Option<i32>,
+    split_drag: Option<SplitDrag>,
     /// URLs of tabs closed by hand, for Ctrl+Shift+T.
     closed: Vec<String>,
     library: Library,
@@ -3087,7 +3177,7 @@ impl Browser {
         if let Some(old) = self.split.take() {
             self.place_in_pane(old.right);
         }
-        self.split_resize_offset = None;
+        self.split_drag = None;
         self.split = Some(Split { left, right, ratio: SPLIT_EVEN_RATIO });
         // Keep the pair together in the sidebar.
         if same_section && let Some(from) = self.tabs.iter().position(|t| t.id == right) {
@@ -3432,33 +3522,34 @@ impl Browser {
         split_rects(full, self.host.scale(SPLIT_DIVIDER_DIP), self.host.scale(SPLIT_MIN_PANE_DIP), ratio)
     }
 
+    fn split_geometry(&self, rects: [Rect; 2]) -> Option<SplitGeometry> {
+        let line = split_divider(rects).filter(|_| !self.minimized)?;
+        let full = Rect { right: rects[1].right, ..rects[0] };
+        Some(SplitGeometry { full, line, minimum: self.host.scale(SPLIT_MIN_PANE_DIP), ratio: self.split_shown()?.ratio })
+    }
+
     fn resize_split(&mut self, action: SplitResize) {
-        let Some(divider) = split_divider(self.pane_rects()).filter(|_| !self.minimized) else {
-            self.split_resize_offset = None;
+        let Some(geometry) = self.split_geometry(self.pane_rects()) else {
+            self.split_drag = None;
             return;
         };
-        let ratio = match action {
-            SplitResize::Start(x) => {
-                self.split_resize_offset = Some(x - divider.left);
-                return;
+        match split_resize_change(&mut self.split_drag, geometry, action, platform::LIVE_SPLIT_RESIZE) {
+            Some(SplitResizeChange::Divider(line)) => self.host.move_split_divider(line),
+            Some(SplitResizeChange::Ratio(ratio)) => {
+                if let Some(split) = &mut self.split {
+                    split.ratio = ratio;
+                    let right = split.right;
+                    self.layout();
+                    // The right card's origin moved. Keep its webview popups and IME positioned.
+                    if let Some(view) = &self.toolbars[1] {
+                        view.notify_parent_moved();
+                    }
+                    if let Some(view) = self.tab(right).and_then(|tab| tab.view.as_ref()) {
+                        view.notify_parent_moved();
+                    }
+                }
             }
-            SplitResize::Drag(x) => {
-                let Some(offset) = self.split_resize_offset else { return };
-                let full = self.content_rect();
-                let available = full.width() - divider.width();
-                let min = split_min_width(available, self.host.scale(SPLIT_MIN_PANE_DIP));
-                let width = (x - offset - full.left).clamp(min, available - min);
-                ((i64::from(width) * i64::from(session::SPLIT_RATIO_SCALE) + i64::from(available / 2)) / i64::from(available)) as u16
-            }
-            SplitResize::Reset => SPLIT_EVEN_RATIO,
-            SplitResize::End => {
-                self.split_resize_offset = None;
-                return;
-            }
-        };
-        if let Some(split) = self.split.as_mut().filter(|split| split.ratio != ratio) {
-            split.ratio = ratio;
-            self.layout();
+            None => {}
         }
     }
 
@@ -3610,10 +3701,11 @@ impl Browser {
 
     fn layout(&mut self) {
         let rects = self.pane_rects();
-        let divider = split_divider(rects).filter(|_| !self.minimized);
-        if divider.is_none() {
-            self.split_resize_offset = None;
+        let geometry = self.split_geometry(rects);
+        if self.split_drag.is_some_and(|drag| !geometry.is_some_and(|geometry| drag.fits(geometry))) {
+            self.split_drag = None;
         }
+        let divider = geometry.map(|geometry| self.split_drag.and_then(|drag| drag.preview).unwrap_or(geometry.line));
         // Outgoing tabs held on screen only cover the incoming ones while nothing moves.
         if self.swap_pending.is_some() && (self.minimized || rects != self.retiring_rects) {
             self.finish_swap();
@@ -4058,9 +4150,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        Rect, Space, Split, Tab, TabId, TabViewId, agent_run::AGENT_TAB_LINGER, expired_agent_tabs, forget_profile, idle_tabs,
-        park_changes, parse_rgb, profiles::Profiles, rounded_corners, saved_tabs, session_value, sidebar_order_matches, split_divider, split_rects,
-        suspendable,
+        Rect, SPLIT_DIVIDER_DIP, SPLIT_DIVIDER_HIT_DIP, SPLIT_EVEN_RATIO, Space, Split, SplitGeometry, SplitResize, SplitResizeChange,
+        Tab, TabId, TabViewId, agent_run::AGENT_TAB_LINGER, expired_agent_tabs, forget_profile, idle_tabs, park_changes, parse_rgb,
+        profiles::Profiles, rounded_corners, saved_tabs, session_value, sidebar_order_matches, split_divider, split_hit_rect,
+        split_rects, split_resize_change, suspendable,
     };
     use crate::session;
 
@@ -4079,19 +4172,82 @@ mod tests {
 
     #[test]
     fn split_divider_tracks_pane_sizes_and_leaves_room_in_narrow_windows() {
-        let full = Rect { left: 250, top: 4, right: 1258, bottom: 700 };
-        let [left, right] = split_rects(full, 8, 200, 6500);
+        let full = Rect { left: 250, top: 4, right: 1254, bottom: 700 };
+        let [left, right] = split_rects(full, SPLIT_DIVIDER_DIP, 200, 6500);
         assert_eq!((left.width(), right.width()), (650, 350));
-        assert_eq!(split_divider([left, right]), Some(Rect { left: 900, right: 908, ..full }));
+        let line = split_divider([left, right]).unwrap();
+        assert_eq!(line, Rect { left: 900, right: 904, ..full });
+        assert_eq!(split_hit_rect(line, SPLIT_DIVIDER_HIT_DIP), Rect { left: 898, right: 906, ..full });
 
-        let [left, right] = split_rects(full, 8, 200, 9900);
+        let [left, right] = split_rects(full, SPLIT_DIVIDER_DIP, 200, 9900);
         assert_eq!((left.width(), right.width()), (800, 200));
 
-        let narrow = Rect { right: 438, ..full };
-        let [left, right] = split_rects(narrow, 8, 200, 1000);
+        let narrow = Rect { right: 434, ..full };
+        let [left, right] = split_rects(narrow, SPLIT_DIVIDER_DIP, 200, 1000);
         assert_eq!((left.width(), right.width()), (60, 120));
         assert!(split_divider([left, right]).is_some());
         assert_eq!(split_divider([full, Rect::default()]), None);
+    }
+
+    fn split_geometry(ratio: u16) -> SplitGeometry {
+        let full = Rect { left: 250, top: 4, right: 1254, bottom: 700 };
+        let minimum = 200;
+        let line = split_divider(split_rects(full, SPLIT_DIVIDER_DIP, minimum, ratio)).unwrap();
+        SplitGeometry { full, line, minimum, ratio }
+    }
+
+    #[test]
+    fn windows_split_drag_previews_only_and_commits_the_release_position() {
+        let geometry = split_geometry(SPLIT_EVEN_RATIO);
+        let mut drag = None;
+        let mut resize = |action| split_resize_change(&mut drag, geometry, action, false);
+        // Start inside the wider hit target, just outside the painted line.
+        assert_eq!(resize(SplitResize::Start(748)), None);
+        for (x, left) in [(788, 790), (848, 850), (1200, 1050)] {
+            let line = Rect { left, right: left + 4, ..geometry.line };
+            assert_eq!(resize(SplitResize::Drag(x)), Some(SplitResizeChange::Divider(line)));
+            assert_eq!(resize(SplitResize::Drag(x)), None);
+        }
+        assert_eq!(resize(SplitResize::Finish(948)), Some(SplitResizeChange::Ratio(7000)));
+        assert_eq!(resize(SplitResize::Cancel), None);
+        assert_eq!(resize(SplitResize::Drag(1000)), None);
+    }
+
+    #[test]
+    fn cancel_and_return_to_start_restore_the_line_and_preserve_the_saved_ratio() {
+        let geometry = split_geometry(9900);
+        let mut drag = None;
+        let mut resize = |action| split_resize_change(&mut drag, geometry, action, false);
+        for end in [SplitResize::Cancel, SplitResize::Finish(1051)] {
+            assert_eq!(resize(SplitResize::Start(1051)), None);
+            assert!(matches!(resize(SplitResize::Drag(901)), Some(SplitResizeChange::Divider(_))));
+            assert_eq!(resize(end), Some(SplitResizeChange::Divider(geometry.line)));
+        }
+        assert_eq!(resize(SplitResize::Finish(900)), None);
+        assert_eq!(resize(SplitResize::Reset), Some(SplitResizeChange::Ratio(SPLIT_EVEN_RATIO)));
+    }
+
+    #[test]
+    fn live_split_drag_commits_as_it_moves() {
+        let mut drag = None;
+        assert_eq!(split_resize_change(&mut drag, split_geometry(5000), SplitResize::Start(750), true), None);
+        assert_eq!(split_resize_change(&mut drag, split_geometry(5000), SplitResize::Drag(850), true), Some(SplitResizeChange::Ratio(6000)));
+        assert_eq!(split_resize_change(&mut drag, split_geometry(6000), SplitResize::Finish(950), true), Some(SplitResizeChange::Ratio(7000)));
+        assert!(drag.is_none());
+    }
+
+    #[test]
+    fn changing_the_window_geometry_discards_a_pending_split_drag() {
+        let geometry = split_geometry(5000);
+        let mut drag = None;
+        split_resize_change(&mut drag, geometry, SplitResize::Start(750), false);
+        split_resize_change(&mut drag, geometry, SplitResize::Drag(850), false);
+
+        let full = Rect { right: 1054, ..geometry.full };
+        let line = split_divider(split_rects(full, SPLIT_DIVIDER_DIP, geometry.minimum, geometry.ratio)).unwrap();
+        let resized = SplitGeometry { full, line, ..geometry };
+        assert_eq!(split_resize_change(&mut drag, resized, SplitResize::Finish(850), false), Some(SplitResizeChange::Divider(line)));
+        assert!(drag.is_none());
     }
 
     #[test]

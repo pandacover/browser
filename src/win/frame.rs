@@ -5,6 +5,8 @@
 //! Also the child "panes" that hold webviews, the small windows that round the cards'
 //! corners, and the command bar's popup window.
 
+use std::cell::Cell;
+
 use windows::{
     Win32::{
         Foundation::*,
@@ -25,11 +27,22 @@ use windows::{
 };
 
 use super::TOP_RESIZE_DIP;
-use crate::browser::{self, CARD_MARGIN_DIP, Corner, Event, SplitResize};
+use crate::{
+    browser::{self, CARD_MARGIN_DIP, Corner, Event, Rect, SPLIT_DIVIDER_HIT_DIP, SplitResize, split_hit_rect},
+    theme::Rgb,
+};
 
 const PANE_CLASS: PCWSTR = w!("BrowserPane");
 const DIVIDER_CLASS: PCWSTR = w!("BrowserSplitDivider");
 const POPUP_CLASS: PCWSTR = w!("BrowserPopup");
+const DIVIDER_TIMER: usize = 1;
+const DIVIDER_FRAME_MS: u32 = 16;
+
+thread_local! {
+    // The browser has one divider. A low-priority timer delivers the latest sample at most once
+    // per interval, leaving the message pump free to process input and paint.
+    static DIVIDER_POINTER: Cell<Option<i32>> = const { Cell::new(None) };
+}
 
 pub fn scale(hwnd: HWND, dip: i32) -> i32 {
     let dpi = unsafe { GetDpiForWindow(hwnd) } as i32;
@@ -62,6 +75,7 @@ pub fn register_classes(instance: HINSTANCE, background: HBRUSH, popup_proc: WND
         style: CS_DBLCLKS,
         lpfnWndProc: Some(divider_proc),
         hCursor: unsafe { LoadCursorW(None, IDC_SIZEWE)? },
+        hbrBackground: HBRUSH::default(),
         ..pane
     };
     for class in [&pane, &popup, &divider] {
@@ -72,15 +86,59 @@ pub fn register_classes(instance: HINSTANCE, background: HBRUSH, popup_proc: WND
     Ok(())
 }
 
-pub fn create_split_divider(parent: HWND, color: (u8, u8, u8)) -> Result<HWND> {
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(), DIVIDER_CLASS, w!("Resize split panes"), WS_CHILD | WS_CLIPSIBLINGS,
-            0, 0, 0, 0, Some(parent), None, None, None,
-        )?
-    };
-    set_pane_color(hwnd, color);
-    Ok(hwnd)
+/// The resize handle is a cached layered surface above the cards. Moving it leaves the
+/// WebView2 surfaces under it at their current size and leaves no GDI divider pixels to copy.
+pub struct SplitDivider {
+    pub hwnd: HWND,
+    color: Rgb,
+    /// Width and height of the surface, and width of the opaque line inside it.
+    size: Cell<Option<(i32, i32, i32)>>,
+}
+
+impl SplitDivider {
+    pub fn new(parent: HWND, color: Rgb) -> Result<Self> {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED, DIVIDER_CLASS, w!("Resize split panes"), WS_CHILD | WS_CLIPSIBLINGS,
+                0, 0, 0, 0, Some(parent), None, None, None,
+            )?
+        };
+        Ok(Self { hwnd, color, size: Cell::new(None) })
+    }
+
+    pub fn prepare_rect(&self, line: Rect, parent: HWND) -> Option<Rect> {
+        let hit = split_hit_rect(line, scale(parent, SPLIT_DIVIDER_HIT_DIP));
+        let size = (hit.width(), hit.height(), line.width());
+        if self.size.get() != Some(size) {
+            let (r, g, b) = self.color;
+            let opaque = 0xff000000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
+            let start = (line.left - hit.left) as usize;
+            let end = start + line.width() as usize;
+            let painted = paint_layered(self.hwnd, hit.width(), hit.height(), |pixels| {
+                // Alpha zero passes mouse input through on layered windows. Alpha one keeps
+                // the padding in the hit target while leaving the neighboring pages visible.
+                for row in pixels.chunks_exact_mut(hit.width() as usize) {
+                    row.fill(0x01000000);
+                    row[start..end].fill(opaque);
+                }
+            });
+            if !painted {
+                return None;
+            }
+            self.size.set(Some(size));
+        }
+        Some(hit)
+    }
+
+    pub fn move_to(&self, line: Rect, parent: HWND) {
+        if let Some(hit) = self.prepare_rect(line, parent) {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd, None, hit.left, hit.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                );
+            }
+        }
+    }
 }
 
 extern "system" fn divider_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -93,20 +151,41 @@ extern "system" fn divider_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             }
             point.x
         };
+        let take_pointer = || {
+            let _ = KillTimer(Some(hwnd), DIVIDER_TIMER);
+            DIVIDER_POINTER.take()
+        };
         match msg {
             WM_LBUTTONDOWN => {
                 SetCapture(hwnd);
-                post(SplitResize::Start(pointer_x()));
+                if GetCapture() == hwnd {
+                    post(SplitResize::Start(pointer_x()));
+                }
             }
-            WM_MOUSEMOVE if GetCapture() == hwnd => post(SplitResize::Drag(pointer_x())),
+            WM_MOUSEMOVE if GetCapture() == hwnd => {
+                let x = pointer_x();
+                if DIVIDER_POINTER.replace(Some(x)).is_none() && SetTimer(Some(hwnd), DIVIDER_TIMER, DIVIDER_FRAME_MS, None) == 0 {
+                    DIVIDER_POINTER.set(None);
+                    post(SplitResize::Drag(x));
+                }
+            }
+            WM_TIMER if wparam.0 == DIVIDER_TIMER => {
+                if let Some(x) = take_pointer().filter(|_| GetCapture() == hwnd) {
+                    post(SplitResize::Drag(x));
+                }
+            }
             WM_LBUTTONUP if GetCapture() == hwnd => {
-                post(SplitResize::Drag(pointer_x()));
+                post(SplitResize::Finish(pointer_x()));
                 let _ = ReleaseCapture();
             }
             WM_LBUTTONDBLCLK => post(SplitResize::Reset),
-            WM_CAPTURECHANGED => post(SplitResize::End),
+            WM_CAPTURECHANGED => {
+                take_pointer();
+                post(SplitResize::Cancel);
+            }
             WM_CANCELMODE if GetCapture() == hwnd => { let _ = ReleaseCapture(); }
-            _ => return pane_proc(hwnd, msg, wparam, lparam),
+            WM_ERASEBKGND => return LRESULT(1),
+            _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
         LRESULT(0)
     }
@@ -196,7 +275,7 @@ pub fn create_corner(parent: HWND) -> Result<HWND> {
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
             PANE_CLASS,
             PCWSTR::null(),
-            WS_CHILD | WS_CLIPSIBLINGS,
+            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             0,
             0,
             0,
@@ -215,14 +294,25 @@ pub fn paint_corner(hwnd: HWND, corner: Corner, size: i32, color: (u8, u8, u8)) 
         return;
     }
     let alpha = corner_mask(corner, size);
+    paint_layered(hwnd, size, size, |pixels| {
+        // Premultiplied BGRA.
+        let (r, g, b) = color;
+        for (p, &a) in pixels.iter_mut().zip(&alpha) {
+            let m = |c: u8| (c as u32 * a as u32 + 127) / 255;
+            *p = (a as u32) << 24 | m(r) << 16 | m(g) << 8 | m(b);
+        }
+    });
+}
+
+fn paint_layered(hwnd: HWND, width: i32, height: i32, fill: impl FnOnce(&mut [u32])) -> bool {
     unsafe {
         let screen = GetDC(None);
         let dc = CreateCompatibleDC(Some(screen));
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: size,
-                biHeight: -size, // top-down rows
+                biWidth: width,
+                biHeight: -height, // top-down rows
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -231,14 +321,8 @@ pub fn paint_corner(hwnd: HWND, corner: Corner, size: i32, color: (u8, u8, u8)) 
             ..Default::default()
         };
         let mut bits = std::ptr::null_mut();
-        if let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-            // Premultiplied BGRA.
-            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
-            let (r, g, b) = color;
-            for (p, &a) in pixels.iter_mut().zip(&alpha) {
-                let m = |c: u8| (c as u32 * a as u32 + 127) / 255;
-                *p = (a as u32) << 24 | m(r) << 16 | m(g) << 8 | m(b);
-            }
+        let painted = if let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            fill(std::slice::from_raw_parts_mut(bits as *mut u32, width as usize * height as usize));
             let old = SelectObject(dc, bitmap.into());
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
@@ -246,11 +330,11 @@ pub fn paint_corner(hwnd: HWND, corner: Corner, size: i32, color: (u8, u8, u8)) 
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            let result = UpdateLayeredWindow(
                 hwnd,
                 Some(screen),
                 None,
-                Some(&SIZE { cx: size, cy: size }),
+                Some(&SIZE { cx: width, cy: height }),
                 Some(dc),
                 Some(&POINT::default()),
                 COLORREF(0),
@@ -259,9 +343,13 @@ pub fn paint_corner(hwnd: HWND, corner: Corner, size: i32, color: (u8, u8, u8)) 
             );
             SelectObject(dc, old);
             let _ = DeleteObject(bitmap.into());
-        }
+            result.is_ok()
+        } else {
+            false
+        };
         let _ = DeleteDC(dc);
         ReleaseDC(None, screen);
+        painted
     }
 }
 
