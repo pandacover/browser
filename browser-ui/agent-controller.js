@@ -1322,6 +1322,7 @@ export default function initialize({ transcript, dock, report, prompts, routineS
   function openRoutineForm({ id = null, row = null, draft = {} }) {
     closeMenu();
     rform = { id, row, sent: null };
+    $("#rform").reset();
     const sch = draft.schedule || { kind: "daily", at: "09:00" };
     rfield("name").value = draft.name || "";
     rcomposer.setText(draft.prompt || "");
@@ -1360,7 +1361,11 @@ export default function initialize({ transcript, dock, report, prompts, routineS
   const KIND_FIELDS = { once: ["date", "at"], every: ["minutes"], daily: ["at"], weekdays: ["at"], weekly: ["at", "days"], trigger: ["url", "watch", "check"] };
   function showKindFields() {
     const want = KIND_FIELDS[rfield("kind").value] || [];
-    for (const el of $("#rform").querySelectorAll("[data-k]")) el.hidden = !want.includes(el.dataset.k);
+    for (const field of $("#rform").querySelectorAll("[data-k]")) {
+      field.hidden = !want.includes(field.dataset.k);
+      const control = field.matches("fieldset") ? field : field.querySelector("input");
+      control.disabled = field.hidden;
+    }
   }
 
   /** The form's routine, as the host takes it. */

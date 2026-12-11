@@ -4616,8 +4616,12 @@ await check("routines: the form (from Repeat… on a sent message, or New routin
   eq((await texts(page, "#rform h3"))[0], "New routine");
   const save = async () => {
     const before = (await sent(page)).length;
-    await page.locator("#rsheet").evaluate((sheet) => Promise.all(sheet.getAnimations().map((animation) => animation.finished)));
-    await page.click("#rform button[type=submit]");
+    const button = page.locator("#rform button[type=submit]");
+    const invalid = await button.evaluate((el) => [...el.form.elements]
+      .filter((control) => control.willValidate && !control.validity.valid)
+      .map((control) => [control.name, control.validationMessage]));
+    eq(invalid, [], "routine form validation");
+    await button.click();
     await page.waitForFunction((before) => window.__sent.slice(before).some((m) => m.cmd === "routineSave"), before, { timeout: 2000 });
     return lastSent(page, "routineSave");
   };
@@ -4653,6 +4657,7 @@ await check("routines: the form (from Repeat… on a sent message, or New routin
   await page.fill("#rform [name=url]", "https://shop.example/lamp");
   await page.fill("#rform [name=watch]", "Price");
   eq((await save()).draft.schedule, { kind: "trigger", trigger: { kind: "page", url: "https://shop.example/lamp", watch: "Price", minutes: 30 } });
+  await page.fill("#rform [name=url]", "invalid URL");
   await selectAgentOption(page, "#rform [name=kind]", "weekdays");
   eq(await fields(), ["at"]);
   // No prompt: nothing goes.
@@ -4674,7 +4679,8 @@ await check("routines: the form (from Repeat… on a sent message, or New routin
   await page.click("#menu .mi:has-text('Manage routines')");
   await page.click('#routines .rrow[data-rid="r1"] [data-ract="edit"]');
   eq((await texts(page, "#rform h3"))[0], "Edit routine");
-  eq([await v("name"), await v("kind"), await v("at")], ["Replies needed", "weekdays", "09:00"]);
+  eq([await v("name"), await v("prompt"), await v("kind"), await v("at")],
+    ["Replies needed", "List unread email that needs a reply", "weekdays", "09:00"]);
   m = await save();
   eq([m.id, m.draft.name, m.draft.schedule], ["r1", "Replies needed", { kind: "weekdays", at: "09:00" }]);
   await page.keyboard.press("Escape");
