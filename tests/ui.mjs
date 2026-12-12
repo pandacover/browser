@@ -88,8 +88,8 @@ console.log(`engine: ${WEBKIT ? "webkit" : "chromium"} ${browser.version()}`);
 const errors = [];
 const setPlatform = (platform) => Object.defineProperty(Navigator.prototype, "platform", { get: () => platform });
 // Shared assertions exercise the Windows layout and shortcuts on both engines.
-const newPage = async (file, width, height, { host = fakeHost, platform = "Win32" } = {}) => {
-  const page = await browser.newPage({ viewport: { width, height } });
+const newPage = async (file, width, height, { host = fakeHost, platform = "Win32", ...contextOptions } = {}) => {
+  const page = await browser.newPage({ viewport: { width, height }, ...contextOptions });
   page.on("pageerror", (e) => errors.push(`${file}: ${e.message}`));
   await page.addInitScript(setPlatform, platform);
   await page.addInitScript(host);
@@ -287,7 +287,18 @@ await check("Split opens a menu list and the placeholder shows a searchable tab 
   eq(await picker.getByRole("menuitem").allTextContents().then((labels) => labels.map((s) => s.trim()).slice(0, 2)), ["Split left", "Split right"]);
   eq(await picker.getByRole("dialog").count(), 0);
   eq(await picker.locator("#query").isVisible(), false);
-  await picker.getByRole("menuitem", { name: "Split left" }).press("ArrowDown");
+  eq(await picker.locator("#split-side [role=menuitem]:focus").count(), 0);
+  await picker.keyboard.press("Escape");
+  eq((await sent(picker)).at(-1), { cmd: "close" });
+  await deliver(picker, { type: "closed" });
+  await deliver(picker, { ...direction, keyboard: true });
+  eq(await picker.locator("#split-side [role=menuitem]:focus").getAttribute("data-split-side"), "left");
+  await deliver(picker, { type: "closed" });
+  await deliver(picker, direction);
+  eq(await picker.locator("#split-side [role=menuitem]:focus").count(), 0);
+  await picker.keyboard.press("ArrowDown");
+  eq(await picker.locator("#split-side [role=menuitem]:focus").getAttribute("data-split-side"), "left");
+  await picker.keyboard.press("ArrowDown");
   await picker.keyboard.press("Enter");
   eq(await lastSent(picker, "chooseSplitSide"), { cmd: "chooseSplitSide", source: 1, side: "right" });
   const preview = { type: "open", mode: "split", active: 1, splitPreview: true, tabs: tabs.slice(1) };
@@ -4798,9 +4809,8 @@ await check("toolbar and new-tab controls have valid accessible names and roles"
 });
 
 await check("an identical snapshot preserves the compact toolbar's rendered pixels", async () => {
-  const page = await newPage("toolbar.html", 310, 30);
+  const page = await newPage("toolbar.html", 310, 30, { colorScheme: "dark", reducedMotion: "reduce" });
   try {
-    await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
     await deliver(page, toolbarState);
     await page.evaluate(() => document.fonts.ready);
     const before = await page.screenshot({ animations: "disabled" });

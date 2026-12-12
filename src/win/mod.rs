@@ -65,6 +65,8 @@ const WM_APP_EVENT: u32 = WM_APP + 1;
 const WM_APP_ANIMATE: u32 = WM_APP + 2;
 
 const CLASS_NAME: PCWSTR = w!("BrowserWindow");
+// Resource 1 is the application icon declared by build.rs.
+const APP_ICON: PCWSTR = PCWSTR(1 as *const u16);
 const MIN_WIDTH_DIP: i32 = 480;
 const MIN_HEIGHT_DIP: i32 = 320;
 
@@ -77,6 +79,7 @@ pub const TOOLBAR_URL: &str = "https://browser.ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "https://browser.ui/newtab.html";
 pub const SETTINGS_URL: &str = "https://browser.ui/settings.html";
 pub const LIBRARY_URL: &str = "https://browser.ui/library.html";
+pub const BRAND_ICON_URL: &str = "https://browser.ui/brand-icon.png";
 pub const AGENT_URL: &str = "https://browser.ui/agent.html";
 /// Strip along the top edge that resizes the window. Webviews start below it, because
 /// the window only sees the mouse where no webview covers it.
@@ -119,6 +122,9 @@ pub fn run(urls: Vec<String>, hidden: bool) -> std::result::Result<(), Box<dyn s
 
         let palette = Palette::new(system_uses_dark_mode());
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let icon = LoadIconW(Some(instance), APP_ICON)?;
+        let small_icon = HICON(LoadImageW(Some(instance), APP_ICON, IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED)?.0);
         // Paint empty areas in the UI's own color so there is no white flash on start.
         let background = HBRUSH(CreateSolidBrush(colorref(palette.strip)).0);
         let class = WNDCLASSEXW {
@@ -127,7 +133,8 @@ pub fn run(urls: Vec<String>, hidden: bool) -> std::result::Result<(), Box<dyn s
             lpfnWndProc: Some(wndproc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hIcon: LoadIconW(None, IDI_APPLICATION)?,
+            hIcon: icon,
+            hIconSm: small_icon,
             hbrBackground: background,
             lpszClassName: CLASS_NAME,
             ..Default::default()
@@ -174,7 +181,7 @@ pub fn run(urls: Vec<String>, hidden: bool) -> std::result::Result<(), Box<dyn s
         let maximized = browser::start(host, urls, palette)?;
 
         if hidden {
-            login::add_icon(hwnd);
+            login::add_icon(hwnd, small_icon);
         } else {
             let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWDEFAULT });
         }

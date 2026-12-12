@@ -1,6 +1,6 @@
 [package]
 name = "browser"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 
 [dependencies]
@@ -17,6 +17,9 @@ getrandom = "0.4"
 regex = "1"
 # Saved sign-ins (spec 15): values from the credential store are wiped from memory once used.
 zeroize = "1"
+
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }
 
 # Windows: the Microsoft Edge WebView2 engine, driven directly through Win32.
 [target.'cfg(windows)'.dependencies]

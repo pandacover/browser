@@ -13,7 +13,7 @@ use windows::{
         UI::{
             Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW},
             WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+                AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, MF_CHECKED, MF_SEPARATOR, MF_STRING,
                 SW_SHOW, SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CONTEXTMENU,
                 WM_LBUTTONUP, WM_RBUTTONUP,
             },
@@ -60,13 +60,13 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 /// Show the icon (the browser started hidden).
-pub fn add_icon(hwnd: HWND) {
+pub fn add_icon(hwnd: HWND, icon: HICON) {
     let mut d = icon_data(hwnd);
     d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     d.uCallbackMessage = WM_APP_TRAY;
-    // SAFETY: a stock icon; the struct is ours and lives through the call.
+    d.hIcon = icon;
+    // SAFETY: the shared app icon and the struct both live through the call.
     unsafe {
-        d.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
         let tip: Vec<u16> = "Routines run while this is open".encode_utf16().collect();
         d.szTip[..tip.len()].copy_from_slice(&tip);
         let _ = Shell_NotifyIconW(NIM_ADD, &d);

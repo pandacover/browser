@@ -90,6 +90,7 @@ pub const TOOLBAR_URL: &str = "browser://ui/toolbar.html";
 pub const NEW_TAB_URL: &str = "browser://ui/newtab.html";
 pub const SETTINGS_URL: &str = "browser://ui/settings.html";
 pub const LIBRARY_URL: &str = "browser://ui/library.html";
+pub const BRAND_ICON_URL: &str = "browser://ui/brand-icon.png";
 pub const AGENT_URL: &str = "browser://ui/agent.html";
 /// macOS resizes the window from its edges itself, over the webviews.
 pub const TOP_RESIZE_DIP: i32 = 0;

@@ -312,9 +312,15 @@ await check("toolbar Split previews either side, restores the layout on cancel, 
   };
   const source = await pageOf(before.tabs.find((t) => t.id === before.active));
   const fullWidth = await source.eval("innerWidth");
-  const preview = async (toolbar, side, sourceId) => {
-    await toolbar.eval("document.querySelector('#split').click(); true");
+  const clickSplit = (toolbar) => toolbar.eval("document.querySelector('#split').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); true");
+  const openSplitMenu = async (toolbar) => {
+    await clickSplit(toolbar);
     await waitFor("split direction popover", async () => (await barOpen()) && (await bar.eval("mode")) === "splitSide");
+    await waitFor("expanded split button", async () => (await toolbarState(toolbar)).splitMenu);
+    if (await bar.eval("document.activeElement.matches('#split-side [role=menuitem]')")) throw new Error("A direction received focus on mouse open");
+  };
+  const preview = async (toolbar, side, sourceId) => {
+    await openSplitMenu(toolbar);
     await waitFor("compact anchored menu", async () => await bar.eval("innerWidth <= 176 && document.querySelector('#split-side').role === 'menu'"));
     if ((await bar.eval("activeId")) !== sourceId) throw new Error("Wrong source tab");
     await bar.eval(`document.querySelector('[data-split-side=${side}]').click(); true`);
@@ -322,6 +328,9 @@ await check("toolbar Split previews either side, restores the layout on cancel, 
     if (await bar.eval("document.querySelector('#split-preview-heading').hidden")) throw new Error("Missing tab picker heading");
     await waitFor("empty pane toolbar", async () => (await Promise.all(toolbars.map(toolbarState))).some((t) => t.placeholder && !t.tab));
   };
+  await openSplitMenu(toolbar);
+  await clickSplit(toolbar);
+  await waitFor("second click closes split menu", async () => (await barClosed()) && !(await toolbarState()).splitMenu);
   await preview(toolbar, "left", before.active);
   await waitFor("source narrows for placeholder", async () => (await source.eval("innerWidth")) < fullWidth * 0.6);
   if (tabLayout(await state()) !== tabLayout(before)) throw new Error("The preview changed the sidebar tabs");

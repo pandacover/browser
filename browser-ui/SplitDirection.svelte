@@ -5,10 +5,24 @@
   let { choose, close, separate } = $props();
   let visible = $state(false);
   let canSeparate = $state(false);
+  let menu = $state(null);
 
-  export function show(next, maySeparate = false) {
+  export function show(next, maySeparate = false, keyboard = false) {
     flushSync(() => { visible = next; canSeparate = maySeparate; });
-    if (next) document.querySelector("#split-side [role=menuitem]")?.focus();
+    if (next && keyboard) focusItem();
+    else if (next && menu?.contains(document.activeElement)) document.activeElement.blur();
+  }
+
+  function focusItem(last = false) {
+    const items = menu?.querySelectorAll("[role=menuitem]");
+    (last ? items?.[items.length - 1] : items?.[0])?.focus();
+  }
+
+  function enterMenu(event) {
+    if (!visible || menu?.contains(document.activeElement)) return;
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    focusItem(event.key === "ArrowUp" || event.key === "End");
   }
 
   function select(event, action) {
@@ -17,8 +31,10 @@
   }
 </script>
 
+<svelte:window onkeydown={enterMenu} />
+
 <DropdownMenu.Root open={visible} onOpenChange={(open) => { if (!open) close(); }}>
-  <DropdownMenu.ContentStatic id="split-side" aria-label="Split view" preventScroll={false}
+  <DropdownMenu.ContentStatic bind:ref={menu} id="split-side" aria-label="Split view" preventScroll={false}
     onOpenAutoFocus={(event) => event.preventDefault()} onCloseAutoFocus={(event) => event.preventDefault()}>
     <DropdownMenu.Item textValue="Split left" onSelect={(event) => select(event, () => choose("left"))}>
       {#snippet child({ props })}

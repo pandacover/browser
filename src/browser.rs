@@ -120,6 +120,9 @@ const TIMER_AGENT: TimerId = 7;
 const TIMER_UPDATE: TimerId = 8;
 const TIMER_POINTER: TimerId = 9;
 const TIMER_ARC_IMPORT: TimerId = 10;
+const TIMER_SPLIT_MENU_DISMISS: TimerId = 11;
+const SPLIT_MENU_DISMISS_TICK_MS: u32 = 25;
+const SPLIT_MENU_CLICK_GRACE: Duration = Duration::from_millis(100);
 const UPDATE_INTERVAL_MS: u32 = 30 * 60 * 1000;
 /// Prefix of the message a page sends (through a script we run) once it has drawn a frame.
 pub const FRAME_MESSAGE: &str = "__browser_frame_";
@@ -616,7 +619,7 @@ enum CommandMode {
     /// Pick a second tab to show beside this tab.
     Split(TabId),
     /// The toolbar asks which side will hold the new pane.
-    SplitSide { source: TabId, from_right_dip: i32 },
+    SplitSide { source: TabId, from_right_dip: i32, keyboard: bool },
     /// A tab picker occupying an empty pane beside the source tab.
     SplitPreview(TabId, SplitSide),
 }
@@ -932,6 +935,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         command_open: false,
         command_shown: false,
         command_pending: None,
+        split_menu_dismiss_at: None,
         command_height_dip: COMMAND_MIN_HEIGHT_DIP,
         command_bounds: Rect::default(),
         command_mode: CommandMode::NewTab,
@@ -1182,6 +1186,13 @@ impl Tab {
         Page::new(&self.url, &self.title, &self.favicon)
     }
 
+    fn display_favicon(&self) -> &str {
+        match self.url.as_str() {
+            NEW_TAB_URL | SETTINGS_URL | LIBRARY_URL => platform::BRAND_ICON_URL,
+            _ => &self.favicon,
+        }
+    }
+
     /// A pinned tab whose page isn't loaded (no webview).
     fn unloaded(&self) -> bool {
         self.pin.is_some() && self.view.is_none() && !self.creating && !self.crashed
@@ -1349,6 +1360,7 @@ pub struct Browser {
     command_shown: bool,
     /// Opened before its page finished loading.
     command_pending: Option<CommandMode>,
+    split_menu_dismiss_at: Option<Instant>,
     command_height_dip: i32,
     command_bounds: Rect,
     command_mode: CommandMode,
@@ -1592,7 +1604,7 @@ impl Browser {
             Event::Command(cmd) => self.run(cmd),
             Event::CommandBarDeactivated => {
                 // Ignore the deactivation we cause ourselves when closing it.
-                if self.command_open && !self.host.command_bar_active() {
+                if self.command_open && !self.host.command_bar_active() && !self.defer_split_menu_dismissal() {
                     self.close_command_bar(false);
                 }
             }
@@ -2038,13 +2050,17 @@ impl Browser {
             }
             "pickSplitTab" => {
                 if let Some(id) = self.pane_tab(pane).filter(|id| self.visible_tabs().contains(id)) {
-                    if self.command_open && matches!(self.command_mode, CommandMode::SplitSide { source, .. } if source == id) {
-                        self.close_command_bar(true);
-                    } else {
-                        let from_right_dip = msg["fromRight"].as_i64().and_then(|x| i32::try_from(x).ok())
-                            .unwrap_or_default().clamp(0, self.host.client_rect().width().max(0));
-                        self.open_command_bar(CommandMode::SplitSide { source: id, from_right_dip });
+                    let current = self.command_open.then_some(self.command_mode).or(self.command_pending);
+                    if let Some(CommandMode::SplitSide { source, .. }) = current {
+                        self.close_command_bar(source == id);
+                        if source == id {
+                            return;
+                        }
                     }
+                    let from_right_dip = msg["fromRight"].as_i64().and_then(|x| i32::try_from(x).ok())
+                        .unwrap_or_default().clamp(0, self.host.client_rect().width().max(0));
+                    let keyboard = msg["keyboard"] == true;
+                    self.open_command_bar(CommandMode::SplitSide { source: id, from_right_dip, keyboard });
                 }
                 return;
             }
@@ -2295,6 +2311,7 @@ impl Browser {
 
     /// Open the command bar, archive, or split picker. The bar appears after "present".
     fn open_command_bar(&mut self, mode: CommandMode) {
+        self.cancel_split_menu_dismissal();
         if self.split_preview().is_some() {
             self.close_command_bar(false);
         }
@@ -2322,13 +2339,14 @@ impl Browser {
                 self.split_targets(source, !preview).into_iter().map(|tab| {
                     let title = if tab.url == NEW_TAB_URL { "New tab" } else { tab.title.as_str() };
                     let url = if tab.url == NEW_TAB_URL { "" } else { tab.url.as_str() };
-                    json!({ "id": tab.id, "title": title, "url": url, "favicon": tab.favicon })
+                    json!({ "id": tab.id, "title": title, "url": url, "favicon": tab.display_favicon() })
                 }).collect()
             };
             self.command_mode = mode;
             self.command_open = true;
             view.post_json(&json!({
                 "type": "open", "mode": mode.name(), "active": source, "tabs": tabs, "splitPreview": preview,
+                "keyboard": matches!(mode, CommandMode::SplitSide { keyboard: true, .. }),
                 "canSeparate": !preview && self.split.is_some_and(|split| split.has(source)),
             }).to_string());
             if preview {
@@ -2361,7 +2379,7 @@ impl Browser {
             .filter(|t| t.url != NEW_TAB_URL)
             .map(|t| {
                 json!({
-                    "id": t.id, "title": t.title, "url": t.url, "favicon": t.favicon,
+                    "id": t.id, "title": t.title, "url": t.url, "favicon": t.display_favicon(),
                     "space": if self.spaces.len() > 1 && t.space != self.space { space_name(t.space) } else { "" },
                 })
             })
@@ -2401,6 +2419,7 @@ impl Browser {
     fn close_command_bar(&mut self, focus_page: bool) {
         self.command_pending = None;
         self.host.kill_timer(TIMER_PRESENT);
+        self.cancel_split_menu_dismissal();
         if !self.command_open {
             return;
         }
@@ -2437,6 +2456,39 @@ impl Browser {
         }
     }
 
+    fn defer_split_menu_dismissal(&mut self) -> bool {
+        if !self.command_shown || !matches!(self.command_mode, CommandMode::SplitSide { .. }) || !self.host.window_active() {
+            return false;
+        }
+        // Native focus can move on mouse-down, before the toolbar can send the click that
+        // toggles the menu. Keep the menu open through that press and the webview's click.
+        if self.split_menu_dismiss_at.is_none() {
+            self.split_menu_dismiss_at = Some(Instant::now() + SPLIT_MENU_CLICK_GRACE);
+            self.host.set_timer(TIMER_SPLIT_MENU_DISMISS, SPLIT_MENU_DISMISS_TICK_MS);
+        }
+        true
+    }
+
+    fn cancel_split_menu_dismissal(&mut self) {
+        if self.split_menu_dismiss_at.take().is_some() {
+            self.host.kill_timer(TIMER_SPLIT_MENU_DISMISS);
+        }
+    }
+
+    fn split_menu_dismiss_tick(&mut self) {
+        let Some(deadline) = self.split_menu_dismiss_at else { return };
+        let now = Instant::now();
+        if self.host.command_bar_active() {
+            self.cancel_split_menu_dismissal();
+        } else if !self.host.window_active() {
+            self.close_command_bar(false);
+        } else if self.host.left_button_down() {
+            self.split_menu_dismiss_at = Some(now + SPLIT_MENU_CLICK_GRACE);
+        } else if now >= deadline {
+            self.close_command_bar(false);
+        }
+    }
+
     fn suggestions(&self, mode: CommandMode, text: &str) -> Vec<Value> {
         let item = |kind: &str, p: &Page, at: u64| json!({ "kind": kind, "url": p.url, "title": p.title, "favicon": p.favicon, "at": at });
         if mode != CommandMode::Archive && text.trim().is_empty() {
@@ -2463,7 +2515,7 @@ impl Browser {
                 card.right -= self.agent_panel_width();
             }
             split_preview_rects(card, self.command_height_dip, |dip| self.host.scale(dip))
-        } else if let CommandMode::SplitSide { source, from_right_dip } = self.command_mode {
+        } else if let CommandMode::SplitSide { source, from_right_dip, .. } = self.command_mode {
             let card = self.pane_rects()[self.pane_index(source)];
             split_menu_rects(card, self.host.scale(from_right_dip), self.command_height_dip, |dip| self.host.scale(dip))
         } else {
@@ -2503,7 +2555,7 @@ impl Browser {
             let strings = [
                 ("title", Some(t.view_error().unwrap_or(&t.title))),
                 ("url", Some(if t.url == NEW_TAB_URL { "" } else { t.url.as_str() })),
-                ("favicon", Some(t.favicon.as_str())),
+                ("favicon", Some(t.display_favicon())),
                 ("group", t.group.as_deref()),
                 ("color", t.color.as_deref()),
                 ("split", side),
@@ -3816,6 +3868,9 @@ impl Browser {
     /// sidebar). If the command bar was open, the user has moved on from it.
     pub fn on_window_focus(&mut self) {
         if self.command_shown {
+            if self.defer_split_menu_dismissal() {
+                return;
+            }
             self.close_command_bar(false);
             self.flush_ui_state();
         }
@@ -4339,6 +4394,7 @@ impl Browser {
                 self.close_finished_agent_tabs();
             }
             TIMER_PEEK => self.peek_tick(),
+            TIMER_SPLIT_MENU_DISMISS => self.split_menu_dismiss_tick(),
             TIMER_ARC_IMPORT => self.apply_arc_batch(),
             TIMER_SESSION => {
                 if self.archived_flash.is_some_and(|(_, at)| at.elapsed() >= ARCHIVED_FLASH) {
