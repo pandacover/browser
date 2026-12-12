@@ -69,6 +69,11 @@
     send(event.detail === 2 ? "maximize" : "dragWindow");
   }
 
+  function toggleSplitMenu(event: MouseEvent & { currentTarget: HTMLButtonElement }) {
+    const fromRight = Math.round(innerWidth - event.currentTarget.getBoundingClientRect().right);
+    send("pickSplitTab", { fromRight, ...(event.detail === 0 ? { keyboard: true } : {}) });
+  }
+
   function reloadUi(event: KeyboardEvent) {
     if (event.key === "F5" && event.ctrlKey && event.shiftKey) {
       event.preventDefault();
@@ -157,7 +162,7 @@
     </Toggle.Root>
     <button id="split" class="tb" class:on={!!(model.split || model.splitMenu)} title="Choose where to split"
       aria-label="Split view" aria-haspopup="menu" aria-expanded={!!model.splitMenu}
-      onclick={(event) => send("pickSplitTab", { fromRight: Math.round(innerWidth - event.currentTarget.getBoundingClientRect().right) })}>
+      onclick={toggleSplitMenu}>
       <svg viewBox="0 0 16 16"><rect x="1.75" y="3" width="12.5" height="10" rx="2"/><path d="M8 3v10"/></svg>
     </button>
 

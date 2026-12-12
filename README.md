@@ -579,7 +579,6 @@ fullscreen checks (they take focus and briefly cover the screen).
 - Arc extras not done: folders, favorites (tiles shared by all spaces), a separate profile
   (logins) per space, more than two tabs in a split, dragging the split's divider, tinting the
   window in the space's color.
-- An app icon, waiting for a name.
 - Windows 11 snap layouts when hovering the maximize button (needs native caption buttons).
 - macOS: the missing pieces listed under "On macOS" above, and a live test pass on a Mac (the
   macOS code is compiled and its UI tested in WebKit, but hasn't been run on a Mac yet).

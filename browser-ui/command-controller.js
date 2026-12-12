@@ -96,7 +96,7 @@ export default function initialize(view, directions, connectView) {
       separateSplit.disabled = !msg.canSeparate;
       splitCancel.hidden = !msg.splitPreview;
       splitPreviewHeading.hidden = !msg.splitPreview;
-      directions.show(mode === "splitSide", !!msg.canSeparate);
+      directions.show(mode === "splitSide", !!msg.canSeparate, !!msg.keyboard);
       if (isSplitMode()) {
         dictation.reset();
         voiceMsg = null;

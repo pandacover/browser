@@ -11,6 +11,8 @@
 	<string>Browser</string>
 	<key>CFBundleExecutable</key>
 	<string>browser</string>
+	<key>CFBundleIconFile</key>
+	<string>Browser.icns</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>LSMinimumSystemVersion</key>
