@@ -213,6 +213,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_NCCALCSIZE => frame::on_nccalcsize(hwnd, wparam, lparam),
             WM_NCHITTEST => frame::on_nchittest(hwnd, wparam, lparam),
+            WM_ERASEBKGND => frame::pane_proc(hwnd, msg, wparam, lparam),
             WM_SIZE => {
                 browser::with_browser_or_defer(|b| b.on_resize());
                 LRESULT(0)
@@ -464,13 +465,14 @@ pub struct Host {
     env: Option<Env>,
     /// Holds the sidebar's webview.
     sidebar_pane: HWND,
+    agent_pane: HWND,
     sidebar_toggle_pane: HWND,
     /// The page cards. Tab webviews live in the first, except the right-hand tab of a split,
     /// which lives in the second.
     panes: [HWND; 2],
     split_divider: frame::SplitDivider,
-    /// Overlays that round the top-left corner of each page.
-    page_corners: [HWND; 2],
+    /// Overlays that round the outside corners of the page area.
+    page_corners: [HWND; 4],
     corner_style: Cell<Option<(i32, Rgb)>>,
     page_resize_edge: HWND,
     resize_edge_style: Cell<Option<(i32, i32, Rgb)>>,
@@ -494,7 +496,11 @@ impl Host {
             let _ = ShowWindow(split_pane, SW_HIDE);
         }
         let split_divider = frame::SplitDivider::new(hwnd, palette.split_divider)?;
-        let page_corners = [frame::create_corner(hwnd)?, frame::create_corner(hwnd)?];
+        let mut page_corners = [HWND::default(); 4];
+        for corner in &mut page_corners {
+            *corner = frame::create_corner(hwnd)?;
+        }
+        let agent_pane = frame::create_pane(hwnd)?;
         let page_resize_edge = frame::create_corner(hwnd)?;
         let sidebar_pane = frame::create_pane(hwnd)?;
         let sidebar_toggle_pane = frame::create_pane(hwnd)?;
@@ -505,6 +511,7 @@ impl Host {
             hwnd,
             env: None,
             sidebar_pane,
+            agent_pane,
             sidebar_toggle_pane,
             panes: [content_pane, split_pane],
             split_divider,
@@ -660,8 +667,7 @@ impl Host {
             Surface::CommandBar => self.command_popup,
             // Along the top of its card, beside (never over) the tab host windows.
             Surface::Toolbar(pane) => self.panes[pane],
-            // Beside the page in the last card (moved to the split's second card with it).
-            Surface::Agent => self.panes[0],
+            Surface::Agent => self.agent_pane,
             Surface::AgentDock => self.dock_popup,
         };
         self.create_view(parent, false, &Store::Main, move |view| Event::UiViewReady(generation, surface, view))
@@ -877,6 +883,8 @@ impl Host {
     /// Move the cards and browser chrome together. `split_change` shows or hides the second card.
     pub fn move_panes(&self, cards: [Rect; 2], split_change: Option<bool>, divider: Option<Rect>, chrome: ChromeLayout) {
         // Match the sidebar document while a widened pane waits for its next WebView2 frame.
+        frame::set_pane_color(self.hwnd, chrome.color);
+        frame::set_pane_color(self.agent_pane, chrome.color);
         frame::set_pane_color(self.sidebar_pane, chrome.color);
         let mut moves = vec![
             (self.panes[0], to_rect(cards[0]), Some(HWND_BOTTOM), None),
@@ -897,8 +905,8 @@ impl Host {
         if let Some(size) = chrome.page_corners.iter().map(|corner| corner.width()).find(|width| *width > 0) {
             let style = (size, chrome.color);
             if self.corner_style.replace(Some(style)) != Some(style) {
-                for hwnd in self.page_corners {
-                    frame::paint_corner(hwnd, size, chrome.color);
+                for (index, hwnd) in self.page_corners.into_iter().enumerate() {
+                    frame::paint_corner(hwnd, size, chrome.color, index);
                 }
             }
         }
@@ -909,6 +917,7 @@ impl Host {
             let place = if shown { rect } else { Rect { left: 0, top: 0, right: size, bottom: size } };
             moves.push((hwnd, to_rect(place), None, Some(shown)));
         }
+        moves.push((self.agent_pane, to_rect(chrome.agent), None, None));
         moves.push((self.sidebar_pane, to_rect(chrome.sidebar), Some(self.sidebar_toggle_pane), None));
         moves.push((self.sidebar_toggle_pane, to_rect(chrome.toggle), Some(HWND_TOP), None));
         frame::move_panes(&moves);

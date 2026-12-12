@@ -272,7 +272,7 @@ pub(super) fn phrases(b: &Browser, name: &str, input: &Value) -> (String, String
         "move_tab_to_space" => pair(format!("Moving {} to {}", tab(), space()), format!("Moved {} to {}", tab(), space())),
         "split_with" => pair(format!("Showing {} side by side", tab()), format!("Showed {} side by side", tab())),
         "separate_split" => pair("Separating the split".into(), "Separated the split".into()),
-        "clear_today" => pair("Archiving today's tabs".into(), "Archived today's tabs".into()),
+        "clear_today" => pair("Archiving unpinned tabs".into(), "Archived unpinned tabs".into()),
         "search_archive" => pair(format!("Searching the archive for “{}”", s("query")), format!("Searched the archive for “{}”", s("query"))),
         "restore_archived" => pair(format!("Restoring {}", site("url")), format!("Restored {}", site("url"))),
         "search_history" => pair(format!("Searching your history for “{}”", s("query")), format!("Searched your history for “{}”", s("query"))),

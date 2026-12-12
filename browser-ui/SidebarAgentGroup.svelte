@@ -15,7 +15,7 @@
         <Collapsible.Trigger id="agent-toggle" class="section-label agent-toggle" tabindex="-1"
           title={"Tabs the agent opened for tasks running in the background." +
             (group.canMute === false ? " This computer can't mute them." : " They start muted.") +
-            " They close 15 minutes after their task ends; Keep this tab moves one to Today."}>
+            " They close 15 minutes after their task ends. Keep this tab moves one to the regular tab list."}>
           <svg viewBox="0 0 16 16"><path d="M5.25 6.75L8 9.5l2.75-2.75"/></svg><span id="agent-label">{group.working ? `Agent · ${group.working} working` : "Agent"}</span>
         </Collapsible.Trigger>
       </div>

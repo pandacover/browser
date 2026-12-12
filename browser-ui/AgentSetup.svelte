@@ -1,6 +1,7 @@
 <script>
   import { Collapsible } from "bits-ui";
   import { flushSync } from "svelte";
+  import ProviderLogo from "./ProviderLogo.svelte";
 
   let { icons, mac, choose } = $props();
   let setup = $state.raw({});
@@ -8,9 +9,9 @@
   let hints = $derived(setup.hints || {});
   const providers = [
     { id: "anthropic", label: "Use my Anthropic key", detail: "Claude · pay Anthropic per use", placeholder: "sk-ant-…",
-      initial: "A", site: "console.anthropic.com", url: "https://console.anthropic.com/settings/keys" },
+      site: "console.anthropic.com", url: "https://console.anthropic.com/settings/keys" },
     { id: "openai", label: "Use my OpenAI key", detail: "GPT · pay OpenAI per use", placeholder: "sk-…",
-      initial: "O", site: "platform.openai.com", url: "https://platform.openai.com/api-keys" },
+      site: "platform.openai.com", url: "https://platform.openai.com/api-keys" },
   ];
 
   export function render(value, next) {
@@ -29,7 +30,7 @@
         {#snippet child({ props })}
           <div {...props} class="provider-option">
             <Collapsible.Trigger data-choice={provider.id} class={"option" + (current === provider.id ? " open" : "")}>
-              <span class={"mark " + provider.id}>{provider.initial}</span>
+              <span class="provider-icon"><ProviderLogo provider={provider.id} /></span>
               <span class="t"><b>{provider.label}</b><span>{hints[provider.id] ? `Key ${hints[provider.id]} saved` : provider.detail}</span></span>
               <span class="provider-chevron">{@html icons.right || ""}</span>
             </Collapsible.Trigger>
@@ -56,7 +57,7 @@
   </div>
   <div class="or">or</div>
   <button type="button" class="chatgpt-btn" data-act={hints.chatgpt && !setup.waiting ? "useChatGPT" : "signIn"}>
-    {@html icons.bubble || ""}Continue with ChatGPT
+    <ProviderLogo provider="openai" />Continue with ChatGPT
   </button>
   {#if setup.waiting}
     <div class="waiting"><span class="spin"></span><span class="grow">Finish signing in on the <b>ChatGPT</b> tab that just opened. The agent can't see that tab.</span><button type="button" class="btn-quiet solo" data-act="cancelSignIn">Cancel</button></div>

@@ -5,7 +5,7 @@
 //! root view holds the panes, like the child windows on Windows: the page card, the split's
 //! second card, the sidebar, and the command bar on top. Each pane is a layer-backed view, and
 //! each webview is a subview of its pane. A card holds its toolbar along the top and its tabs'
-//! webviews below it, with an overlay rounding the top-left page corner.
+//! webviews below it, with overlays rounding the page corners.
 //!
 //! The UI pages talk to the host through `window.chrome.webview` like on Windows; a small
 //! script (`HOST_SHIM`) maps it onto wry's IPC. They're served from `browser://ui/`.
@@ -653,7 +653,7 @@ define_class!(
 define_class!(
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Cell<Rgb>]
+    #[ivars = (Cell<Rgb>, usize)]
     #[name = "BrowserPageCorner"]
     struct PageCorner;
 
@@ -669,11 +669,13 @@ define_class!(
             let radius = self.bounds().size.width;
             let control = radius * (1.0 - 0.552_284_75);
             let path = NSBezierPath::bezierPath();
-            path.moveToPoint(NSPoint::new(0.0, 0.0));
-            path.lineToPoint(NSPoint::new(radius, 0.0));
-            path.curveToPoint_controlPoint1_controlPoint2(NSPoint::new(0.0, radius), NSPoint::new(control, 0.0), NSPoint::new(0.0, control));
+            let (color, index) = self.ivars();
+            let point = |x, y| NSPoint::new(if index & 1 == 0 { x } else { radius - x }, if index & 2 == 0 { y } else { radius - y });
+            path.moveToPoint(point(0.0, 0.0));
+            path.lineToPoint(point(radius, 0.0));
+            path.curveToPoint_controlPoint1_controlPoint2(point(0.0, radius), point(control, 0.0), point(0.0, control));
             path.closePath();
-            let (r, g, b) = self.ivars().get();
+            let (r, g, b) = color.get();
             NSColor::colorWithSRGBRed_green_blue_alpha(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0).setFill();
             path.fill();
         }
@@ -681,8 +683,8 @@ define_class!(
 );
 
 impl PageCorner {
-    fn new(mtm: MainThreadMarker, parent: &NSView, color: Rgb) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(Cell::new(color));
+    fn new(mtm: MainThreadMarker, parent: &NSView, color: Rgb, index: usize) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars((Cell::new(color), index));
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         parent.addSubview(&this);
         this.setWantsLayer(true);
@@ -695,7 +697,7 @@ impl PageCorner {
         if shown {
             let changed = self.frame().size.width != rect.width() as f64;
             self.setFrame(ns_rect(rect));
-            if self.ivars().replace(color) != color || changed {
+            if self.ivars().0.replace(color) != color || changed {
                 self.setNeedsDisplay(true);
             }
         }
@@ -929,7 +931,8 @@ pub struct Host {
     root: Retained<RootView>,
     /// The page cards; the second is the right side of a split.
     panes: [Retained<PaneView>; 2],
-    page_corners: [Retained<PageCorner>; 2],
+    page_corners: [Retained<PageCorner>; 4],
+    agent: Retained<PaneView>,
     split_divider: Retained<SplitDivider>,
     sidebar: Retained<PaneView>,
     sidebar_color: Cell<Rgb>,
@@ -958,7 +961,9 @@ impl Host {
         // Added bottom to top: the sidebar stacks above the page so it can slide over it.
         let panes = [PaneView::new(mtm, &root, true), PaneView::new(mtm, &root, true)];
         panes[1].setHidden(true);
-        let page_corners = [PageCorner::new(mtm, &root, palette.strip), PageCorner::new(mtm, &root, palette.strip)];
+        let page_corners = std::array::from_fn(|i| PageCorner::new(mtm, &root, palette.strip, i));
+        let agent = PaneView::new(mtm, &root, true);
+        agent.set_color(palette.strip);
         let split_divider = SplitDivider::new(mtm, &root, palette.split_divider);
         let sidebar = PaneView::new(mtm, &root, true);
         let sidebar_toggle = PaneView::new(mtm, &root, true);
@@ -990,6 +995,7 @@ impl Host {
             root,
             panes,
             page_corners,
+            agent,
             split_divider,
             sidebar,
             sidebar_color: Cell::new(palette.strip),
@@ -1055,8 +1061,7 @@ impl Host {
             Surface::CommandBar => (&self.command, format!("{HOST_SHIM}\n{COMMAND_BLUR}")),
             // Along the top of its card, above the tab webviews there.
             Surface::Toolbar(pane) => (&self.panes[pane], HOST_SHIM.to_string()),
-            // Beside the page in the last card; the browser moves it with `move_to_pane`.
-            Surface::Agent => (&self.panes[0], HOST_SHIM.to_string()),
+            Surface::Agent => (&self.agent, HOST_SHIM.to_string()),
             Surface::AgentDock => (&self.dock, HOST_SHIM.to_string()),
         };
         let dir = ui_dir.to_string();
@@ -1266,7 +1271,11 @@ impl Host {
         }
         if self.sidebar_color.replace(chrome.color) != chrome.color {
             self.sidebar.set_color(chrome.color);
+            self.agent.set_color(chrome.color);
+            let (r, g, b) = chrome.color;
+            self.window.set_background_color(Some((r, g, b, 255)));
         }
+        self.agent.setFrame(ns_rect(chrome.agent));
         self.sidebar.setFrame(ns_rect(chrome.sidebar));
         self.sidebar_toggle.setFrame(ns_rect(chrome.toggle));
         CATransaction::commit();

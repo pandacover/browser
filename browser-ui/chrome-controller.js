@@ -20,7 +20,8 @@ export default function initialize(updates, agentGroupView) {
   const spaceTrack = $("#space-track");
   const spacePreview = $("#space-preview");
   const tabsEl = $("#tabs");
-  const todayEl = $("#today");
+  const tabActions = $("#tab-actions");
+  const pinnedLabel = $("#pinned-label");
   const topbar = $("#topbar");
   const spaceSelector = $("#space-selector");
   const spaceName = $("#space-name");
@@ -28,7 +29,6 @@ export default function initialize(updates, agentGroupView) {
   const archiveBtn = $("#archive");
   const archiveLabel = $("#archive-label");
   const archiveCount = $("#archive-count");
-  const clearTodayLabel = $("#clear-today-label");
   const agentTabsEl = $("#agent-tabs");
   const agentToggle = $("#agent-toggle");
   const menu = $("#menu");
@@ -153,11 +153,18 @@ export default function initialize(updates, agentGroupView) {
     }
   }
 
+  function updateTabSections(space, label, actions) {
+    const unpinned = space.tabs.filter((tab) => !tab.pinned).length;
+    label.hidden = unpinned === space.tabs.length;
+    const archive = actions.querySelector(".archive-unpinned");
+    archive.hidden = !unpinned;
+    setText(archive.querySelector(".num"), String(unpinned));
+    archive.setAttribute("aria-label", `Archive ${unpinned} unpinned ${unpinned === 1 ? "tab" : "tabs"}`);
+  }
+
   function render() {
-    const todayCount = state.tabs.filter((t) => !t.pinned).length;
     document.body.classList.toggle("peek", state.sidebar === "peek");
-    document.body.classList.toggle("has-today", todayCount > 0);
-    setText(clearTodayLabel, `Archive ${todayCount}`);
+    updateTabSections(state, pinnedLabel, tabActions);
     renderArchive();
     renderSpaces();
     const animateTabs = renderedSpace === state.space;
@@ -214,7 +221,7 @@ export default function initialize(updates, agentGroupView) {
     return el;
   }
 
-  function spaceRows(space, today, makeRow, makeHeader) {
+  function spaceRows(space, actions, makeRow, makeHeader) {
     const ordered = [];
     const groups = space.tabGroups || [];
     const collapsed = new Set(space.collapsedTabGroups || []);
@@ -224,7 +231,7 @@ export default function initialize(updates, agentGroupView) {
     }
     const pinnedGroups = new Set(space.tabs.filter((t) => t.pinned).map((t) => t.group));
     for (const pinned of [true, false]) {
-      if (!pinned) ordered.push(today);
+      if (!pinned) ordered.push(actions);
       const members = new Map(groups.map((name) => [name, []]));
       for (const tab of space.tabs.filter((t) => !!t.pinned === pinned)) {
         const row = makeRow(tab);
@@ -234,7 +241,7 @@ export default function initialize(updates, agentGroupView) {
         (group || ordered).push(row);
       }
       for (const [name, rows] of members) {
-        // Keep an empty group in Today so it can be reused, renamed or removed.
+        // Keep an empty group in the regular tab list so it can be reused, renamed or removed.
         if (!rows.length && (pinned || pinnedGroups.has(name))) continue;
         const header = makeHeader(name, pinned);
         const folded = collapsed.has(name);
@@ -253,7 +260,7 @@ export default function initialize(updates, agentGroupView) {
     const seen = new Set();
     const seenGroups = new Set();
     const animate = renderedSpace !== null && renderedSpace === state.space;
-    const ordered = spaceRows(state, todayEl, (tab) => {
+    const ordered = spaceRows(state, tabActions, (tab) => {
       seen.add(tab.id);
       return tabRow(tab, animate);
     }, (name, pinned) => {
@@ -385,7 +392,7 @@ export default function initialize(updates, agentGroupView) {
     el.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 || e.pointerType === "touch" || e.target.closest("button")) return;
       send("activate", { id });
-      // Agent tabs aren't dragged into place: Keep this tab moves one to Today.
+      // Agent tabs aren't dragged into place: Keep this tab moves one to the regular tab list.
       if (!el.classList.contains("agent-tab")) startDrag(e, el, id);
     });
     el.addEventListener("pointerup", (e) => {
@@ -416,12 +423,12 @@ export default function initialize(updates, agentGroupView) {
     if (!drag.moved) {
       drag.moved = true;
       drag.el.classList.add("dragging");
-      // A today tab can be pinned by dropping it up there: say so.
-      document.body.classList.toggle("dragging-today", !drag.pinned);
+      // Show where unpinned tabs can be dropped.
+      document.body.classList.toggle("dragging-unpinned", !drag.pinned);
       closeMenu();
     }
 
-    // Swap with a neighbour (a tab, or the today line) once the pointer passes its midpoint.
+    // Swap with a neighbour (a tab, or the action row) once the pointer passes its midpoint.
     const siblings = [...tabsEl.children].filter((row) => !row.hidden);
     const index = siblings.indexOf(drag.el);
     const next = siblings[index + 1];
@@ -436,7 +443,7 @@ export default function initialize(updates, agentGroupView) {
     drag.startY += drag.el.offsetTop - before;
     drag.el.style.transform = `translateY(${e.clientY - drag.startY}px)`;
     const children = [...tabsEl.children];
-    document.body.classList.toggle("over-pinned", children.indexOf(drag.el) < children.indexOf(todayEl));
+    document.body.classList.toggle("over-pinned", children.indexOf(drag.el) < children.indexOf(tabActions));
   }
 
   function endDrag() {
@@ -445,16 +452,16 @@ export default function initialize(updates, agentGroupView) {
     el.removeEventListener("pointermove", onDragMove);
     el.classList.remove("dragging");
     el.style.transform = "";
-    document.body.classList.remove("dragging-today", "over-pinned");
+    document.body.classList.remove("dragging-unpinned", "over-pinned");
     drag = null;
     if (!moved) {
       if (needsRender) renderTabs();
       return;
     }
-    // Above the today line is pinned; positions count within each section.
+    // Above the action row is pinned; positions count within each section.
     const children = [...tabsEl.children];
     const index = children.indexOf(el);
-    const line = children.indexOf(todayEl);
+    const line = children.indexOf(tabActions);
     const pinned = index < line;
     if (!state.tabGroups?.length) {
       send("moveTab", { id, to: pinned ? index : index - line - 1, pinned });
@@ -633,7 +640,7 @@ export default function initialize(updates, agentGroupView) {
     } };
   }
 
-  /** An agent tab's menu: keep it among today's tabs, stop its task, or close it. */
+  /** An agent tab's menu: keep it among the regular tabs, stop its task, or close it. */
   function openAgentTabMenu(tab, x, y, owner) {
     const items = [{ label: "Keep this tab", icon: ICONS.here, run: () => send("keepTab", { id: tab.id }) }];
     if (tab.agent) items.push({ label: "Stop task", icon: ICONS.stop, run: () => send("stopTask", { task: tab.task }) });
@@ -805,14 +812,9 @@ export default function initialize(updates, agentGroupView) {
   }
 
   function showSpacePreview(space, side) {
-    const today = previewClone(todayEl);
-    const count = space.tabs.filter((tab) => !tab.pinned).length;
-    const archive = today.querySelector(".section-action");
-    archive.hidden = !count;
-    archive.querySelector("span").textContent = `Archive ${count}`;
-    const pinned = document.createElement("div");
-    pinned.className = "section pinned-label";
-    pinned.append($("#pinned-label .section-label").cloneNode(true));
+    const actions = previewClone(tabActions);
+    const pinned = previewClone(pinnedLabel);
+    updateTabSections(space, pinned, actions);
 
     const makeRow = (tab) => {
       const row = createTabRowElement(tab.id);
@@ -821,7 +823,7 @@ export default function initialize(updates, agentGroupView) {
     };
     const tabs = document.createElement("div");
     tabs.className = "space-tabs";
-    tabs.append(...spaceRows(space, today, makeRow, createGroupHeader));
+    tabs.append(...spaceRows(space, actions, makeRow, createGroupHeader));
     disposePreview();
     spacePreview.replaceChildren(pinned, tabs);
     if (space.agentTabs?.length) {
@@ -1064,7 +1066,7 @@ export default function initialize(updates, agentGroupView) {
   $("#search").addEventListener("click", () => send("search"));
   $("#new-tab").addEventListener("click", () => send("newTab"));
   $("#list-fill").addEventListener("dblclick", () => send("newTab"));
-  $("#clear-today").addEventListener("click", () => send("clearToday"));
+  $("#archive-unpinned").addEventListener("click", () => send("clearToday"));
   archiveBtn.addEventListener("click", () => send("openArchive"));
   $("#open-library").addEventListener("click", () => send("openLibrary"));
 

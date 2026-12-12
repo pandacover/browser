@@ -73,12 +73,11 @@ use crate::{
     update::{self, Updater},
 };
 
-/// Gap around the page card, in device-independent pixels. None: the card sits flush against
-/// the sidebar and the window's edges.
-/// (Only the Windows frame reads it; on macOS the card has no margin to draw.)
+/// Extra Windows non-client hit area, independent of the visual page gutter.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub const CARD_MARGIN_DIP: i32 = 0;
-/// The page's top-left corner, immediately below its toolbar.
+/// Page corners and the gutter on edges without a sidebar.
+const PAGE_GUTTER_DIP: i32 = 8;
 const PAGE_CORNER_RADIUS_DIP: i32 = 10;
 /// Hovering this close to the left edge reveals the sidebar without reserving layout space.
 const PEEK_EDGE_DIP: i32 = 4;
@@ -90,8 +89,10 @@ const SIDEBAR_TOGGLE_HEIGHT_DIP: i32 = 26;
 const SIDEBAR_TOGGLE_LEFT_DIP: i32 = if cfg!(target_os = "macos") { 82 } else { 16 };
 /// Space for the window controls and sidebar toggle at the left edge of the toolbar.
 const TOOLBAR_FIXED_LEFT_DIP: i32 = if cfg!(target_os = "macos") { 118 } else { 52 };
-/// The agent panel, beside the page in the last card.
+/// The full-height agent sidebar.
 const AGENT_PANEL_DIP: i32 = 372;
+const AGENT_MIN_DIP: i32 = 304;
+const AGENT_MAX_DIP: i32 = 560;
 /// The smallest size a parked agent tab lays out at (`Browser::park_bounds`).
 const PARK_MIN_DIP: (i32, i32) = (1280, 800);
 const SPLIT_DIVIDER_DIP: i32 = 4;
@@ -240,16 +241,38 @@ impl Rect {
 pub struct ChromeLayout {
     pub sidebar: Rect,
     pub toggle: Rect,
-    pub page_corners: [Rect; 2],
+    pub agent: Rect,
+    pub page_corners: [Rect; 4],
     pub color: Rgb,
 }
 
-fn page_corner(card: Rect, toolbar: i32, radius: i32) -> Rect {
-    if radius == 0 || card.width() < radius || card.height() < toolbar + radius {
-        return Rect::default();
-    }
-    let top = card.top + toolbar;
-    Rect { left: card.left, top, right: card.left + radius, bottom: top + radius }
+/// Round only the outside edges. A split preview can put the second native pane on the left.
+fn page_corners([a, b]: [Rect; 2], toolbar: i32, radius: i32) -> [Rect; 4] {
+    let (leftmost, rightmost) = if b.width() <= 0 {
+        (a, a)
+    } else if a.width() <= 0 {
+        (b, b)
+    } else if a.left < b.left {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    std::array::from_fn(|index| {
+        let card = if index & 1 == 0 { leftmost } else { rightmost };
+        if radius == 0 || card.width() < 2 * radius || card.height() < toolbar + 2 * radius {
+            return Rect::default();
+        }
+        let left = if index & 1 == 0 { card.left } else { card.right - radius };
+        let top = if index & 2 == 0 { card.top + toolbar } else { card.bottom - radius };
+        Rect { left, top, right: left + radius, bottom: top + radius }
+    })
+}
+
+/// Reserve the agent before dividing the page area, so a split never resizes just one tab.
+fn agent_width(available: i32, preferred: i32, split: bool, scale: impl Fn(i32) -> i32) -> i32 {
+    let page = scale(if split { 2 * SPLIT_MIN_PANE_DIP + SPLIT_DIVIDER_DIP } else { CONTENT_MIN_WIDTH_DIP });
+    let limit = (available - page).max(scale(AGENT_MIN_DIP)).min((available - scale(96)).max(0));
+    preferred.min(limit)
 }
 
 fn step_page_zoom(current: f64, zoom_in: bool) -> f64 {
@@ -527,7 +550,7 @@ pub enum Surface {
     CommandBar,
     /// The toolbar of card pane 0 or 1 (the right side of a split).
     Toolbar(usize),
-    /// The agent panel, beside the page in the last card.
+    /// The full-height agent sidebar.
     Agent,
     /// The agent's dock: a small card over the page while it works with the panel closed.
     AgentDock,
@@ -1627,7 +1650,7 @@ impl Browser {
         match surface {
             Surface::Sidebar | Surface::SidebarToggle | Surface::Toolbar(_) => self.chrome_color(),
             Surface::CommandBar | Surface::AgentDock => self.space_surface().unwrap_or(self.palette.panel),
-            Surface::Agent => self.palette.page,
+            Surface::Agent => self.chrome_color(),
         }
     }
 
@@ -1761,7 +1784,6 @@ impl Browser {
                 let i = usize::from(surface == Surface::AgentDock);
                 self.agent.views[i] = Some(view);
                 self.agent.bounds[i] = Rect::default();
-                self.agent.pane = 0;
             }
         }
         self.layout();
@@ -2179,10 +2201,10 @@ impl Browser {
             // The first card leaves room for the fixed toggle and the native macOS controls.
             "sidebarButton": start_inset > 0,
             "sidebarInset": start_inset,
-            "windowButtons": pane == self.last_pane(),
+            "windowButtons": pane == self.last_pane() && !self.agent.open,
             "placeholder": preview && tab.is_none(),
             "splitMenu": self.command_shown && matches!(self.command_mode, CommandMode::SplitSide { source, .. } if tab.is_some_and(|t| t.id == source)),
-            "agentButton": pane == self.last_pane(),
+            "agentButton": pane == self.last_pane() && !self.agent.open,
             "agent": self.agent_button_state(),
             // The agent is working in this card's tab.
             "running": tab.is_some_and(|t| self.agent.working_in(t.id).is_some()),
@@ -2589,9 +2611,6 @@ impl Browser {
             let pane = 1 - self.pane_index(source);
             let mut card = self.pane_rects()[pane];
             card.top += self.toolbar_height().min(card.height());
-            if pane == self.last_pane() {
-                card.right -= self.agent_panel_width();
-            }
             centered_popup_rects(card, 520, self.command_height_dip, |dip| self.host.scale(dip))
         } else if let CommandMode::SplitSide { source, from_right_dip, .. } = self.command_mode {
             let card = self.pane_rects()[self.pane_index(source)];
@@ -4059,7 +4078,13 @@ impl Browser {
     // ---------------------------------------------------------------- window
 
     fn sidebar_width(&self, client_width: i32) -> i32 {
-        effective_sidebar_width(client_width, self.sidebar_width_dip, |dip| self.host.scale(dip))
+        let width = effective_sidebar_width(client_width, self.sidebar_width_dip, |dip| self.host.scale(dip));
+        if self.agent.open {
+            // Recover the preferred tab width when the agent closes or the window grows.
+            width.min((client_width - self.host.scale(AGENT_MIN_DIP + CONTENT_MIN_WIDTH_DIP)).max(self.host.scale(144)))
+        } else {
+            width
+        }
     }
 
     fn sidebar_reveal(&self) -> f32 {
@@ -4072,7 +4097,7 @@ impl Browser {
         }
         let rc = self.host.client_rect();
         let docked = if self.sidebar_docked { self.sidebar_width(rc.width()) } else { 0 };
-        let docked_dip = docked * 100 / self.host.scale(100);
+        let docked_dip = if docked == 0 { PAGE_GUTTER_DIP } else { docked * 100 / self.host.scale(100) };
         (TOOLBAR_FIXED_LEFT_DIP - docked_dip).max(0)
     }
 
@@ -4083,9 +4108,11 @@ impl Browser {
             return rc;
         }
         let docked = if self.sidebar_docked { self.sidebar_width(rc.width()) } else { 0 };
-        let left = rc.left + docked;
+        let gutter = self.host.scale(PAGE_GUTTER_DIP);
+        let left = (rc.left + docked.max(gutter)).min(rc.right);
         let top = self.sidebar_top(rc.height());
-        Rect { left, top, right: rc.right, bottom: rc.bottom }
+        let right = (rc.right - self.agent_panel_width().max(gutter)).max(left);
+        Rect { left, top, right, bottom: (rc.bottom - gutter).max(top) }
     }
 
     /// The preview is a layout change only. The saved pair and active tab stay in place.
@@ -4162,7 +4189,7 @@ impl Browser {
         self.split_preview().map_or(0, |(source, side)| usize::from(self.pane_index(source) == side.index()))
     }
 
-    /// The rightmost visible pane holds the agent panel and the window buttons.
+    /// The rightmost toolbar holds the window buttons when the agent is closed.
     fn last_pane(&self) -> usize {
         if self.split_preview().is_some() {
             return 1 - self.first_pane();
@@ -4170,15 +4197,23 @@ impl Browser {
         usize::from(self.split_shown().is_some() && !self.fullscreen)
     }
 
-    /// How much of the last card the agent panel takes (none while closed or in full screen).
     fn agent_panel_width(&self) -> i32 {
-        if self.agent.open && !self.fullscreen {
-            let pane = self.pane_rects()[self.last_pane()];
-            // Leaves the page at least a little room in a narrow window.
-            self.host.scale(AGENT_PANEL_DIP).min((pane.width() - self.host.scale(200)).max(0))
-        } else {
-            0
+        if !self.agent.open || self.fullscreen {
+            return 0;
         }
+        let width = self.host.client_rect().width();
+        let left = if self.sidebar_docked { self.sidebar_width(width) } else { self.host.scale(PAGE_GUTTER_DIP) };
+        let split = self.split_preview().is_some() || self.split_shown().is_some();
+        agent_width(width - left, self.host.scale(self.agent.width_dip), split, |dip| self.host.scale(dip))
+    }
+
+    /// Keep the closed panel parked beyond the window so it retains its rendered contents.
+    fn agent_rect(&self) -> Rect {
+        let rc = self.host.client_rect();
+        let width = self.agent_panel_width();
+        let left = if width == 0 { rc.right } else { rc.right - width };
+        let right = if width == 0 { left + self.host.scale(self.agent.width_dip) } else { rc.right };
+        Rect { left, top: self.sidebar_top(rc.height()), right, bottom: rc.bottom }
     }
 
     /// Height of the toolbar at the top of each card; none in full screen.
@@ -4196,10 +4231,6 @@ impl Browser {
             // Keep the previous companion rendering just outside its pane during the preview.
             b.left += r.width();
             b.right += r.width();
-        }
-        // The agent panel takes the right side of the last card.
-        if pane == self.last_pane() {
-            b.right -= self.agent_panel_width();
         }
         b
     }
@@ -4306,10 +4337,10 @@ impl Browser {
         if self.minimized {
             return;
         }
-        let radius = if self.sidebar_docked && !self.fullscreen {
+        let radius = if !self.fullscreen {
             self.host.scale(PAGE_CORNER_RADIUS_DIP)
         } else { 0 };
-        let corners = rects.map(|card| page_corner(card, self.toolbar_height(), radius));
+        let corners = page_corners(rects, self.toolbar_height(), radius);
         let sidebar = self.sidebar_rect();
         let preview_source = self.split_preview().map(|(source, _)| source);
         let visible = self.visible_tabs();
@@ -4349,7 +4380,7 @@ impl Browser {
         self.layout_sidebar_view(sidebar);
         self.update_sidebar_toggle();
         self.host.move_panes(rects, split_pane_change, divider, ChromeLayout {
-            sidebar, toggle, page_corners: corners, color: self.chrome_color(),
+            sidebar, toggle, agent: self.agent_rect(), page_corners: corners, color: self.chrome_color(),
         });
         self.place_agent();
         self.place_command_bar();
@@ -5201,9 +5232,39 @@ mod tests {
     #[test]
     fn page_corner_starts_below_the_toolbar() {
         let card = Rect { left: 220, top: 4, right: 800, bottom: 600 };
-        assert_eq!(super::page_corner(card, 30, 10), Rect { left: 220, top: 34, right: 230, bottom: 44 });
-        assert_eq!(super::page_corner(card, 0, 0), Rect::default());
-        assert_eq!(super::page_corner(Rect { bottom: 40, ..card }, 30, 10), Rect::default());
+        let corners = super::page_corners([card, Rect::default()], 30, 10);
+        assert_eq!(corners[0], Rect { left: 220, top: 34, right: 230, bottom: 44 });
+        assert_eq!(corners[1].right, card.right);
+        assert_eq!(corners[2].bottom, card.bottom);
+        assert_eq!((corners[3].right, corners[3].bottom), (card.right, card.bottom));
+        assert_eq!(super::page_corners([card; 2], 0, 0), [Rect::default(); 4]);
+        assert_eq!(super::page_corners([Rect { bottom: 40, ..card }; 2], 30, 10), [Rect::default(); 4]);
+    }
+
+    #[test]
+    fn split_and_reversed_preview_keep_the_divider_square() {
+        let full = Rect { left: 220, top: 4, right: 1010, bottom: 600 };
+        let single = super::page_corners([full, Rect::default()], 40, 10);
+        for seam in [420, 615, 806] {
+            let left = Rect { right: seam, ..full };
+            let right = Rect { left: seam + 4, ..full };
+            assert_eq!(super::page_corners([left, right], 40, 10), single);
+            assert_eq!(super::page_corners([right, left], 40, 10), single);
+        }
+    }
+
+    #[test]
+    fn agent_width_is_reserved_before_the_split() {
+        for scale in [1, 2] {
+            let px = |n| n * scale;
+            let width = |available, split| super::agent_width(px(available), px(372), split, px);
+            assert_eq!(width(1000, true), px(372));
+            assert_eq!(width(740, true), px(336));
+            assert_eq!(width(740, false), px(372));
+            assert_eq!(width(580, false), px(304));
+            assert_eq!(width(336, false), px(240));
+            assert_eq!(width(0, false), 0);
+        }
     }
 
     #[test]

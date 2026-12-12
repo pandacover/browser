@@ -36,14 +36,6 @@ html, body {
 .tb.word:hover:not(:disabled) { background: var(--field); }
 .tb.word:active:not(:disabled) { background: var(--field-hover); }
 
-.sep {
-  flex: none;
-  width: 1px;
-  height: 18px;
-  margin: 0 4px;
-  background: var(--line);
-}
-
 /* ------------------------------------------------------------------ the bar */
 
 #toolbar {
@@ -171,14 +163,10 @@ body.inactive #address-host { color: var(--text-soft); }
 
 /* ------------------------------------------------------------------ agent */
 
-#agent-sep, #agent-button { display: none; }
-body.agent-button #agent-sep { display: block; }
-body.agent-button #agent-button { display: grid; }
-#agent-button { position: relative; }
-#agent-button .pulse { display: none; }
-#agent-button[data-agent="busy"] .pulse { display: block; }
-#agent-button[data-agent="open"],
-#agent-button[data-agent="open"]:hover { background: var(--field); }
+/* Reach the edge without moving the centered address field. */
+body.agent-button .window-actions { margin-right: calc(-1 * var(--toolbar-inset, 10px)); }
+body:not(.agent-button) #agent-button { display: none; }
+body:not(.agent-button):not(.window-buttons) .window-actions { display: none; }
 /* The agent needs you: a gradient border. */
 #agent-button[data-agent="attn"],
 #agent-button[data-agent="attn"]:hover {
@@ -226,28 +214,8 @@ body.running #progress { display: block; }
 
 /* ------------------------------------------------------------------ window buttons */
 
-/* Only the last card's toolbar has them; macOS draws its own (the traffic lights). */
-#window-controls {
-  flex: none;
-  display: none;
-  align-items: center;
-  gap: 2px;
-}
-body.window-buttons #window-controls { display: flex; }
-body.mac #window-controls { display: none; }
-#window-controls::before {
-  content: "";
-  width: 1px;
-  height: 18px;
-  margin: 0 6px 0 4px;
-  background: var(--line);
-}
-#window-controls .tb { min-width: 34px; color: var(--muted); }
-#window-controls .tb:hover { color: var(--text); }
-#win-max .restore-icon { display: none; }
-body.maximized #win-max .restore-icon { display: block; }
-body.maximized #win-max .max-icon { display: none; }
-#win-close:hover { background: var(--close-hover) !important; color: #fff !important; }
+/* The agent header takes over the window buttons while open. */
+body:not(.window-buttons) #window-controls, body.mac #window-controls { display: none; }
 
 /* ------------------------------------------------------------------ narrow cards (split view) */
 
@@ -266,18 +234,15 @@ body.maximized #win-max .max-icon { display: none; }
 }
 @media (max-width: 480px) {
   #toolbar { --toolbar-gap: 2px; --toolbar-inset: 6px; }
-  body.agent-button #agent-sep, #window-controls::before { display: none; }
   #retry-page { padding: 0; justify-content: center; box-shadow: none; }
   #retry-page .word-label { display: none; }
   #retry-page svg { display: block; }
-  #window-controls .tb { min-width: 30px; }
 }
 @media (max-width: 380px) {
   #reload { display: none; }
 }
 @media (max-width: 340px) {
   .tb { min-width: 28px; }
-  #window-controls .tb { min-width: 26px; }
 }
 @media (max-width: 320px) {
   body.sidebar-button.window-buttons:not(.mac) #page-item { display: none; }
@@ -288,17 +253,25 @@ body.maximized #win-max .max-icon { display: none; }
 }
 @media (max-width: 255px) {
   body.window-buttons:not(.mac) #back { display: none; }
-  body.sidebar-button.window-buttons:not(.mac) #agent-button { display: none; }
+  body.sidebar-button.window-buttons:not(.mac) #split { display: none; }
 }
 @media (max-width: 225px) {
-  body.window-buttons:not(.mac):has(#retry-page:not([hidden])) #agent-button { display: none; }
+  body.window-buttons:not(.mac):has(#retry-page:not([hidden])) #split { display: none; }
+}
+@media (max-width: 215px) {
+  #address { padding-inline: 2px; gap: 2px; overflow: hidden; }
 }
 @media (max-width: 195px) {
-  body.window-buttons:not(.mac) #split, body.window-buttons:not(.mac) #agent-button { display: none; }
+  body.window-buttons:not(.mac) #split { display: none; }
+}
+@media (max-width: 180px) {
+  body.window-buttons:not(.mac) #site-icon, body.window-buttons:not(.mac) #retry-page { display: none; }
 }
 @media (max-width: 165px) {
   body.sidebar-button #win-min, body.sidebar-button #win-max { display: none; }
-  body.window-buttons:not(.mac) #retry-page { display: none; }
+}
+@media (max-width: 149px) {
+  body.window-buttons:not(.mac) #agent-button { display: none; }
 }
 @media (max-width: 135px) {
   #win-min, #win-max { display: none; }
@@ -306,9 +279,6 @@ body.maximized #win-max .max-icon { display: none; }
 }
 @media (max-width: 120px) {
   #back, #split, body.agent-button #agent-button, #retry-page { display: none; }
-}
-@media (max-width: 75px) {
-  #address { padding-inline: 2px; gap: 2px; overflow: hidden; }
 }
 
 @media (max-width: 350px) {

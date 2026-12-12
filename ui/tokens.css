@@ -145,6 +145,23 @@ svg {
   stroke-linejoin: round;
 }
 
+/* Shared by the last toolbar and the agent sidebar. */
+.window-actions { display: flex; flex: none; align-items: center; }
+.window-actions #agent-button, #window-controls .tb {
+  width: 32px;
+  min-width: 32px;
+  height: var(--chrome-control-height);
+}
+#agent-button { position: relative; }
+#agent-button .pulse { display: none; }
+#agent-button[data-agent="busy"] .pulse { display: block; }
+#agent-button[data-agent="open"], #agent-button[data-agent="open"]:hover { background: var(--field); }
+#window-controls { display: flex; flex: none; align-items: center; margin-left: 6px; }
+#window-controls .tb { height: var(--chrome-row); border-radius: 0; color: var(--muted); }
+#window-controls .tb:hover { color: var(--text); }
+#window-controls svg { width: 15px; height: 15px; stroke-width: 1.6; }
+#win-close:hover { background: var(--close-hover) !important; color: #fff !important; }
+
 /* A key on the keyboard: Ctrl, K, Enter. */
 kbd {
   flex: none;

@@ -1,12 +1,13 @@
+import { connectSurface, post } from "./bridge";
 import { createAgentControls } from "./agent-controls.js";
 import { attachComposer } from "./composer-view.js";
 import { createMenu } from "./menu.js";
 
-export default function initialize({ transcript, dock, report, prompts, routineSheet, routines, setup, memory }, connectView) {
-  // The agent's page: the panel (beside the page in the last card) or the dock (a small card
+export default function initialize({ panel, setModels, transcript, dock, report, prompts, routineSheet, routines, setup, memory }, connectView) {
+  // The agent's page: the sidebar or the dock (a small card
   // over the page while the agent works with the panel closed). The host decides which.
   //
-  // The host sends {type:"state", mode:"panel"|"dock", setup, provider, models, effort, efforts,
+  // The host sends {type:"state", mode:"panel"|"dock", chromeColor, maximized, setup, provider, models, effort, efforts,
   // chat:{id, title, rows}, live:{text, note, tool}, phase:"idle"|"thinking"|"acting"|"asking",
   // step, paused:null|{by:"input"|"takeover", long}, ask:{kind:"ask"|"handoff", ...}, tab, current,
   // here, lastRun, dockText, history, keepChats, keepChoices, draft, draftSeq, focus, keys, memory,
@@ -54,7 +55,7 @@ export default function initialize({ transcript, dock, report, prompts, routineS
   // gets {type:"composerItems", seq, kind, items}.
   //
   // We send: ready | send {text, mentions?, history?, background?, separate? (16)} | sendNow {text, mentions?, history?} | takeOver | resume | stop |
-  // newTask | focusTask {id} | stopTask {id} | backgroundTask {id} | stopAll | openTasks (dock) | panelFocus {on} |
+  // window {action} | agentWidth {width?} | newTask | focusTask {id} | stopTask {id} | backgroundTask {id} | stopAll | openTasks (dock) | panelFocus {on} |
   // approve {id, answer:"once"|"task"|"always"|"never"|"no"} | undo {id} | setup {provider, key} |
   // signIn | cancelSignIn | changeProvider | closeSetup | useProvider {provider} | forget {provider} |
   // chooseModel {model} | effort {effort} | newChat | openChat {id} | deleteChat {id} |
@@ -82,8 +83,7 @@ export default function initialize({ transcript, dock, report, prompts, routineS
   // autoSend}}; we send voice {on} | voiceEdit | voiceEscape | voiceSetting {name, on} |
   // openSettings {page}. The microphone is recorded by the host, never by this page.
 
-  const host = window.chrome.webview;
-  const send = (cmd, extra = {}) => host.postMessage(JSON.stringify({ cmd, ...extra }));
+  const send = (cmd, extra = {}) => post({ cmd, ...extra });
   const $ = (sel) => document.querySelector(sel);
   const syncControls = createAgentControls($("#panel"));
   const MAC = /^Mac/.test(navigator.platform);
@@ -93,7 +93,6 @@ export default function initialize({ transcript, dock, report, prompts, routineS
     x: '<svg viewBox="0 0 16 16"><path d="M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5"/></svg>',
     chev: '<svg viewBox="0 0 16 16"><path d="M5.25 6.75L8 9.5l2.75-2.75"/></svg>',
     right: '<svg viewBox="0 0 16 16"><path d="M6.25 3.5L10.75 8l-4.5 4.5"/></svg>',
-    up: '<svg viewBox="0 0 16 16"><path d="M8 12.75V3.5M4.25 7.25L8 3.5l3.75 3.75"/></svg>',
     check: '<svg viewBox="0 0 16 16"><path d="M3.75 8.25l2.75 2.75 5.75-6"/></svg>',
     spinner: '<svg viewBox="0 0 16 16"><path d="M8 2.25a5.75 5.75 0 1 0 5.75 5.75"/></svg>',
     warn: '<svg viewBox="0 0 16 16"><path d="M7.13 2.75a1 1 0 0 1 1.74 0l5.2 9.25a1 1 0 0 1-.87 1.5H2.8a1 1 0 0 1-.87-1.5z"/><path d="M8 6.5v2.75M8 11.25h.01"/></svg>',
@@ -115,11 +114,9 @@ export default function initialize({ transcript, dock, report, prompts, routineS
     file: '<svg viewBox="0 0 16 16"><path d="M3.75 2.75h5.5l3 3v7.5h-8.5zM9.25 2.75v3h3"/></svg>',
     folder: '<svg viewBox="0 0 16 16"><path d="M2.25 4.25a1 1 0 0 1 1-1h3l1.5 1.5h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1z"/></svg>',
     clock: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75"/><path d="M8 4.75V8l2.25 1.5"/></svg>',
-    mic: '<svg viewBox="0 0 16 16"><rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25"/><path d="M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25V14"/></svg>',
   };
 
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-  const keyLabel = (k) => (MAC ? k.replace("Ctrl+", "⌘") : k);
 
   let state = null;
   let mode = "";
@@ -162,17 +159,6 @@ export default function initialize({ transcript, dock, report, prompts, routineS
 
   // ------------------------------------------------------------------ helpers
 
-  /** The provider's little mark. */
-  function mark(id) {
-    if (id === "chatgpt") return `<span class="mark chatgpt">${I.bubble}</span>`;
-    return `<span class="mark ${esc(id)}">${id === "anthropic" ? "A" : "O"}</span>`;
-  }
-
-  function favicon(tab) {
-    if (tab && tab.favicon && /^(https?:|data:image\/)/.test(tab.favicon)) return `<img class="fav" src="${esc(tab.favicon)}" alt="">`;
-    return `<span class="fav-blank" aria-hidden="true">${I.tab}</span>`;
-  }
-
   /** The agent's answers: paragraphs, "- " lists, **bold** and `code`. Escaped first. */
   function rich(text) {
     const inline = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>");
@@ -197,48 +183,15 @@ export default function initialize({ transcript, dock, report, prompts, routineS
 
   // ------------------------------------------------------------------ transcript
 
-  /** A file the agent saved or downloaded; a click offers Open and Show in folder. */
-  function fileChipHtml(r) {
-    const known = (state.files || []).some((f) => f.id === r.file);
-    return `<button class="file-chip" data-file="${Number(r.file)}" ${known ? "" : "disabled"}><span class="fico">${I.file}</span><span class="ft"><span class="fname">${esc(r.text)}</span><small>${esc(r.detail)}</small></span></button>`;
-  }
-
   function fileBlock(row) {
     const data = row.research;
-    if (!data) return { id: row.id, html: fileChipHtml(row) };
+    if (!data) return { id: row.id, file: row, known: state.files?.some((f) => f.id === row.file) };
     const canOpen = (state.files || []).some((file) => file.id === data.file && file.open);
     return { id: row.id, data, canOpen, markdown: rich(data.markdown || "") };
   }
 
-  /** The task waits while the user uses its tab (a click there, or Take over). */
-  const pausedText = (p) => (p.long ? "Paused. Continue when you're done." : "Paused while you use this tab");
-  const resumeLabel = (p) => (p.by === "takeover" ? "Hand back" : "Continue");
-  function pausedHtml(p, task) {
-    const background = task?.canBackground ? '<button type="button" class="btn-quiet solo" data-act="backgroundTask">Continue in background</button>' : "";
-    return `<div class="ask paused">
-      <div class="ask-head"><span class="ico">${I.pause}</span><div><h3>${esc(pausedText(p))}</h3><p>The agent goes on from the page as you leave it.</p></div></div>
-      <div class="actions"><button class="btn-primary solo" data-act="resume">${resumeLabel(p)}</button>${background}<button class="btn-quiet" data-act="stop">Stop<kbd>Esc</kbd></button></div>
-    </div>`;
-  }
-
-  /** A routine the agent proposed: nothing is made until the user's Create. */
-  function proposalHtml(r) {
-    let d = {};
-    try {
-      d = JSON.parse(r.detail) || {};
-    } catch {}
-    const st = r.state || "open";
-    const report = d.report === "every" ? "Report every run" : "Report only when something's new";
-    const end = st === "open"
-      ? `<div class="actions"><button type="button" class="btn-primary solo" data-prop="create">Create</button><button type="button" class="btn-quiet solo" data-prop="change">Change</button><button type="button" class="btn-quiet solo" data-prop="cancel">Cancel</button></div>`
-      : st === "created"
-        ? `<p class="pstate">Created. <button type="button" class="link" data-act="openRoutines">Routines</button></p>`
-        : `<p class="pstate">Cancelled</p>`;
-    return `<div class="proposal ${st}" data-prow="${r.id}">
-      <div class="ask-head"><span class="ico">${I.clock}</span><div><h3>New routine — “${esc(r.text)}”</h3><p>${esc(d.when || "")} · ${report}</p></div></div>
-      <p class="context">${esc(d.prompt || "")}</p>
-      ${end}
-    </div>`;
+  function proposalDraft(row) {
+    try { return JSON.parse(row.detail) || {}; } catch { return {}; }
   }
 
   function renderTranscript() {
@@ -273,35 +226,19 @@ export default function initialize({ transcript, dock, report, prompts, routineS
       }
       const key = `r${r.id}`;
       if (r.kind === "user") blocks.push({ key, kind: "user", id: r.id, text: r.text, chips: s.chips?.[r.id] || [] });
-      else if (r.kind === "proposal") blocks.push({ key, html: proposalHtml(r) });
+      else if (r.kind === "proposal") blocks.push({ key, kind: "proposal", row: r, draft: proposalDraft(r) });
       else if (r.kind === "quiet") blocks.push({ key, kind: "quiet", id: r.id, text: r.text, detail: r.detail, open: quietOpen.has(r.id) });
       else if (r.kind === "text") blocks.push({ key, kind: "message", body: rich(r.text) });
       else if (r.kind === "note" && r.detail) {
         blocks.push({ key, kind: "note", id: r.id, text: r.text, detail: r.detail, open: shown.has(r.id) });
-      } else if (r.kind === "note") blocks.push({ key, html: `<div class="divider-note">${esc(r.text)}</div>` });
-      else if (r.kind === "notice" && r.link) {
-        blocks.push({ key, html: `<div class="notice offer">${I.plug}<span>${esc(r.text)} <button type="button" class="link" data-link="${esc(r.link.url)}">${esc(r.link.label)}</button></span></div>` });
-      }
-      else if (r.kind === "notice") blocks.push({ key, html: `<div class="notice">${I.shield}<span>${esc(r.text)}</span></div>` });
-      else if (r.kind === "resume") {
-        const go = running ? "" : `<button class="btn-quiet solo" data-act="continue">Continue</button>`;
-        blocks.push({ key, html: `<div class="resume">${I.warn}<span>${esc(r.text)}</span>${go}</div>` });
-      }
-      else if (r.kind === "memory") {
-        const end = r.undone ? `<span class="undone">Undone</span>` : `<button class="link" data-mem-undo="${r.memoryId}">Undo</button>`;
-        blocks.push({ key, html: `<div class="memory-row ${r.undone ? "is-undone" : ""}">${I.note}<span class="t">${esc(r.text)}</span>${end}</div>` });
-      }
-      else if (r.kind === "file") blocks.push({ key, kind: "file", file: fileBlock(r) });
-      else if (r.kind === "error") {
-        const link = r.link ? `<button class="link" data-link="${esc(r.link.url)}">${esc(r.link.label)}</button>` : "";
-        blocks.push({ key, html: `<div class="msg-error">${I.warn}<div class="body">${esc(r.text)}${link ? `<br>${link}` : ""}</div></div>` });
-      }
+      } else if (r.kind === "file") blocks.push({ key, kind: "file", file: fileBlock(r) });
+      else blocks.push({ key, kind: "info", row: r, running });
     }
     if (s.ask) blocks.push({ key: `ask${s.ask.id}`, kind: "ask", ask: s.ask });
-    else if (s.paused) blocks.push({ key: "paused", html: pausedHtml(s.paused, s.task) });
+    else if (s.paused) blocks.push({ key: "paused", kind: "paused", paused: s.paused, background: s.task?.canBackground });
     if (s.phase === "thinking") {
       if (s.live.text) blocks.push({ key: "live", kind: "message", body: rich(s.live.text), enter: false });
-      else blocks.push({ key: "live-wait", html: `<div class="thinking"><span class="dot"></span><span class="shim">${esc(s.live.note || s.live.tool || "Thinking")}</span></div>` });
+      else blocks.push({ key: "live-wait", kind: "thinking", text: s.live.note || s.live.tool || "Thinking" });
     }
     transcript.render(blocks);
   }
@@ -340,46 +277,6 @@ export default function initialize({ transcript, dock, report, prompts, routineS
 
   // ------------------------------------------------------------------ site notes
 
-  // Site notes (05): the list, and a plain editor for one note. The host checks a note when it's
-  // saved; a refused save keeps the editor open with the reason.
-  function renderNotes() {
-    const n = state.notes;
-    if (noteWaiting && n.saved === noteWaiting) {
-      noteEdit = null;
-      noteWaiting = 0;
-    }
-    const failed = noteWaiting && n.failed === noteWaiting ? n.error : "";
-    let html;
-    if (noteEdit) {
-      html = `<div class="notes-head"><h1>${noteEdit.name ? "Edit note" : "New note"}</h1></div>
-        <p class="lead">A header (name, title, match: the addresses it's for), then short lines of advice. At most 4,000 characters.</p>
-        <textarea class="note-text" spellcheck="false" aria-label="Note"></textarea>
-        ${failed ? `<div class="setup-error error" role="alert">${esc(failed)}</div>` : ""}
-        <div class="actions"><button type="button" class="btn-primary" data-note-save="1">Save</button><button type="button" class="btn-quiet" data-note-cancel="1">Cancel</button></div>`;
-    } else {
-      const kind = (x) => [x.builtIn ? "Built in" : x.copy ? "Your copy of a built-in" : "Yours", x.learned ? "learned" : "", x.on ? "On" : "Off"].filter(Boolean).join(" · ");
-      const rows = n.list.map((x) => `<div class="note"><div class="t"><b>${esc(x.title)}</b><span>${esc(kind(x))}</span></div>
-        <div class="note-actions"><button type="button" class="link" data-note-edit="${esc(x.name)}">Edit</button><button type="button" class="link" data-note-off="${esc(x.name)}">${x.on ? "Turn off" : "Turn on"}</button>${x.builtIn ? "" : `<button type="button" class="link" data-note-delete="${esc(x.name)}">${x.copy ? "Reset" : "Delete"}</button>`}</div></div>`);
-      const errors = (n.errors || []).map((e) => `<li>${esc(e.file)}: ${esc(e.error)}</li>`).join("");
-      html = `<div class="notes-head"><h1>Site notes</h1><button type="button" class="btn-quiet solo" data-act="closeNotes">Done</button></div>
-        <p class="lead">Advice for a site, given to the agent the first time it works there in a chat.</p>
-        <div class="note-list">${rows.join("")}</div>
-        ${errors ? `<ul class="errors">${errors}</ul>` : ""}
-        <div class="back-row"><button type="button" class="btn-quiet solo" data-note-new="1">${I.plus}New note</button></div>`;
-    }
-    const box = $("#notes");
-    if (box._html !== html) {
-      box.innerHTML = html;
-      box._html = html;
-      const ta = box.querySelector("textarea");
-      if (ta) {
-        ta.value = noteEdit.text;
-        ta.addEventListener("input", () => (noteEdit.text = ta.value));
-        ta.focus();
-      }
-    }
-  }
-
   /** A note was edited: blank deletes it, a change saves it. */
   function memoryCommit(el) {
     const text = el.value.trim();
@@ -415,52 +312,6 @@ export default function initialize({ transcript, dock, report, prompts, routineS
 
   // ------------------------------------------------------------------ site permissions
 
-  const LEVELS = [["act", "Can act"], ["read", "Read only"], ["blocked", "No access"]];
-  const SWITCHES = [["history", "Search my history and archive"], ["navigate", "Open sites I didn't name"], ["act", "Click and type on pages"]];
-
-  function levelSelect(value, attrs) {
-    return `<select ${attrs}>${LEVELS.map(([v, l]) => `<option value="${v}"${v === value ? " selected" : ""}>${l}</option>`).join("")}</select>`;
-  }
-
-  function renderSites() {
-    const s = state;
-    const box = $("#sites");
-    if (!box._built) {
-      box.innerHTML = `
-        <h4>Sites</h4>
-        <div id="site-list" class="site-list"></div>
-        <form id="site-form" class="site-add" autocomplete="off">
-          <input id="site-input" name="site" placeholder="example.com" spellcheck="false" aria-label="Add a site">
-          ${levelSelect("blocked", 'id="site-level" aria-label="Its level"')}
-          <button id="site-add" class="btn-quiet solo">Add</button>
-        </form>
-        <div id="site-error-box"></div>
-        <h4>The agent may</h4>
-        <div class="switches">${SWITCHES.map(([n, l]) => `<label class="switch"><input type="checkbox" name="${n}"><span>${l}</span></label>`).join("")}</div>
-        <p class="sites-note">Sites not listed: the agent asks before clicking or typing, and can read them.</p>
-        <div class="back-row"><button type="button" class="btn-quiet solo" data-act="closeSites">Back to the chat</button></div>`;
-      box._built = true;
-    }
-    const list = s.sites || [];
-    const rows = list.length
-      ? list.map((r) => `<div class="site-row" data-site="${esc(r.site)}"><span class="site-name">${esc(r.site)}</span>${levelSelect(r.level, `aria-label="Level for ${esc(r.site)}"`)}<button type="button" class="remove" data-remove="${esc(r.site)}" aria-label="Remove ${esc(r.site)}" title="Remove: ask again">${I.x}</button></div>`).join("")
-      : `<p class="sites-empty">No sites yet. The agent asks the first time it wants to click or type on one.</p>`;
-    const listBox = $("#site-list");
-    if (listBox._html !== rows) {
-      listBox.innerHTML = rows;
-      listBox._html = rows;
-    }
-    const err = s.siteError ? `<div class="setup-error site-error" role="alert">${esc(s.siteError)}</div>` : "";
-    const errBox = $("#site-error-box");
-    if (errBox._html !== err) {
-      errBox.innerHTML = err;
-      errBox._html = err;
-    }
-    if (siteSent && !s.siteError) $("#site-input").value = "";
-    siteSent = false;
-    for (const [n] of SWITCHES) box.querySelector(`input[name="${n}"]`).checked = !!(s.switches && s.switches[n]);
-  }
-
   function closeSites() {
     sitesView = false;
     render();
@@ -468,75 +319,6 @@ export default function initialize({ transcript, dock, report, prompts, routineS
   }
 
   // ------------------------------------------------------------------ other apps (21)
-
-  /** "5 min ago", for an epoch time in seconds. */
-  function agoSecs(t) {
-    const secs = Math.max(0, Math.floor(Date.now() / 1000) - t);
-    if (secs < 60) return "just now";
-    if (secs < 3600) return `${Math.floor(secs / 60)} min ago`;
-    if (secs < 86400) return `${Math.floor(secs / 3600)} h ago`;
-    return `${Math.floor(secs / 86400)} d ago`;
-  }
-
-  const SETUP = [["claude", "Claude Code", "Run this in a terminal:"], ["codex", "Codex", "Add this to ~/.codex/config.toml:"], ["cursor", "Cursor", "Add this to ~/.cursor/mcp.json:"]];
-
-  function renderOutside() {
-    const o = state.outside || { on: false, apps: [], asks: [], setup: {}, listening: true };
-    const box = $("#outside");
-    if (!box._built) {
-      box.innerHTML = `
-        <label class="switch outside-switch"><input type="checkbox" id="outside-on"><span>Let other apps use the browser</span></label>
-        <p id="outside-note" class="sites-note outside-note"></p>
-        <div id="outside-apps-box">
-          <h4>Connected apps</h4>
-          <div id="outside-apps" class="site-list"></div>
-        </div>
-        <h4>Set up an app</h4>
-        <div id="outside-setups"></div>
-        <p class="sites-note">Every question still comes here, and Stop or Esc stops what an app is doing. What an app reads is sent to that app and whatever service it uses.</p>
-        <div class="back-row"><button type="button" class="btn-quiet solo" data-act="closeOutside">Back to the chat</button></div>`;
-      box._built = true;
-    }
-    $("#outside-on").checked = !!o.on;
-    $("#outside-note").textContent = !o.on
-      ? "Off. Apps on this computer can't use your browser."
-      : o.listening === false
-        ? "Another window of this browser is taking apps' requests. Close it, then open this one again."
-        : "Apps on this computer can ask to use your browser. You approve each app once, and you see everything they do.";
-    $("#outside-apps-box").hidden = !o.on;
-    const line = (a) => `${!a.allowed ? "Not allowed" : a.connected ? "Using the browser now" : `Last used ${agoSecs(a.lastUsed)}`}${a.exe ? ` · ${a.exe}` : ""}`;
-    const rows = (o.apps || []).length
-      ? o.apps.map((a) => `<div class="site-row outside-app" data-app="${esc(a.id)}"><span class="outside-who"><span class="site-name">${esc(a.name)}</span><small>${esc(line(a))}</small></span><button type="button" class="remove" data-outside-remove="${esc(a.id)}" aria-label="Remove ${esc(a.name)}" title="Remove: it asks again next time">${I.x}</button></div>`).join("")
-      : '<p class="sites-empty">No apps yet. An app asks here the first time it wants to use the browser.</p>';
-    const list = $("#outside-apps");
-    if (list._html !== rows) {
-      list.innerHTML = rows;
-      list._html = rows;
-    }
-    const setups = SETUP.map(([k, name, how]) => `<div class="outside-setup" data-setup="${k}"><div class="outside-setup-head"><b>${name}</b><button type="button" class="btn-quiet solo" data-copy-setup="${k}">Copy</button></div><span>${how}</span><pre>${esc((o.setup || {})[k] || "")}</pre></div>`).join("");
-    const sbox = $("#outside-setups");
-    if (sbox._html !== setups) {
-      sbox.innerHTML = setups;
-      sbox._html = setups;
-    }
-  }
-
-  /** An app asking to use the browser: a card for each, over whatever the panel shows. Only a
-   *  click answers it (never Enter or Esc, which belong to the agent's own questions). */
-  function renderOutsideAsks() {
-    const asks = (state.outside && state.outside.asks) || [];
-    const html = asks.map((a) => `<div class="ask outside-ask" role="alertdialog" aria-label="${esc(a.name)} wants to use your browser" data-conn="${a.id}">
-      <div class="ask-head"><span class="ico">${I.plug}</span><div><h3>${esc(a.name)} wants to use your browser</h3><p>It will see your open tabs and can read pages, and click and type with your approval, like the agent.</p></div></div>
-      <p class="unverified" title="Any program can give itself a name">Unverified name · ${esc(a.path || a.exe || "unknown program")}</p>
-      <div class="actions"><button class="btn-primary solo" data-outside-answer="allow">Allow</button><button class="btn-quiet solo" data-outside-answer="once">Allow once</button><button class="btn-quiet solo" data-outside-answer="deny">Don't allow</button></div>
-    </div>`).join("");
-    const box = $("#outside-asks");
-    if (box._html !== html) {
-      box.innerHTML = html;
-      box._html = html;
-    }
-    box.hidden = !asks.length;
-  }
 
   function openOutside() {
     closeVault();
@@ -557,125 +339,6 @@ export default function initialize({ transcript, dock, report, prompts, routineS
   }
 
   // ------------------------------------------------------------------ tools and connections
-
-  const STATUS = {
-    idle: "Not connected yet",
-    connecting: "Connecting…",
-    signin: "Needs sign-in",
-    signingIn: "Signing in…",
-    off: "Off",
-  };
-
-  function serverStatus(v) {
-    if (v.kind === "google") {
-      const g = v.google || {};
-      if (!g.connected) return v.status === "signingIn" ? "Signing in…" : "Gmail and Calendar · Not connected";
-      if (v.status === "ready" || v.status === "off") {
-        const who = `Connected as ${g.account || "your account"} · ${(g.granted || []).join(", ")}`;
-        return v.status === "off" ? `${who} · Off` : who;
-      }
-    }
-    if (v.status === "ready") return `Connected · ${v.toolCount} ${v.toolCount === 1 ? "tool" : "tools"}`;
-    if (v.status === "failed") return `Failed: ${v.error}`;
-    return STATUS[v.status] || "";
-  }
-
-  function serverRow(v) {
-    const open = openServer === v.id;
-    const tools = open
-      ? `<div class="mcp-tools">${v.tools.map((t) => `<label class="switch"><input type="checkbox" data-mcp-tool="${esc(t.name)}"${t.on ? " checked" : ""}><span>${esc(t.title)}</span>${t.readOnly ? '<small>reads only</small>' : t.destructive ? '<small class="warn">can delete</small>' : ""}</label>`).join("") || '<p class="sites-empty">No tools listed yet.</p>'}
-          <label class="switch ask-every"><input type="checkbox" data-mcp-every${v.askEveryTime ? " checked" : ""}><span>Ask before every tool</span></label></div>`
-      : "";
-    const google = v.kind === "google" ? v.google || {} : null;
-    // Google: Connect until it's connected (or when its sign-in ended); its switch once it is.
-    const connect = google && (!google.connected || v.status === "signin") && v.status !== "signingIn";
-    const signIn = connect
-      ? `<button type="button" class="btn-quiet solo small" data-google-connect>Connect</button>`
-      : v.status === "signin" && !google ? `<button type="button" class="btn-quiet solo small" data-mcp-signin="${esc(v.id)}">Sign in</button>` : "";
-    const toggle = google && !google.connected ? "" : `<label class="mcp-on" title="${v.enabled ? "Turn off" : "Turn on"}"><input type="checkbox" data-mcp-on${v.enabled ? " checked" : ""} aria-label="Use ${esc(v.name)}"></label>`;
-    const dot = google && !google.connected ? "idle" : v.status;
-    return `<div class="mcp-server${google ? " google" : ""}" data-server="${esc(v.id)}">
-        <div class="site-row mcp-row"><span class="mcp-dot ${esc(dot)}"></span><span class="mcp-text"><span class="site-name">${esc(v.name)}</span><small class="mcp-status">${esc(serverStatus(v))}</small></span>${signIn}
-          ${toggle}
-          <button type="button" class="remove" data-mcp-more="${esc(v.id)}" aria-label="More for ${esc(v.name)}" title="More">${I.dots}</button></div>${tools}</div>`;
-  }
-
-  function renderTools() {
-    const s = state;
-    const m = s.mcp || { servers: [], error: "", changed: false };
-    const box = $("#tools");
-    if (!box._built) {
-      box.innerHTML = `
-        <h4>Servers</h4>
-        <div id="mcp-list" class="site-list"></div>
-        <div id="mcp-note-box"></div>
-        <form id="google-setup" class="mcp-form google-setup" autocomplete="off" hidden>
-          <p class="setup-intro">Gmail and Calendar connect through your own Google Cloud project, so your mail goes only between this computer and Google.</p>
-          <ol>
-            <li>In Google Cloud, make a project and turn on the <button type="button" class="link" data-link="https://console.cloud.google.com/apis/library/gmail.googleapis.com">Gmail API</button> and the <button type="button" class="link" data-link="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com">Google Calendar API</button>.</li>
-            <li>On <button type="button" class="link" data-link="https://console.cloud.google.com/auth/audience">Audience</button>, publish the app (In production). On <button type="button" class="link" data-link="https://console.cloud.google.com/auth/clients">Clients</button>, create a client of type Desktop app.</li>
-            <li>Copy its client ID and client secret here.</li>
-          </ol>
-          <input name="clientId" placeholder="Client ID (….apps.googleusercontent.com)" spellcheck="false" aria-label="Client ID">
-          <input name="clientSecret" type="password" placeholder="Client secret" aria-label="Client secret">
-          <p class="mcp-warn">Google will say the app isn't verified: it's your own app, so continue.</p>
-          <button class="btn-primary solo">Connect</button>
-        </form>
-        <h4>Add a server</h4>
-        <div class="mcp-kinds">
-          <button type="button" class="btn-quiet solo" data-add-kind="remote">Remote server</button>
-          <button type="button" class="btn-quiet solo" data-add-kind="local">Local command</button>
-        </div>
-        <form id="mcp-remote" class="mcp-form" autocomplete="off" hidden>
-          <input name="url" placeholder="https://example.com/mcp" spellcheck="false" aria-label="Server address">
-          <input name="name" placeholder="Name (optional)" spellcheck="false" aria-label="Name">
-          <input name="token" type="password" placeholder="Token (optional)" aria-label="Token">
-          <button class="btn-primary solo">Connect</button>
-        </form>
-        <form id="mcp-local" class="mcp-form" autocomplete="off" hidden>
-          <input name="command" placeholder="Command, like npx" spellcheck="false" aria-label="Command">
-          <input name="args" placeholder="Arguments" spellcheck="false" aria-label="Arguments">
-          <textarea name="env" rows="2" placeholder="Environment values, one NAME=value per line" spellcheck="false" aria-label="Environment values"></textarea>
-          <input name="name" placeholder="Name (optional)" spellcheck="false" aria-label="Name">
-          <p class="mcp-warn">This program runs on your computer with your permissions. Only add commands you trust.</p>
-          <button class="btn-primary solo">Add</button>
-        </form>
-        <div id="mcp-error-box"></div>
-        <p class="sites-note">Tools that only read run on their own. Anything else asks first, once per chat; tools a server says can delete ask every time.</p>
-        <div class="back-row"><button type="button" class="btn-quiet solo" data-act="closeTools">Back to the chat</button></div>`;
-      box._built = true;
-    }
-    const rows = m.servers.length ? m.servers.map(serverRow).join("") : '<p class="sites-empty">No servers yet. Add one to give the agent its tools.</p>';
-    const list = $("#mcp-list");
-    if (list._html !== rows) {
-      list.innerHTML = rows;
-      list._html = rows;
-    }
-    const note = m.changed ? `<div class="notice mcp-changed">New tools apply to your next chat. <button type="button" class="link" data-act="newChat">New chat</button></div>` : "";
-    if ($("#mcp-note-box")._html !== note) {
-      $("#mcp-note-box").innerHTML = note;
-      $("#mcp-note-box")._html = note;
-    }
-    const err = m.error ? `<div class="setup-error site-error" role="alert">${esc(m.error)}</div>` : "";
-    if ($("#mcp-error-box")._html !== err) {
-      $("#mcp-error-box").innerHTML = err;
-      $("#mcp-error-box")._html = err;
-    }
-    if (serverSent && !m.error) {
-      for (const f of ["#mcp-remote", "#mcp-local"]) $(f).reset();
-      addKind = "";
-    }
-    serverSent = false;
-    if (googleSent && !m.error) {
-      $("#google-setup").reset();
-      googleSetup = false;
-    }
-    googleSent = false;
-    $("#google-setup").hidden = !googleSetup;
-    $("#mcp-remote").hidden = addKind !== "remote";
-    $("#mcp-local").hidden = addKind !== "local";
-    box.querySelectorAll("[data-add-kind]").forEach((b) => b.classList.toggle("on", b.dataset.addKind === addKind));
-  }
 
   function openTools() {
     closeVault();
@@ -736,40 +399,6 @@ export default function initialize({ transcript, dock, report, prompts, routineS
   // ------------------------------------------------------------------ files
 
   /** "Files the agent can use": the folders the user shared, and where outputs go. */
-  function renderFolders() {
-    const folders = state.folders || [];
-    const list = folders.length
-      ? `<div class="folder-list">${folders
-          .map((f) => `<div class="folder"><span class="fico">${I.folder}</span><span class="ft"><b>${esc(f.name)}</b><small>${esc(f.path)}</small></span><button type="button" class="btn-quiet solo" data-remove-folder="${esc(f.path)}">Remove</button></div>`)
-          .join("")}</div>`
-      : `<div class="folder-empty">No folders yet. The agent can't read or upload your files until you share a folder.</div>`;
-    const html = `
-      <h1>Files the agent can use</h1>
-      <p class="lead">The agent can read the files in these folders and attach them to forms on pages, asking you first for each site. It never changes or deletes them.</p>
-      ${list}
-      <div class="folder-actions"><button type="button" class="btn-primary solo" data-act="addFolder">${I.plus}Add a folder…</button></div>
-      <div class="fine">${I.file}<span>What the agent saves (tables, notes) goes to Downloads/Agent, and its downloads to Downloads. It can use those too.</span></div>
-      <div class="back-row"><button type="button" class="btn-quiet solo" data-act="closeFolders">Back to the chat</button></div>`;
-    const box = $("#folders");
-    if (box._html !== html) {
-      box.innerHTML = html;
-      box._html = html;
-    }
-  }
-
-  /** The chat's files, above the composer: "2 files · listings.csv · summary.md". */
-  function renderOutputs() {
-    const files = state.files || [];
-    const box = $("#outputs");
-    box.hidden = !files.length;
-    const count = `${files.length} ${files.length === 1 ? "file" : "files"}`;
-    const html = `<span class="count">${I.file}${count}</span>${files.map((f) => `<span class="sep">·</span><button type="button" class="out" data-file="${Number(f.id)}" title="${esc(f.path)}">${esc(f.name)}</button>`).join("")}`;
-    if (box._html !== html) {
-      box.innerHTML = html;
-      box._html = html;
-    }
-  }
-
   function fileMenu(anchor, id) {
     const f = (state.files || []).find((f) => f.id === id);
     if (!f) return;
@@ -780,97 +409,6 @@ export default function initialize({ transcript, dock, report, prompts, routineS
   }
 
   // ------------------------------------------------------------------ sign-ins the agent can use (15)
-
-  const POLICIES = [["ask", "Ask every time"], ["task", "Ask once per task"], ["always", "Always"], ["never", "Never"]];
-  const CARD_POLICIES = [["ask", "Ask every time"], ["never", "Never"]];
-
-  function setHtml(el, html) {
-    if (el._html === html) return;
-    el.innerHTML = html;
-    el._html = html;
-  }
-
-  function vaultRowHtml(e, v) {
-    const card = e.kind === "card";
-    const name = card ? e.username : e.site;
-    const sub = (card ? ["Card", e.used] : [e.username, e.totp && "6-digit codes", e.used]).filter(Boolean).join(" · ");
-    const waiting = v.verifying === e.id;
-    const opts = (card ? CARD_POLICIES : POLICIES).map(([val, l]) => `<option value="${val}"${val === e.policy ? " selected" : ""}>${l}</option>`).join("");
-    return `<div class="vault-row" data-entry="${esc(e.id)}">
-      <div class="vault-who"><span class="site-name">${esc(name)}</span><small class="vault-sub">${esc(sub)}</small>${
-        e.lapsed ? `<small class="lapsed">Not used for 30 days, so it asks again.</small>` : ""}${
-        waiting ? `<small class="verifying">Confirm it's you with ${esc(v.verifier)}…</small>` : ""}</div>
-      <select data-vault-policy aria-label="When the agent may use ${esc(name)}"${waiting ? " disabled" : ""}>${opts}</select>
-      <button type="button" class="remove" data-vault-remove="${esc(e.id)}" aria-label="Remove ${esc(name)}" title="Remove">${I.x}</button>
-    </div>`;
-  }
-
-  /** One line of the activity log. */
-  function activityText(l) {
-    const as = l.account ? ` as ${l.account}` : "";
-    const card = l.account || "a card";
-    const lines = {
-      filled: { "sign-in": `Signed in to ${l.site}${as}`, code: `Filled a code on ${l.site}${as}`, card: `Filled ${card} on ${l.site}` },
-      refused: { "sign-in": `Didn't sign in to ${l.site}`, code: `Didn't fill a code on ${l.site}`, card: `Didn't fill a card on ${l.site}` },
-      declined: { "sign-in": `You said no to signing in to ${l.site}${as}`, code: `You said no to a code on ${l.site}${as}`, card: `You said no to filling ${card} on ${l.site}` },
-    };
-    const what = (lines[l.outcome] && lines[l.outcome][l.what]) || `${l.what} on ${l.site}: ${l.outcome}`;
-    return [l.when, what + (l.why ? `: ${l.why}` : ""), l.task].filter(Boolean).join(" · ");
-  }
-
-  function renderVault() {
-    const v = state.vault;
-    const box = $("#vault");
-    if (!box._built) {
-      box.innerHTML = `
-        <p class="sites-note vault-intro">The agent can sign in with these without seeing them; each use follows its setting, and a card asks every time. They're kept in this computer's credential store.</p>
-        <h4>Saved</h4>
-        <div id="vault-list" class="site-list"></div>
-        <div id="vault-msg"></div>
-        <h4>Add a sign-in</h4>
-        <form id="vault-add" class="vault-form" autocomplete="off">
-          <input name="site" placeholder="github.com" spellcheck="false" aria-label="Site">
-          <input name="username" placeholder="Username or email" spellcheck="false" aria-label="Username">
-          <input name="password" type="password" placeholder="Password" aria-label="Password" autocomplete="new-password">
-          <input name="totp" placeholder="Authenticator setup key (optional)" spellcheck="false" aria-label="Authenticator setup key, for 6-digit codes" title="The key a site shows when you set up an authenticator app. The agent can then fill its 6-digit codes.">
-          <button type="submit" class="btn-quiet solo">Save</button>
-        </form>
-        <h4>Add a card</h4>
-        <form id="vault-card" class="vault-form" autocomplete="off">
-          <input name="number" inputmode="numeric" placeholder="Card number" aria-label="Card number">
-          <div class="vault-pair"><input name="expiry" placeholder="MM/YY" aria-label="Expiry"><input name="cvc" type="password" inputmode="numeric" placeholder="Security code" aria-label="Security code" autocomplete="off"></div>
-          <input name="name" placeholder="Name on card" aria-label="Name on card">
-          <button type="submit" class="btn-quiet solo">Save card</button>
-        </form>
-        <div class="vault-tools">
-          <label class="btn-quiet solo vault-import">Import passwords file…<input id="vault-import" type="file" accept=".csv,text/csv" hidden></label>
-          <button type="button" class="btn-quiet solo" data-act="vaultActivity">Activity</button>
-        </div>
-        <div id="vault-log-box"></div>
-        <div class="back-row"><button type="button" class="btn-quiet solo" data-act="vaultClose">Back to the chat</button></div>`;
-      box._built = true;
-    }
-    const list = v.entries || [];
-    setHtml($("#vault-list"), list.length
-      ? list.map((e) => vaultRowHtml(e, v)).join("")
-      : `<p class="sites-empty vault-empty">Nothing saved yet. Add a sign-in, or import the passwords file Edge or Chrome exports.</p>`);
-    // Each list shows what's saved: a change waiting for Windows Hello (or refused) isn't, yet.
-    box.querySelectorAll(".vault-row").forEach((row) => {
-      const e = list.find((x) => x.id === row.dataset.entry);
-      if (!e) return;
-      row.querySelector("[data-vault-policy]").value = e.policy;
-    });
-    setHtml($("#vault-msg"), v.error
-      ? `<div class="setup-error" role="alert">${esc(v.error)}</div>`
-      : v.notice ? `<div class="notice vault-notice" role="status">${esc(v.notice)}</div>` : "");
-    // What was typed goes once; the form clears when the host saved it.
-    if (vaultSent && !v.error) $(`#${vaultSent}`).reset();
-    vaultSent = "";
-    box.querySelector('[data-act="vaultActivity"]').textContent = v.activity ? "Hide activity" : "Activity";
-    setHtml($("#vault-log-box"), !v.activity ? ""
-      : v.activity.length ? `<ul class="vault-log">${v.activity.map((l) => `<li>${esc(activityText(l))}</li>`).join("")}</ul>`
-      : `<p class="vault-log empty">Nothing yet. Every fill, refusal and no is kept for 30 days.</p>`);
-  }
 
   function openVault() {
     sitesView = toolsView = foldersView = routinesView = outsideView = false;
@@ -908,83 +446,52 @@ export default function initialize({ transcript, dock, report, prompts, routineS
     const vault = !setup && !sites && !tools && !outside && !folders && !routines && !!s.vault && !s.ask;
     const memory = !setup && !sites && !tools && !outside && !folders && !routines && !vault && !!s.memory && !s.ask;
     const notes = !setup && !sites && !tools && !outside && !folders && !routines && !vault && !memory && !!s.notes && !s.ask;
-    if (!notes) noteEdit = null;
+    if (!notes || (noteWaiting && s.notes.saved === noteWaiting)) {
+      noteEdit = null;
+      noteWaiting = 0;
+    }
+    const noteError = notes && noteWaiting && s.notes.failed === noteWaiting ? s.notes.error : "";
+    const title = setup ? "Agent" : sites ? "Site permissions" : tools ? "Tools and connections" : outside ? "Other apps"
+      : folders ? "Files" : routines ? "Routines" : vault ? "Sign-ins" : memory ? "Memory" : notes ? "Site notes" : "";
+    if (tools && !s.mcp?.error) {
+      if (serverSent) addKind = "";
+      if (googleSent) googleSetup = false;
+    }
+    panel.render(s, { title, sites, tools, outside, folders, vault, notes, noteEdit, noteError, addKind, googleSetup, openServer });
     renderRoutineForm();
-    renderOutsideAsks();
-    $("#title").textContent = setup ? "Agent" : sites ? "Site permissions" : tools ? "Tools and connections" : outside ? "Other apps" : routines ? "Routines" : vault ? "Sign-ins" : memory ? "Memory" : s.chat.title || "Agent";
-    // Another task needs the user: a mark on the task switcher.
-    $("#chats").classList.toggle("attn", (s.tasks || []).some((t) => t.state === "needs" && !t.focused));
-    // A new task can start while this one runs (it carries on in the task list).
-    $("#new-chat").disabled = !s.chat.rows.length;
     $("#setup").hidden = !setup;
-    $("#sites").hidden = !sites;
-    $("#tools").hidden = !tools;
-    $("#outside").hidden = !outside;
-    $("#folders").hidden = !folders;
     $("#routines").hidden = !routines;
-    $("#vault").hidden = !vault;
     $("#memory").hidden = !memory;
-    $("#notes").hidden = !notes;
-    const view = setup || sites || tools || outside || folders || routines || vault || memory || notes;
-    $("#transcript").hidden = view;
-    const status = s.runOutcome;
-    const showStatus = !view && s.phase === "idle" && status && status.status !== "completed";
-    $("#run-status").hidden = !showStatus;
-    $("#run-status").textContent = showStatus ? status.label + (status.unknownEffects ? " ? Some action effects are unknown" : "") : "";
-    $("#chat-error").hidden = !s.chatError;
-    $("#chat-error").textContent = s.chatError || "";
-    // A worker (09) is read-only: no composer, a way back to its task instead.
-    const worker = !view && s.worker;
-    $("#composer").hidden = view || !!worker;
-    if ($("#composer").hidden && $("#target-picker").getAttribute("aria-expanded") === "true") closeMenu();
-    $("#worker-bar").hidden = !worker;
-    if (worker) {
-      $("#worker-bar .wb-text").textContent = `A worker of “${worker.parentTitle || "a task"}”`;
-      $("#worker-bar button").dataset.fanOpen = worker.parent;
-    }
-    if (view) $("#outputs").hidden = true;
+    $("#transcript").hidden = !!title;
+    if ($("#target-picker").hidden && $("#target-picker").getAttribute("aria-expanded") === "true") closeMenu();
     if (setup) return renderSetup();
-    if (sites) return renderSites();
-    if (tools) return renderTools();
-    if (outside) return renderOutside();
-    if (folders) return renderFolders();
     if (routines) return renderRoutines();
-    if (vault) return renderVault();
     if (memory) return renderMemory();
-    if (notes) return renderNotes();
+    // Leave unsaved fields intact on rejected changes. Never put credentials in a snapshot.
+    if (sites) {
+      if (siteSent && !s.siteError) $("#site-input").value = "";
+      siteSent = false;
+    }
+    if (tools) {
+      if (!s.mcp?.error) {
+        if (serverSent) { $("#mcp-remote").reset(); $("#mcp-local").reset(); }
+        if (googleSent) $("#google-setup").reset();
+      }
+      serverSent = googleSent = false;
+    }
+    if (vault) {
+      if (vaultSent && !s.vault.error) $(`#${vaultSent}`).reset();
+      vaultSent = "";
+      // Show the saved policy until the host confirms a pending verification.
+      const selectors = $("#vault-list").querySelectorAll("[data-vault-policy]");
+      selectors.forEach((select, index) => { select.value = s.vault.entries[index].policy; });
+    }
+    if (title) return;
     renderTranscript();
-    renderOutputs();
 
-    renderTargetPicker(s);
-    const tab = s.phase === "idle" ? s.current : s.tab || s.current;
-    $("#ctx").hidden = !$("#target-picker").hidden || !tab || !tab.url;
-    if (tab && tab.url) {
-      const html = `${favicon(tab)}<span>${esc(tab.title)}</span>`;
-      if ($("#ctx")._html !== html) {
-        $("#ctx").innerHTML = html;
-        $("#ctx")._html = html;
-      }
-    }
-    renderAttached();
-    renderSuggest();
-    renderHistoryChip();
+    updateContext();
     renderSheet();
-    const busy = s.phase !== "idle";
-    const input = $("#input");
-    input.placeholder = busy ? "Add to the task while it works" : s.chat.rows.length ? "Ask a follow-up" : "Ask about this page, or tell the agent what to do";
-    $("#stop").hidden = !busy;
-    const handoff = s.ask && s.ask.kind === "handoff";
-    $("#takeover").hidden = !busy || handoff;
-    $("#takeover").textContent = s.paused ? "Hand back" : "Take over";
-    $("#takeover").title = s.paused ? "Let the agent go on from the page as it is" : "Pause the agent and use its tab yourself";
-    sendButtons();
-    if (s.provider) {
-      const html = `${mark(s.provider.id)}<b>${esc(s.provider.modelLabel)}</b>· ${esc(s.provider.account)}${I.chev.replace("<svg", '<svg class="chev"')}`;
-      if ($("#model")._html !== html) {
-        $("#model").innerHTML = html;
-        $("#model")._html = html;
-      }
-    }
+    panel.updateInput($("#input").value);
     if (s.draft && s.draftSeq !== lastDraftSeq) {
       lastDraftSeq = s.draftSeq;
       composer.setText(s.draft);
@@ -997,24 +504,11 @@ export default function initialize({ transcript, dock, report, prompts, routineS
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
     composer.paint();
-    sendButtons();
+    panel.updateInput(input.value);
   }
 
-  function renderTargetPicker(s) {
-    const button = $("#target-picker");
-    button.hidden = s.phase !== "idle" || !Array.isArray(s.tabGroups) || (!s.tabGroups.length && targetTab === null);
-    if (button.hidden) {
-      if (button.getAttribute("aria-expanded") === "true") closeMenu();
-      return;
-    }
-    const tab = targetTabEntry();
-    const title = targetTab === null ? s.current?.title || "Current tab" : tab?.title || "Tab unavailable";
-    const status = tab?.busy ? `${title} (in use)` : title;
-    if ($("#target-title").textContent !== status) $("#target-title").textContent = status;
-    button.toggleAttribute("data-picked", targetTab !== null);
-    const label = targetTab === null && s.current?.title ? `Current tab · ${title}` : status;
-    button.title = label;
-    button.setAttribute("aria-label", `Target tab: ${label}`);
+  function updateContext() {
+    panel.updateContext({ target: targetTab, entry: targetTabEntry(), research: researchNext, history: historyChipOn(), note: historyNote });
   }
 
   function targetTabEntry() {
@@ -1028,18 +522,6 @@ export default function initialize({ transcript, dock, report, prompts, routineS
     if ($("#target-picker").hidden || targetTab === null) return false;
     const tab = targetTabEntry();
     return !tab || tab.busy;
-  }
-
-  /** Send shows once there's something to send, with its menu (Run in background; Send now while
-   *  the agent works). */
-  function sendButtons() {
-    if (!state) return;
-    const text = $("#input").value.trim();
-    const busy = state.phase !== "idle";
-    const unavailable = targetTabUnavailable();
-    $("#send").disabled = !text || unavailable;
-    $("#send").hidden = busy && !text;
-    $("#send-more").hidden = !text || unavailable;
   }
 
   /** Send: with the next request. Send now (while it works): changes course at once. Run in
@@ -1060,54 +542,24 @@ export default function initialize({ transcript, dock, report, prompts, routineS
       // Research (20) runs as a task of its own; it goes with this message only.
       extra.research = true;
       researchNext = false;
-      if (state) renderAttached();
     }
     send(now && !background && state && state.phase !== "idle" ? "sendNow" : "send", extra);
     composer.clear();
     historyOn = null;
     historyNote = false;
     fit();
-    if (state) renderHistoryChip();
-  }
-
-  // ------------------------------------------------------------------ context row: attached things, history
-
-  /** What the user started from on a page (a selection, a link…): chips with a remove button. */
-  function renderAttached() {
-    const list = state.attached || [];
-    const research = researchNext ? `<span class="ctx attached-chip research-chip"><span>Research</span><button type="button" class="ctx-x" data-research-off="" aria-label="Don't research">${I.x}</button></span>` : "";
-    const html = research + list.map((a) => `<span class="ctx attached-chip" data-kind="${esc(a.kind)}"><span>${esc(a.label)}</span><button type="button" class="ctx-x" data-detach="${a.id}" aria-label="Remove">${I.x}</button></span>`).join("");
-    const box = $("#attached");
-    if (box._html !== html) {
-      box.innerHTML = html;
-      box._html = html;
-    }
-  }
-
-  /** The page button's suggested prompts: a click sends one, with what's attached. */
-  function renderSuggest() {
-    const list = state.suggest || [];
-    const html = list.map((t, i) => `<button type="button" class="sugg" data-suggest="${i}">${esc(t)}</button>`).join("");
-    const box = $("#suggest");
-    if (box._html !== html) {
-      box.innerHTML = html;
-      box._html = html;
-    }
-    box.hidden = !list.length;
+    if (state) updateContext();
   }
 
   const historyChipOn = () => (historyOn === null ? !!(state && state.historyAuto) : historyOn);
 
-  function renderHistoryChip() {
-    const on = historyChipOn();
-    const chip = $("#history-chip");
-    const html = `${I.history}<span>Recent history</span>`;
-    if (chip._html !== html) {
-      chip.innerHTML = html;
-      chip._html = html;
+  function toggleHistory() {
+    historyOn = !historyChipOn();
+    if (historyOn && !state.historyTold && !historyNote) {
+      historyNote = true;
+      send("historyTold");
     }
-    chip.setAttribute("aria-pressed", String(on));
-    $("#history-note").hidden = !(on && historyNote);
+    updateContext();
   }
 
   // ------------------------------------------------------------------ saved prompts: the form and the list
@@ -1207,29 +659,10 @@ export default function initialize({ transcript, dock, report, prompts, routineS
 
   function renderVoice() {
     const m = voice;
-    const mic = $("#mic");
     const on = dictation.listening;
-    mic.classList.toggle("on", on);
-    mic.setAttribute("aria-pressed", String(on));
-    // The host names the key as its system writes it (Ctrl+Space, ⌃Space).
     const key = m?.key || (MAC ? "⌃Space" : "Ctrl+Space");
-    mic.title = on ? `Stop listening (${key})` : `Hold to talk (${key}), or click`;
-    const st = dictationStatus(m);
-    const lines = [];
-    if (st) {
-      if (st.kind === "listening" || st.kind === "finishing") lines.push(`<div class="line"><span class="rec"></span><span>${esc(st.text)}…</span><kbd>Esc</kbd></div>`);
-      else if (st.kind === "countdown") lines.push(`<div class="line"><span>${esc(st.text)} · <button type="button" class="link" data-voice-edit>Edit</button></span></div>`);
-      else if (st.kind === "error") lines.push(`<div class="line error">${I.warn}<span>${esc(st.text)}${st.settings ? ` <button type="button" class="link" data-settings="${esc(st.settings)}">Open settings</button>` : ""}</span></div>`);
-      else lines.push(`<div class="line"><span>${esc(st.text)}</span></div>`);
-      if (st.notice) lines.push(`<div class="line notice">${I.shield}<span>${esc(st.notice)}</span></div>`);
-    }
-    const bar = $("#voice-bar");
-    const html = lines.join("");
-    if (bar._html !== html) {
-      bar.innerHTML = html;
-      bar._html = html;
-    }
-    bar.hidden = !html;
+    const title = on ? `Stop listening (${key})` : `Hold to talk (${key}), or click`;
+    panel.updateVoice({ on, title, status: dictationStatus(m) });
   }
 
   /** A key or a click in the field during the countdown: keep the text, don't send it. */
@@ -1340,9 +773,8 @@ export default function initialize({ transcript, dock, report, prompts, routineS
     report.update(draft.report === "every" ? "every" : "changes");
     const models = (state && state.models) || [];
     const current = models.find((m) => state.provider && m.id === state.provider.model);
-    const model = rfield("model");
-    model.innerHTML = `<option value="">Default${current ? ` (${esc(current.label)})` : ""}</option>${models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join("")}`;
-    model.value = models.some((m) => m.id === draft.model) ? draft.model : "";
+    setModels(models, current?.label);
+    rfield("model").value = models.some((m) => m.id === draft.model) ? draft.model : "";
     $("#rform-title").textContent = id ? "Edit routine" : "New routine";
     $('#rform button[type="submit"]').textContent = row ? "Create" : "Save";
     $("#rform .perr").textContent = "";
@@ -1405,11 +837,7 @@ export default function initialize({ transcript, dock, report, prompts, routineS
     if (act === "create") return send("routineCreate", { row: id });
     if (act === "cancel") return send("routineCancel", { row: id });
     const r = state.chat.rows.find((x) => x.id === id);
-    let draft = {};
-    try {
-      draft = JSON.parse(r.detail) || {};
-    } catch {}
-    openRoutineForm({ row: id, draft });
+    openRoutineForm({ row: id, draft: proposalDraft(r) });
   }
 
   // ------------------------------------------------------------------ menus
@@ -1442,8 +870,7 @@ export default function initialize({ transcript, dock, report, prompts, routineS
     const button = $("#target-picker");
     const pick = (id) => {
       targetTab = id;
-      renderTargetPicker(state);
-      sendButtons();
+      updateContext();
       button.focus();
     };
     const current = state.current?.title ? `Current tab · ${state.current.title}` : "Current tab";
@@ -1458,26 +885,68 @@ export default function initialize({ transcript, dock, report, prompts, routineS
     openMenu(button, items);
   }
 
-  function modelMenu() {
-    const s = state;
-    const items = [{ heading: "Model" }];
-    for (const m of s.models) items.push({ label: m.label, on: s.provider && m.id === s.provider.model, run: () => send("chooseModel", { model: m.id }) });
-    if (s.effort) {
-      items.push("-", { heading: "Effort" });
-      for (const e of s.efforts) items.push({ label: e[0].toUpperCase() + e.slice(1), on: e === s.effort, run: () => send("effort", { effort: e }) });
-    }
-    // Research (20): for the next message only.
-    items.push("-", { label: "Research", sub: RESEARCH_SUB, on: researchNext, icon: I.read, run: () => {
+  function effortItems() {
+    return state.efforts.map((effort) => ({
+      label: effort[0].toUpperCase() + effort.slice(1), on: effort === state.effort,
+      run: () => send("effort", { effort }),
+    }));
+  }
+
+  function openSites() {
+    closeVault();
+    sitesView = true;
+    toolsView = outsideView = false;
+    render();
+  }
+
+  function panelMenu(anchor) {
+    if (!$("#menu").hidden) return closeMenu();
+    const research = { label: "Research", sub: RESEARCH_SUB, on: researchNext, icon: I.read, run: () => {
       researchNext = !researchNext;
-      renderAttached();
-    } });
-    items.push("-", { label: "Use recent history automatically", on: !!s.historyAuto, icon: I.history, run: () => send("historyAuto", { on: !s.historyAuto }) });
-    items.push("-", { label: "Site permissions…", icon: I.shield, run: () => {
-      closeVault();
-      sitesView = true;
-      toolsView = outsideView = false;
-      render();
-    } });
+      updateContext();
+    } };
+    const sites = { label: "Site permissions…", icon: I.shield, run: openSites };
+    switch (anchor.id) {
+      case "target-picker": return targetTabMenu();
+      case "send-more": return sendMenu();
+      case "chats":
+        allChats = false;
+        return chatsMenu();
+      case "model": {
+        const items = [{ heading: "Model" }];
+        for (const model of state.models) {
+          items.push({ label: model.label, on: model.id === state.provider?.model, run: () => send("chooseModel", { model: model.id }) });
+        }
+        if (state.effort) items.push("-", { heading: "Effort" }, ...effortItems());
+        return openMenu(anchor, items);
+      }
+      case "effort": return openMenu(anchor, [{ heading: "Effort" }, ...effortItems()]);
+      case "access": return openMenu(anchor, [
+        { heading: "Clicking and typing on pages" },
+        { label: "Auto", sub: "Follow your site permissions. Ask on new sites.", on: state.switches?.act !== false,
+          run: () => send("setSwitch", { name: "act", on: true }) },
+        { label: "Read only", sub: "Disable clicks and typing on all sites.", on: state.switches?.act === false,
+          run: () => send("setSwitch", { name: "act", on: false }) },
+        "-", sites,
+      ]);
+      case "agent-options": return openMenu(anchor, [
+        { label: "Saved prompts", icon: I.note, run: openManage },
+        { label: "Routines", icon: I.clock, run: openRoutines },
+        { label: "Memory", icon: I.bubble, run: () => send("memoryOpen") },
+      ]);
+      case "add-context": return openMenu(anchor, [
+        { label: "Mention a tab or bookmark", icon: I.tab, run: () => insertTrigger("@") },
+        { label: "Use a saved prompt", icon: I.note, disabled: !!$("#input").value, run: () => insertTrigger("/") },
+        { label: "Files the agent can use", icon: I.folder, run: () => showFolders(true) },
+      ]);
+      case "agent-settings": return settingsMenu(anchor, research, sites);
+    }
+  }
+
+  function settingsMenu(anchor, research, sites) {
+    const items = [research];
+    items.push("-", { label: "Use recent history automatically", on: !!state.historyAuto, icon: I.history, run: () => send("historyAuto", { on: !state.historyAuto }) });
+    items.push("-", sites);
     items.push({ label: "Sign-ins the agent can use…", icon: I.key, run: openVault });
     items.push({ label: "Tools and connections…", icon: I.plug, run: openTools });
     items.push({ label: "Let other apps use the browser…", icon: I.open, run: openOutside });
@@ -1493,7 +962,7 @@ export default function initialize({ transcript, dock, report, prompts, routineS
       items.push({ label: "Read answers aloud", on: vs.speak, run: () => send("voiceSetting", { name: "speak", on: !vs.speak }) });
     }
     items.push("-", { label: "Change what runs the agent", icon: I.swap, run: () => send("changeProvider") });
-    openMenu($("#model"), items);
+    openMenu(anchor, items);
   }
 
   /** A task's line under its title in the task list; one an app asked for says which. */
@@ -1628,17 +1097,10 @@ export default function initialize({ transcript, dock, report, prompts, routineS
     }
   }
 
-  host.addEventListener("message", (e) => {
-    let msg = e.data;
-    if (typeof msg === "string") {
-      try {
-        msg = JSON.parse(msg);
-      } catch {
-        return;
-      }
-    }
+  connectSurface((msg) => {
     if (msg && msg.type === "state") {
       state = msg;
+      document.documentElement.style.setProperty("--chrome-background", msg.chromeColor || "");
       render();
     } else if (msg && msg.type === "composerItems") {
       (composerOwner || composer).receive(msg);
@@ -1715,7 +1177,7 @@ export default function initialize({ transcript, dock, report, prompts, routineS
     else if (d.detach) send("detach", { id: Number(d.detach) });
     else if (d.researchOff != null) {
       researchNext = false;
-      renderAttached();
+      updateContext();
     } else if (d.researchRetry) send("researchRetry", { row: Number(d.researchRetry) });
     else if (d.researchCsv) send("researchCsv", { row: Number(d.researchCsv) });
     else if (d.researchOpen) send("openFile", { id: Number(d.researchOpen) });
@@ -1735,14 +1197,7 @@ export default function initialize({ transcript, dock, report, prompts, routineS
         submit();
       }
     }
-    else if (el.id === "history-chip") {
-      historyOn = !historyChipOn();
-      if (historyOn && !state.historyTold && !historyNote) {
-        historyNote = true;
-        send("historyTold");
-      }
-      renderHistoryChip();
-    } else if (d.act) send(d.act);
+    else if (d.act) send(d.act);
   });
 
   document.addEventListener("submit", (e) => {
@@ -1866,16 +1321,6 @@ export default function initialize({ transcript, dock, report, prompts, routineS
   });
 
   $("#input").addEventListener("input", fit);
-  $("#target-picker").addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (e.currentTarget.getAttribute("aria-expanded") === "true") closeMenu();
-    else targetTabMenu();
-  });
-  $("#target-picker").addEventListener("keydown", (e) => {
-    if (e.key !== "ArrowDown" || e.currentTarget.getAttribute("aria-expanded") === "true") return;
-    e.preventDefault();
-    targetTabMenu();
-  });
   $("#input").addEventListener("mousedown", voiceEdit);
   $("#input").addEventListener("scroll", () => {
     $("#ghost").scrollTop = $("#input").scrollTop;
@@ -1887,31 +1332,10 @@ export default function initialize({ transcript, dock, report, prompts, routineS
       submit(MAC ? e.metaKey : e.ctrlKey, e.altKey);
     }
   });
-  $("#send-more").addEventListener("click", (e) => {
-    e.stopPropagation();
-    if ($("#menu").hidden) sendMenu();
-    else closeMenu();
-  });
-  $("#takeover").addEventListener("click", () => send(state && state.paused ? "resume" : "takeOver"));
-  $("#model").addEventListener("click", (e) => {
-    e.stopPropagation();
-    if ($("#menu").hidden) modelMenu();
-    else closeMenu();
-  });
-  $("#chats").addEventListener("click", (e) => {
-    e.stopPropagation();
-    if ($("#menu").hidden) {
-      allChats = false;
-      chatsMenu();
-    } else closeMenu();
-  });
-  $("#new-chat").addEventListener("click", () => send("newTask"));
   // Esc stops the task the panel shows only while the panel has focus (the host's Esc otherwise
   // goes to the task in the active tab).
   window.addEventListener("focus", () => mode === "panel" && send("panelFocus", { on: true }));
   window.addEventListener("blur", () => mode === "panel" && send("panelFocus", { on: false }));
-  $("#close").addEventListener("click", () => send("close"));
-  $("#stop").addEventListener("click", () => send("stop"));
 
   // Enter answers yes to a question on screen, Esc no (or closes a menu). Esc also stops the
   // agent while it works (the host catches it everywhere else).
@@ -1982,17 +1406,16 @@ export default function initialize({ transcript, dock, report, prompts, routineS
     }
   });
 
-  $("#new-chat").innerHTML = I.plus;
-  $("#new-chat").title = "New task";
-  $("#new-chat").setAttribute("aria-label", "New task");
-  $("#close").innerHTML = I.x;
-  $("#close").title = `Close (${keyLabel("Ctrl+J")})`;
-  $("#chats").insertAdjacentHTML("beforeend", I.chev);
-  $("#send").innerHTML = I.up;
-  $("#send-more").innerHTML = I.chev;
-  $("#mic").innerHTML = I.mic;
+  function insertTrigger(trigger) {
+    const field = $("#input");
+    field.focus();
+    const prefix = /\S$/.test(field.value.slice(0, field.selectionStart)) ? " " : "";
+    field.setRangeText(prefix + trigger, field.selectionStart, field.selectionEnd, "end");
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  connectView({ icons: I, mac: MAC, toggle: toggleTranscript, send, closeSheet, closeRoutineForm, chooseSetup, menu: panelMenu, toggleHistory });
   renderVoice();
-  connectView({ icons: I, mac: MAC, toggle: toggleTranscript, send, closeSheet, closeRoutineForm, chooseSetup });
   send("ready");
   for (const [key, get] of Object.entries({
     state: () => state,
