@@ -48,7 +48,7 @@ export default function initialize(view, directions, dialog, connectView) {
     agent: '<svg viewBox="0 0 16 16"><path d="M2.75 4.75a2 2 0 0 1 2-2h6.5a2 2 0 0 1 2 2v4.5a2 2 0 0 1-2 2H7.5L4.5 13.5v-2.25a2 2 0 0 1-1.75-2z"/><path d="M5.75 7h.01M8 7h.01M10.25 7h.01" stroke-width="1.9"/></svg>',
     split: '<svg viewBox="0 0 16 16"><rect x="1.75" y="3" width="12.5" height="10" rx="2"/><path d="M8 3v10"/></svg>',
     action: '<svg viewBox="0 0 16 16"><path d="M2.75 8h10.5M9.75 4.5L13.25 8l-3.5 3.5"/></svg>',
-    star: '<svg viewBox="0 0 16 16"><path d="M8 2.25l1.7 3.6 3.9.5-2.9 2.7.75 3.9L8 11.05 4.55 12.95l.75-3.9-2.9-2.7 3.9-.5z"/></svg>',
+    bookmark: '<svg viewBox="0 0 16 16"><path d="M3.75 3.25a1 1 0 0 1 1-1h6.5a1 1 0 0 1 1 1v10.5L8 11l-4.25 2.75z"/></svg>',
     history: '<svg viewBox="0 0 16 16"><path d="M2.75 8a5.25 5.25 0 1 0 1.54-3.71M2.75 2.75V5.5H5.5M8 5.25V8l2 1.5"/></svg>',
   };
   const PLACEHOLDERS = { archive: "Search archived tabs", split: "Search tabs to split with" };
@@ -210,7 +210,7 @@ export default function initialize(view, directions, dialog, connectView) {
     hint: s.kind === "bookmark" ? "Bookmark" : ago(s.at),
     verb: "Open",
     favicon: s.favicon,
-    icon: s.kind === "bookmark" ? ICONS.star : ICONS.history,
+    icon: s.kind === "bookmark" ? ICONS.bookmark : ICONS.history,
   });
   const actionItem = (a, group) => ({
     kind: "action",

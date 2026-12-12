@@ -157,12 +157,12 @@ pub const ACTIONS: &[Action] = &[
     action(
         "move_tab",
         "Move tab",
-        "Move a tab to a position among its space's pinned or today tabs; pinned pins or unpins it on the way.",
+        "Move a tab to a position among its space's pinned or unpinned tabs. Set pinned to change its pin status.",
         &[TAB_REQ, req("to", Int, "0-based position."), opt("pinned", Bool, "Pin (true) or unpin (false).")],
         Undoable,
     ),
     action("pin_tab", "Pin tab", "Pin a tab: it keeps its page and stays until closed.", &[TAB], Undoable),
-    action("unpin_tab", "Unpin tab", "Unpin a tab, back among today's tabs.", &[TAB], Undoable),
+    action("unpin_tab", "Unpin tab", "Move a pinned tab back to the regular tab list.", &[TAB], Undoable),
     action("reset_pin", "Back to pinned page", "Take a pinned tab back to its own page.", &[TAB], Undoable),
     action("set_pin_here", "Pin this page", "Make the page a pinned tab is on its own page.", &[TAB], Undoable),
     action("reopen_closed_tab", "Reopen closed tab", "Reopen the tab closed most recently.", &[], Undoable)
@@ -203,7 +203,7 @@ pub const ACTIONS: &[Action] = &[
         .palette()
         .user_only(),
     // Archive and library
-    action("clear_today", "Archive today's tabs", "Archive the current space's today tabs (they can be restored).", &[], Undoable).palette(),
+    action("clear_today", "Archive unpinned tabs", "Archive the current space's unpinned tabs (they can be restored).", &[], Undoable).palette(),
     action("open_archive", "Archive", "Open the archive.", &[], Read).palette().user_only(),
     action("search_archive", "Search archive", "Search archived tabs.", &[req("query", Str, "Words to look for.")], Read),
     action("restore_archived", "Restore archived tab", "Reopen an archived tab by URL.", &[req("url", Str, "Its URL.")], Undoable),

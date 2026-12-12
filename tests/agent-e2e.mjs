@@ -173,37 +173,47 @@ async function waitFor(description, check, timeout = 10_000) {
   throw new Error("Timed out waiting for " + description);
 }
 
-async function connectPage(url) {
-  const target = await waitFor(url, async () => {
+// The two toolbars share a URL, as do the agent panel and its dock.
+async function connectPage(url, ready) {
+  const candidates = new Map();
+  return waitFor(url, async () => {
     const pages = await targets(cdpPort).catch(() => []);
-    return pages.find((page) => page.url.startsWith(url));
+    for (const target of pages.filter((page) => page.url.startsWith(url))) {
+      if (!candidates.has(target.id)) {
+        const connection = await Cdp.connect(target.webSocketDebuggerUrl);
+        connections.push(connection);
+        candidates.set(target.id, connection);
+      }
+      const connection = candidates.get(target.id);
+      if (!ready || await connection.eval(ready)) return connection;
+    }
+    return false;
   });
-  const connection = await Cdp.connect(target.webSocketDebuggerUrl);
-  connections.push(connection);
-  return connection;
 }
 
 try {
   chrome = await connectPage("https://browser.ui/chrome.html");
-  const toolbar = await connectPage("https://browser.ui/toolbar.html");
+  const visibleToggle = "document.querySelector('#agent-button')?.offsetWidth > 0";
+  const toolbar = await connectPage("https://browser.ui/toolbar.html", visibleToggle);
   const page = await connectPage(`http://127.0.0.1:${port}/page`);
   await waitFor("browser controls", async () =>
     await chrome.eval("typeof send === 'function'") && await toolbar.eval("typeof send === 'function'"));
   await waitFor("local page document", () => page.eval("document.querySelector('button') !== null"));
-  await toolbar.eval("send('toggleAgent'); true");
-  const agentViews = new Map();
-  const panel = await waitFor("native agent panel", async () => {
-    for (const target of (await targets(cdpPort)).filter((view) => view.url === "https://browser.ui/agent.html")) {
-      if (!agentViews.has(target.id)) {
-        const connection = await Cdp.connect(target.webSocketDebuggerUrl);
-        connections.push(connection);
-        agentViews.set(target.id, connection);
-      }
-      const connection = agentViews.get(target.id);
-      if (await connection.eval("typeof state !== 'undefined' && state?.mode === 'panel'")) return connection;
-    }
-    return false;
-  });
+  const initialWidth = await page.eval("innerWidth");
+  const initialToolbarWidth = await toolbar.eval("innerWidth");
+  const toggle = "document.querySelector('#agent-button').click(); true";
+  const toggleBounds = (view) => view.eval(`(() => {
+    const r = document.querySelector('#agent-button').getBoundingClientRect();
+    return [screenX + r.left, screenY + r.top, r.width, r.height];
+  })()`);
+  const closed = await toggleBounds(toolbar);
+  const checkToggle = async (view) => {
+    const actual = await toggleBounds(view);
+    // WebView2 rounds the two views' screen origins independently at fractional DPI.
+    assert.ok(actual.every((v, i) => Math.abs(v - closed[i]) <= 1), `Toggle moved from ${closed} to ${actual}`);
+  };
+  await toolbar.eval(toggle);
+  const panel = await connectPage("https://browser.ui/agent.html", "typeof state !== 'undefined' && state?.mode === 'panel'");
   const state = () => panel.eval("state");
   const send = (command, args = {}) => panel.eval(`send(${JSON.stringify(command)}, ${JSON.stringify(args)}); true`);
   const task = (snapshot) => snapshot.tasks.find((item) => item.id === snapshot.task.id);
@@ -212,6 +222,25 @@ try {
     return task(s)?.state === expected && s;
   });
   await waitFor("scripted Anthropic configuration", async () => (await state())?.provider?.id === "anthropic");
+
+  await waitFor("embedded sidebar", async () =>
+    await page.eval("innerWidth") < initialWidth && await panel.eval("document.querySelector('#win-close')?.offsetWidth > 0"));
+  await checkToggle(panel);
+  const openWidth = await page.eval("innerWidth");
+  const panelWidth = await panel.eval("innerWidth");
+  await panel.eval("document.querySelector('#agent-resize').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); true");
+  await waitFor("resize redistributes page space", async () =>
+    await page.eval("innerWidth") > openWidth && await panel.eval("innerWidth") < panelWidth);
+  await checkToggle(panel);
+  await panel.eval(toggle);
+  await waitFor("hide restores page width", async () => await page.eval("innerWidth") === initialWidth);
+  // The toolbar and the page receive their WebView2 resize events independently.
+  await waitFor("toolbar width and controls restored", async () =>
+    await toolbar.eval("innerWidth") === initialToolbarWidth && await toolbar.eval(visibleToggle));
+  await checkToggle(toolbar);
+  await toolbar.eval(toggle);
+  await waitFor("reopened sidebar", async () => await page.eval("innerWidth") < initialWidth);
+  console.log("ok   opening, resizing and hiding the agent resizes the page and keeps the toggle fixed");
 
   await send("send", { text: "Read paper order 47 and send its local confirmation." });
   await waitFor("first model request", () => requests.length === 1);

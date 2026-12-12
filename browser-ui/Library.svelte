@@ -18,7 +18,7 @@
   const recordNames = { bookmarks: "bookmark", history: "history entry", passwords: "password", downloads: "download record" };
   const pluralNames = { bookmarks: "bookmarks", history: "history entries", passwords: "passwords", downloads: "download records" };
   const emptyCopy = {
-    bookmarks: "No bookmarks yet. Use the star in the address bar to save a page.",
+    bookmarks: "No bookmarks yet. Use the bookmark button in the toolbar to save a page.",
     downloads: "New downloads will appear here.",
     history: "No browsing history yet.",
     passwords: "No passwords saved in this space. Check Unassigned for earlier imports.",

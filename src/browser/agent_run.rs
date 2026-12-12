@@ -1,6 +1,5 @@
 //! The agent in the browser: the conversation loop, the questions it asks the user, setup
-//! (a key, or Sign in with ChatGPT), and its two pages: the panel beside the page in the last
-//! card, and the dock, a small card over the page while it works with the panel closed.
+//! (a key, or Sign in with ChatGPT), and its two pages: the full-height right sidebar and the dock, a small card over the page while it works with the panel closed.
 //!
 //! The loop: the user's message goes out on a worker thread (`agent::worker`); the turn comes
 //! back as `WorkerEvent::Turn`; its tool calls run one at a time (`tools.rs`), some waiting on
@@ -241,8 +240,8 @@ pub(super) struct AgentUi {
     pub ready: [bool; 2],
     pub views: [Option<View>; 2],
     pub bounds: [Rect; 2],
-    /// The card pane the panel's webview is in.
-    pub pane: usize,
+    /// Preferred width, independent of temporary window constraints.
+    pub width_dip: i32,
     sent: [String; 2],
     dirty: bool,
     pub settings: Settings,
@@ -366,7 +365,7 @@ impl AgentUi {
             ready: [false; 2],
             views: [None, None],
             bounds: [Rect::default(); 2],
-            pane: 0,
+            width_dip: AGENT_PANEL_DIP,
             sent: [String::new(), String::new()],
             dirty: true,
             t: Task::new(1, Chat::new(chats::new_id(), provider, model)),
@@ -1139,28 +1138,14 @@ impl Browser {
         }
     }
 
-    /// The panel beside the page in the last card (moved there when a split shows), parked just
-    /// outside the card while closed so it keeps its picture; and the dock.
+    /// The native pane is positioned alongside the tab area by Browser::layout.
     pub(super) fn place_agent(&mut self) {
         if self.minimized {
             return;
         }
-        let pane = self.last_pane();
-        let r = self.pane_rects()[pane];
-        if let Some(view) = self.agent.views[0].clone() {
-            if self.agent.pane != pane && self.host.move_to_pane(&view, pane).is_ok() {
-                self.agent.pane = pane;
-                self.agent.bounds[0] = Rect::default();
-            }
-            let (pw, ph) = (r.width().max(0), r.height().max(0));
-            let top = self.toolbar_height().min(ph);
-            let w = self.agent_panel_width();
-            let b = if w > 0 {
-                Rect { left: pw - w, top, right: pw, bottom: ph }
-            } else {
-                let full = self.host.scale(AGENT_PANEL_DIP);
-                Rect { left: pw + 1, top, right: pw + 1 + full, bottom: ph }
-            };
+        if let Some(view) = &self.agent.views[0] {
+            let frame = self.agent_rect();
+            let b = Rect { left: 0, top: 0, right: frame.width(), bottom: frame.height() };
             if b != self.agent.bounds[0] {
                 view.set_bounds(b);
                 self.agent.bounds[0] = b;
@@ -1563,6 +1548,10 @@ impl Browser {
         state["vault"] = self.vault_json();
         // The Send menu's "Run with a separate sign-in" (16): only where profiles work.
         state["separateSignIn"] = json!(self.profile_support().profiles);
+        if mode == "panel" {
+            state["chromeColor"] = json!(crate::theme::css_color(self.chrome_color()));
+            state["maximized"] = json!(self.maximized);
+        }
         if mode == "panel" && !a.t.busy() && (!a.t.background || matches!(a.t.origin, Origin::Routine(_))) {
             state["tabGroups"] = json!(self.agent_target_groups());
         }
@@ -1602,6 +1591,21 @@ impl Browser {
             }
         }
         match msg["cmd"].as_str().unwrap_or_default() {
+            "window" if i == 0 => match msg["action"].as_str() {
+                Some("dragWindow") => self.window_action(super::WindowAction::Drag),
+                Some("minimize") => self.window_action(super::WindowAction::Minimize),
+                Some("maximize") => self.window_action(if self.maximized { super::WindowAction::Restore } else { super::WindowAction::Maximize }),
+                Some("close") => self.window_action(super::WindowAction::Close),
+                _ => {}
+            },
+            "agentWidth" if i == 0 => {
+                let width = msg["width"].as_i64().and_then(|w| i32::try_from(w).ok())
+                    .unwrap_or(AGENT_PANEL_DIP).clamp(super::AGENT_MIN_DIP, super::AGENT_MAX_DIP);
+                if width != self.agent.width_dip {
+                    self.agent.width_dip = width;
+                    self.layout();
+                }
+            }
             "outsideOn" | "outsideRemove" | "outsideAnswer" => self.outside_message(msg),
             "ready" => {
                 self.agent.ready[i] = true;

@@ -23,6 +23,7 @@ html, body {
 .icon-button:active:not(:disabled) { background: var(--pressed); }
 
 #sidebar {
+  container-type: inline-size;
   position: relative;
   width: var(--sidebar-width, 100%);
   height: 100%;
@@ -100,12 +101,10 @@ body.mac #space-selector[data-clipped] { visibility: hidden; }
   padding: 0 6px 0 10px;
   border-radius: var(--r);
   background: var(--raised);
-  box-shadow: inset 0 0 0 1px var(--line);
   color: var(--muted);
   text-align: left;
-  transition: box-shadow 120ms;
 }
-#search:hover { box-shadow: inset 0 0 0 1px var(--line-strong); }
+#search:hover { background: var(--field-hover); }
 #search svg { width: 15px; height: 15px; }
 #search .search-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #search kbd + kbd { margin-left: -4px; }
@@ -138,10 +137,10 @@ body.mac #space-selector[data-clipped] { visibility: hidden; }
   pointer-events: none;
   transition-property: none;
 }
-.space-preview[hidden], .space-preview .section-action[hidden] { display: none; }
+.space-preview[hidden], .pinned-label[hidden], .archive-unpinned[hidden] { display: none; }
 #list-fill { flex: 1; min-height: 24px; }
 
-/* The Agent group (spec 08): tabs background tasks opened, below today's. */
+/* The Agent group (spec 08): tabs background tasks opened, below the regular tabs. */
 .agent-tabs { display: flex; flex-direction: column; gap: 2px; }
 .agent-group.folded .agent-tabs { display: none; }
 .agent-toggle { display: inline-flex; align-items: center; gap: 4px; margin-left: -4px; color: inherit; font: inherit; text-align: left; }
@@ -208,28 +207,38 @@ body.mac #space-selector[data-clipped] { visibility: hidden; }
   font-size: var(--t-xs);
   font-weight: 500;
 }
+.pin-target { position: relative; flex: none; }
 .pinned-label { height: 24px; }
-.section-label { flex: 1; }
-.section-action {
-  height: 22px;
+.tab-actions { display: flex; justify-content: space-between; align-items: center; gap: 4px; }
+.tab-actions button {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  margin-bottom: -3px;
-  padding: 0 7px;
-  border-radius: var(--r-s);
+  gap: 6px;
+  height: 32px;
+  padding-inline: 6px;
+  border-radius: var(--r);
   color: var(--muted);
+  font-size: var(--t-s);
   font-weight: 500;
   white-space: nowrap;
   transition: background-color 120ms, color 120ms;
 }
-.section-action svg { width: 13px; height: 13px; }
-.section-action:hover { background: var(--hover); color: var(--text); }
-/* Only when there is something to archive. */
-#clear-today { display: none; }
-body.has-today #clear-today { display: inline-flex; }
+.tab-actions button:hover { background: var(--hover); color: var(--text); }
+.tab-actions button:active { background: var(--pressed); }
+.new-tab svg { stroke-width: 1.8; }
+.new-tab kbd { padding: 0; background: none; box-shadow: none; color: var(--faint); font-weight: 400; }
+.archive-unpinned svg { width: 14px; height: 14px; }
+@container (max-width: 223px) { .new-tab kbd { display: none; } }
+@container (max-width: 194px) { .archive-verb { display: none; } }
+@container (max-width: 145px) {
+  .tab-row.tab { padding-inline: 4px; gap: 2px; }
+  .tab :is(.tab-unsplit, .tab-more, .tab-close, .tab-pin, .tab-audio) { width: 21px; }
+  .archive-unpinned span { display: none; }
+  .tab-actions button { gap: 4px; padding-inline: 4px; }
+}
 
-/* While a today tab is dragged: where to drop it to pin it. Covers the label, so nothing moves. */
+/* With no pins, overlay New tab during a drag without reserving an empty header. */
+.pinned-label[hidden] + #drop-pin { height: 32px; bottom: auto; }
 #drop-pin {
   position: absolute;
   z-index: 1;
@@ -246,8 +255,8 @@ body.has-today #clear-today { display: inline-flex; }
   font-weight: 500;
 }
 #drop-pin svg { width: 14px; height: 14px; stroke-width: 2.3; }
-body.dragging-today #drop-pin { display: flex; animation: fade-in 120ms ease-out; }
-body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: var(--muted); background: var(--tab-active); color: var(--text); }
+body.dragging-unpinned #drop-pin { display: flex; animation: fade-in 120ms ease-out; }
+body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color: var(--muted); background: var(--tab-active); color: var(--text); }
 @keyframes fade-in { from { opacity: 0; } }
 
 .tab-row {
@@ -268,19 +277,12 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
 .tab-row:hover:not(.active) { background: var(--hover); }
 .tab-row:active:not(.active) { background: var(--pressed); }
 
-.new-tab { color: var(--muted); }
-[data-space-theme] .new-tab { background: var(--raised); }
-.new-tab:hover { color: var(--text); }
-.new-tab .tab-icon { display: grid; place-items: center; }
-.new-tab kbd { margin-right: 2px; background: none; box-shadow: none; color: var(--faint); font-weight: 400; }
-
-.tab.active { background: var(--tab-active); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
+.tab.active { background: var(--tab-active); color: var(--text); font-weight: 500; }
 .tab.active .tab-title { font-weight: 600; }
 .tab[data-colored]:not(.dragging) { background: color-mix(in srgb, var(--tab-color) 7%, var(--strip)); }
 .tab[data-colored]:hover:not(.active, .dragging) { background: color-mix(in srgb, var(--tab-color) 11%, var(--strip)); }
 .tab.active[data-colored]:not(.dragging) {
   background: color-mix(in srgb, var(--tab-color) 14%, var(--tab-active));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tab-color) 28%, var(--line));
 }
 [data-space-theme] .tab.active[data-colored]:not(.dragging) { background: var(--tab-active); }
 .tab.dragging {
@@ -428,7 +430,7 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
 .tab-more[aria-expanded="true"],
 .tab:hover:not(.unloaded) .tab-close,
 .tab.active .tab-close { display: grid; }
-/* Pin (today tabs) and separate a split show on hover. A new tab can't be pinned. */
+/* Pin (unpinned tabs) and separate a split show on hover. A new tab can't be pinned. */
 .tab:hover:not(.blank):not(.pinned):not(.agent) .tab-pin { display: grid; }
 .tab.in-split:hover .tab-unsplit { display: grid; }
 .tab-pin svg { stroke-width: 2.3; }
@@ -509,6 +511,7 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
   align-items: center;
   gap: 2px;
   margin-top: 8px;
+  font-size: var(--t-xs);
 }
 #archive {
   min-width: 0;
@@ -523,7 +526,9 @@ body.dragging-today.over-pinned #drop-pin { border-style: solid; border-color: v
   white-space: nowrap;
   transition: background-color 120ms, color 120ms;
 }
-#open-library { margin-left: auto; }
+#open-library { margin-left: auto; display: flex; gap: 7px; width: auto; padding: 0 7px; color: var(--muted); }
+@container (max-width: 190px) { #open-library span { display: none; } }
+@container (max-width: 145px) { #archive #archive-label, #search kbd { display: none; } }
 #archive:hover { background: var(--hover); color: var(--text); }
 /* As wide as "Archived", so the flash after auto-archiving moves nothing. */
 #archive-label { display: inline-flex; flex-direction: column; }

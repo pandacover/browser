@@ -2,10 +2,9 @@
 
 A lightweight browser for Windows and macOS: a small native Rust shell around the system's
 web engine, Microsoft Edge WebView2 on Windows and WebKit (Safari's engine) on macOS. Tabs live
-in a vertical sidebar written in HTML/CSS, and the page sits flush beside it, in a
-window with no standard title bar. A toolbar across the top of the page holds the sidebar
+in a vertical sidebar beside a rounded page in a window with no standard title bar. A toolbar across the top of the page holds the sidebar
 button, back, forward, reload, the omnibox (the page's address, with copy link inside it), the
-bookmark star beside it, Split, the **Agent** button and the window buttons.
+bookmark icon beside it, Split and the **Agent** button. Window controls stay in the upper right.
 The sidebar's title is the current space, a selector for switching spaces. (It has no product name yet; the UI deliberately shows none.)
 
 An **agent** is built in: ask it in the panel (Ctrl+J), from the command bar or on the new tab
@@ -14,7 +13,7 @@ spaces), asking first before anything risky. It runs on your own Anthropic or Op
 your ChatGPT plan. See [The agent](#the-agent).
 
 Arc-style tab handling: **spaces** (separate tabs and site sign-ins, each with a name and color),
-**pinned tabs** above a line and **today tabs** below it, today tabs left unseen for 12 hours
+**pinned tabs** above **New tab**, unpinned tabs left unseen for 12 hours
 **archived** automatically, **tab groups** within a space, **split view** (two tabs side by side),
 and **history and bookmarks** searched from the command bar.
 
@@ -104,14 +103,14 @@ cargo run
 | `src/win/files.rs`, `src/mac/files.rs` | Downloads in tabs, the Downloads folder, the folder picker, opening a file or showing it in its folder |
 | `src/mac/mod.rs` | macOS: the window (tao), WebKit webviews (wry), pane views, the menu bar and its shortcuts (muda), timers |
 | `build.rs`, `app.manifest` | Embeds the Windows app manifest (OS compatibility, DPI awareness, modern dialogs) |
-| `browser-ui/Sidebar.svelte`, `ui/chrome.css` | Sidebar: the space selector (its title), pinned and today tabs with their hover buttons, tab and space menus, space dots, archive button (its own webview, at `https://browser.ui/` on Windows and `browser://ui/` on macOS) |
-| `browser-ui/Toolbar.svelte`, `ui/toolbar.css` | The toolbar across the top of a page card: the sidebar button (first card), back, forward, reload, the omnibox with copy link, the bookmark star, Split, the Agent button and the window buttons (last card). One webview per card (two in split view), each showing the tab in its card |
+| `browser-ui/Sidebar.svelte`, `ui/chrome.css` | Sidebar: the space selector (its title), pinned and unpinned tabs with their hover buttons, tab and space menus, space dots, archive button (its own webview, at `https://browser.ui/` on Windows and `browser://ui/` on macOS) |
+| `browser-ui/Toolbar.svelte`, `ui/toolbar.css` | The toolbar across the top of a page card: the sidebar button (first card), back, forward, reload, the omnibox with copy link, the bookmark icon, Split and, when the agent is closed, the Agent and window buttons (last card). One webview per card (two in split view), each showing the tab in its card |
 | `browser-ui/CommandBar.svelte`, `ui/command.css` | Command bar (Ctrl+T / Ctrl+L): address or search, ask the agent, open tabs, actions, bookmarks and history; also the archive search |
 | `browser-ui/Settings.svelte`, `browser-ui/Library.svelte` | Built-in settings and library views, with Bits UI controls |
 | `ui/address.js` | Turns typed text into a URL or search |
 | `browser-ui/ComposerContents.svelte`, `ui/composer.js` | The composer's `/` (saved prompts) and `@` (mentions) menus and mention chips, shared by the agent panel, the command bar and the new tab page |
 | `browser-ui/NewTab.svelte` | New tab page: "Where to next?", one box to ask the agent or go to a site, and a few recent sites |
-| `browser-ui/Agent.svelte`, `ui/agent.css` | The agent: the panel beside the page, and the dock over the page while it works with the panel closed (one page, two modes) |
+| `browser-ui/Agent.svelte`, `browser-ui/AgentPanel.svelte`, `ui/agent.css` | Svelte views for the full-height agent sidebar and the compact dock shown over the page when the panel is closed |
 | `ui/agent-page.js` | Injected into web pages for the agent: reads the page, locates targets, types, scrolls, and draws the agent cursor, reading sweep, and edge glow |
 | `ui/page-entry.js` | Injected into web pages once they load: reports the selection and draws the selection pill and the quick-action card (closed shadow root) |
 | `ui/tokens.css`, `ui/fonts/` | Shared colors, type and spacing for every UI page; Inter (OFL), bundled |
@@ -139,8 +138,8 @@ cargo run
   Each card's toolbar sends `back, forward, reload, stop, openCommandBar, toggleBookmark, pickSplitTab, toggleAgent, pageItem` (plus
   `ready, toggleSidebar, minimize, maximize, close, dragWindow, reloadUi`), and gets
   `{type: "state", tab, bookmarked, inactive, color, sidebarButton, windowButtons, sidebar, maximized, split, agent, running, pageItem}`
-  for the tab in its card. The first card's toolbar has the sidebar button and the last one's
-  (the right card in split view) the window buttons. Its page commands act on that tab, which first becomes the active one (in
+  for the tab in its card. The first toolbar leaves space for the sidebar toggle. The last toolbar
+  hosts the Windows controls while the agent is closed. Each toolbar's page commands act on its tab, which first becomes the active one (in
   split view, the other side may be active), so Ctrl+L from either card edits that card's address.
   The command bar sends `present {height}`, `height`, `query {text, seq}` (answered with
   `{type: "suggestions", seq, items}`), `submit {url, newTab}`, `switchTab {id}`, `restore {url}`,
@@ -158,16 +157,14 @@ cargo run
   page below it, so the two never overlap. The second card's toolbar exists from the start and
   follows the split's right-hand tab even while the split isn't on screen, so it's drawn when a
   split shows.
-- **Window frame:** `WM_NCCALCSIZE` removes the title bar but keeps the native resize borders,
-  snapping, shadow and rounded corners. The sidebar's top row is the title bar,
-  and so is the empty space in each card's toolbar. The window buttons are drawn by the last
-  card's toolbar, at its right end.
-  The page card is a child window that sits flush against the sidebar and the window's edges
-  (`CARD_MARGIN_DIP` and `CARD_RADIUS_DIP` are 0). With the sidebar hidden, a 6 DIP strip along
-  the left edge stays the main window's, and touching it slides the sidebar out.
-- **Card corners:** the cards are square now. The code that rounds them is kept
-  (`rounded_corners` in `src/browser.rs`; small layered corner windows on Windows, the layer's
-  `cornerRadius` on macOS) and works again if `CARD_RADIUS_DIP` is raised.
+- **Window frame**. On Windows, `WM_NCCALCSIZE` preserves native resizing, snapping and shadows.
+  Drag the window from empty space in a toolbar or sidebar header. The minimize, restore and
+  close buttons move from the rightmost toolbar into the agent header when the sidebar opens.
+  macOS keeps its native window controls.
+- **Page layout**. Both sidebars occupy the full window height. The host reserves their widths
+  before dividing the remaining space between split tabs. Pages have a bottom gutter and an
+  8 DIP inset on sides without a sidebar. Click-through overlays round the four outer corners of
+  the page area below the toolbar. Both sides of a split meet the divider at square corners. Full screen removes the insets and corners.
 - **No flicker:**
   - The UI webviews never stop rendering. A hidden webview drops its picture and shows an empty
     frame when it comes back, so a hidden sidebar is just moved off the left edge, and in full
@@ -215,8 +212,8 @@ cargo run
 
 ### The agent
 
-- **Where:** the **Agent** button (Ctrl+J / ⌘J) opens the panel beside the page, in the last card,
-  under its toolbar. Ask it there, from the command bar (type anything that isn't an address
+- **Where:** the **Agent** button (Ctrl+J / ⌘J) opens a full-height sidebar on the right.
+  Drag its left edge to resize it, or double-click to restore the default width. Ask it there, from the command bar (type anything that isn't an address
   and pick "Ask the agent: …"), from the new tab page, or from a tab's right-click menu ("Ask the
   agent"), or from a page (below). With the panel closed, a small **dock** over the bottom of the page shows what it is
   doing, its questions, and a Stop button; it goes away a few seconds after the task ends.
@@ -226,6 +223,7 @@ cargo run
   the macOS Keychain, never into the profile's files or a web page. The panel shows only the
   last four characters. Settings (provider, model, effort, site permissions, connected servers)
   are in `agent.json` in the profile. The model and effort are picked under the message box.
+  The sliders button at the left of that row opens **Agent settings**.
 - **What it can do:** see your tabs and spaces; open, switch, close, pin, mute and move tabs;
   make, rename, recolor and delete spaces; split view; search history, bookmarks and the archive,
   and reopen archived tabs; go to addresses, back and forward; read a page (its text plus
@@ -279,7 +277,7 @@ cargo run
   It never types into password fields itself, and never touches the ChatGPT sign-in tab or the
   browser's own pages. Enter answers yes to a question, Esc no (Esc on "The agent needs you"
   stops it).
-- **Sign-ins the agent can use** (the model menu): logins you save for the agent (or import
+- **Sign-ins the agent can use** (**Agent settings**): logins you save for the agent (or import
   from the passwords file Edge or Chrome exports), with an optional authenticator setup key for
   6-digit codes, and cards. The agent fills them on that exact https site (`www.` too, not other
   subdomains or look-alikes) without ever seeing them; they stay in the system's credential
@@ -287,12 +285,12 @@ cargo run
   Windows Hello or Touch ID, and *Always* lapses after 30 days unused); a card asks every time.
   Read only and No access sites never get one. **Activity** lists every fill, refusal and no
   for 30 days. Existing sign-in assignments are preserved.
-- **Site permissions** (the model menu, or a tab's menu → Agent on this site): each site can be
+- **Site permissions** (**Agent settings**, or a tab's menu → Agent on this site): each site can be
   **Can act**, **Read only** or **No access** (never read, opened or acted on; its tabs' titles
   and paths aren't sent), or unset (ask). A site rule like `github.com` covers its subdomains;
   `http://…` or a port makes it exact. Three switches turn off history search, opening sites
   you didn't name, and clicking and typing anywhere.
-- **Tools and connections** (the model menu): MCP servers whose tools the agent can use next to
+- **Tools and connections** (**Agent settings**): MCP servers whose tools the agent can use next to
   the browser's own. A remote server is a URL (2026-07-28 or 2025 Streamable HTTP), signed in to
   in a sign-in tab (OAuth with PKCE) or with a pasted token; a local one is a command it starts
   (stdio), with environment values. Tokens and values go to the credential store. Each server
@@ -341,13 +339,13 @@ cargo run
   `@` mentions a tab, a space or a bookmark: the agent gets its id, not a guess, and still reads
   a mentioned page through `read_page`. **Recent history** under the box sends the titles and
   addresses of pages from the last 7 days that match the message, for one message (or always:
-  **Use recent history automatically** in the model menu). The same `/` and `@` work in the
+  **Use recent history automatically** in **Agent settings**). The same `/` and `@` work in the
   command bar and on the new tab page.
 - **Target tab:** create or assign a group from a sidebar tab's **Tab group** menu. In the Agent
   panel's **Tab** picker, select the tab for your message. The picker lists named groups and
   **No groups**. The selected tab can stay off screen as the agent works in it.
   Click a group name in the sidebar to collapse or expand its tabs. The count includes pinned
-  and today tabs. **Tab color** in a sidebar tab's menu sets its tint.
+  and unpinned tabs. **Tab color** in a sidebar tab's menu sets its tint.
 - **Routines** (the chat menu → **Routines**): a task the agent does on a schedule (once, every N
   minutes but at least 15, daily, weekdays, weekly) or when a page changes (checked in a hidden
   agent tab every 15 minutes or more, optionally only the part with some words), while the
@@ -377,12 +375,12 @@ cargo run
   the agent works, saying "stop" stops it; approvals still need a key or a click. Speech is
   turned into text on this computer (SAPI's desktop recognizer on Windows, the Speech
   framework with on-device recognition on macOS); the microphone is the app's, never a web
-  page's. The model menu turns on **Read answers aloud** and off **Send after speaking**
+  page's. **Agent settings** turns on **Read answers aloud** and off **Send after speaking**
   (`voice.json` in the profile).
-- **Research** (model menu) applies to the next message. Review the plan and estimate, then
+- **Research** (**Agent settings**) applies to the next message. Review the plan and estimate, then
   start the read-only research in the background. The answer includes a cited table or document
   and lists sources it couldn't read. Tables can be saved as CSV.
-- **Other apps** (off until turned on: model menu → **Let other apps use the browser…**): a
+- **Other apps** (off until turned on: **Agent settings** → **Let other apps use the browser…**): a
   coding agent or a script on this computer can use the browser, with the user's approval. Set
   one up with what the view shows, for example
   `claude mcp add browser -- "C:\path\to\browser.exe" --mcp` for Claude Code (Codex and
@@ -409,13 +407,14 @@ cargo run
   of tabs in the same space. Choose a tab to display it beside the tab that opened the picker.
   Drag the divider to resize the panes or double-click it to make them equal. Browser remembers
   the split size when it restores the session. **Unsplit** is enabled when the tab is already split.
-- **Pinned tabs** sit above the line. Drag a tab across the line, use the pin button that shows
+- **Pinned tabs** sit above **New tab**. The heading appears with the first pin. Drag a tab
+  across the **New tab** row, use the pin button that shows
   when you hover a tab, or its right-click menu, to pin or unpin it. Pinning keeps the page it's on as the tab's own: closing a pinned tab (Ctrl+W)
   only unloads it, back to that page, and if you wander off, a button on the tab (and the menu)
   takes you back. "Pin this page instead" makes the current page its own.
-- **Today tabs** sit below the line, newest at the top. Ones not on screen for 12 hours are
+- **Unpinned tabs** sit under **New tab** in a single list, newest at the top. Ones not on screen for 12 hours are
   archived (override with `BROWSER_ARCHIVE_SECS`), except tabs playing sound and the tab each
-  space shows. **Clear** (hover the line) archives them all now.
+  space shows. The **Archive** button beside **New tab** archives all unpinned tabs in the space.
 - The **archive** holds closed and archived tabs (the newest 500). The box button at the bottom of the
   sidebar searches it; Enter reopens one.
 
@@ -430,7 +429,7 @@ Use **Delete** to remove a bookmark, history entry, saved password, or download 
 at once, check individual rows or use **Select page**, then choose **Delete selected**.
 **Downloads → Open Downloads folder** opens the system folder where you can find files.
 
-Every new address a tab shows is a visit. Ctrl+D (or the star beside the omnibox) bookmarks the
+Every new address a tab shows is a visit. Ctrl+D (or the bookmark icon beside the omnibox) bookmarks the
 page. As you type, the command bar lists open tabs in this space, then bookmarks and history.
 Every word must appear in the title or address. Bookmarks, sites whose name starts with what you
 typed, and pages you visit often and recently rank higher. History keeps 90 days (at most 10,000 pages).
@@ -480,7 +479,7 @@ its own store for the app (`~/Library/WebKit`), which `BROWSER_USER_DATA` doesn'
 
 ### On macOS
 
-The same sidebar, spaces, pinned and today tabs, archive, split view, command bar, history,
+The same sidebar, spaces, pinned and unpinned tabs, archive, split view, command bar, history,
 bookmarks and session. What's different:
 
 - **Window:** the native traffic lights sit at the top left of the sidebar (the card toolbar's

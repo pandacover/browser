@@ -1,5 +1,5 @@
 //! Custom window frame. The window keeps its native resize borders, snapping, shadow and
-//! rounded corners, but has no title bar: the sidebar draws the window buttons, and the
+//! rounded corners, but has no title bar: the toolbar or agent sidebar draws the window buttons, and the
 //! page sits as a rounded card inside a thin margin.
 //!
 //! Also the child "panes" that hold webviews, the small windows that round the cards'
@@ -241,11 +241,12 @@ pub fn set_pane_color(pane: HWND, rgb: (u8, u8, u8)) {
         // +1 so that black isn't mistaken for "no color set".
         if GetWindowLongPtrW(pane, GWLP_USERDATA) != color + 1 {
             SetWindowLongPtrW(pane, GWLP_USERDATA, color + 1);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(pane), None, true);
         }
     }
 }
 
-extern "system" fn pane_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+pub(super) extern "system" fn pane_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_ERASEBKGND {
             let color = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -305,11 +306,11 @@ pub fn create_corner(parent: HWND) -> Result<HWND> {
 }
 
 /// Draw a corner window: `size` pixels square, `color` outside an arc of radius `size`.
-pub fn paint_corner(hwnd: HWND, size: i32, color: (u8, u8, u8)) {
+pub fn paint_corner(hwnd: HWND, size: i32, color: (u8, u8, u8), index: usize) {
     if size <= 0 {
         return;
     }
-    let alpha = corner_mask(size);
+    let alpha = corner_mask(size, index);
     paint_layered(hwnd, size, size, |pixels| {
         // Premultiplied BGRA.
         let (r, g, b) = color;
@@ -376,9 +377,11 @@ fn paint_layered(hwnd: HWND, width: i32, height: i32, fill: impl FnOnce(&mut [u3
 
 /// How much of each pixel (row by row, `size` square) lies outside the corner's arc, 0-255:
 /// the part the window's color covers. 4×4 samples per pixel smooth the edge.
-fn corner_mask(size: i32) -> Vec<u8> {
+fn corner_mask(size: i32, index: usize) -> Vec<u8> {
     const N: i32 = 4;
     let r = size as f32;
+    let center_x = if index & 1 == 0 { r } else { 0.0 };
+    let center_y = if index & 2 == 0 { r } else { 0.0 };
     let mut out = Vec::with_capacity((size * size) as usize);
     for y in 0..size {
         for x in 0..size {
@@ -386,8 +389,8 @@ fn corner_mask(size: i32) -> Vec<u8> {
             let mut outside = 0;
             for sy in 0..N {
                 for sx in 0..N {
-                    let px = x as f32 + (sx as f32 + 0.5) / N as f32 - r;
-                    let py = y as f32 + (sy as f32 + 0.5) / N as f32 - r;
+                    let px = x as f32 + (sx as f32 + 0.5) / N as f32 - center_x;
+                    let py = y as f32 + (sy as f32 + 0.5) / N as f32 - center_y;
                     if px * px + py * py > r * r {
                         outside += 1;
                     }
@@ -586,14 +589,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn corner_mask_covers_the_outside_of_the_top_left_arc() {
+    fn corner_mask_covers_the_outside_of_each_arc() {
         let size = 8;
-        let mask = corner_mask(size);
+        let mask = corner_mask(size, 0);
         let at = |x, y| mask[(y * size + x) as usize];
         assert_eq!(at(0, 0), 255);
         assert_eq!(at(7, 0), 0);
         assert_eq!(at(0, 7), 0);
         assert_eq!(at(7, 7), 0);
         assert!((1..255).contains(&at(2, 1)));
+        for index in 0..4 {
+            let corner = corner_mask(size, index);
+            for y in 0..size {
+                for x in 0..size {
+                    let expected = at(if index & 1 == 0 { x } else { 7 - x }, if index & 2 == 0 { y } else { 7 - y });
+                    assert_eq!(corner[(y * size + x) as usize], expected);
+                }
+            }
+        }
     }
 }

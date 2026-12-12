@@ -1,5 +1,7 @@
 <script lang="ts">
   import { Progress, Toggle } from "bits-ui";
+  import Bookmark from "@lucide/svelte/icons/bookmark";
+  import WindowControls from "./WindowControls.svelte";
   import Info from "@lucide/svelte/icons/info";
   import LockKeyhole from "@lucide/svelte/icons/lock-keyhole";
   import Search from "@lucide/svelte/icons/search";
@@ -109,8 +111,7 @@
 
 <svelte:window onkeydown={reloadUi} oncontextmenu={(event) => event.preventDefault()} />
 
-<!-- One per page card, across its top (30 px). Empty space in it moves the window.
-     The last card's toolbar also spans the agent panel, so the Agent button never moves. -->
+<!-- The agent sidebar takes over the window controls when open. -->
 <!-- svelte-ignore a11y_no_static_element_interactions (Empty space is the native drag region.) -->
 <header id="toolbar" onmousedown={windowDrag}
   style:--toolbar-start-inset={Number.isFinite(model.sidebarInset) ? model.sidebarInset + "px" : undefined}>
@@ -158,7 +159,7 @@
     <Toggle.Root id="bookmark" class={"tb" + (model.bookmarked ? " on" : "")} pressed={!!model.bookmarked}
       title={keys(model.bookmarked ? "Remove bookmark (Ctrl+D)" : "Bookmark this page (Ctrl+D)")}
       aria-label="Bookmark" disabled={!url} onPressedChange={() => send("toggleBookmark")}>
-      <svg viewBox="0 0 16 16"><path d="M8 2.25l1.7 3.6 3.9.5-2.9 2.7.75 3.9L8 11.05 4.55 12.95l.75-3.9-2.9-2.7 3.9-.5z"/></svg>
+      <Bookmark />
     </Toggle.Root>
     <button id="split" class="tb" class:on={!!(model.split || model.splitMenu)} title="Choose where to split"
       aria-label="Split view" aria-haspopup="menu" aria-expanded={!!model.splitMenu}
@@ -167,27 +168,8 @@
     </button>
 
     <!-- Only in the last card's toolbar. -->
-    <span id="agent-sep" class="sep"></span>
-    <Toggle.Root id="agent-button" class="tb" data-agent={agent} title={keys(agentTitles[agent])} aria-label="Agent"
-      {...{ "aria-description": agent === "busy" ? "Working" : agent === "attn" ? "Needs you" : "" }}
-      pressed={agent === "open"} onPressedChange={() => send("toggleAgent")}>
-      <svg viewBox="0 0 16 16"><path d="M2.75 4.75a2 2 0 0 1 2-2h6.5a2 2 0 0 1 2 2v4.5a2 2 0 0 1-2 2H7.5L4.5 13.5v-2.25a2 2 0 0 1-1.75-2z"/><path d="M5.75 7h.01M8 7h.01M10.25 7h.01" stroke-width="1.9"/></svg>
-      <span class="pulse" aria-hidden="true"></span>
-    </Toggle.Root>
-
-    <!-- Only in the last card's toolbar (macOS has its own traffic lights instead). -->
-    <div id="window-controls">
-      <button id="win-min" class="tb" title="Minimize" aria-label="Minimize" onclick={() => send("minimize")}>
-        <svg viewBox="0 0 16 16"><path d="M3.5 8h9"/></svg>
-      </button>
-      <button id="win-max" class="tb" title={model.maximized ? "Restore" : "Maximize"} aria-label="Maximize" onclick={() => send("maximize")}>
-        <svg class="max-icon" viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9" rx="1.75"/></svg>
-        <svg class="restore-icon" viewBox="0 0 16 16"><rect x="3.25" y="5.25" width="7.5" height="7.5" rx="1.5"/><path d="M5.75 3.25h5.5a1.5 1.5 0 0 1 1.5 1.5v5.5"/></svg>
-      </button>
-      <button id="win-close" class="tb" title="Close" aria-label="Close" onclick={() => send("close")}>
-        <svg viewBox="0 0 16 16"><path d="M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5"/></svg>
-      </button>
-    </div>
+    <WindowControls {agent} title={keys(agentTitles[agent])} toggleAgent={() => send("toggleAgent")}
+      maximized={model.maximized} action={send} />
   </div>
 
   <!-- The agent is working in this card's tab: a thin gradient line runs along the bottom edge. -->

@@ -243,7 +243,7 @@ await check("a pinned tab sits above the line, and closing it only unloads it", 
     return t.id === id && t.pinned;
   });
   const order = await ui.eval("[...document.querySelector('#tabs').children].map(e => e.dataset.id || e.id)");
-  if (order[0] !== String(id) || order[1] !== "today") throw new Error(JSON.stringify(order));
+  if (order[0] !== String(id) || order[1] !== "tab-actions") throw new Error(JSON.stringify(order));
   await ui.eval(`send('activate', {id: ${id}}); send('closeTab', {id: ${id}}); true`);
   await waitFor("unloaded, still listed", async () => {
     const t = (await state()).tabs.find((t) => t.id === id);
@@ -258,11 +258,11 @@ await check("a pinned tab sits above the line, and closing it only unloads it", 
   await waitFor("unpinned", async () => !(await state()).tabs.some((t) => t.pinned));
 });
 
-await check("the toolbar's star bookmarks the page and shows it", async () => {
+await check("the toolbar's bookmark button saves the page and shows it", async () => {
   if ((await toolbarState()).bookmarked) throw new Error("already bookmarked");
   await toolbar.eval("document.querySelector('#bookmark').click(); true");
   await waitFor("bookmarked", async () => (await toolbarState()).bookmarked);
-  if (!(await toolbar.eval("document.querySelector('#bookmark').classList.contains('on')"))) throw new Error("star not shown");
+  if (!(await toolbar.eval("document.querySelector('#bookmark').classList.contains('on')"))) throw new Error("bookmark not shown");
   await toolbar.eval("document.querySelector('#bookmark').click(); true");
   await waitFor("not bookmarked", async () => !(await toolbarState()).bookmarked);
 });

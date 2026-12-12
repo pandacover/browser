@@ -26,7 +26,7 @@ pub const STOP_COOLDOWN: Duration = Duration::from_secs(60);
 /// Apps waiting for the user's answer at once; more are turned away.
 pub const MAX_ASKING: usize = 3;
 
-pub const OFF: &str = "Other apps can't use this browser right now. The user can turn it on in the browser's agent panel: model menu, Let other apps use the browser.";
+pub const OFF: &str = "Other apps can't use this browser right now. In the agent panel, open Agent settings and select Let other apps use the browser.";
 pub const DENIED: &str = "The user didn't allow this app to use the browser.";
 pub const BUSY_ASKING: &str = "Other apps are waiting for the user's answer. Try again in a moment.";
 pub const NOT_READY: &str = "The user hasn't allowed this app to use the browser yet.";

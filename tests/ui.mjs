@@ -137,7 +137,7 @@ const tabs = [
 const actions = [
   { name: "askAboutPage", label: "Ask the agent about this page", keys: ["Ctrl", "J"] },
   { name: "splitWithLast", label: "Split with Example Org", detail: "the tab you used last", keys: ["Ctrl", "\\"] },
-  { name: "archiveToday", label: "Archive today's 3 tabs", detail: "you can still search them in Archive" },
+  { name: "archiveToday", label: "Archive 3 unpinned tabs", detail: "you can still search them in Archive" },
   { name: "space:2", label: "Switch to the Work space", keys: ["Alt", "2"] },
 ];
 
@@ -586,9 +586,9 @@ await check("sidebar resizing uses the latest pointer position and stops when ca
   eq(widths, [290, 330, 340]);
 });
 
-await check("pinned tabs sit above the today line, today tabs below", async () => {
+await check("pinned tabs sit above New tab, unpinned tabs below", async () => {
   await deliver(ui, baseState);
-  eq(await order(), ["1", "2", "today", "3", "4", "5"]);
+  eq(await order(), ["1", "2", "tab-actions", "3", "4", "5"]);
 });
 
 await check("sidebar metadata updates one existing row and its menu data", async () => {
@@ -629,7 +629,7 @@ await check("sidebar: group headings, creation, assignment, rename and ungroup",
   };
   await deliver(ui, grouped);
   eq(await ui.evaluate(() => [...document.querySelector("#tabs").children].map((el) => el.dataset.tabGroup || el.dataset.id || el.id)),
-    ["2", "Review", "1", "today", "3", "5", "Review", "4", "Later"]);
+    ["2", "Review", "1", "tab-actions", "3", "5", "Review", "4", "Later"]);
   eq(await ui.locator(".tab-group-count").allTextContents(), ["2", "2", "0"]);
   await ui.click('.tab[data-id="4"]', { button: "right" });
   await clickMenu("Tab group");
@@ -651,10 +651,10 @@ await check("sidebar: group headings, creation, assignment, rename and ungroup",
   await clickMenu("Ungroup tabs");
   eq(await lastSent(ui, "deleteTabGroup"), { cmd: "deleteTabGroup", space: 1, group: "Later" });
   await deliver(ui, baseState);
-  eq(await order(), ["1", "2", "today", "3", "4", "5"]);
+  eq(await order(), ["1", "2", "tab-actions", "3", "4", "5"]);
 });
 
-await check("sidebar: collapse a group across Pinned and Today, then expand it", async () => {
+await check("sidebar: collapse a group across pinned and unpinned tabs, then expand it", async () => {
   const grouped = {
     ...baseState, active: 4, tabGroups: ["Review"],
     tabs: baseState.tabs.map((t) => t.id === 1 || t.id === 4 ? { ...t, group: "Review" } : t),
@@ -720,17 +720,42 @@ await check("tab classes: unloaded, away from pin, split partner, active", async
   if (!c4.includes("split-partner") || c4.includes("active")) throw new Error("tab 4: " + c4);
 });
 
-await check("sections: Pinned, Today with Archive N (only with today tabs), New tab", async () => {
+await check("sidebar: only nonempty pins have a heading, with Archive beside New tab", async () => {
   await addShown(ui);
   // (The Agent group's header shows only with agent tabs.)
-  eq(await ui.evaluate(() => [...document.querySelectorAll(".section-label")].filter((e) => __shown(e)).map((e) => e.textContent)), ["Pinned", "Today"]);
-  eq(await ui.evaluate(() => [__shown(document.querySelector("#clear-today")), document.querySelector("#clear-today").innerText.trim()]), [true, "Archive 3"]);
+  eq(await ui.evaluate(() => [...document.querySelectorAll(".section-label")].filter((e) => __shown(e)).map((e) => e.textContent)), ["Pinned"]);
+  eq(await ui.evaluate(() => [__shown(document.querySelector("#archive-unpinned")), document.querySelector("#archive-unpinned").innerText.trim()]), [true, "Archive 3"]);
   eq(await ui.evaluate(() => document.querySelector("#new-tab").innerText.replace(/\s+/g, " ").trim()), "New tab Ctrl T");
   await deliver(ui, { ...baseState, active: 1, tabs: [tab(1, { pinned: true })] });
-  eq(await ui.evaluate(() => __shown(document.querySelector("#clear-today"))), false, "nothing to archive");
+  eq(await ui.evaluate(() => __shown(document.querySelector("#archive-unpinned"))), false, "nothing to archive");
+  for (const tabs of [[], [tab(3), tab(4)]]) {
+    await deliver(ui, { ...baseState, tabs, active: tabs[0]?.id });
+    eq(await ui.locator("#pinned-label").isVisible(), false);
+    eq(await ui.locator("#tab-list .section-label:visible").count(), 0);
+    eq((await rect(ui, "#new-tab")).top, (await rect(ui, "#tab-list")).top);
+    eq(await ui.locator("#archive-unpinned").isVisible(), !!tabs.length);
+  }
+  eq((await rect(ui, "#new-tab")).right <= (await rect(ui, "#archive-unpinned")).left, true);
   await deliver(ui, baseState);
-  await ui.click("#clear-today");
+  await ui.click("#archive-unpinned");
   eq((await sent(ui)).pop(), { cmd: "clearToday" });
+});
+
+await check("New tab and Archive hug opposite ends of the row at every sidebar width", async () => {
+  const page = await newPage("chrome.html", 420, 640);
+  await deliver(page, baseState);
+  for (const width of [420, 256, 200, 144]) {
+    await page.setViewportSize({ width, height: 640 });
+    const actions = await rect(page, "#tab-actions");
+    const add = await rect(page, "#new-tab");
+    const archive = await rect(page, "#archive-unpinned");
+    eq([add.left, archive.right, add.top], [actions.left, actions.right, archive.top]);
+    eq(add.right < archive.left, true);
+    eq(add.width < 140, true);
+  }
+  await page.click("#new-tab");
+  eq(await lastSent(page, "newTab"), { cmd: "newTab" });
+  await page.close();
 });
 
 await check("the space name and tint appear in the sidebar", async () => {
@@ -741,7 +766,8 @@ await check("the space name and tint appear in the sidebar", async () => {
   eq(await ui.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(223, 226, 248)");
   eq(await ui.locator("#space-selector").evaluate((el) => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
   eq(await ui.locator("#search").evaluate((el) => getComputedStyle(el).backgroundColor), surfaceColor);
-  await ui.waitForFunction((color) => getComputedStyle(document.querySelector("#new-tab")).backgroundColor === color, surfaceColor);
+  await ui.mouse.move(0, 0);
+  await ui.waitForFunction(() => getComputedStyle(document.querySelector("#new-tab")).backgroundColor === "rgba(0, 0, 0, 0)");
   await ui.waitForFunction(() => {
     const active = document.querySelector(".tab.active");
     const canvas = document.createElement("canvas").getContext("2d");
@@ -756,6 +782,10 @@ await check("the space name and tint appear in the sidebar", async () => {
   await deliver(ui, baseState);
   eq(await ui.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--space").trim()), "#b9c3f1");
   eq(await ui.locator("#footer button").count(), 2, "Archive and Library share the footer");
+  eq(await ui.locator("#footer").evaluate((footer) => {
+    const style = getComputedStyle(footer);
+    return [style.borderTopWidth, style.boxShadow];
+  }), ["0px", "none"], "spacing separates the tabs from the footer");
   await ui.click("#space-selector");
   await clickMenu("Work");
   eq((await lastSent(ui, "switchSpace")).space, 2);
@@ -786,6 +816,7 @@ await check("sidebar swipes track their distance, reveal the next space, and sto
     eq(await wheel([28, 0], [16, 0], [-12, 0]), [-28, -44, -32], "the carousel follows cumulative distance in either direction");
     eq(await page.locator("#space-preview .tab.active .tab-title").textContent(), "Work inbox");
     eq(await page.locator("#space-preview").getAttribute("inert"), "");
+    eq(await page.locator("#space-preview .pinned-label").isVisible(), false);
     await waitForSwipeEnd();
     eq(await switches(), [], "short swipes return to the same space");
     await wheel([110, 0]);
@@ -797,6 +828,7 @@ await check("sidebar swipes track their distance, reveal the next space, and sto
     await page.waitForFunction(() => !wheelLocked && !spaceSwipe);
     eq(await switches(), [2]);
     eq(await wheel([-128, 0]), [128]);
+    eq(await page.locator("#space-preview .pinned-label").isVisible(), true);
     await page.waitForFunction(() => spaceSwipe?.waiting);
     eq(await switches(), [2, 1]);
     await deliver(page, homeState);
@@ -1209,9 +1241,9 @@ await check("the agent's tab: a taller row with its step, a gradient ring; needs
   eq((await row()).cls, [], "agent gone");
 });
 
-await check("dragging a today tab above the line pins it, showing Drop to pin on the way", async () => {
+await check("dragging an unpinned tab above New tab pins it, showing Drop to pin on the way", async () => {
   await deliver(ui, { ...baseState, tabs: [tab(1, { pinned: true }), tab(3), tab(5)], splitShown: false });
-  eq(await order(), ["1", "today", "3", "5"]);
+  eq(await order(), ["1", "tab-actions", "3", "5"]);
   const r = await ui.evaluate(() => [...document.querySelectorAll(".tab")].map((e) => { const b = e.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; }));
   const [x, y] = r[2]; // tab 5
   eq(await ui.evaluate(() => __shown(document.querySelector("#drop-pin"))), false, "hidden before the drag");
@@ -1227,7 +1259,21 @@ await check("dragging a today tab above the line pins it, showing Drop to pin on
   eq(await ui.evaluate(() => __shown(document.querySelector("#drop-pin"))), false, "hidden after");
 });
 
-await check("dragging within today keeps it unpinned (the e2e drag), also past an agent row", async () => {
+await check("dragging the first pin onto New tab needs no empty Pinned heading", async () => {
+  await deliver(ui, { ...baseState, tabs: [tab(3), tab(5)], active: 3, splitShown: false });
+  const row = await rect(ui, '.tab[data-id="3"]');
+  const actions = await rect(ui, "#tab-actions");
+  await ui.mouse.move(row.left + 50, row.top + 18);
+  await ui.mouse.down();
+  await ui.mouse.move(row.left + 50, actions.top + 4, { steps: 12 });
+  eq(await ui.locator("#drop-pin").isVisible(), true);
+  eq(await ui.locator("#pinned-label").isVisible(), false);
+  await ui.mouse.up();
+  eq(await lastSent(ui, "moveTab"), { cmd: "moveTab", id: 3, to: 0, pinned: true });
+  eq(await ui.locator("#drop-pin").isVisible(), false);
+});
+
+await check("dragging past an agent row keeps regular tabs unpinned", async () => {
   await deliver(ui, { ...baseState, tabs: [tab(3), tab(4, { agent: { state: "run", step: "reading" } }), tab(5)], splitShown: false, active: 3 });
   const r = await ui.evaluate(() => [...document.querySelectorAll(".tab")].map((e) => { const b = e.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; }));
   const [x, y] = r[2];
@@ -1258,19 +1304,19 @@ await check("new space: the top selector creates it and opens the name field", a
 });
 
 
-await check("the Agent group: tabs background tasks opened, below today's, with its count, folding per space", async () => {
+await check("the Agent group: tabs background tasks opened, below regular tabs, with its count, folding per space", async () => {
   const agentTabs = [tab(41, { task: 7, muted: true, agent: { state: "run", step: "Opening mail.google.com" } }), tab(42, { task: 7, muted: true })];
   const withAgent = (over = {}) => ({ ...baseState, agent: { tabs: agentTabs, working: 1, canMute: true }, ...over });
   await deliver(ui, baseState);
   eq(await ui.evaluate(() => document.querySelector("#agent-group").hidden), true, "no group without agent tabs");
   await deliver(ui, withAgent());
   eq(await ui.evaluate(() => document.querySelector("#agent-group").hidden), false);
-  eq(await order(), ["1", "2", "today", "3", "4", "5"], "today's list is unchanged");
+  eq(await order(), ["1", "2", "tab-actions", "3", "4", "5"], "the regular tab list is unchanged");
   eq(await ui.evaluate(() => [...document.querySelectorAll("#agent-tabs .tab")].map((e) => e.dataset.id)), ["41", "42"]);
   eq(await ui.evaluate(() => document.querySelector("#agent-label").textContent), "Agent · 1 working");
   eq(await ui.evaluate(() => document.querySelector('.tab[data-id="41"] .tab-sub-text').textContent), "Agent · Opening mail.google.com");
   eq(await ui.evaluate(() => document.querySelector('.tab[data-id="41"]').classList.contains("muted")), true);
-  // The group sits below today's tabs.
+  // The group sits below the regular tabs.
   const last = await rect(ui, '.tab[data-id="5"]'), group = await rect(ui, "#agent-group");
   if (!(group.top >= last.bottom)) throw new Error(JSON.stringify([last, group]));
   // The header says what these tabs are; a Mac can't mute them, and says so.
@@ -1288,9 +1334,9 @@ await check("the Agent group: tabs background tasks opened, below today's, with 
   eq(await ui.evaluate(() => document.querySelector("#agent-group").classList.contains("folded")), true, "still folded here");
   await ui.click("#agent-toggle");
   eq(await ui.evaluate(() => document.querySelector("#agent-group").classList.contains("folded")), false);
-  // Kept: the tab moves to today's tabs (the host sends it there, without a task).
+  // Kept: the tab moves to the regular tabs (the host sends it there, without a task).
   await deliver(ui, { ...withAgent(), tabs: [...baseState.tabs, tab(42)], agent: { tabs: [agentTabs[0]], working: 1 } });
-  eq(await order(), ["1", "2", "today", "3", "4", "5", "42"]);
+  eq(await order(), ["1", "2", "tab-actions", "3", "4", "5", "42"]);
   eq(await ui.evaluate(() => document.querySelector('.tab[data-id="42"]').classList.contains("agent-tab")), false);
   await deliver(ui, baseState);
   eq(await ui.evaluate(() => [document.querySelector("#agent-group").hidden, document.querySelectorAll(".tab[data-id='41']").length]), [true, 0], "the group goes when empty");
@@ -1747,7 +1793,7 @@ await check("interface font size changes text while the compact toolbar stays fi
   await deliver(bar1, toolbarState);
 });
 
-await check("toolbar shows its tab: site and muted path, history buttons, bookmark star", async () => {
+await check("toolbar shows its tab: site and muted path, history buttons, bookmark icon", async () => {
   await deliver(bar1, toolbarState);
   eq(await bar1.evaluate(() => [document.querySelector("#address-host").textContent, document.querySelector("#address-path").textContent]), ["example.com", "/path?q=1"]);
   eq(await bar1.evaluate(() => getComputedStyle(document.querySelector("#address-host")).color !== getComputedStyle(document.querySelector("#address-path")).color), true, "path muted");
@@ -1772,21 +1818,21 @@ await check("toolbar displays the address without existing profile metadata", as
 
 await check("toolbar layout: centered compact omnibox with navigation and icon actions", async () => {
   await bar1.mouse.move(0, 0);
-  const [back, fwd, reload, omni, copy, star, split, agent, min, max, close] = await Promise.all(
+  const [back, fwd, reload, omni, copy, bookmark, split, agent, min, max, close] = await Promise.all(
     ["#back", "#forward", "#reload", "#omnibox", "#copy-link", "#bookmark", "#split", "#agent-button",
       "#win-min", "#win-max", "#win-close"].map((s) => rect(bar1, s)));
-  for (const b of [back, fwd, reload, star, split, agent]) eq([b.width, b.height], [32, 26], "icon buttons keep their width");
+  for (const b of [back, fwd, reload, bookmark, split, agent]) eq([b.width, b.height], [32, 26], "icon buttons keep their width");
   eq([omni.width, (omni.left + omni.right) / 2], [224, 500]);
   eq(await bar1.locator("#address").evaluate((el) => [getComputedStyle(el).backgroundColor, getComputedStyle(el).borderTopWidth]), ["rgba(0, 0, 0, 0)", "0px"]);
   if (!(back.right <= fwd.left && fwd.right <= reload.left && reload.right <= omni.left)) throw new Error("nav buttons out of order");
   if (!(copy.left >= omni.left && copy.right <= omni.right && copy.top >= omni.top && copy.bottom <= omni.bottom)) {
     throw new Error(`copy link not inside the omnibox: ${JSON.stringify([copy, omni])}`);
   }
-  if (!(omni.right <= star.left && star.right <= split.left && split.right < agent.left && agent.right < min.left && min.right <= max.left && max.right <= close.left)) {
-    throw new Error(`order: ${JSON.stringify([star, split, agent, min, max, close])}`);
+  if (!(omni.right <= bookmark.left && bookmark.right <= split.left && split.right < agent.left && agent.right < min.left && min.right <= max.left && max.right <= close.left)) {
+    throw new Error(`order: ${JSON.stringify([bookmark, split, agent, min, max, close])}`);
   }
-  eq(close.right, 990, "close at the right edge");
-  for (const b of [back, omni, star, split, agent, close]) eq(b.top >= 0 && b.bottom <= 40, true, "inside toolbar");
+  eq(close.right, 1000, "close at the right edge");
+  for (const b of [back, omni, bookmark, split, agent, close]) eq(b.top >= 0 && b.bottom <= 40, true, "inside toolbar");
   eq(await bar1.evaluate(() => [document.querySelector("#split").innerText.trim(), document.querySelector("#agent-button").innerText.trim()]), ["", ""]);
   await bar1.setViewportSize({ width: 1200, height: 40 });
   const wider = await rect(bar1, "#omnibox");
@@ -1833,7 +1879,7 @@ await check("toolbar Agent button: off, open, busy (pulsing dot), needs you (gra
   if (!/gradient/.test(states.attn.image)) throw new Error("needs-you has no gradient border: " + states.attn.image);
   // Not on every card: only the last one has it.
   await deliver(bar1, { ...toolbarState, agentButton: false });
-  eq(await bar1.evaluate(() => [getComputedStyle(document.querySelector("#agent-button")).display, getComputedStyle(document.querySelector("#agent-sep")).display]), ["none", "none"]);
+  eq(await bar1.locator("#agent-button").isVisible(), false);
   // An older host without the fields.
   const { agentButton, agent, running, ...old } = toolbarState;
   await deliver(bar1, old);
@@ -1875,7 +1921,7 @@ await check("toolbar: loading turns reload into stop", async () => {
   eq((await sent(bar1)).pop().cmd, "stop");
 });
 
-await check("toolbar: a new tab page shows the placeholder, no star or copy link", async () => {
+await check("toolbar: a new tab page shows the placeholder, no bookmark or copy link", async () => {
   await deliver(bar1, { ...toolbarState, bookmarked: false, tab: { url: "", loading: true, canBack: false, canForward: false, newTab: true } });
   eq(await bar1.evaluate(() => document.querySelector("#address-text").textContent), "");
   eq(await bar1.evaluate(() => getComputedStyle(document.querySelector("#address-text"), "::before").content), '"Search or enter address"');
@@ -1945,7 +1991,7 @@ await check("compact toolbars keep visible controls within each card and a usabl
     await deliver(narrow, { ...toolbarState, sidebarButton: false, split: true });
     await narrow.getByRole("button", { name: "Split view", exact: true }).click();
     eq(await lastSent(narrow, "pickSplitTab"), { cmd: "pickSplitTab", fromRight: Math.round(200 - (await rect(narrow, "#split")).right) });
-    await narrow.getByRole("button", { name: "Close", exact: true }).click();
+    await narrow.getByRole("button", { name: "Close window", exact: true }).click();
     eq(await lastSent(narrow, "close"), { cmd: "close" });
     await deliver(narrow, { ...toolbarState, sidebarButton: false, tab: { ...toolbarState.tab, error: "Could not open page" } });
     await narrow.getByRole("button", { name: "Retry", exact: true }).click();
@@ -1965,8 +2011,8 @@ await check("toolbar page button (spec 22): only on pages with an item; names it
   await deliver(bar1, { ...toolbarState, pageItem: { label: "Handle this email" } });
   const named = await look();
   eq([named.display, named.text, named.label, named.icon], ["flex", "Handle this email", "Handle this email", true]);
-  const [omni, item, star] = [await rect(bar1, "#omnibox"), await rect(bar1, "#page-item"), await rect(bar1, "#bookmark")];
-  if (!(omni.right <= item.left && item.right <= star.left)) throw new Error("not beside the address");
+  const [omni, item, bookmark] = [await rect(bar1, "#omnibox"), await rect(bar1, "#page-item"), await rect(bar1, "#bookmark")];
+  if (!(omni.right <= item.left && item.right <= bookmark.left)) throw new Error("not beside the address");
   if (item.top < 0 || item.bottom > 40) throw new Error("taller than the toolbar");
   await bar1.click("#page-item");
   eq((await sent(bar1)).at(-1), { cmd: "pageItem" });
@@ -1998,7 +2044,7 @@ await check("one sidebar toggle keeps the same bounds through all sidebar states
 
 // ------------------------------------------------------------------ every feature explains itself
 // With every tooltip removed, each action has a visible control where it applies, with a word
-// or a standard icon (back, forward, reload, ×, star, window buttons, +, ⋯). Not the command bar.
+// or a standard icon (back, forward, reload, ×, bookmark, window buttons, +, ⋯). Not the command bar.
 await check("every feature explains itself (no tooltips needed)", async () => {
   const side = await newPage("chrome.html", 256, 800);
   const tb = await newPage("toolbar.html", 1000, 40);
@@ -2037,7 +2083,7 @@ await check("every feature explains itself (no tooltips needed)", async () => {
   // Sidebar, nothing hovered.
   await icon(side, "#open-library", "library");
   await word(side, "#search", /^Search tabs or ask\b/, "search");
-  await word(side, "#clear-today", /^Archive \d+$/, "archive today");
+  await word(side, "#archive-unpinned", /^Archive \d+$/, "archive unpinned tabs");
   await word(side, "#archive", /^Archive\b/, "open archive");
   await word(side, "#new-tab", /^New tab\b/, "new tab");
   const inactiveIcon = side.locator('.tab[data-id="6"] .tab-icon');
@@ -2085,7 +2131,7 @@ await check("every feature explains itself (no tooltips needed)", async () => {
   await side.mouse.up();
 
   // Toolbar.
-  for (const [sel, what] of [["#back", "back"], ["#forward", "forward"], ["#reload", "reload"], ["#bookmark", "bookmark (star)"],
+  for (const [sel, what] of [["#back", "back"], ["#forward", "forward"], ["#reload", "reload"], ["#bookmark", "bookmark"],
     ["#win-min", "minimize"], ["#win-max", "maximize"], ["#win-close", "close window"]]) await icon(tb, sel, what);
   await icon(tb, "#split", "split");
   await icon(tb, "#agent-button", "agent");
@@ -2302,7 +2348,7 @@ await check("mac host bridge: the sidebar talks to the host through window.ipc",
   eq((await ipc(page))[0], { cmd: "ready" });
   await receive(page, baseState);
   eq(await page.evaluate(() => [...document.querySelector("#tabs").children].map((e) => e.dataset.id || e.id)),
-    ["1", "2", "today", "3", "4", "5"]);
+    ["1", "2", "tab-actions", "3", "4", "5"]);
   await page.click('.tab[data-id="5"]');
   eq((await ipc(page)).filter((m) => m.cmd === "activate").pop(), { cmd: "activate", id: 5 });
   await page.close();
@@ -2347,6 +2393,76 @@ const steps = [
   { id: 2, kind: "step", text: "Read Example Domain", detail: "", state: "done", undo: false },
   { id: 3, kind: "step", text: "Opened example.org", detail: "", state: "done", undo: true },
 ];
+
+await check("agent: the toggle stays at the same window coordinates with the panel open and closed", async () => {
+  for (const platform of ["Win32", "MacIntel"]) {
+    const bar = await newPage("toolbar.html", 1000, 40, { platform });
+    const panel = await newPage("agent.html", 372, 740, { platform });
+    await deliver(bar, { ...toolbarState, sidebarButton: false });
+    await deliver(panel, agentState());
+    // The native toolbar ends one page gutter from the window edge. The panel ends flush.
+    const bounds = async (view, gutter) => view.locator("#agent-button").evaluate((button, gutter) => {
+      const r = button.getBoundingClientRect();
+      return [innerWidth + gutter - r.right, r.top, r.width, r.height];
+    }, gutter);
+    const expected = await bounds(bar, 8);
+    for (const width of [1000, 481, 340, 300, 200, 160]) {
+      await bar.setViewportSize({ width, height: 40 });
+      eq(await bounds(bar, 8), expected, platform + " toolbar at " + width);
+    }
+    for (const width of [560, 372, 304, 240]) {
+      await panel.setViewportSize({ width, height: 740 });
+      eq(await bounds(panel, 0), expected, platform + " panel at " + width);
+    }
+    await panel.locator("#agent-resize").hover();
+    eq(await panel.locator("#agent-resize").evaluate((el) => {
+      const style = getComputedStyle(el);
+      return [style.backgroundColor, style.boxShadow, style.cursor];
+    }), ["rgba(0, 0, 0, 0)", "none", "ew-resize"]);
+    await bar.close();
+    await panel.close();
+  }
+});
+
+await check("agent: embedded sidebar keeps the window controls independent of task and panel actions", async () => {
+  const page = await newPage("agent.html", 372, 740);
+  await deliver(page, agentState({
+    maximized: true, chromeColor: "rgb(32, 33, 37)", chat: { id: 1, title: "", rows: [] },
+    tabGroups: [{ label: "Today", tabs: [{ id: 1, title: "Example Domain" }] }],
+  }));
+  eq(await page.textContent("#title"), "New task");
+  eq(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(32, 33, 37)");
+  eq(await page.getAttribute("#win-max", "aria-label"), "Restore");
+  eq((await rect(page, "#chats")).bottom <= (await rect(page, "#win-close")).bottom, true);
+  const field = await rect(page, ".agent-field");
+  eq((await rect(page, "#target-picker")).bottom <= field.top, true);
+  eq((await rect(page, "#model")).top >= field.bottom, true);
+  for (const [button, action] of [["min", "minimize"], ["max", "maximize"], ["close", "close"]]) {
+    await page.click("#win-" + button);
+    eq(await lastSent(page, "window"), { cmd: "window", action });
+  }
+  eq(await lastSent(page, "close"), undefined);
+  await page.press("#agent-resize", "ArrowLeft");
+  eq(await lastSent(page, "agentWidth"), { cmd: "agentWidth", width: 388 });
+  await page.dblclick("#agent-resize");
+  eq(await lastSent(page, "agentWidth"), { cmd: "agentWidth" });
+  await page.click("#agent-button");
+  eq(await lastSent(page, "close"), { cmd: "close" });
+  await page.close();
+});
+
+await check("agent: new tasks start blank and the access menu controls page actions", async () => {
+  const page = await newPage("agent.html", 304, 640, { platform: "MacIntel" });
+  await deliver(page, agentState());
+  eq(await page.locator("#window-controls").count(), 0);
+  eq(await page.locator("#transcript").innerText(), "");
+  eq(await page.inputValue("#input"), "");
+  eq(await page.locator("#agent-button").getAttribute("aria-pressed"), "true");
+  await page.click("#access");
+  await page.locator("#menu").getByText("Read only", { exact: true }).click();
+  eq(await lastSent(page, "setSwitch"), { cmd: "setSwitch", name: "act", on: false });
+  await page.close();
+});
 
 await check("agent: themed target menu supports keyboard selection and protects the draft if the tab closes", async () => {
   const page = await newPage("agent.html", 380, 760);
@@ -2393,6 +2509,12 @@ await check("agent: setup lists the providers, keeps keys in password fields, an
   await deliver(page, agentState({ setup: { waiting: false, error: null, back: false, hints: { anthropic: null, openai: null, chatgpt: null } } }));
   eq(await page.evaluate(() => [document.querySelector("#setup").hidden, document.querySelector("#composer").hidden]), [false, true]);
   eq(await page.evaluate(() => [...document.querySelectorAll(".option b")].map((b) => b.textContent)), ["Use my Anthropic key", "Use my OpenAI key"]);
+  const logos = await page.locator("#setup .provider-logo").evaluateAll((nodes) => nodes.map((svg) => ({
+    path: svg.querySelector("path").getAttribute("d"), decorative: svg.getAttribute("aria-hidden"),
+  })));
+  eq(logos.map((logo) => logo.decorative), ["true", "true", "true"]);
+  eq(logos[0].path !== logos[1].path, true);
+  eq(logos[1].path, logos[2].path, "ChatGPT sign-in uses the OpenAI Blossom");
   await page.click('.option[data-choice="anthropic"]');
   eq(await page.evaluate(() => document.querySelector('input[name="key"]').type), "password");
   await page.keyboard.type("sk-ant-test");
@@ -2434,7 +2556,7 @@ await check("agent: partial runs and save failures show their status", async () 
   const chatError = "Couldn't update saved chats. The browser will retry.";
   await deliver(page, agentState({ runOutcome, chatError }));
   eq(await page.locator("#run-status").isVisible(), true);
-  eq(await page.locator("#run-status").textContent(), "Partially completed ? Some action effects are unknown");
+  eq(await page.locator("#run-status").textContent(), "Partially completed · Some action effects are unknown");
   eq(await page.locator("#chat-error").textContent(), chatError);
   await deliver(page, agentState({ runOutcome: { status: "completed" } }));
   eq(await page.locator("#run-status").isVisible(), false);
@@ -2498,7 +2620,7 @@ const sitesState = (over = {}) => agentState({
 await check("agent: Site permissions lists, changes and removes sites, adds one, and sets the switches", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, sitesState());
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Site permissions')");
   const view = () => page.evaluate(() => ["#sites", "#transcript", "#composer"].map((s) => document.querySelector(s).hidden));
   eq(await view(), [false, true, true]);
@@ -2545,12 +2667,12 @@ await check("agent: Site permissions lists, changes and removes sites, adds one,
 await check("agent: Esc leaves Site permissions; setup takes over from it", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, sitesState());
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Site permissions')");
   await page.evaluate(() => document.activeElement.blur());
   await page.keyboard.press("Escape");
   eq(await page.evaluate(() => document.querySelector("#sites").hidden), true);
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Site permissions')");
   await deliver(page, sitesState({ setup: { waiting: false, error: null, back: true, hints: {} } }));
   eq(await page.evaluate(() => [document.querySelector("#sites").hidden, document.querySelector("#setup").hidden]), [true, false]);
@@ -2570,7 +2692,7 @@ const vaultState = (vault = {}, over = {}) => agentState({
 await check("agent: Sign-ins opens from the menu and lists saved sign-ins and cards, never a password", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState());
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Sign-ins the agent can use')");
   eq((await sent(page)).pop(), { cmd: "vaultOpen" });
   await deliver(page, vaultState());
@@ -2721,7 +2843,7 @@ await check("agent: Esc leaves Sign-ins; Memory and Site permissions close it fi
   // Still open behind a question: Site permissions closes it too.
   const ask = { kind: "ask", id: 5, title: "Click Buy?", body: "", buttons: [{ answer: "once", label: "Allow" }], no: "No", more: null, warn: false, url: "", items: [], preview: "", context: "", warning: "", tab: null };
   await deliver(page, vaultState({}, { phase: "asking", ask, chat: { id: 1, title: "", rows: steps } }));
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Site permissions')");
   eq((await sent(page)).pop(), { cmd: "vaultClose" });
   eq(await page.evaluate(() => [document.querySelector("#sites").hidden, document.querySelector("#vault").hidden]), [false, true]);
@@ -2737,7 +2859,7 @@ const outsideSetup = {
 const outsideState = (over = {}) => agentState({ outside: { on: false, apps: [], asks: [], setup: outsideSetup, listening: true, ...over } });
 const nowSecs = () => Math.floor(Date.now() / 1000);
 const openOutside = async (page) => {
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Let other apps use the browser')");
 };
 
@@ -2816,7 +2938,7 @@ await check("agent: an app's card asks for each app, over any view, with Allow, 
   eq((await sent(page)).pop(), { cmd: "outsideAnswer", id: 4, answer: "once" });
   // Two apps: two cards. They show over Site permissions too.
   await deliver(page, outsideState({ on: true, asks: [ask(4, "Claude Code", "C:\\Tools\\claude.exe"), ask(5, "Cursor", "C:\\Cursor\\cursor.exe")] }));
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Site permissions')");
   eq(await page.evaluate(() => [document.querySelector("#sites").hidden, [...document.querySelectorAll(".outside-ask")].filter((c) => c.offsetParent !== null).length]), [false, 2]);
   await page.click('.outside-ask[data-conn="5"] button:has-text("Don\'t allow")');
@@ -2868,7 +2990,7 @@ const mcpState = (over = {}) => agentState({
 await check("agent: Tools and connections lists servers and their status, and changes them", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, mcpState());
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Tools and connections')");
   eq((await sent(page)).pop(), { cmd: "mcpRefresh" }, "servers never tried get tried");
   const view = () => page.evaluate(() => ["#tools", "#transcript", "#composer", "#sites"].map((s) => document.querySelector(s).hidden));
@@ -2912,7 +3034,7 @@ await check("agent: Tools and connections lists servers and their status, and ch
   eq(await view(), [true, false, false, true]);
   // No servers.
   await deliver(page, mcpState({ mcp: { servers: [], error: "", changed: false } }));
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Tools and connections')");
   eq(await page.evaluate(() => document.querySelector("#mcp-list").textContent.trim()), "No servers yet. Add one to give the agent its tools.");
   await page.close();
@@ -2921,7 +3043,7 @@ await check("agent: Tools and connections lists servers and their status, and ch
 await check("agent: adding a remote or local server sends it once, masks secrets, and keeps the form on an error", async () => {
   const page = await newPage("agent.html", 380, 900);
   await deliver(page, mcpState());
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Tools and connections')");
   eq(await page.evaluate(() => [document.querySelector("#mcp-remote").hidden, document.querySelector("#mcp-local").hidden]), [true, true]);
   await page.click('[data-add-kind="remote"]');
@@ -2972,7 +3094,7 @@ await check("agent: a connected tool asks Allow for this chat, Just this once, o
   eq((await sent(page)).pop(), { cmd: "approve", id: 12, answer: "no" });
   // A question closes the view to show itself.
   await deliver(page, mcpState({ phase: "acting", chat: { id: 1, title: "", rows: steps } }));
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Tools and connections')");
   await deliver(page, mcpState({ phase: "asking", ask: { ...ask, id: 13 }, chat: { id: 1, title: "", rows: steps } }));
   eq(await page.evaluate(() => [document.querySelector("#tools").hidden, document.querySelector("#transcript").hidden]), [true, false]);
@@ -2988,7 +3110,7 @@ const googleState = (google, over = {}, extra = {}) => agentState({
 await check("agent: Google connects through the user's own client, then says who is connected", async () => {
   const page = await newPage("agent.html", 380, 900);
   await deliver(page, googleState({ clientSet: false, connected: false, account: "", granted: [] }));
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Tools and connections')");
   const row = () => page.evaluate(() => {
     const r = document.querySelector('.mcp-server[data-server="google"]');
@@ -3068,10 +3190,10 @@ await check("agent: a batch's question lists each sensitive item (escaped)", asy
   await page.close();
 });
 
-await check("agent: site notes are listed, turned off, edited, reset and added from the model menu", async () => {
+await check("agent: site notes are listed, turned off, edited, reset and added from the agent settings menu", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState());
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Site notes')");
   eq((await sent(page)).pop(), { cmd: "notes" });
   const gmail = { name: "gmail", title: "Gmail", builtIn: true, copy: false, learned: false, on: true, matches: ["https://mail.google.com/*"], text: "---\nname: gmail\n---\nTips" };
@@ -3166,15 +3288,19 @@ await check("agent: a question about sending shows the request, the text, and a 
   await page.close();
 });
 
-await check("agent: the model menu lists models and effort, and switches provider", async () => {
+await check("agent: the model menu contains only models and effort, with settings at the left of the row", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState());
+  const settings = await rect(page, "#agent-settings");
+  eq(settings.left, (await rect(page, ".agent-options")).left);
+  eq(settings.right < (await rect(page, "#model")).left, true);
   await page.click("#model");
-  eq(await page.evaluate(() => document.querySelector("#menu").hidden), false);
-  const labels = await page.evaluate(() => [...document.querySelectorAll("#menu button")].map((b) => b.innerText.trim()));
-  if (!labels.includes("Claude Test") || !labels.includes("High") || !labels.includes("Change what runs the agent")) throw new Error(JSON.stringify(labels));
+  eq(await page.locator("#menu .mi").allInnerTexts().then((labels) => labels.map((label) => label.trim())), ["Claude Test", "Low", "Medium", "High"]);
   await page.click("#menu button:has-text('High')");
   eq((await sent(page)).pop(), { cmd: "effort", effort: "high" });
+  await page.getByRole("button", { name: "Agent settings" }).click();
+  await page.click("#menu button:has-text('Change what runs the agent')");
+  eq(await lastSent(page, "changeProvider"), { cmd: "changeProvider" });
   await page.close();
 });
 
@@ -3722,17 +3848,17 @@ await check("agent: a worker's question shows in its task with its item, and can
 });
 
 // Deep research (20).
-await check("agent: Research in the model menu goes with the next message only, as a chip with ×", async () => {
+await check("agent: Research in the agent settings menu goes with the next message only, as a chip with ×", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState());
   eq(await page.evaluate(() => document.querySelector(".research-chip")), null);
-  await page.click("#model");
+  await page.click("#agent-settings");
   const item = page.locator("#menu .mi:has-text('Research')");
   eq(await item.evaluate((b) => b.querySelector("small").textContent), "Reads many sources in parallel and returns a cited table. Slower; uses more of your plan or key.");
   await item.click();
   eq(await page.evaluate(() => document.querySelector(".research-chip span").textContent), "Research");
   // Still chosen in the menu, which can take it back.
-  await page.click("#model");
+  await page.click("#agent-settings");
   eq(await page.locator("#menu .mi:has-text('Research')").evaluate((b) => b.classList.contains("on")), true);
   await page.keyboard.press("Escape");
   await page.click("#input");
@@ -3744,7 +3870,7 @@ await check("agent: Research in the model menu goes with the next message only, 
   await page.keyboard.press("Enter");
   eq((await sent(page)).pop(), { cmd: "send", text: "and one more" });
   // × takes it off before sending.
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu .mi:has-text('Research')");
   await page.click(".research-chip .ctx-x");
   eq(await page.evaluate(() => document.querySelector(".research-chip")), null);
@@ -3925,7 +4051,7 @@ await check("agent: Run with a separate sign-in (16) starts a background task in
   await page.keyboard.type("compare laptops");
   await page.keyboard.press("Alt+Enter");
   eq((await sent(page)).pop(), { cmd: "send", text: "compare laptops", background: true });
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu .mi:has-text('Research')");
   await page.click("#input");
   await page.keyboard.type("compare warranty terms");
@@ -4174,18 +4300,18 @@ await check("agent voice: words for the command bar don't touch the panel", asyn
   await page.close();
 });
 
-await check("agent voice: the model menu has Read answers aloud and Send after speaking", async () => {
+await check("agent voice: the agent settings menu has Read answers aloud and Send after speaking", async () => {
   const page = await newPage("agent.html", 380, 760);
   await deliver(page, agentState());
   await deliver(page, dict({ settings: { speak: false, autoSend: true } }));
-  await page.click("#model");
+  await page.click("#agent-settings");
   const items = await page.evaluate(() => [...document.querySelectorAll("#menu .mi")].map((b) => [b.innerText.trim(), !!b.querySelector(".tick svg"), b.disabled]));
   const find = (l) => items.find((i) => i[0] === l);
   eq([find("Speech to text on this computer"), find("Send after speaking"), find("Read answers aloud")],
     [["Speech to text on this computer", true, true], ["Send after speaking", true, false], ["Read answers aloud", false, false]]);
   await page.click("#menu .mi:has-text('Read answers aloud')");
   eq((await sent(page)).pop(), { cmd: "voiceSetting", name: "speak", on: true });
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu .mi:has-text('Send after speaking')");
   eq((await sent(page)).pop(), { cmd: "voiceSetting", name: "autoSend", on: false });
   await page.close();
@@ -4196,7 +4322,7 @@ await check("agent: talks to the macOS host through window.ipc", async () => {
   eq((await ipc(page))[0], { cmd: "ready" });
   await receive(page, agentState());
   eq(await page.evaluate(() => document.querySelector("#composer").hidden), false);
-  await page.click("#close");
+  await page.click("#agent-button");
   eq((await ipc(page)).pop(), { cmd: "close" });
   await page.close();
 });
@@ -4460,8 +4586,8 @@ await check("composer: Recent history is off until clicked, explains itself once
   await deliver(page, agentState({ historyTold: true }));
   await page.click("#history-chip");
   eq(await page.evaluate(() => document.querySelector("#history-note").hidden), true);
-  // The model menu's setting.
-  await page.click("#model");
+  // Recent history in Agent settings.
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Use recent history automatically')");
   eq((await sent(page)).pop(), { cmd: "historyAuto", on: true });
   await deliver(page, agentState({ historyAuto: true, historyTold: true }));
@@ -4826,10 +4952,10 @@ await check("routines and Sign-ins: opening one closes the other", async () => {
   eq((await sent(page)).pop(), { cmd: "vaultClose" }, "the host stops sending Sign-ins");
   eq([await shown(page, "#routines"), await shown(page, "#vault")], [true, false]);
   eq((await texts(page, "#title"))[0], "Routines");
-  // Back to the chat, then Sign-ins from the model menu: Routines stays closed.
+  // Back to the chat, then Sign-ins from the agent settings menu: Routines stays closed.
   await deliver(page, agentState({ routines: routinesOf([routine()]) }));
   await page.click("#routines [data-act=closeRoutines]");
-  await page.click("#model");
+  await page.click("#agent-settings");
   await page.click("#menu button:has-text('Sign-ins the agent can use')");
   eq((await sent(page)).pop(), { cmd: "vaultOpen" });
   await deliver(page, vaultState({}, { routines: routinesOf([routine()]) }));
