@@ -1,5 +1,5 @@
 import { attachComposer } from "./composer-view.js";
-export default function initialize(view, directions, connectView) {
+export default function initialize(view, directions, dialog, connectView) {
   // Command bar: type an address or a search, jump to an open tab, a bookmark or a page from
   // history, run an action, ask the agent, or (in archive mode) reopen an archived tab.
   // The host sends {type:"open", mode, text, tabs, active, suggestions, actions} and later {type:"closed"}.
@@ -26,6 +26,7 @@ export default function initialize(view, directions, connectView) {
   const separateSplit = $("#split-separate");
   const splitCancel = $("#split-cancel");
   const splitPreviewHeading = $("#split-preview-heading");
+  const isDialog = () => mode === "deleteSpace" || mode === "updates";
   const isSplitMode = () => mode === "split" || mode === "splitSide";
 
   const MAX_ITEMS = 10; // what fits in the bar's tallest window
@@ -97,12 +98,13 @@ export default function initialize(view, directions, connectView) {
       splitCancel.hidden = !msg.splitPreview;
       splitPreviewHeading.hidden = !msg.splitPreview;
       directions.show(mode === "splitSide", !!msg.canSeparate, !!msg.keyboard);
-      if (isSplitMode()) {
+      dialog.show(isDialog() ? msg : null);
+      if (isSplitMode() || isDialog()) {
         dictation.reset();
         voiceMsg = null;
         renderVoice();
       }
-      tabs = msg.tabs || [];
+      tabs = (msg.tabs || []).filter((tab) => !tab.space);
       openUrls = new Set(tabs.map((tab) => tab.url));
       activeId = msg.active;
       initialText = msg.text || "";
@@ -113,7 +115,7 @@ export default function initialize(view, directions, connectView) {
       composer.setText(initialText);
       query.placeholder = PLACEHOLDERS[mode] || PLACEHOLDER;
       query.setAttribute("aria-label", query.placeholder);
-      if (mode !== "splitSide") {
+      if (mode !== "splitSide" && !isDialog()) {
         update(true); // the host sent the suggestions for this text along with it
         query.focus();
         query.select();
@@ -124,6 +126,8 @@ export default function initialize(view, directions, connectView) {
       requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => {
         if (open) send("present", { height: box.offsetHeight });
       })));
+    } else if (msg.type === "update" && open && mode === "updates") {
+      dialog.refresh(msg.update);
     } else if (msg.type === "suggestions") {
       if (!open || msg.seq !== seq) return;
       suggestions = msg.items || [];
@@ -131,13 +135,14 @@ export default function initialize(view, directions, connectView) {
       update(true);
     } else if (msg.type === "composerItems") {
       composer.receive(msg);
-    } else if (msg.type === "dictation" && !isSplitMode()) {
+    } else if (msg.type === "dictation" && !isSplitMode() && !isDialog()) {
       voiceMsg = msg;
       dictation.update(msg);
       renderVoice();
     } else if (msg.type === "closed") {
       // Hidden by now: reset for next time.
       open = false;
+      dialog.show(null);
       directions.show(false);
       resetQuery("");
       composer.clear();
@@ -188,7 +193,7 @@ export default function initialize(view, directions, connectView) {
     id: t.id,
     group,
     label: t.title || host_(t.url),
-    detail: t.space ? `${host_(t.url)} · ${t.space}` : host_(t.url),
+    detail: host_(t.url),
     hint: "",
     keys: t.keys,
     verb: "Switch to tab",
@@ -352,7 +357,7 @@ export default function initialize(view, directions, connectView) {
     }
   }
 
-  new ResizeObserver(() => { if (open && isSplitMode()) reportHeight(); }).observe(box);
+  new ResizeObserver(() => { if (open && (isSplitMode() || isDialog())) reportHeight(); }).observe(box);
 
   // ------------------------------------------------------------------ actions
 

@@ -73,6 +73,19 @@
             </ToggleGroup.Item>
           {/each}
         </ToggleGroup.Root>
+      {:else if item.removeSpace}
+        <div class="space-choice">
+          {@render action(item)}
+          <DropdownMenu.Item disabled={item.onlySpace} textValue={"Delete " + item.label}
+            onSelect={(event) => onSelect(event, { run: item.removeSpace })}>
+            {#snippet child({ props })}
+              <button {...props} type="button" class="space-delete icon-button" disabled={item.onlySpace}
+                aria-label={"Delete " + item.label} title={item.onlySpace ? "Keep at least one space" : "Delete " + item.label}>
+                {@html item.trashIcon}
+              </button>
+            {/snippet}
+          </DropdownMenu.Item>
+        </div>
       {:else if item.stop || item.del}
         <div class="mi-row">
           {@render action(item)}

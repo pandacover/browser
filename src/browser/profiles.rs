@@ -170,6 +170,24 @@ impl Profiles {
         Ok(id)
     }
 
+    /// Space names can repeat and can be reserved profile names. Never look up a
+    /// cookie store by display name, even when two spaces came from one Arc profile.
+    pub(super) fn add_for_space(&mut self, name: &str, color: &str) -> ProfileId {
+        let id = self.next_id();
+        let mut label = name.to_owned();
+        if self.check_name(&label, None).is_err() {
+            for n in id.. {
+                let suffix = format!(" · {n}");
+                label = name.chars().take(MAX_PROFILE_NAME - suffix.len()).collect::<String>() + &suffix;
+                if self.find(&label).is_none() {
+                    break;
+                }
+            }
+        }
+        self.list.push(Profile { id, name: label, color: color.into(), temporary: false, store: new_store(), task: None });
+        id
+    }
+
     /// A new temporary profile ("Temporary 1", "Temporary 2"…), for `task` if the agent made it.
     pub fn add_temporary(&mut self, task: Option<TaskId>) -> ProfileId {
         let free = |n: &usize| !self.list.iter().any(|p| p.temporary && p.name == format!("Temporary {n}"));
@@ -328,7 +346,7 @@ pub enum Opened {
 
 /// The profile a new tab opens in. `space` is the space's default profile.
 pub fn pick(opened: Opened, space: Option<ProfileId>, p: &Profiles, support: Support) -> Choice {
-    if !support.profiles {
+    if !support.profiles && !matches!(opened, Opened::User) {
         return Choice::Main;
     }
     let space = || p.existing(space).map_or(Choice::Main, Choice::Profile);
@@ -389,6 +407,20 @@ mod tests {
         let work = p.add("Work").unwrap();
         let japan = p.add("Japan").unwrap();
         (p, work, japan)
+    }
+
+    #[test]
+    fn space_stores_never_depend_on_the_display_name() {
+        let mut p = Profiles::default();
+        let a = p.add_for_space("Main", SPACE_COLORS[0]);
+        let b = p.add_for_space("Main", SPACE_COLORS[0]);
+        assert_ne!(a, b);
+        assert_ne!(p.get(a).unwrap().store, p.get(b).unwrap().store);
+        assert_ne!(p.get(a).unwrap().name, p.get(b).unwrap().name);
+        let (saved, next) = p.to_saved();
+        let restored = Profiles::from_saved(&saved, next);
+        assert_eq!(restored.store(Some(a)), p.store(Some(a)));
+        assert_eq!(restored.store(Some(b)), p.store(Some(b)));
     }
 
     #[test]
@@ -599,7 +631,7 @@ mod tests {
         assert_eq!(pick(agent(None, true, Some(temp)), None, &p, MAC), Choice::NewTemporary, "one tab per temporary profile");
         assert_eq!(pick(agent(None, true, Some(404)), None, &p, BOTH), Choice::NewTemporary, "its profile went with its last tab");
         // Without profiles, everything is main.
-        assert_eq!(pick(Opened::User, Some(work), &p, NONE), Choice::Main);
+        assert_eq!(pick(Opened::User, Some(work), &p, NONE), Choice::Profile(work));
         assert_eq!(pick(agent(None, true, None), None, &p, NONE), Choice::Main);
     }
 

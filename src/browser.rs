@@ -83,7 +83,7 @@ const PAGE_CORNER_RADIUS_DIP: i32 = 10;
 /// Hovering this close to the left edge reveals the sidebar without reserving layout space.
 const PEEK_EDGE_DIP: i32 = 4;
 /// Height of the toolbar across the top of each page card (`#toolbar` in ui/toolbar.css fills it).
-const TOOLBAR_HEIGHT_DIP: i32 = 30;
+const TOOLBAR_HEIGHT_DIP: i32 = 40;
 const SIDEBAR_TOGGLE_WIDTH_DIP: i32 = 32;
 const SIDEBAR_TOGGLE_HEIGHT_DIP: i32 = 26;
 // Window coordinates, shared by the open and closed sidebar. macOS leaves room for the traffic lights.
@@ -299,10 +299,10 @@ fn split_menu_rects(card: Rect, from_right: i32, height: i32, scale: impl Fn(i32
     (frame, Rect { left: 0, top: 0, right: width, bottom: max_height })
 }
 
-/// The tab picker floats inside the empty page with room around it on every edge.
-fn split_preview_rects(card: Rect, height: i32, scale: impl Fn(i32) -> i32) -> (Rect, Rect) {
+/// Center a popup inside its host, keeping room around it even in a small window.
+fn centered_popup_rects(card: Rect, width_dip: i32, height: i32, scale: impl Fn(i32) -> i32) -> (Rect, Rect) {
     let inset = scale(20).min(card.width().min(card.height()) / 8);
-    let width = scale(520).min(card.width() - 2 * inset);
+    let width = scale(width_dip).min(card.width() - 2 * inset);
     let max_height = scale(480).min(card.height() - 2 * inset);
     let height = scale(height).min(max_height);
     let left = card.left + (card.width() - width) / 2;
@@ -622,6 +622,9 @@ enum CommandMode {
     SplitSide { source: TabId, from_right_dip: i32, keyboard: bool },
     /// A tab picker occupying an empty pane beside the source tab.
     SplitPreview(TabId, SplitSide),
+    /// Sidebar dialogs use the floating window so the sidebar's native clipping never applies.
+    DeleteSpace(SpaceId),
+    Updates { confirm: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -645,6 +648,10 @@ impl SplitSide {
 }
 
 impl CommandMode {
+    fn is_dialog(self) -> bool {
+        matches!(self, Self::DeleteSpace(_) | Self::Updates { .. })
+    }
+
     fn is_split_picker(self) -> bool {
         matches!(self, Self::Split(_) | Self::SplitSide { .. } | Self::SplitPreview(..))
     }
@@ -656,6 +663,8 @@ impl CommandMode {
             CommandMode::Archive => "archive",
             CommandMode::Split(_) | CommandMode::SplitPreview(..) => "split",
             CommandMode::SplitSide { .. } => "splitSide",
+            CommandMode::DeleteSpace(_) => "deleteSpace",
+            CommandMode::Updates { .. } => "updates",
         }
     }
 }
@@ -750,11 +759,11 @@ fn saved_tabs<'a>(tabs: &'a [Tab], profiles: &'a Profiles) -> Vec<&'a Tab> {
     persisted_tabs(tabs, profiles).collect()
 }
 
-/// A saved profile is being deleted: the tabs to close first (in every space), and spaces that
-/// opened new tabs in it go back to main.
-fn forget_profile(tabs: &[Tab], spaces: &mut [Space], id: ProfileId) -> Vec<TabId> {
+/// Give affected spaces fresh stores before closing tabs. Closing a last tab
+/// can immediately create a replacement in the space's new profile.
+fn forget_profile(tabs: &[Tab], spaces: &mut [Space], profiles: &mut Profiles, id: ProfileId) -> Vec<TabId> {
     for sp in spaces.iter_mut().filter(|sp| sp.profile == Some(id)) {
-        sp.profile = None;
+        sp.profile = Some(profiles.add_for_space(&sp.name, &sp.color));
     }
     tabs.iter().filter(|t| t.profile == Some(id)).map(|t| t.id).collect()
 }
@@ -1381,7 +1390,7 @@ pub struct Browser {
     split: Option<Split>,
     split_drag: Option<SplitDrag>,
     /// URLs of tabs closed by hand, for Ctrl+Shift+T.
-    closed: Vec<String>,
+    closed: Vec<(SpaceId, String)>,
     library: Library,
     library_saved_at: Instant,
     writer: storage::Writer,
@@ -1526,10 +1535,9 @@ impl Browser {
                 self.on_tab_navigating_for_agent(id);
                 // Until the new page says otherwise, assume the web's default white
                 // (pages without a background are drawn on this color).
-                let color = if matches!(uri.as_str(), SETTINGS_URL | LIBRARY_URL) {
-                    self.space_surface().unwrap_or(self.palette.page)
-                } else if uri.starts_with(UI_ORIGIN) { self.palette.page } else { WHITE };
-                self.set_tab_background(id, color);
+                if let Some(tab) = self.tab(id) {
+                    self.set_tab_background(id, self.navigation_background(tab.space, &uri));
+                }
                 self.refresh_tab(id);
             }
             Event::TabLoaded(id) => {
@@ -1551,7 +1559,7 @@ impl Browser {
                 self.apply_tab_space_theme(id);
             }
             Event::TabBackground(id, css) => {
-                if self.tab(id).is_some_and(|tab| !matches!(tab.url.as_str(), SETTINGS_URL | LIBRARY_URL))
+                if self.tab(id).is_some_and(|tab| !matches!(tab.url.as_str(), SETTINGS_URL | LIBRARY_URL | NEW_TAB_URL))
                     && let Some(color) = parse_rgb(&css)
                 {
                     self.set_tab_background(id, color);
@@ -1660,19 +1668,41 @@ impl Browser {
         self.current_space().and_then(|space| self.palette.space_surface(&space.color))
     }
 
+    fn navigation_background(&self, space: SpaceId, url: &str) -> Rgb {
+        if !url.starts_with(UI_ORIGIN) {
+            return WHITE;
+        }
+        let color = self.spaces.iter().find(|s| s.id == space).map_or("", |s| &s.color);
+        match url {
+            NEW_TAB_URL => self.palette.space_page(color),
+            SETTINGS_URL | LIBRARY_URL => self.palette.space_surface(color).unwrap_or(self.palette.page),
+            _ => self.palette.page,
+        }
+    }
+
     fn apply_space_theme(&self, view: &View) {
-        let color = self.space_surface().map(crate::theme::css_color);
-        let css = color.as_deref().unwrap_or_default();
-        view.eval(&format!("if (location.href.startsWith({UI_ORIGIN:?})) {{ const root = document.documentElement; root.style.setProperty('--space-surface', {css:?}); root.toggleAttribute('data-space-theme', {}); }}", color.is_some()));
+        Self::apply_view_theme(view, self.space_surface(), None);
+    }
+
+    fn apply_view_theme(view: &View, surface: Option<Rgb>, page: Option<Rgb>) {
+        let raised = surface.map(crate::theme::css_color).unwrap_or_default();
+        let background = page.map(crate::theme::css_color).unwrap_or_default();
+        view.eval(&format!("if (location.href.startsWith({UI_ORIGIN:?})) {{
+            const root = document.documentElement;
+            root.style.setProperty('--space-surface', {raised:?});
+            root.style.setProperty('--space-page', {background:?});
+            root.toggleAttribute('data-space-theme', {});
+        }}", surface.is_some()));
     }
 
     fn apply_tab_space_theme(&mut self, id: TabId) {
         let Some(tab) = self.tab(id).filter(|tab| matches!(tab.url.as_str(), SETTINGS_URL | LIBRARY_URL | NEW_TAB_URL)) else { return };
-        let Some(view) = tab.view.as_ref() else { return };
-        self.apply_space_theme(view);
-        if matches!(tab.url.as_str(), SETTINGS_URL | LIBRARY_URL) {
-            self.set_tab_background(id, self.space_surface().unwrap_or(self.palette.page));
+        let background = self.navigation_background(tab.space, &tab.url);
+        if let Some(view) = &tab.view {
+            let surface = self.spaces.iter().find(|s| s.id == tab.space).and_then(|s| self.palette.space_surface(&s.color));
+            Self::apply_view_theme(view, surface, (tab.url == NEW_TAB_URL).then_some(background));
         }
+        self.set_tab_background(id, background);
     }
 
     fn sync_space_theme(&mut self) {
@@ -1903,7 +1933,8 @@ impl Browser {
             "openArchive" => self.open_command_bar(CommandMode::Archive),
             "openLibrary" => self.open_library(),
             "openBrowserSettings" => self.run(Command::Settings),
-            "checkUpdate" | "downloadUpdate" | "restartForUpdate" => self.on_update_command(msg["cmd"].as_str().unwrap_or_default()),
+            "openUpdates" => self.open_command_bar(CommandMode::Updates { confirm: msg["confirm"] == true }),
+            "downloadUpdate" => self.on_update_command("downloadUpdate"),
             "switchSpace" => {
                 if let Some(space) = msg["space"].as_u64().and_then(|space| SpaceId::try_from(space).ok()) {
                     if let Some(from) = msg["from"].as_u64() {
@@ -1929,6 +1960,8 @@ impl Browser {
                 let space = msg["space"].as_u64().map(|s| s as SpaceId);
                 if let Some(sp) = space.and_then(|s| self.space_mut(s)).filter(|_| !name.is_empty()) {
                     sp.name = name;
+                    self.send_settings();
+                    self.library_changed("passwords");
                     self.ui_dirty = true;
                 }
             }
@@ -1937,9 +1970,9 @@ impl Browser {
                     self.set_space_color(space as SpaceId, color);
                 }
             }
-            "deleteSpace" => {
-                if let Some(space) = msg["space"].as_u64() {
-                    self.delete_space(space as SpaceId);
+            "requestDeleteSpace" => {
+                if let Some(space) = msg["space"].as_u64().and_then(|n| SpaceId::try_from(n).ok()) {
+                    self.open_command_bar(CommandMode::DeleteSpace(space));
                 }
             }
             "moveToSpace" => {
@@ -2173,6 +2206,23 @@ impl Browser {
             return;
         };
         let cmd = msg["cmd"].as_str().unwrap_or_default();
+        if self.command_mode.is_dialog() && !matches!(cmd, "ready" | "height" | "present" | "close") {
+            if !self.command_shown {
+                return;
+            }
+            match self.command_mode {
+                CommandMode::DeleteSpace(id) if cmd == "confirmDeleteSpace" && msg["space"] == id => {
+                    self.close_command_bar(false);
+                    self.delete_space(id);
+                    self.focus_content();
+                }
+                CommandMode::Updates { .. } if matches!(cmd, "checkUpdate" | "downloadUpdate" | "restartForUpdate") => {
+                    self.on_update_command(cmd);
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.command_mode.is_split_picker()
             && !matches!(cmd, "ready" | "present" | "height" | "close" | "splitWith" | "separateSplit" | "chooseSplitSide")
         {
@@ -2235,8 +2285,10 @@ impl Browser {
             }
             "switchTab" => {
                 self.close_command_bar(false);
-                if let Some(id) = msg["id"].as_u64() {
-                    self.activate(id as TabId);
+                if let Some(id) = msg["id"].as_u64().and_then(|n| TabId::try_from(n).ok())
+                    .filter(|&id| self.tab(id).is_some_and(|t| t.space == self.space && t.owner.is_none()))
+                {
+                    self.activate(id);
                 }
                 self.focus_content();
             }
@@ -2303,6 +2355,13 @@ impl Browser {
                 self.close_command_bar(true);
                 self.run_palette_action(&name);
             }
+            "close" if self.command_open && self.command_mode.is_dialog() => {
+                self.close_command_bar(false);
+                if let Some(ui) = &self.ui {
+                    ui.focus();
+                    ui.post_json(r#"{"type":"dialogClosed"}"#);
+                }
+            }
             "close" => self.close_command_bar(true),
             "voice" | "voiceEdit" | "voiceEscape" | "openSettings" => self.on_voice_message(crate::voice::Target::CommandBar, &msg),
             other => log(&format!("unknown command bar command: {other}")),
@@ -2323,6 +2382,25 @@ impl Browser {
             self.set_fullscreen(false);
         }
         let Some(view) = self.command.clone() else { return };
+        if mode.is_dialog() {
+            let message = match mode {
+                CommandMode::DeleteSpace(id) => {
+                    let Some(space) = self.spaces.iter().find(|s| s.id == id && self.spaces.len() > 1) else { return };
+                    json!({ "type": "open", "mode": mode.name(), "space": { "id": id, "name": space.name } })
+                }
+                CommandMode::Updates { confirm } => {
+                    json!({ "type": "open", "mode": mode.name(), "update": self.updater.snapshot(), "confirm": confirm })
+                }
+                _ => unreachable!(),
+            };
+            self.voice_gone(crate::voice::Target::CommandBar);
+            self.command_open = true;
+            self.command_mode = mode;
+            self.place_command_bar();
+            view.post_json(&message.to_string());
+            self.host.set_timer(TIMER_PRESENT, PRESENT_TIMEOUT_MS);
+            return;
+        }
         let split_source = match mode {
             CommandMode::Split(source) | CommandMode::SplitSide { source, .. } | CommandMode::SplitPreview(source, _) => Some(source),
             _ => None,
@@ -2372,15 +2450,13 @@ impl Browser {
             Some(t) if mode == CommandMode::Current && t.url != NEW_TAB_URL => t.url.clone(),
             _ => String::new(),
         };
-        let space_name = |id: SpaceId| self.spaces.iter().find(|s| s.id == id).map_or("", |s| s.name.as_str());
         let tabs: Vec<Value> = self
             .tabs
             .iter()
-            .filter(|t| t.url != NEW_TAB_URL)
+            .filter(|t| t.space == self.space && t.owner.is_none() && t.url != NEW_TAB_URL)
             .map(|t| {
                 json!({
                     "id": t.id, "title": t.title, "url": t.url, "favicon": t.display_favicon(),
-                    "space": if self.spaces.len() > 1 && t.space != self.space { space_name(t.space) } else { "" },
                 })
             })
             .collect();
@@ -2507,14 +2583,16 @@ impl Browser {
     /// Where the command bar goes: centered over the page card. While closed it waits out of
     /// sight at the same size, still rendering.
     fn place_command_bar(&mut self) {
-        let (frame, bounds) = if let Some((source, _)) = self.split_preview() {
+        let (frame, bounds) = if self.command_mode.is_dialog() {
+            centered_popup_rects(self.host.client_rect(), 400, self.command_height_dip, |dip| self.host.scale(dip))
+        } else if let Some((source, _)) = self.split_preview() {
             let pane = 1 - self.pane_index(source);
             let mut card = self.pane_rects()[pane];
             card.top += self.toolbar_height().min(card.height());
             if pane == self.last_pane() {
                 card.right -= self.agent_panel_width();
             }
-            split_preview_rects(card, self.command_height_dip, |dip| self.host.scale(dip))
+            centered_popup_rects(card, 520, self.command_height_dip, |dip| self.host.scale(dip))
         } else if let CommandMode::SplitSide { source, from_right_dip, .. } = self.command_mode {
             let card = self.pane_rects()[self.pane_index(source)];
             split_menu_rects(card, self.host.scale(from_right_dip), self.command_height_dip, |dip| self.host.scale(dip))
@@ -2522,7 +2600,7 @@ impl Browser {
             let split_picker = matches!(self.command_mode, CommandMode::Split(_));
             command_bar_rects(self.content_rect(), self.command_height_dip, split_picker, |dip| self.host.scale(dip))
         };
-        self.host.place_command_bar(frame, self.command_shown);
+        self.host.place_command_bar(frame, self.command_shown, self.command_mode.is_dialog());
         if bounds != self.command_bounds {
             if let Some(c) = &self.command {
                 self.command_bounds = bounds;
@@ -2538,6 +2616,11 @@ impl Browser {
         self.prune_profiles();
         if !self.ui_dirty {
             return;
+        }
+        if self.command_open && let CommandMode::DeleteSpace(id) = self.command_mode
+            && (self.spaces.len() < 2 || !self.spaces.iter().any(|s| s.id == id))
+        {
+            self.close_command_bar(false);
         }
         self.ui_dirty = false;
         self.sync_space_theme();
@@ -2661,6 +2744,12 @@ impl Browser {
             "archivedFlash": self.archived_flash.map_or(0, |(n, _)| n),
         });
 
+        if self.command_open && matches!(self.command_mode, CommandMode::Updates { .. })
+            && state["update"] != self.sidebar_sent["update"]
+            && let Some(command) = &self.command
+        {
+            command.post_json(&json!({ "type": "update", "update": state["update"] }).to_string());
+        }
         if let Some(previous) = self.sidebar_sent["tabs"].as_array()
             && state.as_object().is_some_and(|m| m.iter().all(|(key, value)| self.sidebar_sent[key] == *value))
             && sidebar_order_matches(&tabs, previous)
@@ -2775,7 +2864,7 @@ impl Browser {
             Some(i) => i + 1,
             None => self.tabs.iter().position(|t| t.space == space && t.pin.is_none()).unwrap_or(self.tabs.len()),
         };
-        let background = if url.starts_with(UI_ORIGIN) { self.palette.page } else { WHITE };
+        let background = self.navigation_background(space, &url);
         let mut tab = Tab::new(id, url, String::new(), String::new(), false, space);
         tab.loading = true;
         tab.background = background;
@@ -2797,7 +2886,9 @@ impl Browser {
         self.insert_today_tab(id, url, space, Some(opener.tab), profile);
         self.tab_mut(id).expect("just inserted").popup = Some((opener, request));
         self.ensure_webview(id);
-        self.activate(id);
+        if space == self.space {
+            self.activate(id);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2814,7 +2905,9 @@ impl Browser {
             Ok(view)
         });
         self.tab_view_ready(key, result);
-        self.activate(key.tab);
+        if space == self.space {
+            self.activate(key.tab);
+        }
     }
 
     fn tab_view_ready(&mut self, key: TabViewId, result: Result<View, String>) {
@@ -2834,7 +2927,21 @@ impl Browser {
     /// Bring back the last session. Its tabs stay asleep (no webview) until they're first shown.
     fn restore(&mut self, s: session::Session) {
         self.profiles = Profiles::from_saved(&s.profiles, s.next_profile);
-        let spaces: Vec<SpaceId> = s.spaces.iter().map(|sp| self.add_space(sp.name.clone(), sp.color.clone())).collect();
+        // Older sessions shared Main, or a single imported Arc profile. Preserve the
+        // first space's cookies and give the remaining spaces clean persistent stores.
+        let mut spaces = Vec::new();
+        let mut owners = HashMap::new();
+        for saved in &s.spaces {
+            let mut space = self.new_space(saved.name.clone(), saved.color.clone());
+            space.profile = if owners.contains_key(&saved.profile) {
+                Some(self.profiles.add_for_space(&space.name, &space.color))
+            } else {
+                saved.profile
+            };
+            owners.insert(space.profile, space.id);
+            spaces.push(space.id);
+            self.spaces.push(space);
+        }
         let now = now_secs();
         let ids: Vec<TabId> = s
             .tabs
@@ -2847,7 +2954,13 @@ impl Browser {
                 tab.color = t.color.clone();
                 tab.pin = t.pin.as_ref().map(|p| Page::new(&p.url, &p.title, &p.favicon));
                 tab.last_used = if t.last_used == 0 { now } else { t.last_used };
-                tab.profile = t.profile;
+                // Repair tabs moved by older versions, including internal pages opened
+                // in Main. Retain explicit profiles used only in this space.
+                tab.profile = if t.profile.is_none() || *owners.entry(t.profile).or_insert(tab.space) != tab.space {
+                    self.spaces[t.space].profile
+                } else {
+                    t.profile
+                };
                 // Coming back to it isn't a new visit.
                 tab.recorded_url = tab.url.clone();
                 id
@@ -2856,7 +2969,6 @@ impl Browser {
         for (&space, saved) in spaces.iter().zip(&s.spaces) {
             if let Some(sp) = self.space_mut(space) {
                 sp.active = saved.active.map(|i| ids[i]);
-                sp.profile = saved.profile;
                 sp.arc_source = saved.arc_source.clone();
                 sp.tab_groups = saved.tab_groups.clone();
                 sp.collapsed_tab_groups = saved.collapsed_tab_groups.clone();
@@ -2877,26 +2989,31 @@ impl Browser {
             return;
         }
         let pane = self.pane_index(id);
-        let Some(tab) = self.tab_mut(id) else { return };
+        let Some(tab) = self.tab(id) else { return };
         if tab.view.is_some() || tab.creating || tab.crashed {
             return;
         }
+        // Restored and moved tabs may still hold their old pane color before navigation starts.
+        let background = if tab.load_url().starts_with(UI_ORIGIN) {
+            self.navigation_background(tab.space, tab.load_url())
+        } else {
+            tab.background
+        };
+        let tab = self.tab_mut(id).expect("checked above");
+        tab.background = background;
         let key = TabViewId::new(id);
         tab.begin_view(key, pane);
-        let (background, profile) = (tab.background, tab.profile);
+        let profile = tab.profile;
         let store = self.profiles.store(profile);
-        // Where profiles don't work (macOS 13, an old WebView2 runtime) a tab can't be in one;
-        // it's in main, and says so (no badge).
-        let store = if store != Store::Main && !self.profile_support().profiles {
-            log(&format!("tab {id}: profiles aren't available here; it opens in the main profile"));
-            if let Some(tab) = self.tab_mut(id) {
-                tab.profile = None;
-                tab.view_profile = None;
+        // Never silently open an isolated tab in the default cookie jar.
+        if profile.is_some() && (!self.profile_support().profiles || store == Store::Main) {
+            let text = "This space needs macOS 14 or a current WebView2 runtime for separate sign-ins.";
+            if let Some(view) = &self.ui {
+                view.post_json(&json!({ "type": "profileError", "text": text }).to_string());
             }
-            Store::Main
-        } else {
-            store
-        };
+            self.tab_view_failed(id, text);
+            return;
+        }
         if let Err(e) = self.host.create_tab_view(key, pane, &self.ui_dir, background, &store) {
             self.tab_view_failed(id, &e);
         }
@@ -3003,7 +3120,10 @@ impl Browser {
     /// Change the active tab, given the tabs that were on screen before.
     fn set_active(&mut self, id: Option<TabId>, before: &[TabId]) {
         if let Some(space) = id.and_then(|id| self.tab(id)).map(|t| t.space) {
-            self.space = space;
+            if self.space != space {
+                self.close_command_bar(false);
+                self.space = space;
+            }
         }
         self.active = id;
         self.remember_active();
@@ -3225,7 +3345,7 @@ impl Browser {
         self.agent_tab_gone(id);
         self.end_split_with(id);
         if by_hand && !tab.url.is_empty() && tab.url != NEW_TAB_URL {
-            self.closed.push(tab.url.clone());
+            self.closed.push((tab.space, tab.url.clone()));
             if self.closed.len() > MAX_CLOSED_TABS {
                 self.closed.remove(0);
             }
@@ -3390,10 +3510,12 @@ impl Browser {
     // ---------------------------------------------------------------- spaces
 
     fn add_space(&mut self, name: String, color: String) -> SpaceId {
-        let space = self.new_space(name, color);
+        let mut space = self.new_space(name, color);
         let id = space.id;
         if self.spaces.is_empty() {
             self.space = id;
+        } else {
+            space.profile = Some(self.profiles.add_for_space(&space.name, &space.color));
         }
         self.spaces.push(space);
         self.ui_dirty = true;
@@ -3474,6 +3596,7 @@ impl Browser {
     fn switch_space(&mut self, space: SpaceId) {
         let Some(destination) = self.spaces.iter().find(|s| s.id == space && s.id != self.space) else { return };
         let target = Self::space_switch_target(destination, &self.space_tabs(space));
+        self.close_command_bar(false);
         match target {
             Some(id) => {
                 self.activate(id);
@@ -3504,6 +3627,7 @@ impl Browser {
         let (gone, kept): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut self.tabs).into_iter().partition(|t| t.space == space);
         self.tabs = kept;
         for tab in gone {
+            self.agent_tab_gone(tab.id);
             self.library.archive(tab.page(), now);
             if let Some(v) = tab.view.clone() {
                 // Its tabs are off screen by now, but one may still be leaving it.
@@ -3511,13 +3635,19 @@ impl Browser {
             }
         }
         self.spaces.retain(|s| s.id != space);
+        self.closed.retain(|(id, _)| *id != space);
+        self.library_changed("passwords");
+        self.queue_session();
+        self.queue_library();
         self.ui_dirty = true;
     }
 
     /// Move a tab to another space: to the top of its today tabs, or after its pinned tabs.
     fn move_to_space(&mut self, id: TabId, space: SpaceId) {
         let Some(from_space) = self.tab(id).map(|t| t.space) else { return };
-        if from_space == space || !self.spaces.iter().any(|s| s.id == space) {
+        let Some(destination) = self.spaces.iter().find(|s| s.id == space) else { return };
+        let profile = destination.profile;
+        if from_space == space || self.agent.is_signin_tab(id) {
             return;
         }
         let order = self.space_order(from_space);
@@ -3525,6 +3655,18 @@ impl Browser {
         self.end_split_with(id);
         let Some(from) = self.tabs.iter().position(|t| t.id == id) else { return };
         let mut tab = self.tabs.remove(from);
+        // A live webview cannot change its cookie jar. Drop the old view (and any
+        // outstanding popup request) before this tab can be shown in its new space.
+        if tab.profile != profile {
+            if let Some(view) = tab.view.take() {
+                self.close_view(id, view, tab.pane, tab.bounds, &before);
+            }
+            tab.reset_view();
+            tab.profile = profile;
+            tab.pending_url = Some(tab.load_url().to_string());
+            tab.loading = false;
+            tab.crashed = false;
+        }
         tab.space = space;
         tab.group = None;
         let pos = if tab.pin.is_some() {
@@ -3751,7 +3893,7 @@ impl Browser {
     }
 
     fn read_tab_background(&self, id: TabId) {
-        let Some((key, view)) = self.tab(id).filter(|t| !matches!(t.url.as_str(), SETTINGS_URL | LIBRARY_URL))
+        let Some((key, view)) = self.tab(id).filter(|t| !matches!(t.url.as_str(), SETTINGS_URL | LIBRARY_URL | NEW_TAB_URL))
             .and_then(|t| Some((t.view_id?, t.view.as_ref()?))) else { return };
         view.eval_with_result(BACKGROUND_SCRIPT, id, move |id, css| key.event(Event::TabBackground(id, css)));
     }
@@ -3771,6 +3913,13 @@ impl Browser {
     }
 
     fn run(&mut self, cmd: Command) {
+        if self.command_open && self.command_mode.is_dialog() {
+            // Escape can arrive as a native shortcut while a task is running.
+            if matches!(cmd, Command::StopAgent) {
+                self.close_command_bar(true);
+            }
+            return;
+        }
         if self.split_preview().is_some() {
             self.close_command_bar(false);
         }
@@ -3782,7 +3931,8 @@ impl Browser {
                 }
             }
             Command::ReopenClosedTab => {
-                if let Some(url) = self.closed.pop() {
+                if let Some(index) = self.closed.iter().rposition(|(space, _)| *space == self.space) {
+                    let (_, url) = self.closed.remove(index);
                     self.library.unarchive(&url);
                     self.open_tab(url, true, None);
                 }
@@ -4181,7 +4331,7 @@ impl Browser {
             }
         }
         if let Some(source) = preview_source {
-            self.host.set_pane_color(1 - self.pane_index(source), self.palette.page);
+            self.host.set_pane_color(1 - self.pane_index(source), self.navigation_background(self.space, NEW_TAB_URL));
         }
         self.place_toolbars(&rects);
         let width = self.host.scale(SIDEBAR_TOGGLE_WIDTH_DIP);
@@ -4995,15 +5145,16 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_profile_closes_its_tabs_and_clears_space_defaults() {
+    fn deleting_a_profile_closes_its_tabs_and_keeps_spaces_isolated() {
         let mut all = tabs(4, Duration::ZERO);
         all[1].profile = Some(7);
         all[2].profile = Some(8);
         all[3].profile = Some(7);
         all[3].space = 2;
         let mut spaces = vec![space(1, None, Some(7)), space(2, None, Some(8))];
-        assert_eq!(forget_profile(&all, &mut spaces, 7), vec![2, 4], "in every space");
-        assert_eq!(spaces.iter().map(|s| s.profile).collect::<Vec<_>>(), vec![None, Some(8)]);
+        let mut profiles = Profiles::from_saved(&[], 8);
+        assert_eq!(forget_profile(&all, &mut spaces, &mut profiles, 7), vec![2, 4], "in every space");
+        assert_eq!(spaces.iter().map(|s| s.profile).collect::<Vec<_>>(), vec![Some(9), Some(8)]);
     }
 
     #[test]
@@ -5030,6 +5181,21 @@ mod tests {
         assert_eq!(parse_rgb("null"), None);
         assert_eq!(parse_rgb(r#""garbage(1, x)""#), None);
         assert_eq!(parse_rgb(""), None);
+    }
+
+    #[test]
+    fn dialogs_center_in_the_whole_client_and_fit_at_any_scale() {
+        for (width, height, scale) in [(1280, 800, 1), (911, 647, 2), (480, 320, 1)] {
+            let client = Rect { left: 0, top: 0, right: width, bottom: height };
+            for measured in [120, 520] {
+                let (frame, bounds) = super::centered_popup_rects(client, 400, measured, |dip| dip * scale);
+                assert!((frame.left + frame.right - width).abs() <= 1);
+                assert!((frame.top + frame.bottom - height).abs() <= 1);
+                assert!(frame.left > 0 && frame.top > 0);
+                assert_eq!(frame.width(), bounds.width());
+                assert_eq!(frame.height(), (measured * scale).min(bounds.height()));
+            }
+        }
     }
 
     #[test]

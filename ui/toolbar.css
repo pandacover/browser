@@ -102,6 +102,7 @@ body.placeholder :is(#toolbar-start button, #omnibox, #bookmark, #split) { visib
   color: var(--text-soft);
   transition: background-color 120ms;
 }
+[data-space-theme] #address { background: var(--tab-active); }
 #address:hover { background: var(--hover); }
 
 #site-icon {

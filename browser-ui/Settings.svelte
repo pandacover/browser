@@ -178,7 +178,7 @@
               <div class="row">
                 <div>
                   <h3>Saved passwords</h3>
-                  <p>In Arc, open <code>arc://password-manager/settings</code> and export your passwords. Import the CSV into Browser’s saved sign-ins, then delete the CSV from disk.</p>
+                  <p>In Arc, open <code>arc://password-manager/settings</code> and export your passwords. Import the CSV into <strong id="password-space">{settings?.spaceName || "this space"}</strong>, then delete the CSV from disk.</p>
                 </div>
                 <div class="actions">
                   <button type="button" data-import data-command="choosePasswords" disabled={importDisabled}

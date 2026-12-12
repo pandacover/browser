@@ -132,7 +132,7 @@ const waitForQuery = (text) => bar.waitForFunction((text) => window.__sent.some(
 const tabs = [
   { id: 1, title: "Example Domain", url: "https://example.com/", favicon: "" },
   { id: 2, title: "Example Org", url: "https://example.org/", favicon: "" },
-  { id: 3, title: "Work mail", url: "https://mail.example/", favicon: "", space: "Work" },
+  { id: 3, title: "Work mail", url: "https://mail.example/", favicon: "" },
 ];
 const actions = [
   { name: "askAboutPage", label: "Ask the agent about this page", keys: ["Ctrl", "J"] },
@@ -190,10 +190,11 @@ await check("picking a history/bookmark row navigates (submit)", async () => {
   await deliver(bar, { type: "closed" });
 });
 
-await check("tabs in other spaces show the space name", async () => {
-  await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [] });
-  const detail = await bar.evaluate(() => items.find((i) => i.id === 3).detail);
-  eq(detail, "mail.example · Work");
+await check("a tab from another space cannot suppress a local result or switch spaces", async () => {
+  const foreign = { ...tabs[2], space: "Work" };
+  await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs: [foreign],
+    suggestions: [{ kind: "bookmark", title: foreign.title, url: foreign.url }] });
+  eq(await kinds(), ["bookmark"]);
   await deliver(bar, { type: "closed" });
 });
 
@@ -501,6 +502,7 @@ await check("command bar voice: during the countdown a key edits, Esc keeps it, 
 await check("command bar voice: Esc while listening cancels the dictation, not the bar; an error offers the setting", async () => {
   await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
   await deliver(bar, dict({ state: "listening", seq: 6, partial: "hm" }));
+  await waitForQuery("hm");
   const before = (await sent(bar)).length;
   await bar.focus("#query");
   await bar.keyboard.press("Escape");
@@ -732,20 +734,21 @@ await check("sections: Pinned, Today with Archive N (only with today tabs), New 
 });
 
 await check("the space name and tint appear in the sidebar", async () => {
-  const surfaceColor = "rgb(215, 219, 236)";
+  const surfaceColor = "rgb(236, 239, 251)";
   await deliver(ui, { ...baseState, chromeColor: "rgb(223, 226, 248)", surfaceColor });
   eq(await ui.locator("#space-name").textContent(), "Home");
   eq(await ui.locator("#space-dot").count(), 0);
   eq(await ui.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(223, 226, 248)");
   eq(await ui.locator("#space-selector").evaluate((el) => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
   eq(await ui.locator("#search").evaluate((el) => getComputedStyle(el).backgroundColor), surfaceColor);
+  await ui.waitForFunction((color) => getComputedStyle(document.querySelector("#new-tab")).backgroundColor === color, surfaceColor);
   await ui.waitForFunction(() => {
     const active = document.querySelector(".tab.active");
     const canvas = document.createElement("canvas").getContext("2d");
     canvas.fillStyle = getComputedStyle(active).backgroundColor;
     canvas.fillRect(0, 0, 1, 1);
     const [red, green, blue, alpha] = canvas.getImageData(0, 0, 1, 1).data;
-    return alpha === 255 && red < 215 && green < 219 && blue < 236 && blue > green && green > red;
+    return alpha === 255 && red < 223 && green < 226 && blue < 248 && blue > green && green > red;
   });
   await ui.click("#space-selector");
   eq(await ui.locator("#menu").evaluate((el) => getComputedStyle(el).backgroundColor), surfaceColor);
@@ -931,8 +934,8 @@ await check("the sidebar has no page, window or extension buttons (they're in th
 await check("the sidebar header shares the compact toolbar row", async () => {
   const selector = await rect(ui, "#space-selector");
   const top = await rect(ui, "#topbar");
-  eq([top.top, top.height], [0, 30], "row");
-  eq([selector.top, selector.height], [2, 26], "selector");
+  eq([top.top, top.height], [0, 40], "row");
+  eq([selector.top, selector.height], [7, 26], "selector");
   eq(selector.left >= 48, true, "room for the fixed sidebar toggle");
   eq(await ui.locator("#footer > #open-library").count(), 1);
   eq(await ui.locator("#footer").evaluate((el) => getComputedStyle(el).borderTopWidth), "0px");
@@ -958,7 +961,7 @@ await check("the space menu opens on a left click with space actions and Setting
   await ui.click("#space-selector");
   const items = await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].map((b) =>
     [b.querySelector(".menu-label").textContent, b.querySelector(".menu-hint")?.textContent || "", b.getAttribute("aria-checked")]));
-  eq(items, [["Home", "Alt 1", "true"], ["Work", "Alt 2", "false"], ["Rename space", "", null], ["New space", "", null], ["Delete space", "", null], ["Settings…", "Ctrl ,", null]]);
+  eq(items, [["Home", "Alt 1", "true"], ["Work", "Alt 2", "false"], ["Rename space", "", null], ["New space", "", null], ["Settings…", "Ctrl ,", null]]);
   eq(await ui.evaluate(() => document.querySelectorAll("#menu .swatch").length), 8);
   eq(await ui.evaluate(() => document.querySelector("#space-selector").getAttribute("aria-expanded")), "true");
   const sel = await rect(ui, "#space-selector");
@@ -980,11 +983,48 @@ await check("the space menu opens on a left click with space actions and Setting
   eq(await ui.evaluate(() => [document.querySelector("#space-selector").hidden, document.activeElement.id]), [true, "space-rename"]);
   await ui.keyboard.press("Escape");
   eq(await ui.evaluate(() => document.querySelector("#space-selector").hidden), false);
-  // Delete, with a confirm.
-  ui.once("dialog", (d) => d.accept());
   await ui.click("#space-selector");
-  await clickMenu("Delete space");
-  eq((await lastSent(ui, "deleteSpace")).space, 1);
+  eq(await ui.locator(".space-delete").count(), 2);
+  await ui.getByRole("menuitem", { name: "Delete Home" }).click();
+  eq(await lastSent(ui, "requestDeleteSpace"), { cmd: "requestDeleteSpace", space: 1 });
+  eq(await ui.locator("[role=dialog]").count(), 0);
+  await ui.click("#space-selector");
+  await ui.getByRole("menuitem", { name: "Delete Work" }).click();
+  eq(await lastSent(ui, "requestDeleteSpace"), { cmd: "requestDeleteSpace", space: 2 });
+  await deliver(ui, { ...baseState, spaces: [baseState.spaces[0]] });
+  await ui.click("#space-selector");
+  eq(await ui.locator(".space-delete").isDisabled(), true);
+  await ui.keyboard.press("Escape");
+  await deliver(ui, baseState);
+});
+
+await check("space confirmation fits the floating window and restores search after cancel", async () => {
+  const popup = await newPage("command.html", 400, 480);
+  try {
+    const prompt = { type: "open", mode: "deleteSpace", space: { id: 2, name: "Work" } };
+    await deliver(popup, prompt);
+    await popup.waitForFunction(() => __sent.some(m => m.cmd === "present"));
+    eq(await popup.locator("#delete-space-heading").innerText(), "Delete “Work”?");
+    eq(await popup.locator("#query").isVisible(), false);
+    eq(await popup.evaluate(() => document.activeElement.textContent), "Cancel");
+    const height = (await lastSent(popup, "present")).height;
+    const button = await rect(popup, "#delete-space [value=delete]");
+    eq(button.right <= 400 && button.bottom <= height && button.width > 0, true);
+    await popup.keyboard.press("Escape");
+    eq(await lastSent(popup, "close"), { cmd: "close" });
+    eq(await lastSent(popup, "confirmDeleteSpace"), undefined);
+    await deliver(popup, { type: "closed" });
+    await deliver(popup, { type: "open", mode: "newTab", text: "", tabs, suggestions: [] });
+    eq(await popup.locator("#query").isVisible(), true);
+    await deliver(popup, { type: "closed" });
+    await popup.setViewportSize({ width: 260, height: 220 });
+    await deliver(popup, { ...prompt, space: { id: 2, name: "W".repeat(40) } });
+    eq(await popup.locator("#delete-space").evaluate(el => el.scrollWidth <= el.clientWidth && el.offsetHeight <= innerHeight), true);
+    await popup.click("#delete-space [value=delete]");
+    eq(await lastSent(popup, "confirmDeleteSpace"), { cmd: "confirmDeleteSpace", space: 2 });
+  } finally {
+    await popup.close();
+  }
 });
 
 await check("sidebar content stays opaque when opening or closing", async () => {
@@ -1318,16 +1358,21 @@ await check("Archive button: its count, and Archived for a moment after auto-arc
 });
 
 await check("updates: manual check, download progress and a confirmed restart", async () => {
+  const popup = await newPage("command.html", 400, 480);
   const update = { current: "0.3.0", next: "0.3.1", notes: "Split view fixes", percent: 0 };
   const show = (status, extra) => deliver(ui, { ...baseState, update: { ...update, status, ...extra } });
   await show("idle");
   await ui.click("#space-selector");
   await clickMenu("Updates…");
-  await ui.click("#updates-action");
-  eq(await lastSent(ui, "checkUpdate"), { cmd: "checkUpdate" });
-  await show("checking");
-  eq(await ui.locator("#updates-summary").textContent(), "Checking for updates…");
-  await ui.click("#updates-close");
+  eq(await lastSent(ui, "openUpdates"), { cmd: "openUpdates", confirm: false });
+  eq(await ui.locator("[role=dialog]").count(), 0);
+  await deliver(popup, { type: "open", mode: "updates", update: { ...update, status: "idle" } });
+  await popup.click("#updates-action");
+  eq(await lastSent(popup, "checkUpdate"), { cmd: "checkUpdate" });
+  await deliver(popup, { type: "update", update: { ...update, status: "checking" } });
+  eq(await popup.locator("#updates-summary").textContent(), "Checking for updates…");
+  await popup.click("#updates-close");
+  await deliver(popup, { type: "closed" });
 
   await show("available");
   await ui.click("#update-row");
@@ -1337,15 +1382,24 @@ await check("updates: manual check, download progress and a confirmed restart", 
   eq(await ui.locator("#update-row").getAttribute("aria-busy"), "true");
   await show("ready", { percent: 100 });
   await ui.click("#update-row");
-  eq(await ui.locator("#updates-title").textContent(), "Restart to install 0.3.1?");
-  await ui.click("#updates-close");
-  eq(await lastSent(ui, "restartForUpdate"), undefined);
+  eq(await lastSent(ui, "openUpdates"), { cmd: "openUpdates", confirm: true });
+  const restart = { type: "open", mode: "updates", confirm: true, update: { ...update, status: "ready" } };
+  await deliver(popup, restart);
+  eq(await popup.locator("#updates-title").textContent(), "Restart to install 0.3.1?");
+  await popup.click("#updates-close");
+  eq(await lastSent(popup, "restartForUpdate"), undefined);
+  await deliver(popup, { type: "closed" });
   await ui.click("#update-row");
-  await ui.click("#updates-action");
-  eq(await lastSent(ui, "restartForUpdate"), { cmd: "restartForUpdate" });
+  await deliver(popup, restart);
+  await popup.click("#updates-action");
+  eq(await lastSent(popup, "restartForUpdate"), { cmd: "restartForUpdate" });
   await show("installing");
+  await deliver(popup, { type: "update", update: { ...update, status: "installing" } });
   eq(await ui.locator("#update-label").textContent(), "Restarting…");
-  await ui.click("#updates-close");
+  eq(await popup.locator("#updates-action").isVisible(), false);
+  await popup.click("#updates-close");
+  await deliver(popup, { type: "closed" });
+  await popup.close();
   await deliver(ui, baseState);
 });
 
@@ -1419,8 +1473,23 @@ await check("Library opens from the sidebar and shows current downloads, bookmar
   await show([]);
   eq(await library.getByText("No matching results.").isVisible(), true);
   await library.getByRole("tab", { name: "Saved passwords", exact: true }).click();
-  await library.getByRole("button", { name: "Open saved passwords" }).click();
-  eq(await lastSent(library, "managePasswords"), { cmd: "managePasswords" });
+  eq((await list()).section, "passwords");
+  const login = { key: "opaque", title: "example.test", username: "alice@example.test" };
+  await show([login], { spaceName: "Work" });
+  eq(await entries.locator(".username").textContent(), login.username);
+  eq(await lastSent(library, "managePasswords"), undefined);
+  await library.click("#unassigned");
+  eq((await list()).unassigned, true);
+  await show([login], { spaceName: "Work" });
+  await library.click('[data-control="assign"]');
+  eq(await lastSent(library, "assignPassword"), { cmd: "assignPassword", key: login.key });
+  await deliver(library, { type: "openPasswords" });
+  eq((await list()).unassigned, undefined);
+  await show([login]);
+  await library.click('[data-control="delete"]');
+  await library.click('#delete-dialog button.primary');
+  await library.waitForFunction(() => __sent.some(m => m.cmd === "deleteEntries" && m.section === "passwords"));
+  eq(await lastSent(library, "deleteEntries"), { cmd: "deleteEntries", section: "passwords", keys: [login.key] });
   eq(await library.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await library.close();
 });
@@ -1636,7 +1705,8 @@ await check("Settings groups appearance, updates, import and passwords in keyboa
   eq(await panel("Passwords").isVisible(), true);
   eq(await focused(), "passwords-tab");
   eq(await settings.getByRole("button", { name: "Import password CSV…" }).isDisabled(), true);
-  await show("ready", {}, { arcStatus: "Imported 2 spaces.", passwordStatus: "Imported 3 sign-ins." });
+  await show("ready", {}, { arcStatus: "Imported 2 spaces.", passwordStatus: "Imported 3 sign-ins.", spaceName: "Work" });
+  eq(await settings.locator("#password-space").textContent(), "Work");
   await settings.getByRole("button", { name: "Import password CSV…" }).click();
   eq(await lastSent(settings, "choosePasswords"), { cmd: "choosePasswords" });
   eq(await settings.locator("#password-status").textContent(), "Imported 3 sign-ins.");
@@ -1655,7 +1725,7 @@ await check("Settings groups appearance, updates, import and passwords in keyboa
 });
 
 // ------------------------------------------------------------------ card toolbar
-const bar1 = await newPage("toolbar.html", 1000, 30);
+const bar1 = await newPage("toolbar.html", 1000, 40);
 const toolbarState = {
   type: "state", bookmarked: true, inactive: false, color: "#f2bfc6",
   sidebarButton: true, windowButtons: true, agentButton: true, agent: "off", running: false, sidebar: "hidden", maximized: false,
@@ -1716,12 +1786,12 @@ await check("toolbar layout: centered compact omnibox with navigation and icon a
     throw new Error(`order: ${JSON.stringify([star, split, agent, min, max, close])}`);
   }
   eq(close.right, 990, "close at the right edge");
-  for (const b of [back, omni, star, split, agent, close]) eq(b.top >= 0 && b.bottom <= 30, true, "inside toolbar");
+  for (const b of [back, omni, star, split, agent, close]) eq(b.top >= 0 && b.bottom <= 40, true, "inside toolbar");
   eq(await bar1.evaluate(() => [document.querySelector("#split").innerText.trim(), document.querySelector("#agent-button").innerText.trim()]), ["", ""]);
-  await bar1.setViewportSize({ width: 1200, height: 30 });
+  await bar1.setViewportSize({ width: 1200, height: 40 });
   const wider = await rect(bar1, "#omnibox");
   eq([wider.width, (wider.left + wider.right) / 2], [224, 600]);
-  await bar1.setViewportSize({ width: 1000, height: 30 });
+  await bar1.setViewportSize({ width: 1000, height: 40 });
 });
 
 await check("toolbar buttons send their commands, Split and Agent included", async () => {
@@ -1778,7 +1848,7 @@ await check("toolbar: the agent working in this tab draws a moving gradient line
   });
   eq(await line(), null, "not running");
   await deliver(bar1, { ...toolbarState, running: true });
-  eq(await line(), [30, 2, 1000, "run"]);
+  eq(await line(), [40, 2, 1000, "run"]);
   await deliver(bar1, toolbarState);
 });
 
@@ -1834,7 +1904,7 @@ await check("toolbar: an unchanged state touches nothing", async () => {
 });
 
 await check("toolbar fits a narrow split card without overflowing", async () => {
-  await bar1.setViewportSize({ width: 300, height: 30 });
+  await bar1.setViewportSize({ width: 300, height: 40 });
   for (const [side, extra] of [["left", { windowButtons: false, agentButton: false }], ["right", { sidebarButton: false, agent: "busy" }]]) {
     await deliver(bar1, { ...toolbarState, ...extra });
     const last = await rect(bar1, side === "left" ? "#bookmark, #omnibox" : "#win-close");
@@ -1844,12 +1914,12 @@ await check("toolbar fits a narrow split card without overflowing", async () => 
     if (omni.width < 60) throw new Error(`${side}: omnibox squeezed to ${omni.width}`);
   }
   eq(await bar1.evaluate(() => getComputedStyle(document.querySelector("#agent-button")).display), "grid", "agent still reachable");
-  await bar1.setViewportSize({ width: 1000, height: 30 });
+  await bar1.setViewportSize({ width: 1000, height: 40 });
   await deliver(bar1, toolbarState);
 });
 
 await check("compact toolbars keep visible controls within each card and a usable address field", async () => {
-  const narrow = await newPage("toolbar.html", 300, 30);
+  const narrow = await newPage("toolbar.html", 300, 40);
   try {
     const pageItem = { label: "Handle a page item with a very long description" };
     const cases = [
@@ -1861,7 +1931,7 @@ await check("compact toolbars keep visible controls within each card and a usabl
       [100, { sidebarButton: false, windowButtons: false, agentButton: false }],
     ];
     for (const [width, extra] of cases) {
-      await narrow.setViewportSize({ width, height: 30 });
+      await narrow.setViewportSize({ width, height: 40 });
       await deliver(narrow, { ...toolbarState, split: true, agent: "busy", ...extra });
       const cutOff = await narrow.evaluate(() => [...document.querySelectorAll("#toolbar button")].filter((btn) => {
         const r = btn.getBoundingClientRect();
@@ -1871,7 +1941,7 @@ await check("compact toolbars keep visible controls within each card and a usabl
       eq((await rect(narrow, "#address-text")).width > 0, true, `${width} px toolbar has visible address text space`);
     }
 
-    await narrow.setViewportSize({ width: 200, height: 30 });
+    await narrow.setViewportSize({ width: 200, height: 40 });
     await deliver(narrow, { ...toolbarState, sidebarButton: false, split: true });
     await narrow.getByRole("button", { name: "Split view", exact: true }).click();
     eq(await lastSent(narrow, "pickSplitTab"), { cmd: "pickSplitTab", fromRight: Math.round(200 - (await rect(narrow, "#split")).right) });
@@ -1897,17 +1967,17 @@ await check("toolbar page button (spec 22): only on pages with an item; names it
   eq([named.display, named.text, named.label, named.icon], ["flex", "Handle this email", "Handle this email", true]);
   const [omni, item, star] = [await rect(bar1, "#omnibox"), await rect(bar1, "#page-item"), await rect(bar1, "#bookmark")];
   if (!(omni.right <= item.left && item.right <= star.left)) throw new Error("not beside the address");
-  if (item.top < 0 || item.bottom > 30) throw new Error("taller than the toolbar");
+  if (item.top < 0 || item.bottom > 40) throw new Error("taller than the toolbar");
   await bar1.click("#page-item");
   eq((await sent(bar1)).at(-1), { cmd: "pageItem" });
   await deliver(bar1, { ...toolbarState, pageItem: { label: "" } });
   const plain = await look();
   eq([plain.display, plain.text, plain.label, plain.icon, plain.width], ["grid", "", "Ask the agent about this page", true, 32]);
   // A narrow card: the words go, nothing overflows.
-  await bar1.setViewportSize({ width: 300, height: 30 });
+  await bar1.setViewportSize({ width: 300, height: 40 });
   await deliver(bar1, { ...toolbarState, sidebarButton: false, pageItem: { label: "Handle this email" } });
   eq([(await look()).width, await bar1.evaluate(() => document.documentElement.scrollWidth <= innerWidth)], [32, true], "narrow");
-  await bar1.setViewportSize({ width: 1000, height: 30 });
+  await bar1.setViewportSize({ width: 1000, height: 40 });
   await deliver(bar1, toolbarState);
 });
 
@@ -1931,7 +2001,7 @@ await check("one sidebar toggle keeps the same bounds through all sidebar states
 // or a standard icon (back, forward, reload, ×, star, window buttons, +, ⋯). Not the command bar.
 await check("every feature explains itself (no tooltips needed)", async () => {
   const side = await newPage("chrome.html", 256, 800);
-  const tb = await newPage("toolbar.html", 1000, 30);
+  const tb = await newPage("toolbar.html", 1000, 40);
   await addShown(side);
   await addShown(tb);
   const sideState = { ...baseState, active: 5, splitShown: false, archiveCount: 14,
@@ -2001,7 +2071,7 @@ await check("every feature explains itself (no tooltips needed)", async () => {
   await menuWord(/^Work Alt 2$/, "switch space (with its shortcut)");
   await menuWord(/^New space$/, "new space");
   await menuWord(/^Rename space$/, "rename space");
-  await menuWord(/^Delete space$/, "delete space");
+  await icon(side, ".space-choice .space-delete", "delete space");
   if (!(await side.evaluate(() => __shown(document.querySelector("#menu .menu-heading")) && document.querySelector("#menu .menu-heading").innerText === "Colour"
     && [...document.querySelectorAll("#menu .swatch")].every((s) => __shown(s))))) problems.push("space colour: no visible Colour swatches");
   await side.keyboard.press("Escape");
@@ -2032,19 +2102,30 @@ await check("every feature explains itself (no tooltips needed)", async () => {
 const ntpTiles = Array.from({ length: 8 }, (_, i) => ({ title: `Site ${i + 1} · Long name`, url: `https://s${i + 1}.example/`, favicon: "" }));
 
 await check("new tab page: heading, composer, no tiles yet, page background", async () => {
+  async function checkTheme(page, background, surface) {
+    const colors = await page.evaluate(([background, surface]) => {
+      const root = document.documentElement;
+      root.style.setProperty("--space-page", background);
+      root.style.setProperty("--space-surface", surface);
+      root.toggleAttribute("data-space-theme", true);
+      return [root, document.body, document.querySelector("#ask-box")].map(el => getComputedStyle(el).backgroundColor);
+    }, [background, surface]);
+    eq(colors, [background, background, surface]);
+  }
   const ntp = await newPage("newtab.html", 1000, 700);
   await addShown(ntp);
   eq(await ntp.evaluate(() => document.querySelector("h1").textContent), "Where to next?");
   eq(await ntp.evaluate(() => document.querySelector("#text").placeholder), "Ask the agent, or go to a site");
   eq(await ntp.evaluate(() => [...document.querySelectorAll(".seg button")].map((b) => [b.innerText.trim(), b.getAttribute("aria-checked")])), [["Ask", "true"], ["Go", "false"]]);
   eq(await ntp.evaluate(() => [document.querySelectorAll(".chip").length, __shown(document.querySelector("#chips"))]), [0, false]);
-  eq(await ntp.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(255, 255, 255)");
+  await checkTheme(ntp, "rgb(221, 224, 238)", "rgb(249, 250, 254)");
   eq(await ntp.evaluate(() => document.activeElement.id), "text");
   eq(await ntp.evaluate(() => getComputedStyle(document.querySelector("#ask-box")).borderTopLeftRadius), "16px");
   await ntp.close();
   const dark = await browser.newPage({ viewport: { width: 1000, height: 700 }, colorScheme: "dark" });
   await dark.goto(UI + "newtab.html");
-  eq(await dark.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(10, 10, 10)");
+  await checkTheme(dark, "rgb(31, 33, 41)", "rgb(62, 64, 72)");
+  await checkTheme(dark, "rgb(41, 32, 34)", "rgb(72, 63, 64)");
   await dark.close();
 });
 
@@ -2154,7 +2235,7 @@ await check("macOS: the traffic lights instead of our window buttons, ⌘ shortc
   await mac.keyboard.press("Escape");
 
   const selector = await rect(mac, "#space-selector");
-  eq([selector.left, selector.top, selector.height], [118, 2, 26]);
+  eq([selector.left, selector.top, selector.height], [118, 7, 26]);
   await mac.setViewportSize({ width: 220, height: 800 });
   await mac.locator("#space-selector").waitFor({ state: "visible" });
   eq((await rect(mac, "#space-selector")).left, selector.left);
@@ -2175,7 +2256,7 @@ await check("macOS: the traffic lights instead of our window buttons, ⌘ shortc
 });
 
 await check("macOS: the card toolbar's hints use ⌘", async () => {
-  const mac = await newPage("toolbar.html", 1000, 30, { platform: "MacIntel" });
+  const mac = await newPage("toolbar.html", 1000, 40, { platform: "MacIntel" });
   await deliver(mac, { ...toolbarState, tab: { ...toolbarState.tab, url: "https://t3.example/" } });
   const get = (fn) => mac.evaluate(fn);
   eq(await get(() => document.querySelector("#back").title), "Back (⌘[)");
@@ -2228,7 +2309,7 @@ await check("mac host bridge: the sidebar talks to the host through window.ipc",
 });
 
 await check("mac host bridge: the toolbar talks to the host through window.ipc", async () => {
-  const page = await macHostPage("toolbar.html", 1000, 30);
+  const page = await macHostPage("toolbar.html", 1000, 40);
   eq((await ipc(page))[0], { cmd: "ready" });
   await receive(page, toolbarState);
   eq(await page.evaluate(() => document.querySelector("#address-host").textContent), "example.com");
@@ -4790,7 +4871,7 @@ await check("routines: a run that found nothing is one folded line; routine task
 
 await check("toolbar and new-tab controls have valid accessible names and roles", async () => {
   const axe = readFileSync(new URL("../browser-ui/node_modules/axe-core/axe.min.js", import.meta.url), "utf8");
-  for (const [file, width, height] of [["toolbar.html", 680, 30], ["newtab.html", 760, 480]]) {
+  for (const [file, width, height] of [["toolbar.html", 680, 40], ["newtab.html", 760, 480]]) {
     const page = await newPage(file, width, height);
     try {
       await deliver(page, toolbarState);
@@ -4809,7 +4890,7 @@ await check("toolbar and new-tab controls have valid accessible names and roles"
 });
 
 await check("an identical snapshot preserves the compact toolbar's rendered pixels", async () => {
-  const page = await newPage("toolbar.html", 310, 30, { colorScheme: "dark", reducedMotion: "reduce" });
+  const page = await newPage("toolbar.html", 310, 40, { colorScheme: "dark", reducedMotion: "reduce" });
   try {
     await deliver(page, toolbarState);
     await page.evaluate(() => document.fonts.ready);

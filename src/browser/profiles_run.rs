@@ -56,11 +56,19 @@ impl Browser {
         }
     }
 
+    fn profile_used_elsewhere(&self, space: SpaceId, profile: Option<ProfileId>) -> bool {
+        self.spaces.iter().any(|s| s.id != space && s.profile == profile)
+            || self.tabs.iter().any(|t| t.space != space && t.owner.is_none() && t.profile == profile)
+    }
+
     /// Open tab `id` in another profile: the same page in a new webview, with that profile's
     /// cookies (back and forward start over). Not while a task works in it.
     pub(super) fn move_to_profile(&mut self, id: TabId, profile: Option<ProfileId>) -> Result<(), String> {
         if profile.is_some() && !self.profile_support().profiles {
             return Err("Profiles aren't available on this computer.".into());
+        }
+        if self.tab(id).is_some_and(|t| self.profile_used_elsewhere(t.space, profile)) {
+            return Err("That profile is already in use in another space.".into());
         }
         if self.agent.holder(id).is_some() {
             return Err("The agent is working in this tab. Stop its task first.".into());
@@ -154,10 +162,18 @@ impl Browser {
             // {space, profile: id | null}: only a saved profile (a temporary one doesn't last).
             "spaceProfile" => {
                 let saved = profile.filter(|&p| self.profiles.get(p).is_some_and(|p| !p.temporary));
-                if let Some(sp) = msg["space"].as_u64().and_then(|s| self.space_mut(s as SpaceId)) {
-                    sp.profile = saved;
+                let Some(space) = msg["space"].as_u64().and_then(|s| SpaceId::try_from(s).ok()) else { return };
+                if saved.is_none() && !msg["profile"].is_null() {
+                    Err("Choose an existing saved profile.".into())
+                } else if self.profile_used_elsewhere(space, saved) {
+                    Err("That profile is already in use in another space.".into())
+                } else {
+                    if let Some(sp) = self.space_mut(space) {
+                        sp.profile = saved;
+                        self.library_changed("passwords");
+                    }
+                    Ok(())
                 }
-                Ok(())
             }
             _ => Ok(()),
         };
@@ -186,14 +202,14 @@ impl Browser {
     }
 
     /// Delete a saved profile: its tabs close (to the archive, like any closed tab), spaces
-    /// that opened new tabs in it go back to main, then its data is cleared and its folder (or
+    /// that opened new tabs in it get fresh stores, then its data is cleared and its folder (or
     /// macOS data store) removed. Saved sign-ins are kept and untied from it.
     pub(super) fn delete_profile(&mut self, p: ProfileId) {
         let store = self.profiles.store(Some(p));
         if !matches!(store, Store::Saved { .. }) {
             return;
         }
-        for id in forget_profile(&self.tabs, &mut self.spaces, p) {
+        for id in forget_profile(&self.tabs, &mut self.spaces, &mut self.profiles, p) {
             self.remove_tab(id, false);
         }
         self.profiles.remove(p);

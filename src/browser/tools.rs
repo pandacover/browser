@@ -679,7 +679,7 @@ impl Browser {
                 _ => Outcome::Failed(format!("Tab {id} isn't pinned.")),
             },
             "reopen_closed_tab" => {
-                if self.closed.is_empty() {
+                if !self.closed.iter().any(|(space, _)| *space == self.space) {
                     return Outcome::Failed("No tab was closed recently.".into());
                 }
                 self.run(Command::ReopenClosedTab);
@@ -1975,10 +1975,10 @@ impl Browser {
     }
 
     /// Tiles for the new tab page: this space's tabs, then the most visited pages.
-    pub(super) fn new_tab_tiles(&self) -> Value {
+    pub(super) fn new_tab_tiles(&self, space: SpaceId) -> Value {
         let mut seen: Vec<&str> = Vec::new();
         let mut tiles = Vec::new();
-        let tabs = self.space_order(self.space).into_iter().filter_map(|id| self.tab(id)).map(|t| (t.url.as_str(), t.title.as_str(), t.favicon.as_str()));
+        let tabs = self.space_order(space).into_iter().filter_map(|id| self.tab(id)).map(|t| (t.url.as_str(), t.title.as_str(), t.favicon.as_str()));
         let mut history: Vec<_> = self.library.history.iter().collect();
         history.sort_by(|a, b| b.visits.cmp(&a.visits).then(b.last.cmp(&a.last)));
         let visited = history.into_iter().map(|v| (v.page.url.as_str(), v.page.title.as_str(), v.page.favicon.as_str()));
@@ -1986,7 +1986,7 @@ impl Browser {
             if tiles.len() >= 6 {
                 break;
             }
-            if !url.starts_with("http") || seen.contains(&url) || self.agent.signin_url(url) {
+            if url.starts_with(UI_ORIGIN) || !url.starts_with("http") || seen.contains(&url) || self.agent.signin_url(url) {
                 continue;
             }
             seen.push(url);

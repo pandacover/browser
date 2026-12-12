@@ -16,6 +16,7 @@ export type SettingsSnapshot = {
   importBusy: boolean;
   arcStatus: string;
   passwordStatus: string;
+  spaceName: string;
   storageIssue: string;
   storageError: string | null;
 };

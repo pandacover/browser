@@ -7,7 +7,7 @@ use crate::{library::{Archived, Library, Page, Visit}, session::INTERFACE_FONT_S
 use super::{
     Browser, Command, Event, QUEUE, SETTINGS_URL, Space, SpaceId, TIMER_ARC_IMPORT, Tab, TabId, WindowAction,
     arc_import::{self, Import, Picker, Report},
-    next_tab_id, now_secs, platform, profiles,
+    next_tab_id, now_secs, platform,
 };
 
 static IMPORTS: Mutex<VecDeque<Report>> = Mutex::new(VecDeque::new());
@@ -27,6 +27,8 @@ pub(super) struct State {
     busy: bool,
     arc: String,
     passwords: String,
+    password_target: Option<(SpaceId, Option<super::ProfileId>)>,
+    pub(super) pending_passwords: Option<TabId>,
     work: Option<ArcWork>,
 }
 
@@ -69,16 +71,16 @@ struct StagingSpace {
 impl Browser {
     pub(super) fn open_settings(&mut self) {
         self.close_command_bar(false);
-        if let Some(id) = self.tabs.iter().find(|tab| tab.url == SETTINGS_URL && tab.owner.is_none()).map(|tab| tab.id) {
+        if let Some(id) = self.tabs.iter().find(|tab| tab.space == self.space && tab.url == SETTINGS_URL && tab.owner.is_none()).map(|tab| tab.id) {
             self.activate(id);
         } else {
-            self.open_tab_in(SETTINGS_URL.into(), true, None, None);
+            self.open_tab(SETTINGS_URL.into(), true, None);
         }
         self.focus_content();
     }
 
     pub(super) fn send_settings(&self) {
-        let state = json!({
+        let mut state = json!({
             "type": "browserSettings",
             "update": self.updater.settings_snapshot(),
             "sidebarDocked": self.sidebar_docked,
@@ -88,11 +90,12 @@ impl Browser {
             "passwordStatus": self.settings.passwords,
             "storageIssue": self.storage_issue,
             "storageError": self.storage_error,
-        })
-        .to_string();
-        for view in self.tabs.iter().filter(|tab| tab.url == SETTINGS_URL && tab.owner.is_none()).filter_map(|t| t.view.as_ref()) {
-            if view.state().url.as_deref() == Some(SETTINGS_URL) {
-                view.post_json(&state);
+        });
+        for tab in self.tabs.iter().filter(|tab| tab.url == SETTINGS_URL && tab.owner.is_none()) {
+            if let Some(view) = &tab.view && view.state().url.as_deref() == Some(SETTINGS_URL) {
+                let space = self.spaces.iter().find(|s| s.id == tab.space);
+                state["spaceName"] = json!(space.map(|s| &s.name));
+                view.post_json(&state.to_string());
             }
         }
     }
@@ -137,6 +140,9 @@ impl Browser {
                     "chooseArcFolder" => Picker::Folder,
                     _ => Picker::Passwords,
                 };
+                if picker == Picker::Passwords {
+                    self.settings.password_target = self.current_space().map(|s| (s.id, s.profile));
+                }
                 self.settings.busy = true;
                 self.send_settings();
                 self.window_action(WindowAction::PickArc(picker));
@@ -164,6 +170,7 @@ impl Browser {
 
     pub(super) fn on_arc_picked(&mut self, kind: Picker, path: Option<PathBuf>) {
         let Some(path) = path else {
+            self.settings.password_target = None;
             self.settings.busy = false;
             self.send_settings();
             return;
@@ -186,13 +193,18 @@ impl Browser {
             Report::Data(Ok(data)) => self.start_arc_import(data),
             Report::Data(Err(error)) => self.settings.arc = error,
             Report::Passwords(result) => {
+                let target = self.settings.password_target.take();
                 self.settings.passwords = result
                     .and_then(|bytes| {
                         let text = std::str::from_utf8(&bytes).map_err(|_| "Choose a UTF-8 password CSV exported from Arc.")?;
-                        self.agent.vault.vault().import_arc(text, now_secs())
+                        let space = self.spaces.iter().find(|s| Some((s.id, s.profile)) == target)
+                            .ok_or("The destination space changed or was deleted. No passwords were imported.")?;
+                        self.agent.vault.vault().import_arc(text, now_secs(), space.profile)
+                            .map(|summary| format!("{} · {summary}", space.name))
                     })
                     .unwrap_or_else(|error| error);
                 self.agent_changed();
+                self.library_changed("passwords");
             }
         }
         self.send_settings();
@@ -274,7 +286,7 @@ impl Browser {
                 }
                 let Some(mut finished) = work.staging.take() else { unreachable!() };
                 if let Some(mut space) = finished.new_space {
-                    space.profile = self.profiles.existing(space.profile);
+                    space.profile = Some(self.profiles.add_for_space(&space.name, &space.color));
                     space.active = finished.tabs.first().map(|t| t.id);
                     self.spaces.push(space);
                     work.counts[0] += 1;
@@ -305,17 +317,8 @@ impl Browser {
                 source.favorites.retain(|group| work.legacy.contains_key(&group.legacy_source));
                 (target, None)
             } else {
-                let profile = source.profile.and_then(|name| {
-                    if !self.host.profile_support().profiles {
-                        return None;
-                    }
-                    let name: String = format!("Arc · {name}").chars().take(profiles::MAX_PROFILE_NAME).collect();
-                    let existing = self.profiles.iter().find(|p| !p.temporary && p.name == name).map(|p| p.id);
-                    existing.or_else(|| self.profiles.add(&name).ok())
-                });
                 let mut space = self.new_space(source.name, source.color);
                 space.arc_source = Some(source.source);
-                space.profile = profile;
                 (space.id, Some(space))
             };
             let incoming = if source.favorites.is_empty() {

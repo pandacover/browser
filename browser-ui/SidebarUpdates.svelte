@@ -1,14 +1,10 @@
 <script>
-  import { flushSync } from "svelte";
   import { Progress, Tooltip } from "bits-ui";
   import Download from "@lucide/svelte/icons/download";
   import RotateCw from "@lucide/svelte/icons/rotate-cw";
-  import Modal from "./Modal.svelte";
 
   let { send } = $props();
   let update = $state.raw();
-  let open = $state(false);
-  let confirm = $state(false);
   let label = $derived(update && ({
     idle: update.error ? "Update failed" : "",
     available: `Browser ${update.next} is out`,
@@ -23,47 +19,16 @@
     ready: `Restart to install Browser ${update.next}`,
     installing: `Installing Browser ${update.next}`,
   })[update.status]);
-  let summary = $derived(update && ({
-    unsupported: update.unavailable,
-    idle: update.error ? "" : update.checked ? "Browser is up to date." : "",
-    checking: "Checking for updates…",
-    available: `Browser ${update.next} is available.`,
-    downloading: `Downloading Browser ${update.next} (${update.percent}%)…`,
-    ready: confirm ? "Browser will reopen with your saved tabs. Running tasks will stop." : "Restart now, or the update installs when you quit.",
-    installing: "Installing the update…",
-  })[update.status]);
-  let action = $derived(update && ({
-    idle: "Check for updates",
-    available: "Download",
-    ready: confirm ? "Restart" : "Restart to update",
-  })[update.status]);
+  export function render(snapshot) { update = snapshot; }
 
-  export function render(snapshot) {
-    update = snapshot;
-    if (update?.status !== "ready") confirm = false;
-  }
-
-  export function isOpen() { return open; }
-
-  export function show(shouldConfirm = false) {
-    flushSync(() => {
-      open = true;
-      confirm = shouldConfirm;
-    });
-    document.getElementById("updates-close")?.focus();
+  export function show(confirm = false) {
+    send("openUpdates", { confirm });
   }
 
   function updateRowAction() {
     if (update?.status === "available") send("downloadUpdate");
     else if (update?.status === "ready") show(true);
     else if (update?.status === "idle" && update.error) show();
-  }
-
-  function updateAction() {
-    if (update?.status === "idle") send("checkUpdate");
-    else if (update?.status === "available") send("downloadUpdate");
-    else if (update?.status === "ready" && confirm) send("restartForUpdate");
-    else if (update?.status === "ready") show(true);
   }
 </script>
 
@@ -91,15 +56,3 @@
     </Tooltip.Root>
   </Tooltip.Provider>
 </div>
-
-<Modal id="updates" titleId="updates-title" bind:open
-  title={confirm ? `Restart to install ${update?.next}?` : "Browser updates"}>
-  <p id="updates-version">Browser {update?.current}</p>
-  <p id="updates-summary" aria-live="polite">{summary}</p>
-  <p id="updates-notes" hidden={!update?.notes || confirm}>{update?.notes}</p>
-  <p id="updates-error" role="alert" hidden={!update?.error}>{update?.error}</p>
-  <div class="update-actions">
-    <button id="updates-close" type="button" onclick={() => { open = false; }}>{confirm ? "Cancel" : "Close"}</button>
-    <button id="updates-action" type="button" hidden={!action} onclick={updateAction}>{action}</button>
-  </div>
-</Modal>

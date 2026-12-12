@@ -1,5 +1,5 @@
 // Native browser regression tests. Run with the path to a freshly built browser executable:
-// node tests/browser-reliability.mjs <browser executable> [launches empty damaged arc popups engine]
+// node tests/browser-reliability.mjs <browser executable> [launches empty damaged spaces arc popups engine]
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, rmdir, writeFile } from "node:fs/promises";
@@ -12,7 +12,7 @@ import { Cdp, targets } from "./cdp.mjs";
 const executable = process.argv[2] && resolve(process.argv[2]);
 if (!executable) throw new Error("Pass the path to the browser executable.");
 const checks = new Map([["launches", checkLaunches], ["empty", checkEmptySession], ["damaged", checkDamagedProfile]]);
-if (process.platform === "win32") checks.set("arc", checkArcImport).set("popups", checkPopups).set("engine", checkBrowserProcessRecovery);
+if (process.platform === "win32") checks.set("spaces", checkSpaces).set("arc", checkArcImport).set("popups", checkPopups).set("engine", checkBrowserProcessRecovery);
 const selected = process.argv.length > 3 ? process.argv.slice(3) : [...checks.keys()];
 const unknown = selected.find((name) => !checks.has(name));
 if (unknown) throw new Error(`Unknown test "${unknown}". Available tests: ${[...checks.keys()].join(", ")}.`);
@@ -194,6 +194,122 @@ async function checkDamagedProfile(base) {
   }
 }
 
+async function checkSpaces(base) {
+  const port = await availablePort();
+  const url = base + "/space";
+  const seed = seedSession([{ url, space: 0, profile: 7 }, { url, space: 1, profile: 7 }]);
+  seed.spaces[1].profile = 7; // A pre-isolation Arc import.
+  const profile = await profileWith("spaces", seed);
+  const login = { kind: "login", site: "example.test", origins: ["https://example.test"] };
+  await writeFile(join(profile, "vault.json"), JSON.stringify([
+    { ...login, id: "work", username: "work", profile: 7 },
+    { ...login, id: "legacy", username: "older" },
+  ]));
+  const browser = launch(profile, [], port);
+  const clients = [];
+  const connect = async (url, exclude = []) => {
+    const target = await waitFor(url, async () => (await targets(port)).find(t => t.url === url && !exclude.includes(t.id)));
+    const page = await Cdp.connect(target.webSocketDebuggerUrl);
+    clients.push(page);
+    await waitFor("loaded " + url, () => page.eval(`location.href === ${JSON.stringify(url)} && document.readyState === "complete"`));
+    return Object.assign(page, { targetId: target.id });
+  };
+  try {
+    const ui = await connect("https://browser.ui/chrome.html");
+    const send = (cmd, detail = {}) => ui.eval(`send(${JSON.stringify(cmd)}, ${JSON.stringify(detail)}); true`);
+    const state = () => ui.eval("state");
+    const home = await waitFor("two migrated spaces", async () => (await state()).spaces.length === 2 && state());
+    const other = home.spaces[1];
+    assert.ok(other.profile && other.profile !== 7);
+    const first = await connect(url);
+    await first.eval('document.cookie = "account=first; Path=/"; localStorage.account = "first"');
+    await send("switchSpace", { space: other.id });
+    const second = await connect(url, [first.targetId]);
+    assert.deepEqual(await second.eval('[document.cookie, localStorage.getItem("account")]'), ["", null]);
+    await second.eval('document.cookie = "account=second; Path=/"; localStorage.account = "second"');
+    assert.deepEqual(await first.eval('[document.cookie, localStorage.account]'), ["account=first", "first"]);
+    await send("search");
+    const bar = await connect("https://browser.ui/command.html");
+    await waitFor("space-local tab list", () => bar.eval("commandOpen && !items.some(item => item.kind === 'tab')"));
+    assert.equal(await bar.eval("activeId"), (await state()).active);
+    await bar.eval(`send("switchTab", {id: ${home.active}}); true`);
+    await waitFor("closed picker", () => bar.eval("!commandOpen"));
+    assert.equal((await state()).space, other.id);
+    const moved = (await state()).active;
+    await send("moveToSpace", { id: moved, space: home.space });
+    await waitFor("replacement tab", async () => (await state()).tabs[0]?.newTab);
+    const newTab = await connect("https://browser.ui/newtab.html");
+    const pageTint = async () => {
+      const [background, box] = await newTab.eval(`[document.body, document.querySelector("#ask-box")]
+        .map(el => getComputedStyle(el).backgroundColor)`);
+      const { surfaceColor, chromeColor } = await state();
+      if (box !== surfaceColor || !background.startsWith("rgb(")) return;
+      const channels = value => value.match(/\d+/g).map(Number);
+      const rgb = channels(background);
+      if (new Set(rgb).size > 1 && rgb.every((value, i) => value < channels(chromeColor)[i])) return background;
+    };
+    const originalTint = await waitFor("new tab darker than the toolbar and search box", pageTint);
+    await send("spaceColor", { space: other.id, color: home.colors.find(color => !home.spaces.some(space => space.color === color)) });
+    const changedTint = await waitFor("new tab recolors in place", async () => {
+      const color = await pageTint();
+      return color !== originalTint && color;
+    });
+    await send("openBrowserSettings");
+    const settings = await connect("https://browser.ui/settings.html");
+    await settings.eval('document.querySelector("#passwords-tab").click()');
+    await waitFor("password import destination", () => settings.eval('document.querySelector("#password-space").textContent === "Reading"'));
+    await settings.eval('document.querySelector("[data-command=managePasswords]").click()');
+    const library = await connect("https://browser.ui/library.html");
+    await waitFor("space password list", () => library.eval('document.querySelector("#empty").innerText.includes("No passwords saved")'));
+    await library.eval('document.querySelector("#unassigned").click()');
+    await waitFor("legacy login", () => library.eval('document.querySelector(".username")?.textContent === "older"'));
+    assert.equal(await library.eval('document.querySelectorAll(".entry").length'), 1);
+    await library.eval('document.querySelector("[data-control=assign]").click()');
+    await waitFor("assigned login", async () => {
+      const logins = JSON.parse(await readFile(join(profile, "vault.json"), "utf8"));
+      return logins.find(entry => entry.id === "legacy")?.profile === other.profile;
+    });
+    await library.eval('document.querySelector("#this-space").click()');
+    await waitFor("login in the destination", () => library.eval('document.querySelector(".username")?.textContent === "older"'));
+    await send("switchSpace", { space: home.space });
+    await waitFor("original space", async () => (await state()).space === home.space);
+    assert.equal(await newTab.eval("getComputedStyle(document.body).backgroundColor"), changedTint);
+    await send("activate", { id: moved });
+    const reloaded = await connect(url, [first.targetId, second.targetId]);
+    assert.deepEqual(await reloaded.eval('[document.cookie, localStorage.account]'), ["account=first", "first"]);
+    await send("openLibrary");
+    const homeLibrary = await connect("https://browser.ui/library.html", [library.targetId]);
+    await homeLibrary.eval('document.querySelector("[data-section=passwords]").click()');
+    await waitFor("original login", () => homeLibrary.eval('document.querySelector(".username")?.textContent === "work"'));
+    assert.equal(await homeLibrary.eval('document.querySelectorAll(".entry").length'), 1);
+    assert.equal((await state()).space, home.space);
+    await send("newSpace");
+    const added = await waitFor("new space", async () => (await state()).spaces[2]);
+    assert.ok(added.profile && !home.spaces.some(s => s.profile === added.profile));
+    await ui.eval('document.querySelector("#space-selector").click(); document.querySelector(".space-choice:has(.checked) .space-delete").click()');
+    await waitFor("space dialog in the floating window", async () => (await state()).commandBar
+      && bar.eval('!!document.querySelector("#delete-space button[value=delete]")'));
+    assert.equal(await ui.eval('!!document.querySelector("#delete-space")'), false);
+    assert.equal((await state()).spaces.length, 3);
+    await bar.eval(`send("confirmDeleteSpace", { space: ${home.space} }); true`);
+    await bar.eval('document.querySelector("#delete-space button[value=delete]").click()');
+    await waitFor("confirmed deletion", async () => (await state()).spaces.length === 2);
+    const saved = await waitFor("persistent isolation", async () => {
+      const s = await readSession(profile);
+      return s.spaces.length === 2 && s.tabs.filter(t => t.url === url && t.space === 0).length === 2 && s;
+    });
+    assert.equal(saved.spaces[1].profile, other.profile);
+    assert.ok(saved.tabs.every(t => t.profile === saved.spaces[t.space].profile));
+    console.log("ok   space cookies, storage, moved tabs, Library, search and deletion stay isolated");
+  } catch (error) {
+    if (browser.diagnostics) console.error(browser.diagnostics);
+    throw error;
+  } finally {
+    for (const client of clients) client.close();
+    await stop(browser);
+  }
+}
+
 async function checkArcImport() {
   const appData = join(root, "arc-data");
   const arc = join(appData, "Arc");
@@ -229,6 +345,8 @@ async function checkArcImport() {
   try {
     const target = await waitFor("the Settings tab", async () => (await targets(port)).find((page) => page.url === settingsUrl));
     settings = await Cdp.connect(target.webSocketDebuggerUrl);
+    await waitFor("Settings categories", () => settings.eval('!!document.querySelector("#import-tab")'));
+    await settings.eval('document.querySelector("#import-tab").click()');
     const button = 'document.querySelector("[data-command=importInstalledArc]")';
     await waitFor("the Arc import control", () => settings.eval(`!!${button} && !${button}.disabled`));
     await settings.eval(`${button}.click()`, true);
@@ -239,6 +357,8 @@ async function checkArcImport() {
         && !session.spaces.some((space) => space.name === "Arc Favorites") && session;
     });
     assert.equal(imported.spaces.filter((space) => space.name === "Arc fixture").length, 1);
+    assert.equal(new Set(imported.spaces.map(space => space.profile)).size, imported.spaces.length);
+    assert.ok(imported.tabs.every(tab => tab.profile === imported.spaces[tab.space].profile));
     assert.deepEqual(imported.tabs.filter((tab) => tab.pin?.url === favorite).map((tab) => imported.spaces[tab.space].name).sort(),
       ["Arc fixture", "Arc personal"]);
     await waitFor("a visible library save error", () => settings.eval(`

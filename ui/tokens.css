@@ -44,7 +44,7 @@
   --grad: linear-gradient(120deg, #c9a6f5 0%, #9ca9f2 45%, #74c4f3 100%);
   --grad-a: #c9a6f5;
   --grad-b: #74c4f3;
-  --chrome-row: 30px;
+  --chrome-row: 40px;
   --chrome-control-height: 26px;
   --r-s: 6px;
   --r: 10px;
@@ -105,7 +105,7 @@
   --field-hover: color-mix(in srgb, var(--space-surface) 91%, var(--text));
   --line: color-mix(in srgb, var(--space-surface) 88%, var(--text));
   --line-strong: color-mix(in srgb, var(--space-surface) 80%, var(--text));
-  --tab-active: color-mix(in srgb, var(--space-surface) 93%, black);
+  --tab-active: color-mix(in srgb, var(--preview-chrome, var(--chrome-background, var(--space-surface))) 93%, black);
 }
 
 * { box-sizing: border-box; }

@@ -264,6 +264,20 @@ extern "system" fn pane_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     }
 }
 
+/// A translucent child above every webview. It takes the outside click that dismisses
+/// the owned popup, so a button underneath the dialog can't also be activated.
+pub fn create_dialog_backdrop(parent: HWND) -> Result<HWND> {
+    unsafe {
+        let pane = CreateWindowExW(
+            WS_EX_LAYERED, PANE_CLASS, PCWSTR::null(), WS_CHILD | WS_CLIPSIBLINGS,
+            0, 0, 0, 0, Some(parent), None, None, None,
+        )?;
+        set_pane_color(pane, (0, 0, 0));
+        SetLayeredWindowAttributes(pane, COLORREF(0), 62, LWA_ALPHA)?;
+        Ok(pane)
+    }
+}
+
 /// A small window over one corner of a page card that rounds it: the window's color outside
 /// the arc, see-through inside, with smooth (anti-aliased) edges. Clipping the card itself
 /// with a window region can't anti-alias, which left jagged pixels.

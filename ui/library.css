@@ -102,7 +102,11 @@ button.entry-title:hover:enabled { background: transparent; text-decoration: und
 #pages { justify-content: end; margin-top: clamp(6px, 2vh, 14px); }
 #pages[hidden] { display: none; }
 #range { margin-right: auto; }
-#manage-passwords { margin-top: 12px; }
+#password-scope[hidden] { display: none; }
+#password-scope { margin-bottom: 10px; }
+#password-scope button { max-width: 100%; overflow-wrap: anywhere; }
+#password-scope [aria-pressed=true] { background: var(--tab-active); }
+.entry-location.username { white-space: normal; overflow-wrap: anywhere; }
 
 @media (max-width: 540px) {
   .entry { grid-template-columns: auto minmax(0, 1fr); }
