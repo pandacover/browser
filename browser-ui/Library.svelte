@@ -11,23 +11,25 @@
     bookmarks: "Bookmarks", downloads: "Downloads", history: "History", passwords: "Saved passwords",
   };
   type Section = keyof typeof sections;
-  type Records = Exclude<Section, "passwords">;
   type Record = {
-    id?: number; key?: string; name?: string; title?: string; url?: string; path?: string;
+    id?: number; username?: string; key?: string; name?: string; title?: string; url?: string; path?: string;
     state?: "in_progress" | "completed" | "interrupted"; reason?: string; size?: string; at?: number; open?: boolean;
   };
-  const recordNames = { bookmarks: "bookmark", history: "history entry", downloads: "download record" };
-  const pluralNames = { bookmarks: "bookmarks", history: "history entries", downloads: "download records" };
+  const recordNames = { bookmarks: "bookmark", history: "history entry", passwords: "password", downloads: "download record" };
+  const pluralNames = { bookmarks: "bookmarks", history: "history entries", passwords: "passwords", downloads: "download records" };
   const emptyCopy = {
     bookmarks: "No bookmarks yet. Use the star in the address bar to save a page.",
     downloads: "New downloads will appear here.",
     history: "No browsing history yet.",
+    passwords: "No passwords saved in this space. Check Unassigned for earlier imports.",
   };
   const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
   const narrow = matchMedia("(max-width: 420px)");
   const selected = new SvelteSet<string>();
   let section = $state<Section>("bookmarks");
   let orientation = $state<"horizontal" | "vertical">(narrow.matches ? "horizontal" : "vertical");
+  let unassigned = $state(false);
+  let spaceName = $state("This space");
   let query = $state("");
   let notice = $state("");
   let rows = $state.raw<Record[]>([]);
@@ -42,7 +44,7 @@
   let update: ReturnType<typeof setTimeout>;
   let resetScroll = true;
   let showDelete = $state(false);
-  let deletion = $state<{ section: Records; keys: string[] }>();
+  let deletion = $state<{ section: Section; keys: string[]; unassigned: boolean }>();
   let focusEntries = false;
 
   function keyFor(item: Record) {
@@ -51,7 +53,7 @@
 
   function list() {
     clearTimeout(update);
-    if (section !== "passwords") post({ cmd: "list", section, offset, query, request: ++request });
+    post({ cmd: "list", section, offset, query, request: ++request, unassigned: unassigned || undefined });
   }
 
   function resetPage() {
@@ -59,7 +61,8 @@
     selected.clear();
   }
 
-  function changeSection(value: string) {
+  function changeSection(value: string, showUnassigned = false) {
+    unassigned = showUnassigned;
     section = value as Section;
     request++;
     offset = 0;
@@ -91,8 +94,7 @@
   }
 
   function confirmDelete(keys: string[]) {
-    if (section === "passwords") return;
-    deletion = { section, keys };
+    deletion = { section, keys, unassigned };
     showDelete = true;
   }
 
@@ -105,7 +107,7 @@
       focusEntries = true;
     }
     showDelete = false;
-    post({ cmd: "deleteEntries", section: targetSection, keys: targetSection === "downloads" ? keys.map(Number) : keys });
+    post({ cmd: "deleteEntries", section: targetSection, unassigned: deletion.unassigned || undefined, keys: targetSection === "downloads" ? keys.map(Number) : keys });
   }
 
   function closeFocus(event: Event) {
@@ -125,10 +127,12 @@
     return [status, item.size, item.at && Number.isFinite(at.getTime()) && date.format(at)].filter(Boolean).join(" · ");
   }
 
-  function respond(data: { type: string; request: number; offset: number; rows: Record[]; total: number; pageSize: number; text: string; section: Section }) {
+  function respond(data: { type: string; request: number; offset: number; rows: Record[]; total: number; pageSize: number; text: string; section: Section; spaceName?: string }) {
+    if (data.type === "openPasswords") changeSection("passwords");
     if (data.type === "libraryNotice") notice = data.text;
     if (data.type === "libraryChanged" && data.section === section) list();
-    if (data.type !== "libraryPage" || data.request !== request || section === "passwords") return;
+    if (data.type !== "libraryPage" || data.request !== request) return;
+    if (data.spaceName) spaceName = data.spaceName;
     const newPage = resetScroll || data.offset !== offset;
     const scrollTop = newPage ? 0 : entries.scrollTop;
     const active = document.activeElement;
@@ -185,7 +189,13 @@
         </Tabs.List>
       </header>
       <div class="section-content">
-        <section id="records" aria-label={sections[section]} hidden={section === "passwords"}>
+        <section id="records" aria-label={sections[section]}>
+          {#if section === "passwords"}
+            <div id="password-scope" class="actions">
+              <button id="this-space" type="button" aria-pressed={!unassigned} onclick={() => changeSection("passwords")}>{spaceName}</button>
+              <button id="unassigned" type="button" aria-pressed={unassigned} onclick={() => changeSection("passwords", true)}>Unassigned</button>
+            </div>
+          {/if}
           <div class="actions list-controls">
             <div class="search">
               <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10 10 3.5 3.5"/></svg>
@@ -211,7 +221,7 @@
           </div>
           <p id="notice" role="status" hidden={!notice}>{notice}</p>
           <p id="empty" role="status" hidden={!loaded || !!rows.length}>
-            {query.trim() ? "No matching results." : section !== "passwords" ? emptyCopy[section] : ""}
+            {query.trim() ? "No matching results." : unassigned ? "No unassigned passwords." : emptyCopy[section]}
           </p>
           <!-- svelte-ignore a11y_no_noninteractive_tabindex (The scrollable record list accepts Page Down and End.) -->
           <ul id="entries" role="list" tabindex="0" bind:this={entries} hidden={!rows.length}>
@@ -227,8 +237,9 @@
                   {#if selected.has(key)}<Check size={12} />{/if}
                 </Checkbox.Root>
                 <div>
-                  {#if download}
+                  {#if download || section === "passwords"}
                     <span class="entry-title">{title}</span>
+                    {#if section === "passwords"}<div class="entry-location username">{item.username || "No username"}</div>{/if}
                   {:else}
                     <button type="button" class="entry-title" data-control="open-page"
                       onclick={() => { notice = ""; post({ cmd: "openPage", url: item.url }); }}>{title}</button>
@@ -237,6 +248,10 @@
                   {#if summary}<div class="entry-status">{summary}</div>{/if}
                 </div>
                 <div class="actions">
+                  {#if unassigned}
+                    <button type="button" data-control="assign" title={"Assign to " + spaceName}
+                      onclick={() => { notice = ""; post({ cmd: "assignPassword", key }); }}>Assign to this space</button>
+                  {/if}
                   {#if download && item.state === "completed"}
                     {#if item.open}
                       <button type="button" data-control="open-download" aria-label={"Open " + title}
@@ -256,10 +271,6 @@
             <button id="next" type="button" disabled={nextOffset >= total} onclick={() => goToPage(nextOffset)}>Next</button>
           </div>
         </section>
-        <Tabs.Content id="passwords" value="passwords" aria-label="Saved passwords">
-          <p>View and manage the sign-ins saved in Browser.</p>
-          <button id="manage-passwords" class="primary" type="button" onclick={() => post({ cmd: "managePasswords" })}>Open saved passwords</button>
-        </Tabs.Content>
       </div>
     </main>
   {/snippet}

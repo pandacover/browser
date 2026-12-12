@@ -8,7 +8,7 @@ pub struct Palette {
     pub dark: bool,
     /// Window, sidebar and toolbar color. Must match `--strip` in ui/tokens.css.
     pub strip: Rgb,
-    /// New tab page and agent panel background (`--page` in ui/tokens.css).
+    /// Neutral fallback for internal pages and the agent panel (`--page` in ui/tokens.css).
     pub page: Rgb,
     /// Command bar and agent dock background (`--raised` in ui/tokens.css).
     pub panel: Rgb,
@@ -20,9 +20,15 @@ impl Palette {
         tint(self.strip, color, if self.dark { 16 } else { 13 }).unwrap_or(self.strip)
     }
 
-    /// Menus and internal pages use more of the space hue over a darker base.
+    /// Empty panes and new tabs use a deeper shade of the space than the toolbar.
+    pub fn space_page(self, color: &str) -> Rgb {
+        let shade = if self.dark { tint((0, 0, 0), color, 17) } else { tint((236, 236, 236), color, 30) };
+        shade.unwrap_or(self.page)
+    }
+
+    /// Menus and internal pages sit on a lighter tint than the surrounding chrome.
     pub fn space_surface(self, color: &str) -> Option<Rgb> {
-        if self.dark { tint((3, 3, 3), color, 17) } else { tint((233, 233, 233), color, 38) }
+        if self.dark { tint((35, 35, 35), color, 18) } else { tint((255, 255, 255), color, 8) }
     }
 
     pub fn new(dark: bool) -> Self {
@@ -55,4 +61,28 @@ fn tint((r, g, b): Rgb, color: &str, weight: u32) -> Option<Rgb> {
 
 pub fn css_color((r, g, b): Rgb) -> String {
     format!("rgb({r}, {g}, {b})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Palette;
+    use crate::actions::SPACE_COLORS;
+
+    #[test]
+    fn space_pages_keep_the_hue_below_the_chrome_and_search_box() {
+        for dark in [true, false] {
+            let palette = Palette::new(dark);
+            for color in SPACE_COLORS {
+                let page = palette.space_page(color);
+                let chrome = palette.space_chrome(color);
+                let surface = palette.space_surface(color).unwrap();
+                assert!(page.0 < chrome.0 && page.1 < chrome.1 && page.2 < chrome.2);
+                assert!(chrome.0 < surface.0 && chrome.1 < surface.1 && chrome.2 < surface.2);
+                assert_ne!(page, palette.page);
+            }
+            let blue = palette.space_page("#b9c3f1");
+            let rose = palette.space_page("#f2bfc6");
+            assert!(blue.2 > blue.0 && rose.0 > rose.2);
+        }
+    }
 }

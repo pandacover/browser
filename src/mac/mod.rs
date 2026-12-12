@@ -114,8 +114,8 @@ pub type Env = ();
 
 const MIN_WIDTH: f64 = 480.0;
 const MIN_HEIGHT: f64 = 320.0;
-/// Window controls centered in the 30-point toolbar row.
-const TRAFFIC_LIGHTS: (f64, f64) = (14.0, 15.0);
+/// Window controls centered in the 40-point toolbar row.
+const TRAFFIC_LIGHTS: (f64, f64) = (14.0, 20.0);
 const COMMAND_RADIUS: f64 = 12.0;
 /// The sidebar slide moves at most this often.
 const FRAME_INTERVAL: Duration = Duration::from_millis(8);
@@ -601,6 +601,20 @@ define_class!(
 define_class!(
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
+    #[name = "BrowserDialogBackdrop"]
+    struct DialogBackdrop;
+
+    impl DialogBackdrop {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            browser::post(Event::UiMessage(Surface::CommandBar, r#"{"cmd":"close"}"#.into()));
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
     #[name = "BrowserSplitDivider"]
     #[ivars = Retained<CALayer>]
     struct SplitDivider;
@@ -922,6 +936,7 @@ pub struct Host {
     sidebar_toggle: Retained<PaneView>,
     /// Draws the command bar's shadow, around `command`, which clips it to rounded corners.
     command_frame: Retained<PaneView>,
+    dialog_backdrop: Retained<DialogBackdrop>,
     command: Retained<PaneView>,
     /// The agent's dock, over the page while it works with the panel closed.
     dock: Retained<PaneView>,
@@ -950,6 +965,14 @@ impl Host {
         let dock = PaneView::new(mtm, &root, true);
         dock.set_radius(COMMAND_RADIUS);
         dock.set_color(palette.panel);
+        let backdrop = DialogBackdrop::alloc(mtm).set_ivars(());
+        let dialog_backdrop: Retained<DialogBackdrop> = unsafe { msg_send![super(backdrop), initWithFrame: NSRect::ZERO] };
+        root.addSubview(&dialog_backdrop);
+        dialog_backdrop.setHidden(true);
+        dialog_backdrop.setWantsLayer(true);
+        if let Some(layer) = dialog_backdrop.layer() {
+            layer.setBackgroundColor(Some(&CGColor::new_srgb(0.0, 0.0, 0.0, 0.24)));
+        }
         let command_frame = PaneView::new(mtm, &root, false);
         if let Some(layer) = command_frame.layer() {
             layer.setShadowOpacity(if palette.dark { 0.5 } else { 0.22 });
@@ -972,12 +995,13 @@ impl Host {
             sidebar_color: Cell::new(palette.strip),
             sidebar_toggle,
             command_frame,
+            dialog_backdrop,
             command,
             dock,
             normal_placement: Cell::new(None),
             traffic_lights_shown: Cell::new(true),
         };
-        host.place_command_bar(Rect { left: 0, top: 0, right: 680, bottom: 58 }, false);
+        host.place_command_bar(Rect { left: 0, top: 0, right: 680, bottom: 58 }, false, false);
         host.place_dock(Rect { left: 0, top: 0, right: 380, bottom: 52 }, false);
         Ok(host)
     }
@@ -1282,7 +1306,11 @@ impl Host {
     }
 
     /// Put the command bar at `r`, or out of sight while it's closed (still rendering).
-    pub fn place_command_bar(&self, r: Rect, shown: bool) {
+    pub fn place_command_bar(&self, r: Rect, shown: bool, dialog: bool) {
+        if shown && dialog {
+            self.dialog_backdrop.setFrame(self.root.bounds());
+        }
+        self.dialog_backdrop.setHidden(!shown || !dialog);
         let at = if shown { r } else { Rect { left: -20000, top: -20000, right: -20000 + r.width(), bottom: -20000 + r.height() } };
         self.command_frame.setFrame(ns_rect(at));
         self.command.setFrame(ns_rect(Rect { left: 0, top: 0, right: r.width(), bottom: r.height() }));

@@ -3137,9 +3137,9 @@ impl Browser {
             self.with_task(t, |b| b.glow_after_load(id));
         }
         // The new tab page gets its tiles.
-        if let Some(view) = self.tab(id).and_then(|t| t.view.clone()) {
+        if let Some((view, space)) = self.tab(id).and_then(|t| Some((t.view.as_ref()?, t.space))) {
             if view.state().url.as_deref() == Some(NEW_TAB_URL) {
-                view.post_json(&self.new_tab_tiles().to_string());
+                view.post_json(&self.new_tab_tiles(space).to_string());
             }
         }
         self.routine_check_loaded(id);

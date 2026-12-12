@@ -2,17 +2,19 @@
   import { onMount } from "svelte";
   import initialize from "./command-controller.js";
 
+  import SidebarDialog from "./SidebarDialog.svelte";
   import SplitDirection from "./SplitDirection.svelte";
   import CommandResults from "./CommandResults.svelte";
 
   let view;
   let directions;
+  let dialog;
   let controller;
   let icon = $state("");
   let mac = $state(false);
   let keyLabel = $state((key) => key);
   onMount(() => {
-    initialize(view, directions, (value) => {
+    initialize(view, directions, dialog, (value) => {
       controller = value;
       icon = value.icon;
       mac = value.mac;
@@ -24,6 +26,7 @@
 <!-- Floats over the page (Ctrl+T / Ctrl+L) in its own popup window. The host sizes the
      window to #box, and only shows it once this page has drawn what it was opened with. -->
 <div id="box">
+  <SidebarDialog bind:this={dialog} />
   <SplitDirection bind:this={directions} choose={(side) => controller.chooseSide(side)}
     close={() => controller.closePicker()} separate={() => controller.unsplit()} />
   <h1 id="split-preview-heading" hidden>Choose a tab</h1>

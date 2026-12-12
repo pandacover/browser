@@ -190,3 +190,22 @@ html, body {
 }
 
 .command-results { min-height: 0; display: contents; }
+
+/* Native chrome centers the popup and dims the other webviews. Its height follows #box. */
+#box:is([data-mode=deleteSpace], [data-mode=updates]) > :not(.browser-modal) { display: none; }
+.browser-modal {
+  padding: 20px;
+  max-height: 100vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  background: var(--raised);
+}
+.browser-modal h2 { font-size: 1rem; margin: 0 0 8px; }
+.browser-modal p { font-size: var(--t); margin: 0 0 8px; color: var(--text-soft); }
+#updates-summary:empty { display: none; }
+#updates-notes { white-space: pre-wrap; max-height: 130px; overflow: auto; }
+#updates-error, #delete-space [value=delete] { color: var(--close-hover); }
+.dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+.dialog-actions button { min-height: 32px; padding: 6px 12px; border-radius: var(--r-s); font-weight: 500; }
+.dialog-actions button:hover { background: var(--field); }
+#updates-action { background: var(--ink); color: var(--on-ink); }

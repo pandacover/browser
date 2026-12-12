@@ -401,7 +401,7 @@ await check("the same sidebar button opens and closes the sidebar", async () => 
   const geometry = () => toggle.eval("[screenX, screenY, innerWidth, innerHeight]");
   const before = await geometry();
   if (before[2] !== 32 || before[3] !== 26) throw new Error(`Unexpected toggle size ${before.slice(2)}`);
-  if ((await toolbar.eval("innerHeight")) !== 30) throw new Error("Unexpected toolbar height");
+  if ((await toolbar.eval("innerHeight")) !== 40) throw new Error("Unexpected toolbar height");
   const dockedWidth = await toolbar.eval("innerWidth");
   const fullWidth = dockedWidth + (await ui.eval("sidebar.clientWidth"));
   const cssColor = (cdp) => cdp.eval("getComputedStyle(document.body).backgroundColor");
@@ -479,7 +479,7 @@ await check("Settings renders the native snapshot and applies the interface font
         && document.querySelector('#sidebar').getAttribute('aria-checked') === String(window.lastSettingsSnapshot.sidebarDocked)
         && ${trigger}.textContent.trim() === window.lastSettingsSnapshot.interfaceFontScale + '%'
     `));
-    await waitFor("Settings uses the space's deeper tint", async () => {
+    await waitFor("Settings uses the space's lighter tint", async () => {
       const { chromeColor, surfaceColor } = await state();
       return surfaceColor && surfaceColor !== chromeColor
         && (await settings.eval("getComputedStyle(document.body).backgroundColor")) === surfaceColor;
@@ -515,7 +515,7 @@ await check("Library and tab search use the current space's menu color", async (
   const library = await Cdp.connect(target.webSocketDebuggerUrl);
   try {
     const { surfaceColor } = await state();
-    await waitFor("Library uses the space's deeper tint", async () => surfaceColor
+    await waitFor("Library uses the space's lighter tint", async () => surfaceColor
       && (await background(library)) === surfaceColor);
     await ui.eval("document.querySelector('#search').click(); true");
     await waitFor("tab search open", barOpen);
@@ -557,7 +557,9 @@ await check("a sidebar swipe previews another space and restores its own tabs wh
     const s = await state();
     return s.space === home.space && s.active === home.active && s.tabs.length === home.tabs.length;
   });
-  await ui.eval(`send('deleteSpace', {space: ${created}}); true`);
+  await ui.eval(`send('requestDeleteSpace', {space: ${created}}); true`);
+  await waitFor("delete confirmation", async () => (await barOpen()) && await bar.eval("!!document.querySelector('#delete-space')"));
+  await bar.eval("document.querySelector('#delete-space button[value=delete]').click(); true");
   await waitFor("deleted", async () => (await state()).spaces.length === home.spaces.length);
 });
 

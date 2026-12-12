@@ -434,7 +434,7 @@ impl Browser {
             let username = input["username"].as_str();
             let entry = match what {
                 What::SignIn => vault.pick(&url, username, profile),
-                What::Code => vault.pick_code(&url),
+                What::Code => vault.pick_code(&url, profile),
                 What::Card => vault.card().ok_or_else(|| "No card is saved for the agent. Ask the user to fill in the payment details with ask_user_to.".to_string()),
             };
             entry.map(|e| (e.id.clone(), e.username.clone()))

@@ -80,11 +80,15 @@ export default function initialize(updates, agentGroupView) {
 
   host.addEventListener("message", (event) => {
     const msg = event.data;
+    if (msg.type === "dialogClosed") {
+      spaceSelector.focus();
+      return;
+    }
     if (msg.type === "sidebarWidth") {
       document.documentElement.style.setProperty("--sidebar-width", `${msg.fraction * 100}vw`);
       return;
     }
-    if (msg.type === "tabGroupError") showNotice(msg.text);
+    if (msg.type === "tabGroupError" || msg.type === "profileError") showNotice(msg.text);
     if (msg.type === "spaceSwipeRejected") {
       resetWheel();
       clearSpaceSwipe();
@@ -92,6 +96,10 @@ export default function initialize(updates, agentGroupView) {
     }
     if (msg.type === "state") {
       const changedSpace = msg.space !== state.space;
+      if (changedSpace) {
+        if (!menu.hidden) closeMenu();
+        endRename(false);
+      }
       state = msg;
       userTabs = new Map(state.tabs.map((tab) => [tab.id, tab]));
       const swipe = spaceSwipe;
@@ -472,12 +480,14 @@ export default function initialize(updates, agentGroupView) {
    */
   function openMenu(at, items, owner = null) {
     menu.hidden = false;
+    menu.scrollTop = 0;
     scrollAtMenuOpen = tabList.scrollTop;
     const previous = menuOwner;
     if (previous !== owner) previous?.setAttribute("aria-expanded", "false");
     menuView.show(items, closeMenu);
     menu.style.width = "";
     menu.hidden = false;
+    menu.scrollTop = 0;
     menuOwner = owner;
     owner?.setAttribute("aria-expanded", "true");
     // Keep it inside the sidebar.
@@ -660,13 +670,8 @@ export default function initialize(updates, agentGroupView) {
     noticeTimer = setTimeout(() => (el.hidden = true), 4000);
   }
 
-  function deleteSpace(space) {
-    // Nothing is lost (its tabs go to the archive), but it's a big change.
-    if (confirm(`Delete the space "${space.name}"? Its tabs move to the archive.`)) send("deleteSpace", { space: space.id });
-  }
-
   /** The space selector's menu: every space (the current one checked, with its Alt+N), then
-      the current space's colour, rename, new and delete. */
+      the current space's colour, rename and new. */
   function openSpaceSelector() {
     const space = currentSpace();
     const r = spaceSelector.getBoundingClientRect();
@@ -674,6 +679,12 @@ export default function initialize(updates, agentGroupView) {
       label: s.name,
       color: s.color,
       checked: s.id === state.space,
+      removeSpace: () => {
+        const target = state.spaces.find((space) => space.id === s.id);
+        if (target && state.spaces.length > 1) send("requestDeleteSpace", { space: target.id });
+      },
+      onlySpace: state.spaces.length < 2,
+      trashIcon: ICONS.trash,
       hint: i < 9 ? shortcut(`Alt+${i + 1}`) : "",
       run: () => s.id !== state.space && send("switchSpace", { space: s.id }),
     }));
@@ -682,7 +693,6 @@ export default function initialize(updates, agentGroupView) {
         { swatches: state.colors || [], selected: space.color, pick: (color) => send("spaceColor", { space: space.id, color }) });
     }
     items.push("-", { label: "Rename space", icon: ICONS.rename, run: startRename }, { label: "New space", icon: ICONS.plus, run: newSpace });
-    if (space) items.push({ label: "Delete space", icon: ICONS.trash, danger: true, disabled: state.spaces.length < 2, run: () => deleteSpace(space) });
     const at = { x: r.left, y: r.bottom + 4 };
     items.push("-", { label: "Settings…", hint: shortcut("Ctrl+,"), run: () => send("openBrowserSettings") });
     if (state.update) items.push({ label: "Updates…", icon: ICONS.update, run: () => updates.show() });
@@ -852,7 +862,7 @@ export default function initialize(updates, agentGroupView) {
 
   function canSwipe(target, touch = false) {
     return state.sidebar !== "hidden" && state.spaces.length > 1 && !drag && !sidebarResize
-      && menu.hidden && !updates.isOpen() && !target.closest(touch ? "input, #resize-handle" : "input");
+      && menu.hidden && !state.commandBar && !target.closest(touch ? "input, #resize-handle" : "input");
   }
 
   function startSpaceSwipe(source) {

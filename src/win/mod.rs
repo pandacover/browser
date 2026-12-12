@@ -474,6 +474,7 @@ pub struct Host {
     corner_style: Cell<Option<(i32, Rgb)>>,
     page_resize_edge: HWND,
     resize_edge_style: Cell<Option<(i32, i32, Rgb)>>,
+    dialog_backdrop: HWND,
     command_popup: HWND,
     /// The agent's dock: a small card over the page while the agent works with its panel
     /// closed. A popup like the command bar, for the same rounded corners and shadow.
@@ -497,6 +498,7 @@ impl Host {
         let page_resize_edge = frame::create_corner(hwnd)?;
         let sidebar_pane = frame::create_pane(hwnd)?;
         let sidebar_toggle_pane = frame::create_pane(hwnd)?;
+        let dialog_backdrop = frame::create_dialog_backdrop(hwnd)?;
         let command_popup = frame::create_popup(hwnd, palette.dark)?;
         let dock_popup = frame::create_popup(hwnd, palette.dark)?;
         Ok(Host {
@@ -510,6 +512,7 @@ impl Host {
             corner_style: Cell::new(None),
             page_resize_edge,
             resize_edge_style: Cell::new(None),
+            dialog_backdrop,
             command_popup,
             dock_popup,
             fullscreen: None,
@@ -956,7 +959,15 @@ impl Host {
 
     /// Put the command bar's window at `r` (client coordinates), or off screen while it's
     /// closed (cloaked, still rendering).
-    pub fn place_command_bar(&self, r: Rect, shown: bool) {
+    pub fn place_command_bar(&self, r: Rect, shown: bool, dialog: bool) {
+        unsafe {
+            if dialog && shown {
+                let rc = self.client_rect();
+                let _ = SetWindowPos(self.dialog_backdrop, Some(HWND_TOP), 0, 0, rc.width(), rc.height(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            } else if IsWindowVisible(self.dialog_backdrop).as_bool() {
+                let _ = ShowWindow(self.dialog_backdrop, SW_HIDE);
+            }
+        }
         let mut origin = POINT { x: r.left, y: r.top };
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut origin);

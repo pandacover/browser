@@ -7,11 +7,18 @@
   <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="composer.css">
   <style>
-    /* --page (tokens.css) must match Palette::page in src/theme.rs. */
+    /* Older hosts supply only the lighter search surface. */
+    html[data-space-theme] {
+      --page-fallback: color-mix(in srgb, var(--space-surface) 92%, black);
+    }
+    @media (prefers-color-scheme: dark) {
+      html[data-space-theme] { --page-fallback: color-mix(in srgb, var(--space-surface) 55%, black); }
+    }
+    /* Let the native pane show through until the space theme arrives. */
     html, body {
       height: 100%;
       overflow: hidden;
-      background: var(--page);
+      background: var(--space-page, var(--page-fallback, transparent));
     }
     main {
       height: 100%;

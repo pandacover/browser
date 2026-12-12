@@ -107,8 +107,11 @@ pub struct Entry {
     /// The account; for a card, its label ("Visa ·· 4242").
     pub username: String,
     pub kind: Kind,
-    /// A saved browser profile preferred for this login. None is available in any profile.
+    /// The saved profile for this login.
     pub profile: Option<ProfileId>,
+    /// Distinguish a login bound to Main (which has no profile ID) from a
+    /// legacy, unassigned login. Saved profiles always have an ID.
+    pub bound: bool,
     pub policy: Use,
     pub added: u64,
     /// When it was last filled (0: never).
@@ -121,13 +124,32 @@ pub struct Entry {
     pub totp: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum LoginTarget {
+    Shared,
+    Space(Option<ProfileId>),
+}
+
+impl LoginTarget {
+    fn profile(self) -> Option<ProfileId> {
+        match self {
+            Self::Shared => None,
+            Self::Space(profile) => profile,
+        }
+    }
+
+    fn matches(self, entry: &Entry) -> bool {
+        entry.kind == Kind::Login && entry.profile == self.profile() && entry.bound == (self != Self::Shared)
+    }
+}
+
 impl Entry {
     fn to_json(&self) -> Value {
         json!({
             "id": self.id, "site": self.site, "origins": self.origins, "username": self.username,
             "kind": if self.kind == Kind::Card { "card" } else { "login" }, "policy": self.policy.name(),
             "added": self.added, "last_used": self.last_used, "always_since": self.always_since,
-            "lapsed": self.lapsed, "totp": self.totp, "profile": self.profile,
+            "lapsed": self.lapsed, "totp": self.totp, "profile": self.profile, "bound": self.bound,
         })
     }
 
@@ -154,6 +176,7 @@ impl Entry {
             username: s("username").unwrap_or_default(),
             kind,
             profile: if kind == Kind::Login { v["profile"].as_u64().and_then(|id| ProfileId::try_from(id).ok()) } else { None },
+            bound: kind == Kind::Login && (v["bound"] == true || v["profile"].is_u64()),
             policy,
             added: v["added"].as_u64().unwrap_or(0),
             last_used: v["last_used"].as_u64().unwrap_or(0),
@@ -421,7 +444,6 @@ impl Vault {
         v
     }
 
-    #[cfg(test)]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
@@ -473,6 +495,10 @@ impl Vault {
     /// Add a login (or, for the same site and username, replace its password and key).
     /// Returns its id.
     pub fn add_login(&mut self, site: &str, username: &str, password: &str, totp_key: &str, now: u64) -> Result<String, String> {
+        self.save_login(site, username, password, totp_key, now, LoginTarget::Shared)
+    }
+
+    fn save_login(&mut self, site: &str, username: &str, password: &str, totp_key: &str, now: u64, target: LoginTarget) -> Result<String, String> {
         let (site, origins) = site_origins(site)?;
         let username = username.trim();
         if password.is_empty() {
@@ -482,7 +508,7 @@ impl Vault {
         let secret = Zeroizing::new(
             json!({ "password": password, "totp_secret": key.as_ref().map(|k| totp_text(k)).unwrap_or_default() }).to_string(),
         );
-        let existing = self.entries.iter().position(|e| e.kind == Kind::Login && e.site == site && e.username == username);
+        let existing = self.entries.iter().position(|e| target.matches(e) && e.site == site && e.username == username);
         let id = existing.map(|i| self.entries[i].id.clone()).unwrap_or_else(new_id);
         self.keyring.save(&key_name(&id), &secret)?;
         match existing {
@@ -496,7 +522,8 @@ impl Vault {
                 origins,
                 username: username.to_string(),
                 kind: Kind::Login,
-                profile: None,
+                profile: target.profile(),
+                bound: target != LoginTarget::Shared,
                 policy: Use::Ask,
                 added: now,
                 last_used: 0,
@@ -538,6 +565,7 @@ impl Vault {
             username: card_label(&digits),
             kind: Kind::Card,
             profile: None,
+            bound: false,
             policy: Use::Ask,
             added: now,
             last_used: 0,
@@ -552,15 +580,16 @@ impl Vault {
 
     /// The CSV Edge and Chrome export. Returns what happened, in a line for the panel.
     pub fn import(&mut self, text: &str, now: u64) -> Result<String, String> {
-        self.import_passwords(text, now, true)
+        self.import_passwords(text, now, LoginTarget::Shared)
     }
 
     /// Migration is additive, so a repeated import can't overwrite an edited sign-in.
-    pub fn import_arc(&mut self, text: &str, now: u64) -> Result<String, String> {
-        self.import_passwords(text, now, false)
+    pub fn import_arc(&mut self, text: &str, now: u64, profile: Option<ProfileId>) -> Result<String, String> {
+        self.import_passwords(text, now, LoginTarget::Space(profile))
     }
 
-    fn import_passwords(&mut self, text: &str, now: u64, update_existing: bool) -> Result<String, String> {
+    fn import_passwords(&mut self, text: &str, now: u64, target: LoginTarget) -> Result<String, String> {
+        let update_existing = target == LoginTarget::Shared;
         let (rows, mut skipped) = csv::sign_ins(text)
             .ok_or("That file isn't a password export. Choose a password export in CSV format.")?;
         let (mut added, mut updated, mut kept, mut failed) = (0, 0, 0, 0);
@@ -575,12 +604,12 @@ impl Vault {
                 skipped += 1;
                 continue;
             }
-            let existed = self.entries.iter().any(|e| e.kind == Kind::Login && e.site == site && e.username == row.username);
+            let existed = self.entries.iter().any(|e| target.matches(e) && e.site == site && e.username == row.username);
             if existed && !update_existing {
                 kept += 1;
                 continue;
             }
-            match self.add_login(&site, &row.username, &row.password, "", now) {
+            match self.save_login(&row.url, &row.username, &row.password, "", now, target) {
                 Ok(_) if existed => updated += 1,
                 Ok(_) => added += 1,
                 Err(_) => failed += 1,
@@ -650,10 +679,27 @@ impl Vault {
 
     /// Set the preferred saved profile for a login. The caller validates that the profile exists.
     pub fn set_profile(&mut self, id: &str, profile: Option<ProfileId>) -> Result<(), String> {
-        let entry = self.entries.iter_mut().find(|e| e.id == id && e.kind == Kind::Login).ok_or("That sign-in is no longer saved.")?;
-        if entry.profile != profile {
-            entry.profile = profile;
-            self.save();
+        self.assign_login(id, profile, profile.is_some())
+    }
+
+    pub fn assign_to_space(&mut self, id: &str, profile: Option<ProfileId>) -> Result<(), String> {
+        self.assign_login(id, profile, true)
+    }
+
+    fn assign_login(&mut self, id: &str, profile: Option<ProfileId>, bound: bool) -> Result<(), String> {
+        let index = self.entries.iter().position(|e| e.id == id && e.kind == Kind::Login).ok_or("That sign-in is no longer saved.")?;
+        let entry = &self.entries[index];
+        if self.entries.iter().any(|e| e.id != id && e.kind == Kind::Login && e.profile == profile && e.bound == bound
+            && e.site == entry.site && e.username == entry.username)
+        {
+            return Err("This account is already saved here.".into());
+        }
+        let previous = (entry.profile, entry.bound);
+        self.entries[index].profile = profile;
+        self.entries[index].bound = bound;
+        if let Err(error) = self.persist() {
+            (self.entries[index].profile, self.entries[index].bound) = previous;
+            return Err(format!("Couldn’t save the change. {error}"));
         }
         Ok(())
     }
@@ -663,6 +709,7 @@ impl Vault {
         let mut changed = false;
         for entry in self.entries.iter_mut().filter(|e| e.profile == Some(profile)) {
             entry.profile = None;
+            entry.bound = false;
             changed = true;
         }
         if changed {
@@ -685,23 +732,28 @@ impl Vault {
             return Err(format!("Saved sign-ins are only filled on https pages, and {site} isn't one. Ask the user to sign in with ask_user_to."));
         }
         let mut list = self.logins_for(url);
-        prefer_profile(&mut list, tab_profile, |e| e.profile);
+        list.retain(|e| !e.bound || e.profile == tab_profile);
+        if tab_profile.is_some() {
+            prefer_profile(&mut list, tab_profile, |e| e.profile);
+        } else {
+            list.sort_by_key(|e| !e.bound);
+        }
         let username = username.map(str::trim).filter(|u| !u.is_empty());
         let names = || list.iter().map(|e| if e.username.is_empty() { "(no username)".to_string() } else { e.username.clone() }).collect::<Vec<_>>().join(", ");
         match (list.as_slice(), username) {
             ([], _) => Err(format!("No sign-in for {site} is saved for the agent. Ask the user to sign in with ask_user_to.")),
             (_, Some(u)) => list.iter().copied().find(|e| e.username.eq_ignore_ascii_case(u)).ok_or_else(|| format!("No sign-in for {u} on {site} is saved. Saved: {}.", names())),
             ([one], None) => Ok(one),
-            ([first, second, ..], None) if first.profile != second.profile && (first.profile == tab_profile || first.profile.is_none()) => Ok(first),
+            ([first, second, ..], None) if first.bound && !second.bound => Ok(first),
             (_, None) => Err(format!("Several sign-ins for {site} are saved: {}. Call sign_in again with the username to use.", names())),
         }
     }
 
     /// The login whose code to fill on a page: the only one there with an authenticator key,
     /// or the one signed in with during this task.
-    pub fn pick_code(&self, url: &str) -> Result<&Entry, String> {
+    pub fn pick_code(&self, url: &str, tab_profile: Option<ProfileId>) -> Result<&Entry, String> {
         let site = policy::site_name(&policy::origin_of(url));
-        let list: Vec<&Entry> = self.logins_for(url).into_iter().filter(|e| e.totp).collect();
+        let list: Vec<&Entry> = self.logins_for(url).into_iter().filter(|e| e.totp && (!e.bound || e.profile == tab_profile)).collect();
         let signed: Vec<&Entry> = list.iter().copied().filter(|e| self.grants.signed_in.contains(&e.id)).collect();
         match (list.as_slice(), signed.as_slice()) {
             ([], _) => Err(format!("No authenticator key is saved for {site}. Ask the user for the code with ask_user_to.")),
@@ -1098,17 +1150,17 @@ mod tests {
     fn codes_are_for_the_account_signed_in_with() {
         let (mut v, _) = vault();
         let url = "https://github.com/sessions/two-factor";
-        assert!(v.pick_code(url).unwrap_err().contains("ask_user_to"));
+        assert!(v.pick_code(url, None).unwrap_err().contains("ask_user_to"));
         v.add_login("github.com", "plain", PW, "", NOW).unwrap();
-        assert!(v.pick_code(url).unwrap_err().contains("No authenticator key"), "a login without a key has no codes");
+        assert!(v.pick_code(url, None).unwrap_err().contains("No authenticator key"), "a login without a key has no codes");
         let me = v.add_login("github.com", "octo-me", PW, KEY, NOW).unwrap();
-        assert_eq!(v.pick_code(url).unwrap().id, me);
-        assert!(v.pick_code("https://gist.github.com/2fa").is_err(), "only its exact origins");
+        assert_eq!(v.pick_code(url, None).unwrap().id, me);
+        assert!(v.pick_code("https://gist.github.com/2fa", None).is_err(), "only its exact origins");
         let work = v.add_login("github.com", "octo-work", PW, KEY, NOW).unwrap();
-        assert!(v.pick_code(url).unwrap_err().contains("sign_in first"));
+        assert!(v.pick_code(url, None).unwrap_err().contains("sign_in first"));
         v.grant(&work, Scope::Once, NOW);
         v.filled(&work, What::SignIn, true, NOW);
-        assert_eq!(v.pick_code(url).unwrap().id, work);
+        assert_eq!(v.pick_code(url, None).unwrap().id, work);
     }
 
     #[test]
@@ -1227,11 +1279,49 @@ mod tests {
     fn arc_import_keeps_an_existing_password() {
         let (mut v, store) = vault();
         let id = v.add_login("github.com", "me", "edited", "", NOW).unwrap();
+        v.assign_to_space(&id, None).unwrap();
         let csv = "name,url,username,password,note\nGitHub,https://github.com/login,me,old,\nExample,https://example.com,me,new,\n";
-        assert_eq!(v.import_arc(csv, NOW).unwrap(), "Imported 1 sign-in, kept 1 sign-in already saved.");
-        assert_eq!(v.import_arc(csv, NOW).unwrap(), "Imported 0 sign-ins, kept 2 sign-ins already saved.");
+        assert_eq!(v.import_arc(csv, NOW, None).unwrap(), "Imported 1 sign-in, kept 1 sign-in already saved.");
+        assert_eq!(v.import_arc(csv, NOW, None).unwrap(), "Imported 0 sign-ins, kept 2 sign-ins already saved.");
         assert_eq!(v.value(&id, Field::Password, NOW).unwrap().as_str(), "edited");
         assert_eq!(store.0.borrow().len(), 2);
+    }
+
+    #[test]
+    fn arc_logins_are_scoped_even_for_identical_accounts_and_after_restart() {
+        let dir = temp_dir("arc-scoped");
+        let store = Memory::default();
+        let mut v = Vault::open(Some(&dir), Box::new(store.clone()), NOW);
+        let url = "https://example.com/login";
+        let csv = |secret: &str| format!("url,username,password\n{url},alice,{secret}\n");
+        v.import_arc(&csv("home-password"), NOW, None).unwrap();
+        v.import_arc(&csv("work-password"), NOW, Some(3)).unwrap();
+        v.import_arc(&csv("ignored"), NOW, Some(3)).unwrap();
+        let v = Vault::open(Some(&dir), Box::new(store), NOW);
+        assert_eq!(v.entries().len(), 2);
+        for (profile, expected) in [(None, "home-password"), (Some(3), "work-password")] {
+            let entry = v.pick(url, None, profile).unwrap();
+            assert_eq!(v.value(&entry.id, Field::Password, NOW).unwrap().as_str(), expected);
+        }
+        assert!(v.pick(url, None, Some(4)).is_err());
+        assert!(v.pick(url, Some("alice"), Some(4)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn assigning_a_legacy_login_keeps_its_secret_and_cannot_overwrite_an_account() {
+        let (mut v, _) = vault();
+        let legacy = v.add_login("example.com", "me", PW, KEY, NOW).unwrap();
+        let url = "https://example.com/";
+        v.import_arc("url,username,password\nhttps://example.com/,me,new\n", NOW, Some(2)).unwrap();
+        assert!(v.assign_to_space(&legacy, Some(2)).is_err());
+        assert!(!v.entry(&legacy).unwrap().bound);
+        v.assign_to_space(&legacy, Some(3)).unwrap();
+        assert_eq!(v.pick(url, None, Some(3)).unwrap().id, legacy);
+        assert_eq!(v.pick_code(url, Some(3)).unwrap().id, legacy);
+        assert!(v.pick_code(url, Some(2)).is_err());
+        assert!(v.pick(url, None, None).is_err());
+        assert_eq!(v.value(&legacy, Field::Password, NOW).unwrap().as_str(), PW);
     }
 
     #[test]
@@ -1241,7 +1331,7 @@ mod tests {
         let store = Memory::default();
         let mut v = Vault::open(Some(&dir), Box::new(store.clone()), NOW);
         let csv = "url,username,password\nhttps://example.com,me,example\n";
-        assert!(v.import_arc(csv, NOW).unwrap().contains("couldn’t save 1 sign-in"));
+        assert!(v.import_arc(csv, NOW, None).unwrap().contains("couldn’t save 1 sign-in"));
         assert!(v.entries().is_empty());
         assert!(store.0.borrow().is_empty());
         std::fs::remove_dir_all(dir).unwrap();

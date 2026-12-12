@@ -70,7 +70,7 @@
     </div>
   </div>
 
-  <SidebarUpdates bind:this={updates} send={(cmd) => post({ cmd })} />
+  <SidebarUpdates bind:this={updates} send={(cmd, extra) => post({ cmd, ...extra })} />
   <footer id="footer">
     <button id="archive" title="Archived tabs" aria-label="Archive">
       <svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="3.25" rx="1"/><path d="M3 6.25v5.5a1.25 1.25 0 0 0 1.25 1.25h7.5A1.25 1.25 0 0 0 13 11.75v-5.5M6.5 8.75h3"/></svg>

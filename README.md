@@ -13,7 +13,7 @@ page, and it reads your tabs and acts in them (opens, reads, clicks, types, orga
 spaces), asking first before anything risky. It runs on your own Anthropic or OpenAI key, or
 your ChatGPT plan. See [The agent](#the-agent).
 
-Arc-style tab handling: **spaces** (separate sets of tabs, each with a name and color),
+Arc-style tab handling: **spaces** (separate tabs and site sign-ins, each with a name and color),
 **pinned tabs** above a line and **today tabs** below it, today tabs left unseen for 12 hours
 **archived** automatically, **tab groups** within a space, **split view** (two tabs side by side),
 and **history and bookmarks** searched from the command bar.
@@ -41,11 +41,14 @@ sidebar to add Favorites to spaces imported by an earlier version. Folder conten
 over as individual tabs, and Markdown links are pinned. Local profiles also bring over
 archived tabs, bookmarks and browsing history within Browser's normal 90-day history window.
 
-In Arc, open `arc://password-manager/settings` and export your passwords to CSV. Select
-**Import password CSV…** in Browser to save supported HTTPS passwords to the encrypted
-sign-in vault. **Manage sign-ins** opens the vault. Delete the CSV once you've verified the
-import. Sites require a fresh sign-in. Cookies, passkeys, extensions, and Arc-specific
-items such as Easels or Boosts stay in Arc.
+In Arc, open `arc://password-manager/settings` and export your passwords to CSV. Switch to
+the destination space in Browser, open **Settings → Passwords**, and select **Import
+password CSV…**. Check the space name before choosing the file. Browser saves supported
+HTTPS logins to that space in the encrypted vault and keeps existing passwords for the
+same site and username there. Repeat in any other space that needs those logins.
+**Manage sign-ins** opens **Library → Saved passwords**. Delete the CSV once you've
+verified the import. Sites require a fresh sign-in. Cookies, passkeys, extensions, and
+Arc-specific items such as Easels or Boosts stay in Arc.
 
 Build the browser UI with Node.js 22.12 or newer before running or packaging the app.
 Vite writes one independent script per webview into `ui/`. Run `npm --prefix browser-ui run watch`
@@ -151,7 +154,7 @@ cargo run
   into it (on Windows, its host window is reparented with `SetParent`), and back when the split ends. A split shows whenever one of its
   tabs is the active tab; a click into the other side makes that side active (`GotFocus`), and so
   does using its toolbar. Each card has its own toolbar; the inactive side's address is dimmed.
-- **Card toolbars:** each card pane holds a toolbar webview along its top (52 DIP) and the tab's
+- **Card toolbars:** each card pane holds a toolbar webview along its top (40 DIP) and the tab's
   page below it, so the two never overlap. The second card's toolbar exists from the start and
   follows the split's right-hand tab even while the split isn't on screen, so it's drawn when a
   split shows.
@@ -395,10 +398,13 @@ cargo run
 
 ### Spaces, pinned tabs and the archive
 
-- Each **space** has its own pinned and today tabs and remembers which tab it showed. Its name,
-  centered at the top of the sidebar, opens the Spaces menu. Use it to switch spaces, create one,
-  or rename, recolor or delete the current space. Alt+1…9 also switches spaces. Deleting a space
-  moves its tabs, including pinned tabs, to the archive.
+- Each **space** has its own tabs, cookies and site storage. Moving a tab reloads its URL
+  with the destination space's sign-ins. Searching open tabs and reopening a closed tab
+  both stay in the current space. Bookmarks, history, downloads and the archive are shared.
+- Select the space name at the top of the sidebar to switch spaces, create one, or rename
+  or recolor the current space. Alt+1…9 also switches spaces. The trash icon beside each
+  name asks for confirmation before moving that space's tabs, including pins, to the
+  archive. Browser keeps at least one space.
 - **Split** in a card toolbar or **Split view** in a tab's sidebar menu opens a searchable list
   of tabs in the same space. Choose a tab to display it beside the tab that opened the picker.
   Drag the divider to resize the panes or double-click it to make them equal. Browser remembers
@@ -415,16 +421,19 @@ cargo run
 
 ### Library
 
-Open **Library** from the button at the top right of the sidebar. Search bookmarks and
-browsing history, check recent download status, and open the saved passwords manager.
-Use **Delete** to remove a bookmark, history entry, or download record. To delete several
+Open **Library** from the button at the bottom of the sidebar. Search bookmarks and
+browsing history, check recent download status, and search **Saved passwords** by site or
+username. The list shows account names and sites. Secrets stay in the system credential
+store. For older imports or passwords from a deleted space, open **Unassigned** in the
+destination space and choose **Assign to this space**.
+Use **Delete** to remove a bookmark, history entry, saved password, or download record. To delete several
 at once, check individual rows or use **Select page**, then choose **Delete selected**.
 **Downloads → Open Downloads folder** opens the system folder where you can find files.
 
 Every new address a tab shows is a visit. Ctrl+D (or the star beside the omnibox) bookmarks the
-page. As you type, the command bar lists matching open tabs, then bookmarks and history: every
-word must appear in the title or address; bookmarks, sites whose name starts with what you typed,
-and pages you visit often and recently rank higher. History keeps 90 days (at most 10,000 pages).
+page. As you type, the command bar lists open tabs in this space, then bookmarks and history.
+Every word must appear in the title or address. Bookmarks, sites whose name starts with what you
+typed, and pages you visit often and recently rank higher. History keeps 90 days (at most 10,000 pages).
 Library records are kept in `library.json` in the profile folder. The browser queues deletions for
 saving immediately and saves routine changes every 10 seconds and on exit.
 
@@ -434,7 +443,10 @@ Spaces, tabs (URL, title, favicon, space, pinned page, when last seen, profile),
 profile for new tabs, saved profiles (id, name, colour, macOS data store id), the
 split, the sidebar width and shown/hidden state, and the window's place are saved every 2 seconds
 when they change (and on exit) to `session.json` in the profile folder. Sessions saved by earlier
-builds (one list of tabs) still load, and sessions from before profiles open every tab in the main profile.
+builds with one list of tabs still load. If several spaces used the same profile in an
+older session, the first keeps the existing sign-ins. The others start signed out with
+their own persistent stores. Isolated spaces require macOS 14 or later or a current
+WebView2 runtime on Windows.
 If a session or library snapshot is damaged, Browser can restore the last usable backup and retain
 the damaged file for recovery.
 Tabs in temporary profiles aren't saved; a tab whose saved profile is gone isn't restored.
@@ -576,9 +588,8 @@ fullscreen checks (they take focus and briefly cover the screen).
   has no DevTools protocol here). Sign in with ChatGPT has been tested live (`live_` tests:
   every listed model, tool calls and screenshots, token refresh); the Anthropic API and an
   OpenAI key haven't, and the tools haven't run in a live window yet.
-- Arc extras not done: folders, favorites (tiles shared by all spaces), a separate profile
-  (logins) per space, more than two tabs in a split, dragging the split's divider, tinting the
-  window in the space's color.
+- Remaining Arc extras include folders, favorites shared by all spaces, and more than
+  two tabs in a split.
 - Windows 11 snap layouts when hovering the maximize button (needs native caption buttons).
 - macOS: the missing pieces listed under "On macOS" above, and a live test pass on a Mac (the
   macOS code is compiled and its UI tested in WebKit, but hasn't been run on a Mac yet).
