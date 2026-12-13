@@ -91,7 +91,7 @@ cargo run
 | `src/browser/tools.rs` | What each agent tool does: browser actions, page reading and acting through `ui/agent-page.js`, undo, the command bar's actions |
 | `src/browser/files.rs` | The agent's files in the browser: saving, listing and reading files, uploading into a page's file input, the downloads it causes, the panel's outputs and shared folders |
 | `src/actions.rs` | Every action in one list: the agent's tool definitions and their input checks, the command bar's actions and shortcuts |
-| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), quick actions on selected text (`quick.rs`), Sign in with ChatGPT and other OAuth sign-ins (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), trimming long conversations (`trim.rs`), saved chats (`chats.rs`), memory (`memory.rs`), MCP servers (`mcp/`: protocol, stdio and HTTP transports, sign-in, the manager), Gmail and Calendar (`google/`: the built-in connector, its API calls, batches, quota and undo), the places it may keep and read files and the checks on paths (`files.rs`, unit tested), saved sign-ins and cards (`vault/`: exact-origin matching, when each may be used, the activity log, 6-digit codes, CSV import, Windows Hello and Touch ID; unit tested) |
+| `src/agent/` | The model side: Anthropic and OpenAI/ChatGPT clients (`anthropic.rs`, `openai.rs`, streamed `sse.rs` over `http.rs`), the worker thread (`worker.rs`), quick actions on selected text (`quick.rs`), Sign in with ChatGPT and other OAuth sign-ins (`oauth.rs`), keys in the system's credential store (`creds.rs`), the safety rules (`policy.rs`), conversation types (`types.rs`), the step budget and check-ins (`budget.rs`), rolling summaries and trimming (`compact.rs`, `trim.rs`), saved chats (`chats.rs`), memory (`memory.rs`), MCP servers (`mcp/`: protocol, stdio and HTTP transports, sign-in, the manager), Gmail and Calendar (`google/`: the built-in connector, its API calls, batches, quota and undo), the places it may keep and read files and the checks on paths (`files.rs`, unit tested), saved sign-ins and cards (`vault/`: exact-origin matching, when each may be used, the activity log, 6-digit codes, CSV import, Windows Hello and Touch ID; unit tested) |
 | `src/library.rs` | History, bookmarks and archived tabs, and the search over them (unit tested) |
 | `src/prompts.rs` | Saved prompts (`prompts.json`): saving, renaming, most recently used first, sharing as text |
 | `src/agent/routines.rs` | Routines (`routines.json`): schedules in local time across daylight saving and time zone moves, what's due (missed runs once, two at a time, the 15-minute floor), Needs attention, page-change checks, each routine's notes (`memory/routines/`) — no browser, unit tested; `src/browser/agent_run/routines.rs` runs them as unattended background tasks, checks pages in hidden agent tabs and answers the Routines view |
@@ -234,12 +234,19 @@ cargo run
   one message it asks whether to keep going ("Still working: 100 steps so far." Keep going /
   Stop here); it stops at 400, or when the same step gets the same result three times in a row.
   Stop (or Esc anywhere in the browser while it works) ends the task.
+  If the connection drops or the provider is temporarily unavailable, the task retries the
+  interrupted model request automatically while the browser stays open. The panel shows when
+  it is reconnecting. Completed browser actions stay in the task, and Stop cancels retries.
   `act` runs up to 50 actions in order in one tab. A batch can mix element actions and
   coordinate pointer gestures, such as several strokes on the same canvas.
-- **Long conversations** stay small: on Anthropic the server clears old tool results and then
-  compacts the conversation (`context_management`); on OpenAI and ChatGPT, past about 80k tokens,
-  old page reads and screenshots are replaced by a one-line note (`src/agent/trim.rs`). Model
-  turns (thinking, encrypted reasoning, tool calls) always go back unchanged.
+- **Long conversations** on OpenAI and ChatGPT roll older steps into a summary when the
+  unsummarized history reaches about 80,000 estimated tokens. The same model gets a separate
+  request without tools, which counts toward usage. It updates the previous summary with the
+  goal, decisions, confirmed results, uncertainties and next steps. The agent keeps about
+  20,000 recent tokens together, including tool calls and their results. The full transcript
+  stays available, and saved chats include the summary for the next session. An incomplete or
+  invalid summary leaves the previous one in place and the agent falls back to trimming large
+  results. Anthropic handles compaction on the server.
 - **How it acts on pages:** on Windows, clicks, pointer gestures, and key presses use WebView2
   input. The agent can aim at an element or use viewport coordinates for visual controls and
   canvases. On macOS input goes through the page script, including site-handled right-clicks.
@@ -319,11 +326,16 @@ cargo run
   (`DOM.setFileInputFiles`); on macOS the page script builds it from its bytes (up to 25 MB).
   Downloads in the tab the agent works in, while it works, are followed to the end
   (`wait_for_download`). `BROWSER_DOWNLOADS` overrides the Downloads folder (for tests).
-- **Chats:** the chat menu (the panel's title) starts a new chat, reopens an earlier one (20, then
-  More…) or deletes them, and sets how long they're kept (30 days by default; 7 days, forever,
-  or not at all). They're saved in `chats/` in the profile (screenshots as files beside them;
-  never keys or tokens), and the last one comes back after a restart. A task the browser closed
-  on shows "Stopped: the browser closed." with **Continue**; nothing restarts by itself.
+- **Tasks and chats** open from the panel title. Hover over a task and click ×, or highlight
+  it with the arrow keys and press Delete. Running tasks ask for confirmation before stopping
+  and deleting. Long menus scroll inside the panel. Earlier shows 20 chats first, and **More…**
+  moves to the first newly revealed chat. The **Cmd+T** or **Ctrl+T** tab picker also scrolls
+  through all matching tabs in the current space. Type after @ to narrow the list.
+  Chats are kept for 30 days by default, with options for 7 days, forever or no storage.
+  They're saved in `chats/` in the profile (screenshots as files beside them,
+  never keys or tokens), and the last one comes back after a restart. Choose **Resume** in the
+  panel or compact dock to continue a stopped, partially completed or failed task from its saved
+  conversation. If the browser closed mid-task, reopen the chat and choose **Resume**.
 - **Memory:** short notes about you ("Prefers window seats.") and about you on a site, in
   Markdown in `memory/` in the profile (`user.md`, `sites/<host>.md`, and `log.jsonl` for Undo).
   A chat's first message carries them, never the system prompt; a site's notes also go with the
@@ -340,7 +352,9 @@ cargo run
   a mentioned page through `read_page`. **Recent history** under the box sends the titles and
   addresses of pages from the last 7 days that match the message, for one message (or always:
   **Use recent history automatically** in **Agent settings**). The same `/` and `@` work in the
-  command bar and on the new tab page.
+  command bar and on the new tab page. In **⌘T** (Windows **Ctrl+T**), type `@` at the start
+  of a word or click **@** to tag one or more tabs. Pick a tab with Enter or Tab. While a tab
+  is tagged, Enter starts a new task and **⌥Enter** (Windows **Alt+Enter**) runs it in the background.
 - **Target tab:** create or assign a group from a sidebar tab's **Tab group** menu. In the Agent
   panel's **Tab** picker, select the tab for your message. The picker lists named groups and
   **No groups**. The selected tab can stay off screen as the agent works in it.

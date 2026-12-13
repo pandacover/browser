@@ -247,6 +247,7 @@ fn tells(o: &Outcome) -> bool {
 /// what they reported is in the notes), on the routine's provider and model.
 fn reset_for_run(chat: &mut Chat, name: &str, provider: Provider, model: &str) {
     chat.history.clear();
+    chat.summary = None;
     chat.open_calls.clear();
     chat.results.clear();
     chat.tools = None;

@@ -8,6 +8,7 @@
 pub mod anthropic;
 pub mod budget;
 pub mod chats;
+pub mod compact;
 pub mod fanout;
 pub mod creds;
 pub mod google;
@@ -245,7 +246,7 @@ pub enum RowKind {
     Error { link: Option<(String, String)> },
     /// Told once: who receives what the agent reads.
     Notice,
-    /// The task stopped when the browser closed: offers Continue.
+    /// The task stopped when the browser closed.
     Resume,
     /// What the agent remembered or forgot after a task (`text`), with Undo for the batch.
     Memory { batch: u64, undone: bool },
@@ -360,10 +361,11 @@ pub struct Chat {
     pub id: u64,
     pub provider: Provider,
     pub model: String,
-    /// The last run's effort, saved so Continue can resume with the same settings.
+    /// The last run's effort, saved so the task can resume with the same settings.
     pub effort: Option<String>,
     pub title: String,
     pub history: Vec<Item>,
+    pub summary: Option<compact::Summary>,
     pub rows: Vec<Row>,
     /// Tool calls of the last assistant turn still waiting for their results.
     pub open_calls: Vec<String>,
@@ -400,6 +402,7 @@ impl Chat {
             effort: None,
             title: String::new(),
             history: Vec::new(),
+            summary: None,
             rows: Vec::new(),
             open_calls: Vec::new(),
             results: Vec::new(),

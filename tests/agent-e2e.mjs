@@ -63,6 +63,8 @@ const requests = [];
 const fixtureErrors = [];
 let releaseRead;
 let stalledClosed = false;
+let rollingCalls = 0;
+let summaries = 0;
 const mayRead = new Promise((resolve) => { releaseRead = resolve; });
 
 const fixtures = createServer(async (request, reply) => {
@@ -98,12 +100,61 @@ const fixtures = createServer(async (request, reply) => {
         return;
       }
       assert.equal(action.is_error, false, action.content[0].text);
+      if (requests.length === 3) {
+        // Lose a stream after the approved action, with an unfinished draft/tool call.
+        sendEvents(reply, [
+          { type: "content_block_start", index: 0, content_block: words("Abandoned draft") },
+          { type: "content_block_start", index: 1, content_block: tool("abandoned", "click", { ref }) },
+        ]);
+        return;
+      }
+      if (requests.length === 4) {
+        reply.writeHead(503, { "Retry-After": "1" }).end("Temporarily unavailable");
+        return;
+      }
       anthropic(reply, body.model, words("Confirmation clicked once."));
       return;
     }
     assert.equal(request.headers.authorization, "Bearer fixture-openai");
     const input = JSON.stringify(body.input);
     assert.ok(!input.includes("Read paper order 47"), "The ongoing Anthropic task switched to OpenAI");
+    if (body.instructions.startsWith("Update the rolling task summary")) {
+      assert.equal(Object.hasOwn(body, "tools"), false);
+      assert.equal(body.store, false);
+      assert.doesNotMatch(input, /encrypted_content|zzzzzzzz/);
+      if (++summaries === 1) {
+        assert.match(input, /Exercise rolling summaries/);
+        assert.match(input, /roll-3/);
+        assert.doesNotMatch(input, /roll-4/);
+      } else {
+        assert.equal(summaries, 2);
+        assert.match(input, /Handoff 1/);
+        assert.match(input, /roll-4/);
+        assert.doesNotMatch(input, /roll-1|roll-7/);
+      }
+      complete(reply, body.model, [{ type: "message", content: [{ type: "output_text", text: "Handoff " + summaries }] }]);
+      return;
+    }
+    if (input.includes("Exercise rolling summaries")) {
+      if (rollingCalls === 4 || rollingCalls === 7) {
+        assert.equal(summaries, rollingCalls === 4 ? 1 : 2);
+        assert.equal(body.input[1].role, "assistant");
+        assert.ok(body.input[1].content[0].text.includes("Handoff " + summaries));
+        assert.deepEqual(body.input.filter((i) => i.call_id).map((i) => [i.type, i.call_id]), [
+          ["function_call", "roll-" + rollingCalls], ["function_call_output", "roll-" + rollingCalls],
+        ]);
+      }
+      if (rollingCalls === 7) {
+        complete(reply, body.model, [{ type: "message", content: [{ type: "output_text", text: "Finished after two summaries." }] }]);
+      } else {
+        rollingCalls++;
+        complete(reply, body.model, [
+          { type: "reasoning", encrypted_content: "z".repeat(82_000) },
+          responseTool("roll-" + rollingCalls, "search_bookmarks", { query: "roll-" + rollingCalls }),
+        ]);
+      }
+      return;
+    }
     if (body.instructions.startsWith("Summarize the interrupted task")) {
       assert.equal(Object.hasOwn(body, "tools"), false, "finalization must not offer tools");
       complete(reply, body.model, [responseTool("final-extra", "search_bookmarks", { query: "should not run" })]);
@@ -119,6 +170,14 @@ const fixtures = createServer(async (request, reply) => {
       const click = body.input.find((item) => item.type === "function_call_output" && item.call_id === "changing-click");
       if (click) {
         assert.match(click.output, /unknown/i);
+        if (input.includes("Resume the unfinished task")) {
+          const repeat = body.input.find((item) => item.type === "function_call_output" && item.call_id === "repeat-click");
+          if (!repeat) {
+            complete(reply, body.model, [responseTool("repeat-click", "click", { ref: "old" })]);
+            return;
+          }
+          assert.match(repeat.output, /checking uncertain effects/);
+        }
         complete(reply, body.model, [{ type: "message", content: [{ type: "output_text", text: "The action needs review." }] }]);
       } else if (read) {
         const ref = read.output.match(/^(\S+) button [^\n]*Send confirmation/m)?.[1];
@@ -129,9 +188,35 @@ const fixtures = createServer(async (request, reply) => {
       }
       return;
     }
+    if (input.includes("Exercise an interrupted answer")) {
+      const resumes = body.input.filter((item) => item.role === "user" && item.content[0].text.includes("Resume the unfinished task"));
+      if (!resumes.length) {
+        reply.writeHead(400).end("Fixture request failed");
+      } else if (resumes.length === 1) {
+        sendEvents(reply, [{ type: "response.incomplete", response: {
+          incomplete_details: { reason: "max_output_tokens" },
+          output: [
+            { type: "message", content: [{ type: "output_text", text: "The first half." }] },
+            responseTool("unfinished-call", "click", {}),
+          ],
+        } }]);
+      } else {
+        assert.equal(resumes.length, 2);
+        assert.match(input, /The first half/);
+        assert.doesNotMatch(input, /unfinished-call/);
+        complete(reply, body.model, [{ type: "message", content: [{ type: "output_text", text: "The second half." }] }]);
+      }
+      return;
+    }
     if (input.includes("Exercise a stalled request")) {
       reply.on("close", () => { stalledClosed = true; });
       sendEvents(reply, [{ type: "response.created", response: { model: body.model } }], false);
+      return;
+    }
+    if (input.includes("Exercise a rate limit")) {
+      assert.match(input, /Mentioned by the user as @1: tab \d+/);
+      assert.doesNotMatch(input, /Exercise a stalled request/);
+      reply.writeHead(429, { "Retry-After": "60" }).end("Try later");
       return;
     }
     assert.match(input, /Exercise a refusal/);
@@ -216,6 +301,7 @@ try {
   const panel = await connectPage("https://browser.ui/agent.html", "typeof state !== 'undefined' && state?.mode === 'panel'");
   const state = () => panel.eval("state");
   const send = (command, args = {}) => panel.eval(`send(${JSON.stringify(command)}, ${JSON.stringify(args)}); true`);
+  const resume = () => panel.eval("document.querySelector('#run-status button').click(); true");
   const task = (snapshot) => snapshot.tasks.find((item) => item.id === snapshot.task.id);
   const awaitTask = (expected) => waitFor(`task state ${expected}`, async () => {
     const s = await state();
@@ -253,9 +339,19 @@ try {
   assert.match(JSON.stringify(awaitingApproval), /Send confirmation/);
   assert.equal(await page.eval("Number(document.querySelector('button').dataset.count || 0)"), 0);
   await send("approve", { id: awaitingApproval.id, answer: "once" });
+  const reconnecting = await waitFor("retry after a cut stream", async () => {
+    const s = await state();
+    return s.live.tool === "Reconnecting…" && s;
+  });
+  assert.equal(reconnecting.live.text, "");
+  assert.equal(reconnecting.live.note, "");
+  await waitFor("retry after server outage", async () => (await state()).live.tool.includes("Service busy"));
   const completed = await awaitTask("done");
   assert.equal(await page.eval("Number(document.querySelector('button').dataset.count)"), 1);
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 5);
+  assert.deepEqual(requests[3], requests[2]);
+  assert.deepEqual(requests[4], requests[2]);
+  assert.doesNotMatch(JSON.stringify(completed.chat), /Abandoned draft/);
   assert.equal(completed.runMetrics.modelTurns, 3);
   assert.ok(completed.runMetrics.estimatedContextTokens > completed.runMetrics.peakEstimatedContextTokens);
   for (const request of requests) {
@@ -263,7 +359,7 @@ try {
     assert.equal(request.body.model, requests[0].body.model);
     assert.equal(request.body.output_config.effort, requests[0].body.output_config.effort);
   }
-  console.log("ok   native page read, sensitive approval, provider pinning, and one confirmed action");
+  console.log("ok   native task recovers from a cut stream and a 503 without repeating the approved action");
 
   await page.eval(`document.querySelector('button').addEventListener('mousedown', event => {
     event.currentTarget.dataset.pressed = '1';
@@ -278,6 +374,26 @@ try {
   assert.equal(await page.eval("document.querySelector('button').dataset.pressed"), "1");
   assert.equal(await page.eval("Number(document.querySelector('button').dataset.count)"), 1);
   console.log("ok   a control that changes after press keeps a partial outcome and is never clicked");
+  await resume();
+  assert.equal((await awaitTask("done")).chat.id, partial.chat.id);
+  assert.equal(await page.eval("Number(document.querySelector('button').dataset.count)"), 1);
+  console.log("ok   resuming an uncertain action retains its result and blocks a second write");
+
+  await send("newTask");
+  await send("send", { text: "Exercise an interrupted answer" });
+  const failed = await awaitTask("failed");
+  const beforeResume = requests.length;
+  await send("continue", { chat: partial.chat.id });
+  await panel.eval("const resumeButton = document.querySelector('#run-status button'); resumeButton.click(); resumeButton.click(); true");
+  const interrupted = await awaitTask("partial");
+  assert.equal(interrupted.chat.id, failed.chat.id);
+  assert.equal(requests.length, beforeResume + 1);
+  await resume();
+  const resumed = await awaitTask("done");
+  assert.equal(resumed.task.id, failed.task.id);
+  assert.deepEqual(resumed.chat.rows.filter((r) => r.kind === "text").map((r) => r.text), ["The first half.", "The second half."]);
+  assert.equal(await panel.eval("document.querySelector('#run-status button') === null"), true);
+  console.log("ok   Resume continues a failed task, then a cut-off answer, in the same chat");
 
   await send("newTask");
   await send("send", { text: "Exercise a refusal" });
@@ -298,10 +414,43 @@ try {
   console.log("ok   check-in Stop here finalizes once and ignores a tool call from the summary");
 
   await send("newTask");
+  await send("send", { text: "Exercise rolling summaries" });
+  const rolled = await awaitTask("done");
+  assert.equal(rolled.chat.rows.filter((r) => r.text.includes("Older steps were summarized")).length, 2);
+  assert.deepEqual(rolled.chat.rows.filter((r) => r.kind === "text").map((r) => r.text), ["Finished after two summaries."]);
+  console.log("ok   rolling summaries preserve the goal and recent tool pairs across two rounds");
+
+  await panel.eval(`document.querySelector('#chats').click(); document.querySelector('[data-del="${summarized.chat.id}"]').click(); true`);
+  await waitFor("delete another task", async () => !(await state()).tasks.some((t) => t.chatId === summarized.chat.id));
+  assert.equal((await state()).chat.id, rolled.chat.id);
+  console.log("ok   deleting a different task leaves the selected chat in place");
+
+  await send("newTask");
   await send("send", { text: "Exercise a stalled request" });
   await waitFor("stalled model request", () => JSON.stringify(requests.at(-1)?.body.input ?? "").includes("Exercise a stalled request"));
+  const stalled = (await awaitTask("run")).task.id;
+
+  await chrome.eval("send('newTab'); true");
+  const bar = await connectPage("https://browser.ui/command.html", "window.commandOpen && window.mode === 'newTab'");
+  await bar.eval(`query.value = 'Exercise a rate limit @'; query.dispatchEvent(new Event('input')); true`);
+  await waitFor("current tab in the picker", () => bar.eval("document.querySelector('.cmenu .cmi')?.innerText.includes('This tab')"));
+  await bar.eval("query.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); true");
+  assert.deepEqual(await bar.eval("items.map(i => i.kind)"), ["ask"]);
+  await bar.eval("document.querySelector('#form').requestSubmit(); true");
+  await waitFor("provider backoff", async () => (await state()).live.tool.includes("Service busy"));
+  assert.notEqual((await state()).task.id, stalled);
+  assert.equal(stalledClosed, false);
+  console.log("ok   a tagged command starts its own task while the previous one is still running");
   await send("stop");
   await awaitTask("stopped");
+  console.log("ok   Stop ends a task waiting for the provider");
+  const selected = (await state()).chat.id;
+  const target = (await state()).tasks.find((t) => t.id === stalled);
+  await send("stopAndDeleteTask", { id: stalled, chat: selected });
+  await panel.eval(`document.querySelector('#chats').click(); document.querySelector('[data-del="${target.chatId}"]').click(); true`);
+  await panel.eval("[...document.querySelectorAll('#menu .mi')].find(b => b.textContent.includes('Stop and delete')).click(); true");
+  await waitFor("remove the stalled task", async () => !(await state()).tasks.some((t) => t.id === stalled));
+  assert.equal((await state()).chat.id, selected);
   await waitFor("stalled socket to close", () => stalledClosed, 3500);
   console.log("ok   Stop closes the stalled provider request and ends the native task");
 } finally {

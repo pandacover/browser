@@ -104,7 +104,7 @@
           <span>{row.text}{#if row.link}{" "}<button type="button" class="link" data-link={row.link.url}>{row.link.label}</button>{/if}</span>
         </div>
       {:else if row.kind === "resume"}
-        <div class="resume">{@html icons.warn}<span>{row.text}</span>{#if !block.running}<button class="btn-quiet solo" data-act="continue">Continue</button>{/if}</div>
+        <div class="resume">{@html icons.warn}<span>{row.text}</span></div>
       {:else if row.kind === "memory"}
         <div class="memory-row" class:is-undone={row.undone}>{@html icons.note}<span class="t">{row.text}</span>
           {#if row.undone}<span class="undone">Undone</span>{:else}<button class="link" data-mem-undo={row.memoryId}>Undo</button>{/if}

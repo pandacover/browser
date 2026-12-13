@@ -26,10 +26,11 @@ fn config(streaming: bool) -> ureq::config::Config {
         .timeout_per_read(Some(Duration::from_secs(300)))
         .user_agent("browser-agent");
     if streaming {
+        // A healthy stream can take arbitrarily long. Bound stalled I/O independently
+        // so each new chunk gets a fresh read deadline, including SSE keepalives.
         builder.timeout_resolve(Some(Duration::from_secs(5)))
-            .timeout_recv_response(Some(Duration::from_secs(120)))
-            .timeout_per_read(Some(Duration::from_secs(120)))
-            .timeout_global(Some(Duration::from_secs(15 * 60)))
+            .timeout_per_write(Some(Duration::from_secs(60)))
+            .timeout_recv_response(Some(Duration::from_secs(300)))
             .build()
     } else {
         builder.build()
@@ -76,7 +77,7 @@ pub enum Streamed {
     /// The stream was read to its end (or `on_line` stopped it).
     Done,
     /// An error status before any stream, with its body.
-    Status(u16, String),
+    Status { status: u16, body: String, retry_after: Option<Duration> },
     Cancelled,
 }
 
@@ -89,7 +90,7 @@ pub fn stream(
     body: &str,
     cancel: &Arc<AtomicBool>,
     on_line: impl FnMut(&str) -> bool,
-) -> Result<Streamed, String> {
+) -> Result<Streamed, ureq::Error> {
     // Shutdown is agent-wide and permanent. Give each stream its own pool, while still using
     // the same TLS and proxy settings as the other provider requests.
     stream_with(config(true).new_agent(), url, headers, body, cancel, on_line)
@@ -102,7 +103,7 @@ fn stream_with(
     body: &str,
     cancel: &AtomicBool,
     on_line: impl FnMut(&str) -> bool,
-) -> Result<Streamed, String> {
+) -> Result<Streamed, ureq::Error> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(Streamed::Cancelled);
     }
@@ -132,7 +133,7 @@ fn read_stream(
     body: &str,
     cancel: &AtomicBool,
     mut on_line: impl FnMut(&str) -> bool,
-) -> Result<Streamed, String> {
+) -> Result<Streamed, ureq::Error> {
     let mut req = client.post(url).header("accept", "text/event-stream");
     for (k, v) in headers {
         req = req.header(k, v);
@@ -140,12 +141,14 @@ fn read_stream(
     if cancel.load(Ordering::Relaxed) {
         return Ok(Streamed::Cancelled);
     }
-    let resp = req.send(body).map_err(|e| e.to_string())?;
+    let resp = req.send(body)?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
+        let retry_after = resp.headers().get("retry-after")
+            .and_then(|h| h.to_str().ok()?.trim().parse().ok()).map(Duration::from_secs);
         let mut body = resp.into_body();
         let text = body.with_config().limit(ERROR_BODY_LIMIT as u64).read_to_string().unwrap_or_default();
-        return Ok(Streamed::Status(status, text));
+        return Ok(Streamed::Status { status, body: text, retry_after });
     }
     let mut reader = BufReader::new(resp.into_body().into_reader());
     let mut line = String::new();
@@ -154,7 +157,7 @@ fn read_stream(
             return Ok(Streamed::Cancelled);
         }
         line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        let n = reader.read_line(&mut line)?;
         if cancel.load(Ordering::Relaxed) {
             return Ok(Streamed::Cancelled);
         }
@@ -232,6 +235,7 @@ mod tests {
     fn loopback_client(idle: Duration) -> ureq::Agent {
         ureq::Agent::config_builder()
             .proxy(None)
+            .http_status_as_error(false)
             .timeout_per_read(Some(idle))
             .build()
             .new_agent()
@@ -314,6 +318,29 @@ mod tests {
     }
 
     #[test]
+    fn streaming_deadlines_only_bound_stalls() {
+        let client = config(true);
+        let deadlines = client.timeouts();
+        assert!(deadlines.global.is_none() && deadlines.per_call.is_none() && deadlines.recv_body.is_none());
+        assert!(deadlines.recv_response.is_some() && client.timeout_per_read().is_some() && client.timeout_per_write().is_some());
+    }
+
+    #[test]
+    fn busy_response_keeps_the_providers_retry_delay() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/stream", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_request(&mut socket);
+            socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Length: 4\r\n\r\nbusy").unwrap();
+        });
+        let outcome = stream_with(loopback_client(TEST_WAIT), &url, &[], "{}", &AtomicBool::new(false), |_| panic!("unexpected stream")).unwrap();
+        server.join().unwrap();
+        let Streamed::Status { status, body, retry_after } = outcome else { panic!("expected a status") };
+        assert_eq!((status, body, retry_after), (429, "busy".into(), Some(Duration::from_secs(42))));
+    }
+
+    #[test]
     fn incomplete_sse_line_hits_the_idle_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/stream", listener.local_addr().unwrap());
@@ -332,7 +359,7 @@ mod tests {
         });
         drop(release);
         server.join().unwrap();
-        assert!(result.unwrap_err().contains("timeout"));
+        assert!(result.unwrap_err().to_string().contains("timeout"));
         assert_eq!(lines, ["data: first\n", "\n"]);
     }
 
