@@ -1,5 +1,6 @@
 <script>
   import { onMount } from "svelte";
+  import AtSign from "@lucide/svelte/icons/at-sign";
   import initialize from "./command-controller.js";
 
   import SidebarDialog from "./SidebarDialog.svelte";
@@ -36,6 +37,7 @@
       <div id="cmd-ghost" class="cmd-ghost" aria-hidden="true" hidden></div>
       <input id="query" role="combobox" aria-expanded="false" aria-controls="results" aria-autocomplete="list" type="text" spellcheck="false" placeholder="Search, go to a site, ask the agent, or run an action" aria-label="Search, go to a site, ask the agent, or run an action">
     </div>
+    <button id="tag-tab" type="button" title="Tag a tab (@)" aria-label="Tag a tab"><AtSign size={17} /></button>
     <button id="mic" type="button" class="mic" aria-label="Talk to the agent" aria-pressed="false"><svg viewBox="0 0 16 16"><rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25"/><path d="M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25V14"/></svg></button>
     <button id="split-cancel" type="button" hidden>Cancel</button>
     <button id="split-separate" type="button" hidden disabled>Unsplit</button>

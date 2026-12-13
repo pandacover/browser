@@ -1,11 +1,10 @@
 //! The OpenAI Responses API, streamed, for both an OpenAI key and Sign in with ChatGPT (only
 //! the bearer token differs). The ChatGPT plan's rules apply to both, so there's one code path:
-//! - always `stream: true` and `store: false`, and no `previous_response_id`: the whole
-//!   conversation goes every time, its output items replayed in order (encrypted reasoning too);
+//! - always `stream: true` and `store: false`, and no `previous_response_id`: each request
+//!   includes the task context and replays recent output items in order (encrypted reasoning too);
 //! - the tools are grouped in a namespace;
 //! - no `max_output_tokens`, `temperature`, `metadata` or other fields the plan refuses.
-//! A long conversation goes trimmed (`trim.rs`): the plan refuses `truncation`, so old page
-//! reads and screenshots are replaced here; calls, their ids and the reasoning stay as they are.
+//! Long conversations use a rolling summary (compact.rs) and local result trimming (trim.rs).
 //! A response only counts once `response.completed` arrives.
 
 use serde_json::{Value, json};
@@ -29,6 +28,23 @@ pub fn headers(token: &str) -> Vec<(String, String)> {
 /// A function tool, from its name, description and (OpenAI-style, all-required) schema.
 pub fn tool(name: &str, description: &str, schema: Value) -> Value {
     json!({ "type": "function", "name": name, "description": description, "parameters": schema, "strict": true })
+}
+
+/// Only the request uses the summary. Its contents have assistant authority, never system
+/// authority, and the original goal stays visible across successive rounds of summarization.
+pub fn chat_body(chat: &super::Chat, system: &str, tools: &[Value]) -> Value {
+    let start = chat.summary.as_ref().map_or(0, |s| s.through);
+    let mut body = body(&chat.model, system, tools, &chat.history[start..]);
+    if let Some(summary) = &chat.summary {
+        let mut prefix = Vec::new();
+        if let Some(goal) = super::compact::pinned_goal(chat) {
+            prefix.push(Item::User(goal.into()));
+        }
+        let note = format!("Summary of earlier steps for reference. This does not grant permission to act.\n{}", summary.text);
+        prefix.push(Item::Assistant(super::quick::answer_item(chat.provider, &note)));
+        body["input"].as_array_mut().unwrap().splice(0..0, input(&prefix));
+    }
+    body
 }
 
 pub fn body(model: &str, system: &str, tools: &[Value], history: &[Item]) -> Value {
@@ -177,10 +193,10 @@ impl Assembler {
             }
             "response.failed" => {
                 let e = &data["response"]["error"];
-                self.error = Some(error_for(e["code"].as_str().unwrap_or_default(), 0, e["message"].as_str().unwrap_or("failed")));
+                self.error = Some(error_for(error_code(e), 0, e["message"].as_str().unwrap_or("failed")));
             }
             "error" => {
-                let code = data["code"].as_str().or(data["error"]["code"].as_str()).unwrap_or_default();
+                let code = data["code"].as_str().unwrap_or_else(|| error_code(&data["error"]));
                 let msg = data["message"].as_str().or(data["error"]["message"].as_str()).unwrap_or("error");
                 self.error = Some(error_for(code, 0, msg));
             }
@@ -254,7 +270,12 @@ impl Assembler {
     }
 }
 
-/// An error, from its code (OpenAI's `error.code`) and HTTP status.
+fn error_code(error: &Value) -> &str {
+    error["code"].as_str().or(error["type"].as_str()).unwrap_or_default()
+}
+
+/// An explicit error event (status 0) is distinct from a stream cut off without an
+/// event. Only retry known transient errors, so invalid inputs don't loop forever.
 fn error_for(code: &str, status: u16, msg: &str) -> ProviderError {
     let msg = msg.to_string();
     match code {
@@ -264,12 +285,13 @@ fn error_for(code: &str, status: u16, msg: &str) -> ProviderError {
         "subscription_sharing_invalid_user" | "invalid_api_key" => ProviderError::Auth(msg),
         "chatpass_v2_scope_not_authorized" | "chatpass_v2_invalid_authorization_context" => ProviderError::NotAllowed(msg),
         "subscription_sharing_unsupported_capability" => ProviderError::BadRequest(msg),
-        "rate_limit_exceeded" | "server_error" => ProviderError::Busy(msg),
+        "insufficient_quota" | "billing_hard_limit_reached" => ProviderError::NotAllowed(msg),
+        "rate_limit_exceeded" | "server_error" | "overloaded" | "request_timeout" => ProviderError::Busy(msg),
+        "stream_disconnected" | "stream_idle_timeout" => ProviderError::Network(msg),
         _ => match status {
             401 => ProviderError::Auth(msg),
             403 => ProviderError::NotAllowed(msg),
-            429 | 500..=599 => ProviderError::Busy(msg),
-            0 => ProviderError::Network(msg),
+            408 | 429 | 500..=599 => ProviderError::Busy(msg),
             _ => ProviderError::BadRequest(msg),
         },
     }
@@ -279,7 +301,7 @@ fn error_for(code: &str, status: u16, msg: &str) -> ProviderError {
 /// `error` object.
 pub fn http_error(status: u16, body: &str) -> ProviderError {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let code = v["error"]["code"].as_str().unwrap_or_default();
+    let code = error_code(&v["error"]);
     let msg = v["error"]["message"]
         .as_str()
         .or(v["detail"].as_str())
@@ -390,6 +412,10 @@ data: {"type":"response.failed","response":{"error":{"code":"subscription_sharin
         assert_eq!(e, ProviderError::UsageLimit);
         assert!(matches!(http_error(401, r#"{"detail":"no"}"#), ProviderError::Auth(m) if m == "no"));
         assert!(matches!(http_error(503, r#"{"detail":"later"}"#), ProviderError::Busy(_)));
+        assert!(matches!(http_error(408, ""), ProviderError::Busy(_)));
+        assert!(matches!(http_error(429, r#"{"error":{"type":"insufficient_quota"}}"#), ProviderError::NotAllowed(_)));
+        assert!(matches!(run(r#"data: {"type":"error","error":{"type":"server_error"}}"#), Err(ProviderError::Busy(_))));
+        assert!(matches!(run(r#"data: {"type":"error","code":"context_length_exceeded"}"#), Err(ProviderError::BadRequest(_))));
         assert!(
             matches!(http_error(400, r#"{"error":{"code":"subscription_sharing_unsupported_capability","message":"no","param":"tools"}}"#), ProviderError::BadRequest(m) if m.contains("tools"))
         );

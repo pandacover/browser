@@ -29,6 +29,8 @@ html, body {
   -webkit-user-select: text;
 }
 #query::placeholder { color: var(--muted); }
+#box[data-mode=newTab] #query { line-height: 58px; }
+#box:not([data-mode=newTab]) #tag-tab { display: none; }
 
 /* Dictation (ui/dictation.js): what's still being heard shows grey in the ghost laid over the
    box, whose own text goes clear meanwhile. */
@@ -37,8 +39,8 @@ html, body {
 .cmd-ghost .partial { color: var(--faint); }
 #query.ghosted { color: transparent; }
 #query[readonly] { caret-color: transparent; }
-.mic { width: 30px; height: 30px; flex: none; margin-right: -6px; border-radius: 50%; display: grid; place-items: center; color: var(--muted); transition: background-color 120ms, color 120ms; }
-.mic:hover { background: var(--hover); color: var(--text); }
+.mic, #tag-tab { width: 30px; height: 30px; flex: none; margin-right: -6px; border-radius: 50%; display: grid; place-items: center; color: var(--muted); transition: background-color 120ms, color 120ms; }
+.mic:hover, #tag-tab:hover { background: var(--hover); color: var(--text); }
 .mic svg { width: 16px; height: 16px; }
 .mic.on { background: var(--close-hover); color: #fff; animation: mic-pulse 1.4s var(--ease) infinite; }
 #box[data-mode=split] .mic,
@@ -114,7 +116,7 @@ html, body {
 #box.split-preview .result .label { max-width: 100%; }
 #box.split-preview .result .detail { flex: 0 1 auto; }
 
-.cmenu.inline { border-top: 1px solid var(--line); box-shadow: none; padding: 6px; }
+#box .cmenu.inline { max-height: 438px; border-top: 1px solid var(--line); box-shadow: none; padding: 6px; }
 
 .group {
   padding: 10px 12px 6px;

@@ -33,7 +33,7 @@ use crate::{
         policy::{self, Grants},
         research::{self, Research},
         screen::Watch,
-        types::ToolCall,
+        types::{Item, ToolCall},
     },
     browser::{
         Browser, TabId,
@@ -193,6 +193,9 @@ pub(in crate::browser) struct Task {
     pub unknown_effects: usize,
     pub verifying_effects: bool,
     pub finalizing: Option<super::Finalizing>,
+    /// Exclusive history boundary of an in-flight rolling summary, and when to try again.
+    pub compacting: Option<usize>,
+    pub compact_after: usize,
     /// Save acknowledgment required before the current model turn may dispatch calls.
     pub dispatch_after_save: Option<(u64, Instant)>,
     /// What the dock says once it's done ("Done. Two options found.").
@@ -274,6 +277,8 @@ impl Task {
             unknown_effects: 0,
             verifying_effects: false,
             finalizing: None,
+            compacting: None,
+            compact_after: 0,
             dispatch_after_save: None,
             outcome: String::new(),
             checkpoint: 0,
@@ -364,11 +369,31 @@ impl Task {
     }
 
     pub fn restore_outcome(&mut self) {
+        // Before outcomes were saved, only a restart row marked an interrupted chat.
+        if self.chat.terminal.is_none()
+            && let Some(row) = self.chat.rows.iter().rev().find(|r| matches!(r.kind, RowKind::Resume | RowKind::User))
+            && row.kind == RowKind::Resume
+        {
+            self.chat.terminal = Some((End::Stopped, row.text.clone()));
+        }
         if let Some((end, reason)) = &self.chat.terminal {
             self.end = *end;
             self.end_reason = reason.clone();
             self.outcome = if reason.is_empty() { end.label().into() } else { reason.clone() };
             self.unknown_effects = self.chat.unknown_effects;
+        }
+    }
+
+    pub(super) fn can_resume(&self) -> bool {
+        if self.busy() || self.chat.running || self.parent.is_some() || self.origin.direct_app().is_some() || self.chat.history.is_empty() {
+            return false;
+        }
+        match self.chat.terminal {
+            Some((End::Partial | End::Stopped, _)) => true,
+            // A refusal before any progress rolls the request back. Don't resume a
+            // previous, already answered question in its place.
+            Some((End::Failed, _)) => !matches!(self.chat.history.last(), Some(Item::Assistant(_))),
+            _ => false,
         }
     }
 
@@ -499,6 +524,7 @@ impl AgentUi {
     /// The current task's model request is ignored from here (Stop, Send now): it's cancelled
     /// and gets a new run number. Other tasks carry on.
     pub(in crate::browser) fn cancel_run(&mut self) {
+        self.t.compacting = None;
         self.t.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.t.run = self.new_run();
     }
@@ -840,6 +866,7 @@ impl Browser {
                 });
                 json!({
                     "id": t.id,
+                    "chatId": t.chat.id,
                     "title": if t.chat.title.is_empty() { "New task" } else { t.chat.title.as_str() },
                     "state": self.agent.list_state(t),
                     "step": t.current_step(),
@@ -947,6 +974,33 @@ pub(super) mod tests {
     fn op(tab: TabId, req: u64) -> Op {
         let call = ToolCall { id: "c".into(), name: "read_page".into(), input: Ok(Value::Null) };
         Op { call, row: 1, tab, act: Act::Read, stage: Stage::Run, req, deadline: Instant::now(), text: None, undo: None, effect_dispatched: false }
+    }
+
+    #[test]
+    fn resume_requires_an_idle_unfinished_model_task_with_history() {
+        let mut a = agent();
+        let t = &mut a.t;
+        t.chat = chat("Research flights");
+        t.chat.terminal = Some((End::Failed, "Failed".into()));
+        assert!(!t.can_resume());
+        t.chat.history.push(Item::User("Research flights".into()));
+        for end in [End::Partial, End::Failed, End::Stopped] {
+            t.chat.terminal = Some((end, end.label().into()));
+            assert!(t.can_resume());
+            t.phase = Phase::Thinking;
+            assert!(!t.can_resume());
+            t.phase = Phase::Idle;
+        }
+        t.parent = Some(42);
+        assert!(!t.can_resume());
+        t.parent = None;
+        t.chat.terminal = Some((End::Completed, String::new()));
+        assert!(!t.can_resume());
+        t.chat.terminal = None;
+        assert!(!t.can_resume());
+        t.chat.rows.push(Row { id: 2, kind: RowKind::Resume, text: chats::CLOSED_ROW.into(), detail: String::new() });
+        t.restore_outcome();
+        assert!(t.can_resume());
     }
 
     #[test]

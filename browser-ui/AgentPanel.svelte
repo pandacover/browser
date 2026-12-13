@@ -90,7 +90,12 @@
       toggleAgent={() => handlers.send("close")} maximized={state?.maximized} action={windowAction} />
   </header>
   <div id="chat-error" class="run-status" role="status" hidden={!state?.chatError}>{state?.chatError || ""}</div>
-  <div id="run-status" class="run-status" role="status" hidden={!outcome}>{outcome ? outcome.label + (outcome.unknownEffects ? " · Some action effects are unknown" : "") : ""}</div>
+  <div id="run-status" class="run-status" hidden={!outcome}>
+    <span role="status">{outcome ? outcome.label + (outcome.unknownEffects ? " · Some action effects are unknown" : "") : ""}</span>
+    {#if outcome?.canResume}
+      <button type="button" class="btn-quiet solo" data-act="continue">Resume</button>
+    {/if}
+  </div>
   {@render children(state, screen)}
   <div id="worker-bar" class="worker-bar" hidden={!!view || !state?.worker}>
     <span class="wb-text">A worker of “{state?.worker?.parentTitle || "a task"}”</span>

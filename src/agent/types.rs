@@ -189,6 +189,8 @@ impl ProviderError {
 /// Live progress while a turn streams in, for the panel.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Live {
+    /// Discard the interrupted draft and show the connection status until retry.
+    Restart(&'static str),
     /// More visible text of the answer.
     Text(String),
     /// A short note on what it's doing (a progress update between tool calls).

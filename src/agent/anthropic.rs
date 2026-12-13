@@ -295,11 +295,10 @@ impl Assembler {
                 let e = &data["error"];
                 let msg = e["message"].as_str().unwrap_or("error").to_string();
                 self.error = Some(match e["type"].as_str().unwrap_or_default() {
-                    "overloaded_error" | "rate_limit_error" | "api_error" => ProviderError::Busy(msg),
+                    "overloaded_error" | "rate_limit_error" | "api_error" | "timeout_error" => ProviderError::Busy(msg),
                     "authentication_error" => ProviderError::Auth(msg),
                     "permission_error" => ProviderError::NotAllowed(msg),
-                    "invalid_request_error" => ProviderError::BadRequest(msg),
-                    _ => ProviderError::Network(msg),
+                    _ => ProviderError::BadRequest(msg),
                 });
             }
             _ => {}
@@ -363,7 +362,7 @@ pub fn http_error(status: u16, body: &str) -> ProviderError {
     match status {
         401 => ProviderError::Auth(msg),
         403 => ProviderError::NotAllowed(msg),
-        429 | 500..=599 => ProviderError::Busy(msg),
+        408 | 429 | 500..=599 => ProviderError::Busy(msg),
         _ => ProviderError::BadRequest(msg),
     }
 }
@@ -605,6 +604,7 @@ data: {"type":"message_stop"}
     fn http_errors() {
         assert!(matches!(http_error(401, r#"{"error":{"message":"bad key"}}"#), ProviderError::Auth(m) if m == "bad key"));
         assert!(matches!(http_error(529, "x"), ProviderError::Busy(_)));
+        assert!(matches!(http_error(408, "x"), ProviderError::Busy(_)));
         assert!(matches!(http_error(400, "x"), ProviderError::BadRequest(_)));
     }
 }

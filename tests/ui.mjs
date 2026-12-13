@@ -2552,14 +2552,18 @@ await check("agent: the transcript escapes text, folds finished steps and offers
 
 await check("agent: partial runs and save failures show their status", async () => {
   const page = await newPage("agent.html", 380, 760);
-  const runOutcome = { status: "partial", label: "Partially completed", unknownEffects: 1 };
+  const runOutcome = { status: "partial", label: "Partially completed", unknownEffects: 1, canResume: true };
   const chatError = "Couldn't update saved chats. The browser will retry.";
   await deliver(page, agentState({ runOutcome, chatError }));
   eq(await page.locator("#run-status").isVisible(), true);
-  eq(await page.locator("#run-status").textContent(), "Partially completed · Some action effects are unknown");
+  eq(await page.locator("#run-status span").textContent(), "Partially completed · Some action effects are unknown");
+  eq(await page.locator("#run-status button").textContent(), "Resume");
+  await page.click("#run-status button");
+  eq(await lastSent(page, "continue"), { cmd: "continue", chat: 1 });
   eq(await page.locator("#chat-error").textContent(), chatError);
   await deliver(page, agentState({ runOutcome: { status: "completed" } }));
   eq(await page.locator("#run-status").isVisible(), false);
+  eq(await page.locator('[data-act="continue"]').count(), 0);
   eq(await page.locator("#chat-error").isVisible(), false);
   await page.close();
 });
@@ -3516,16 +3520,36 @@ await check("agent: a long task checks in: Keep going and Stop here (Enter, Esc)
   await dock.close();
 });
 
-await check("agent: a task the browser closed on offers Continue, only while idle", async () => {
+await check("agent: a task the browser closed on offers one Resume button, only while idle", async () => {
   const page = await newPage("agent.html", 380, 760);
   const rows = [{ id: 1, kind: "user", text: "Label my emails", detail: "" }, ...steps,
     { id: 9, kind: "resume", text: "Stopped: the browser closed.", detail: "" }];
-  await deliver(page, agentState({ chat: { id: 5, title: "Label my emails", rows } }));
+  const chat = { id: 5, title: "Label my emails", rows };
+  const runOutcome = { status: "stopped", label: "Stopped", canResume: true };
+  await deliver(page, agentState({ chat, runOutcome }));
   eq(await page.evaluate(() => document.querySelector(".resume span").textContent), "Stopped: the browser closed.");
-  await page.click(".resume button");
-  eq((await sent(page)).pop(), { cmd: "continue" });
-  await deliver(page, agentState({ phase: "thinking", chat: { id: 5, title: "Label my emails", rows } }));
-  eq(await page.evaluate(() => document.querySelectorAll(".resume button").length), 0);
+  eq(await page.locator('[data-act="continue"]').allTextContents(), ["Resume"]);
+  await page.click("#run-status button");
+  eq((await sent(page)).pop(), { cmd: "continue", chat: 5 });
+  await deliver(page, agentState({ chat, runOutcome, phase: "thinking" }));
+  eq(await page.locator('[data-act="continue"]').count(), 0);
+  await deliver(page, agentState({ chat, runOutcome: { status: "failed", label: "Failed", canResume: false } }));
+  eq(await page.locator('[data-act="continue"]').count(), 0);
+  await page.close();
+});
+
+await check("agent dock: Resume targets the failed chat even in a narrow window", async () => {
+  const page = await newPage("agent.html", 380, 52);
+  const tab = { id: 2, title: "Mail", url: "https://mail.example/" };
+  const runOutcome = { status: "failed", label: "Failed", canResume: true };
+  await deliver(page, agentState({ mode: "dock", chat: { id: 23, rows: [] }, tab, runOutcome, dockText: "Request failed" }));
+  for (const width of [720, 310, 160]) {
+    await fitDock(page, width);
+    eq((await allInside(page, ".dock button")).every(Boolean), true);
+    eq(await page.locator('.dock [data-act="continue"]').isVisible(), true);
+  }
+  await page.click('.dock [data-act="continue"]');
+  eq(await lastSent(page, "continue"), { cmd: "continue", chat: 23 });
   await page.close();
 });
 
@@ -3545,6 +3569,8 @@ await check("agent: the chat menu lists saved chats (20, then More…), deletes 
   eq(ticked, ["30 days"]);
   await page.click("#menu .mi:has-text('More…')");
   eq((await labels()).filter((x) => x.startsWith("Chat ")).length, 23, "More… shows them all");
+  eq(await page.evaluate(() => document.activeElement.textContent.trim()), "Chat 20");
+  eq(await page.locator("#menu").evaluate((m) => m.scrollTop > 0), true);
   // Each chat has Delete.
   await page.click('#menu .mi-del[data-del="1022"]');
   eq((await sent(page)).pop(), { cmd: "deleteChat", id: 1022 });
@@ -3731,6 +3757,46 @@ const taskList = [
   { id: 2, title: "Book a table for Friday", state: "needs", step: "", tab: null, ended: null, background: false, focused: false },
   { id: 1, title: "Compare these three laptops", state: "done", step: "", tab: null, ended: 120, background: false, focused: true },
 ];
+
+await check("agent: long task and tab menus scroll and delete targets the row without switching tasks", async () => {
+  const page = await newPage("agent.html", 340, 540);
+  const tasks = Array.from({ length: 50 }, (_, i) => ({
+    ...taskList[2], id: i + 1, chatId: 101 + i, focused: i === 0, title: `Task ${i}`,
+  }));
+  tasks[1].state = "run";
+  const tabs = tasks.map(({ id, title }) => ({ id, title }));
+  const menu = page.locator("#menu");
+  const scrolled = () => page.waitForFunction(() => document.querySelector("#menu").scrollTop > 0, undefined, { timeout: 2000 });
+  await deliver(page, agentState({ chat: { id: 101, title: "Task 0", rows: steps }, tasks, tabGroups: [{ label: "Work", tabs }] }));
+  await page.click("#chats");
+  eq(await menu.locator(".mi-del").count(), tasks.length);
+  await menu.hover();
+  await page.mouse.wheel(0, 1200);
+  await scrolled();
+  await page.click('[data-del="149"]');
+  eq(await lastSent(page, "deleteChat"), { cmd: "deleteChat", id: 149 });
+  await page.click("#chats");
+  await page.click('[data-del="102"]');
+  await page.click("#menu .mi:has-text('Cancel')");
+  eq((await sent(page)).some((m) => m.cmd === "stopAndDeleteTask"), false);
+  await page.keyboard.press("Delete");
+  await page.click("#menu .mi:has-text('Stop and delete')");
+  eq(await lastSent(page, "stopAndDeleteTask"), { cmd: "stopAndDeleteTask", id: 2, chat: 102 });
+  eq((await sent(page)).some((m) => m.cmd === "focusTask"), false);
+  await page.click("#target-picker");
+  await page.keyboard.press("End");
+  await scrolled();
+  await page.keyboard.press("Enter");
+  eq(await page.locator("#target-title").textContent(), "Task 49");
+  await page.click("#target-picker");
+  await scrolled();
+  await page.setViewportSize({ width: 320, height: 420 });
+  await page.waitForFunction(() => {
+    const r = document.querySelector("#menu").getBoundingClientRect();
+    return r.top >= 0 && r.bottom <= innerHeight && r.height <= innerHeight * .7 + 1;
+  }, undefined, { timeout: 2000 });
+  await page.close();
+});
 
 await check("agent: the task list shows each task's state, switches, stops one or all; New task works while one runs", async () => {
   const page = await newPage("agent.html", 380, 760);
@@ -4638,17 +4704,70 @@ await check("panel: after Continue in chat the transcript has the quick action, 
   await page.close();
 });
 
-await check("command bar: name@example.com still navigates; @ and / open only at the start or on the ask row", async () => {
+await check("command bar: an email address still navigates", async () => {
   await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
   await type("name@example.com");
   eq(await bar.evaluate(() => window.__sent.filter((m) => m.cmd === "composerItems").length), 0);
   await bar.evaluate(() => document.querySelector("#form").requestSubmit());
   eq((await sent(bar)).pop(), { cmd: "submit", url: await bar.evaluate(() => addressToUrl("name@example.com")), newTab: true });
-  // Mid-text @ with the go row selected: no menu.
+});
+
+await check("Cmd+T: the tag picker scrolls through every matching tab and wraps by keyboard", async () => {
+  await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
+  await bar.click("#tag-tab");
+  const { seq } = await lastSent(bar, "composerItems");
+  const many = Array.from({ length: 50 }, (_, i) => ({ kind: "tab", title: "Page " + i, id: 100 + i }));
+  await deliver(bar, { type: "composerItems", seq, kind: "mention", items: many });
+  eq((await cLabels(bar)).length, 50);
+  await bar.keyboard.press("ArrowUp");
+  eq(await bar.locator(".cmenu").evaluate((m) => m.scrollTop > 0 && m.clientHeight <= 438), true);
+  await bar.keyboard.press("Enter");
+  eq(await kinds(), ["ask"]);
+  eq(await bar.locator(".cbackdrop mark").allTextContents(), ["@Page 49"]);
+});
+
+await check("Cmd+T: tag tabs mid-sentence by typing or clicking, then only a task can be submitted", async () => {
   await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
   await bar.focus("#query");
-  await bar.keyboard.type("compare @");
-  eq(await bar.evaluate(() => window.__sent.filter((m) => m.cmd === "composerItems").length), 0);
+  await bar.keyboard.type("compare @hot");
+  await answerItems(bar);
+  eq(await cLabels(bar), ["Hotels in Lisbon"]);
+  await bar.keyboard.press("Tab");
+  eq(await kinds(), ["ask"]);
+  await bar.keyboard.type("with");
+  await bar.click("#tag-tab");
+  await answerItems(bar);
+  await bar.click(".cmenu .cmi:first-of-type");
+  eq(await kinds(), ["ask"]);
+  eq(await bar.locator(".cbackdrop mark").allTextContents(), ["@Hotels in Lisbon", "@Flights to Lisbon"]);
+  await bar.keyboard.press("ArrowDown");
+  await bar.keyboard.press("Alt+Enter");
+  eq(await lastSent(bar, "ask"), {
+    cmd: "ask", text: "compare @Hotels in Lisbon with @Flights to Lisbon",
+    mentions: [{ kind: "tab", id: 57 }, { kind: "tab", id: 41 }], background: true,
+  });
+});
+
+await check("Cmd+T: deleting the last tab tag restores ordinary results", async () => {
+  await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
+  await bar.keyboard.type("example.org @hot");
+  await answerItems(bar);
+  await bar.keyboard.press("Enter");
+  eq(await kinds(), ["ask"]);
+  await bar.keyboard.press("Backspace");
+  await bar.keyboard.press("Backspace");
+  eq(await kinds(), ["go", "tab"]);
+});
+
+await check("Cmd+T: dictating after tagging a tab keeps the reference", async () => {
+  await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
+  await bar.keyboard.type("@hot");
+  await answerItems(bar);
+  await bar.keyboard.press("Enter");
+  await deliver(bar, dict({ state: "listening", seq: 50, text: "summarize" }));
+  await deliver(bar, dict({ state: "idle", seq: 50, text: "summarize", submit: true }));
+  eq(await lastSent(bar, "ask"), { cmd: "ask", text: "@Hotels in Lisbon summarize", mentions: [{ kind: "tab", id: 57 }] });
+  await deliver(bar, { type: "closed" });
 });
 
 await check("command bar: @ at the start lists mentions in the bar; picking one asks the agent with it; Esc closes only the menu", async () => {

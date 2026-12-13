@@ -59,7 +59,7 @@ export default function initialize({ panel, setModels, transcript, dock, report,
   // approve {id, answer:"once"|"task"|"always"|"never"|"no"} | undo {id} | setup {provider, key} |
   // signIn | cancelSignIn | changeProvider | closeSetup | useProvider {provider} | forget {provider} |
   // chooseModel {model} | effort {effort} | newChat | openChat {id} | deleteChat {id} |
-  // deleteAllChats | keepChats {keep} | continue | close | open | showMe | openLink {url} |
+  // deleteAllChats | keepChats {keep} | continue {chat} | close | open | showMe | openLink {url} |
   // size {width, height} (dock) | focusPage | memoryOpen | memoryClose | memoryEdit {file, index, text} |
   // memoryDelete {file, index} | memorySetEnabled {on} | memoryForgetAll | memoryUndo {id} | notes |
   // closeNotes | noteSave {name, text, seq} | noteOff {name, off} | noteDelete {name} |
@@ -232,7 +232,7 @@ export default function initialize({ panel, setModels, transcript, dock, report,
       else if (r.kind === "note" && r.detail) {
         blocks.push({ key, kind: "note", id: r.id, text: r.text, detail: r.detail, open: shown.has(r.id) });
       } else if (r.kind === "file") blocks.push({ key, kind: "file", file: fileBlock(r) });
-      else blocks.push({ key, kind: "info", row: r, running });
+      else blocks.push({ key, kind: "info", row: r });
     }
     if (s.ask) blocks.push({ key: `ask${s.ask.id}`, kind: "ask", ask: s.ask });
     else if (s.paused) blocks.push({ key: "paused", kind: "paused", paused: s.paused, background: s.task?.canBackground });
@@ -844,23 +844,42 @@ export default function initialize({ panel, setModels, transcript, dock, report,
 
   const menuView = createMenu($("#menu"), "agent", { checkIcon: I.check, deleteIcon: I.x });
 
-  function openMenu(anchor, items) {
+  let menuAnchor;
+  function positionMenu() {
+    if (!menuAnchor) return;
+    const menu = $("#menu");
+    const r = menuAnchor.getBoundingClientRect();
+    const above = r.top - 14;
+    const below = innerHeight - r.bottom - 14;
+    menu.style.maxHeight = `min(70vh, ${Math.max(above, below)}px)`;
+    const top = below >= menu.offsetHeight || below >= above ? r.bottom + 6 : r.top - 6 - menu.offsetHeight;
+    menu.style.left = `${Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, top)}px`;
+  }
+  window.addEventListener("resize", positionMenu);
+  $("#menu").addEventListener("focusin", (e) => {
+    if (e.target.matches(".mi:focus-visible")) e.target.scrollIntoView({ block: "nearest" });
+  });
+
+  function openMenu(anchor, items, revealChat) {
     const menu = $("#menu");
     const choosingTab = anchor.id === "target-picker";
     $("#target-picker").setAttribute("aria-expanded", choosingTab);
     menu.classList.toggle("tab-choice-menu", choosingTab);
     menu.hidden = false;
     menuView.show(items, closeMenu);
-    const r = anchor.getBoundingClientRect();
-    const m = menu.getBoundingClientRect();
-    const below = r.bottom + 6 + m.height <= innerHeight;
-    menu.style.left = `${Math.max(8, Math.min(r.left, innerWidth - m.width - 8))}px`;
-    menu.style.top = `${below ? r.bottom + 6 : Math.max(8, r.top - 6 - m.height)}px`;
+    menuAnchor = anchor;
+    positionMenu();
+    menu.scrollTop = 0;
+    const reveal = revealChat && menu.querySelector(`[data-del="${revealChat}"]`)?.closest(".mi-row").querySelector(".mi");
     const checked = choosingTab && menu.querySelector('.mi[aria-checked="true"]:not(:disabled)');
-    (checked || menu.querySelector(".mi:not(:disabled)"))?.focus();
+    const first = reveal || checked || menu.querySelector(".mi:not(:disabled)");
+    first?.focus({ preventScroll: true });
+    first?.scrollIntoView({ block: "nearest" });
   }
 
   function closeMenu() {
+    menuAnchor = null;
     $("#menu").hidden = true;
     menuView.clear();
     $("#target-picker").setAttribute("aria-expanded", "false");
@@ -992,7 +1011,7 @@ export default function initialize({ panel, setModels, transcript, dock, report,
 
   /** The title's menu: the tasks of this run (pick one to show it, Stop a running one), New
    *  task, then saved chats from before. */
-  function chatsMenu() {
+  function chatsMenu(revealChat) {
     const s = state;
     if (s.setup) return;
     const busy = s.phase !== "idle";
@@ -1015,6 +1034,15 @@ export default function initialize({ panel, setModels, transcript, dock, report,
           cls: `task ${t.state} ${routine ? "from-routine" : ""}`,
           on: t.focused,
           run: () => send("focusTask", { id: t.id }),
+          delId: t.chatId,
+          del: () => {
+            if (!running(t)) return send("deleteChat", { id: t.chatId });
+            openMenu($("#chats"), [
+              { heading: `Stop and delete “${t.title}”? This can't be undone.` },
+              { label: "Cancel", run: () => chatsMenu(t.chatId) },
+              { label: "Stop and delete", icon: I.x, run: () => send("stopAndDeleteTask", { id: t.id, chat: t.chatId }) },
+            ]);
+          },
           stop: running(t) ? () => send("stopTask", { id: t.id }) : null,
         });
       }
@@ -1030,7 +1058,7 @@ export default function initialize({ panel, setModels, transcript, dock, report,
       if (shown.length < history.length) {
         items.push({ label: "More…", run: () => {
           allChats = true;
-          chatsMenu();
+          chatsMenu(history[shown.length].id);
         } });
       }
     }
@@ -1053,7 +1081,7 @@ export default function initialize({ panel, setModels, transcript, dock, report,
       for (const k of s.keepChoices) items.push({ label: k.label, on: k.value === s.keepChats, run: () => send("keepChats", { keep: k.value }) });
       items.push({ label: "Delete all chats…", disabled: busy || tasks.some(running), run: confirmDeleteAll });
     }
-    openMenu($("#chats"), items);
+    openMenu($("#chats"), items, revealChat);
   }
 
   function confirmDeleteAll() {
@@ -1124,6 +1152,7 @@ export default function initialize({ panel, setModels, transcript, dock, report,
       $("#input").focus();
     } else if (d.settings) send("openSettings", { page: d.settings });
     else if (d.act === "backgroundTask" && state.task?.canBackground) send("backgroundTask", { id: state.task.id });
+    else if (d.act === "continue") send("continue", { chat: state.chat.id });
     else if (d.answer) send("approve", { id: Number(el.closest("[data-ask]").dataset.ask), answer: d.answer });
     else if (d.fanOpen) send("focusTask", { id: Number(d.fanOpen) });
     else if (d.fanStop) send("stopTask", { id: Number(d.fanStop) });
@@ -1356,6 +1385,7 @@ export default function initialize({ panel, setModels, transcript, dock, report,
       if (choosingTab) $("#target-picker").focus();
       return;
     }
+    if (e.target.closest?.("#menu")) return;
     if (e.key === "Escape" && sheet) {
       e.preventDefault();
       closeSheet();

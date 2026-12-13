@@ -36,7 +36,7 @@ fn is_read(tool: &str) -> bool {
 }
 
 /// Roughly how many tokens an entry costs: characters / 4, a screenshot as a picture.
-fn tokens(item: &Item) -> usize {
+pub(super) fn tokens(item: &Item) -> usize {
     let chars = match item {
         Item::User(t) => t.len(),
         Item::Assistant(raw) => raw.to_string().len(),
@@ -116,7 +116,7 @@ fn page_attr(text: &str, attr: &str) -> Option<String> {
     Some(value.replace("&quot;", "\"").replace("&lt;", "<").replace("&amp;", "&"))
 }
 
-fn excerpt(text: &str, bytes: usize) -> String {
+pub(super) fn excerpt(text: &str, bytes: usize) -> String {
     let half = bytes / 2;
     let head = prefix(text, half);
     let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(half))..];

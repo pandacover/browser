@@ -35,6 +35,13 @@
   {#snippet button(props)}
     <button {...props} type="button" class={classes} disabled={item.disabled}
       aria-label={item.accessibleLabel} aria-current={item.sub && checked ? "true" : undefined}
+      onkeydown={(event) => {
+        if (item.del && event.key === "Delete") {
+          event.preventDefault();
+          event.stopPropagation();
+          select({ run: item.del });
+        } else props.onkeydown?.(event);
+      }}
       onpointerup={(event) => { if (event.button === 0) props.onpointerup?.(event); }}
       onclick={(event) => { event.stopPropagation(); props.onclick?.(event); }}>{#if variant === "sidebar"}{@render sidebarBody(item)}{:else}{@render agentBody(item)}{/if}</button>
   {/snippet}
@@ -92,7 +99,8 @@
           {#if item.stop}
             <button type="button" class="mi-stop" title="Stop" aria-label={"Stop " + item.label}
               onclick={(event) => { event.stopPropagation(); item.stop(); }}><span class="sq"></span></button>
-          {:else}
+          {/if}
+          {#if item.del}
             <button type="button" class="mi-del" data-del={item.delId} title="Delete" aria-label={"Delete " + item.label}
               disabled={item.disabled} onclick={(event) => { event.stopPropagation(); select({ run: item.del }); }}>
               {@html deleteIcon}

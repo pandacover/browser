@@ -529,6 +529,7 @@ pub fn chat_to_json(chat: &Chat, store_shot: &mut dyn FnMut(&str, &str) -> Strin
         "tools": chat.tools.as_ref().map(|t| t.iter().map(super::mcp::ToolSpec::to_json).collect::<Vec<_>>()),
         "research": chat.research.as_ref().map(super::research::Research::to_json),
         "history": history,
+        "summary": chat.summary.as_ref().map(|s| json!({ "through": s.through, "text": s.text })),
         "openCalls": chat.open_calls,
         "results": chat.results.iter().map(|r| result_to_json(r, store_shot)).collect::<Vec<_>>(),
         "rows": chat.rows.iter().map(Row::to_json).collect::<Vec<_>>(),
@@ -561,6 +562,7 @@ pub fn chat_from_json(v: &Value, shot: impl Fn(&str) -> Option<String>) -> Optio
             Item::ToolResults(item["results"].as_array()?.iter().map(|r| result_from_json(r, &shot)).collect::<Option<_>>()?)
         });
     }
+    chat.summary = super::compact::Summary::from_json(&chat, &v["summary"]);
     chat.open_calls = v["openCalls"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
     chat.results = v["results"].as_array().into_iter().flatten().filter_map(|r| result_from_json(r, &shot)).collect();
     chat.rows = v["rows"].as_array().into_iter().flatten().filter_map(Row::from_json).collect();

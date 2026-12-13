@@ -20,7 +20,7 @@
 
   const MAX_QUERY = 40;
   const MAX_LABEL = 40;
-  const LIMITS = { tab: 8, space: 5, bookmark: 5 };
+  const LIMITS = { space: 5, bookmark: 5 };
   const BLANK = /\{[^{}\n]{1,40}\}/g;
 
   /** The `@` being typed at `caret`: at the start of the text or of a word, with what follows it
@@ -203,7 +203,7 @@
       const spaces = [];
       const marks = [];
       for (const it of items.mention) {
-        if (it.kind === "tab" && tabs.length < LIMITS.tab && matches(query, it.title, it.url, it.here ? "this tab" : "")) {
+        if (it.kind === "tab" && matches(query, it.title, it.url, it.here ? "this tab" : "")) {
           const entry = { type: "mention", group: "Tabs", label: it.here ? "This tab" : it.title || it.url, sub: it.here ? it.title : hostOf(it.url), data: it };
           if (it.here) tabs.unshift(entry);
           else tabs.push(entry);
@@ -235,13 +235,14 @@
 
     function render() {
       const open = !!(menu && menu.list.length);
-      if (open) {
-        view.renderMenu(menu.list, menu.sel, icon);
-        el.querySelector(".cmi.sel")?.scrollIntoView({ block: "nearest" });
-      }
       const was = !el.hidden;
       el.hidden = !open;
-      if (open && !o.inline) place();
+      if (open) {
+        view.renderMenu(menu.list, menu.sel, icon);
+        if (!o.inline) place();
+        if (menu.sel === 0) el.scrollTop = 0;
+        else el.querySelector(".cmi.sel")?.scrollIntoView({ block: "nearest" });
+      }
       if (was !== open) o.onMenu?.(open);
     }
 

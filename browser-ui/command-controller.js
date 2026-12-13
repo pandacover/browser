@@ -11,8 +11,8 @@ export default function initialize(view, directions, dialog, connectView) {
   // and submit {url, newTab} | switchTab {id} | restore {url} | ask {text, mentions?, background?} |
   // runAction {name} | close. "height" keeps the window fitted to us.
   // The composer's menus (ui/composer.js): "/" at the start runs a saved prompt and "@" mentions
-  // a tab, space or bookmark, shown in place of the results. "@" only opens a menu at the start,
-  // once there's a mention, or on the "Ask the agent" row, so name@example.com still navigates.
+  // a tab, space or bookmark, shown in place of the results. The composer checks word
+  // boundaries, so name@example.com still navigates.
   // Voice (ui/dictation.js): the host sends {type:"dictation", ...}; what's said here asks the
   // agent. We send voice {on} | voiceEdit | voiceEscape | openSettings {page}.
 
@@ -78,12 +78,23 @@ export default function initialize(view, directions, dialog, connectView) {
   const composer = attachComposer(query, {
     post: send,
     inline: box,
-    gate: (kind, text) => !isSplitMode() && (kind === "prompt" || text.trimStart().startsWith("@") || composer.hasMentions() || items[selected]?.kind === "ask"),
+    gate: (kind, text) => mode === "newTab" || (mode === "current" &&
+      (kind === "prompt" || text.trimStart().startsWith("@") || composer.hasMentions() || items[selected]?.kind === "ask")),
     onChange: () => update(),
     onMenu: (open) => {
       results.hidden = open;
       reportHeight();
     },
+  });
+
+  $("#tag-tab").addEventListener("mousedown", (e) => e.preventDefault());
+  $("#tag-tab").addEventListener("click", () => {
+    if (query.readOnly || composer.isOpen()) return;
+    voiceEdit();
+    query.focus();
+    const end = query.value.length;
+    query.setRangeText(/\S$/.test(query.value) ? " @" : "@", end, end, "end");
+    query.dispatchEvent(new Event("input"));
   });
 
   host.addEventListener("message", (event) => {
@@ -112,6 +123,7 @@ export default function initialize(view, directions, dialog, connectView) {
       emptySuggestions = suggestions;
       actions = Array.isArray(msg.actions) ? msg.actions : [];
       resetQuery(initialText.trim());
+      composer.close();
       composer.setText(initialText);
       query.placeholder = PLACEHOLDERS[mode] || PLACEHOLDER;
       query.setAttribute("aria-label", query.placeholder);
@@ -225,9 +237,14 @@ export default function initialize(view, directions, dialog, connectView) {
     icon: ICONS[a.icon] || ICONS[(/\b(agent|split|archive)\b/i.exec(a.label)?.[1] || "action").toLowerCase()],
   });
 
+  const askItem = (text) => ({
+    kind: "ask", key: "ask", text, label: `Ask the agent: “${text}”`, verb: "Ask", icon: ICONS.agent,
+  });
+
   /** `fromHost`: new suggestions arrived; keep the selected row if it's still there. */
   function update(fromHost = false) {
     const text = query.value.trim();
+    const tagged = composer.value().mentions.some((m) => m.kind === "tab");
     const words = text.toLowerCase().split(/\s+/).filter(Boolean);
     const keep = fromHost ? items[selected]?.key : null;
     const splitTabs = mode === "split" ? tabs.filter((tab) => matches(words, tab.title, tab.url)) : null;
@@ -256,6 +273,9 @@ export default function initialize(view, directions, dialog, connectView) {
           icon: ICONS.archive,
         });
       }
+    } else if (tagged) {
+      // A tab reference belongs to a task. Never offer its title as a search or URL.
+      items.push(askItem(text));
     } else if (!text) {
       // Nothing typed: what you might want, in groups.
       const others = tabs.filter((t) => t.id !== activeId);
@@ -284,16 +304,7 @@ export default function initialize(view, directions, dialog, connectView) {
         // saved prompt in it, that's surely what it is: asking comes first.
         const forAgent = composer.hasMentions() || composer.prompted();
         if (isSearch || forAgent) {
-          items[forAgent ? "unshift" : "push"]({
-            kind: "ask",
-            key: "ask",
-            text,
-            label: `Ask the agent: “${text}”`,
-            detail: "",
-            hint: "",
-            verb: "Ask",
-            icon: ICONS.agent,
-          });
+          items[forAgent ? "unshift" : "push"](askItem(text));
         }
         // Answers to an older query still match as long as every word does.
         const pages = suggestions.filter((s) => !openUrls.has(s.url) && s.url !== goUrl && matches(words, s.title, s.url));
@@ -310,7 +321,7 @@ export default function initialize(view, directions, dialog, connectView) {
     // The local rows respond immediately. Send only the latest edit after a short pause.
     if (!fromHost && open && mode !== "split" && text !== lastQueryText) {
       const request = resetQuery(text);
-      if (mode === "archive" || (text && text !== initialText.trim())) {
+      if (!tagged && (mode === "archive" || (text && text !== initialText.trim()))) {
         queryTimer = setTimeout(() => {
           if (open && seq === request) send("query", { text, seq: request });
         }, QUERY_DELAY_MS);
@@ -357,7 +368,7 @@ export default function initialize(view, directions, dialog, connectView) {
     }
   }
 
-  new ResizeObserver(() => { if (open && (isSplitMode() || isDialog())) reportHeight(); }).observe(box);
+  new ResizeObserver(() => { if (open) reportHeight(); }).observe(box);
 
   // ------------------------------------------------------------------ actions
 
@@ -419,10 +430,7 @@ export default function initialize(view, directions, dialog, connectView) {
   /** Spoken words ask the agent, whatever they look like. */
   function askNow() {
     const text = query.value.trim();
-    if (text && open) {
-      open = false;
-      send("ask", { text });
-    }
+    if (text) choose(askItem(text));
   }
 
   function renderVoice() {
@@ -506,7 +514,7 @@ export default function initialize(view, directions, dialog, connectView) {
   });
   // Alt+Enter on the agent's rows: run it in the background.
   query.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && e.altKey && items[selected]?.kind === "ask" && !dictation.counting) {
+    if (e.key === "Enter" && e.altKey && items[selected]?.kind === "ask" && !dictation.counting && !composer.isOpen()) {
       e.preventDefault();
       e.stopImmediatePropagation();
       choose(items[selected], true);

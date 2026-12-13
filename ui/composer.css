@@ -29,6 +29,7 @@
   z-index: 50;
   min-width: 220px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 5px;
   border-radius: var(--r-l);
   background: var(--raised);
