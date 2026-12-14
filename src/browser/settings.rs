@@ -84,6 +84,8 @@ impl Browser {
             "type": "browserSettings",
             "update": self.updater.settings_snapshot(),
             "sidebarDocked": self.sidebar_docked,
+            "performance": self.performance.prefs.json(),
+            "performanceError": self.performance.error,
             "interfaceFontScale": self.interface_font_scale,
             "importBusy": self.settings.busy,
             "arcStatus": self.settings.arc,
@@ -101,7 +103,7 @@ impl Browser {
     }
 
     pub(super) fn on_settings_message(&mut self, id: TabId, raw: &str) {
-        if raw.len() > 256
+        if raw.len() > 512
             || !self.tab(id).is_some_and(|tab| {
                 tab.owner.is_none() && tab.view.as_ref().is_some_and(|view| view.state().url.as_deref() == Some(SETTINGS_URL))
             })
@@ -121,6 +123,7 @@ impl Browser {
             cmd @ ("checkUpdate" | "downloadUpdate" | "restartForUpdate") => self.on_update_command(cmd),
             "openAppearance" => self.open_command_bar(super::CommandMode::Appearance),
             "toggleSidebar" => self.run(Command::ToggleSidebar),
+            "setPerformance" => self.update_performance(&msg),
             "setInterfaceFont" => {
                 if let Some(scale) = msg["scale"].as_u64().and_then(|v| u16::try_from(v).ok())
                     .filter(|scale| INTERFACE_FONT_SCALES.contains(scale))

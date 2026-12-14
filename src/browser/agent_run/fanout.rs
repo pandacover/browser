@@ -289,6 +289,8 @@ impl Browser {
                 }
             }
         }
+        // Scale down new starts only. Never cancel or replay a worker that is already running.
+        f.max_parallel = self.worker_limit(if f.readers { research::PARALLEL } else { fanout::PARALLEL });
         let starts: Vec<(usize, String, String)> =
             f.to_start().into_iter().map(|i| (i, f.items[i].item.title.clone(), fanout::worker_message(&f.instruction, &f.items[i].item, &f.fields))).collect();
         // Workers read the parent's fan-out (their tools) as they start.

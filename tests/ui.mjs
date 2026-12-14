@@ -11,6 +11,7 @@
 import { checkAppearance, checkScenery } from "./appearance.mjs";
 import { createRequire } from "node:module";
 import { checkPolish } from "./polish.mjs";
+import { checkResourceMedia } from "./resource-media.mjs";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1962,6 +1963,23 @@ await check("Settings groups appearance, updates, import and passwords in keyboa
   await updateAction.click();
   await settings.getByRole("button", { name: "Restart", exact: true }).click();
   await settings.waitForFunction(() => window.__sent.some((m) => m.cmd === "restartForUpdate"));
+  await category("Performance").click();
+  const performance = { blockAds: true, dataSaver: false, exceptions: [] };
+  await show("idle", {}, { performance });
+  const saver = settings.getByRole("switch", {name: "Data Saver"});
+  eq(await settings.locator("#blockAds").getAttribute("aria-checked"), "true");
+  await saver.click();
+  eq(await lastSent(settings, "setPerformance"), { cmd: "setPerformance", key: "dataSaver", enabled: true });
+  await show("idle", {}, { performance: {...performance, dataSaver: true} });
+  eq(await panel("Performance").locator('[role="switch"][aria-checked=true]').count(), 10);
+  await settings.locator("#prewarm").click();
+  eq(await lastSent(settings, "setPerformance"), { cmd: "setPerformance", key: "prewarm", enabled: false });
+  await settings.locator("#site-exception").fill("example.com");
+  await settings.getByRole("button", { name: "Add site" }).click();
+  eq(await lastSent(settings, "setPerformance"), { cmd: "setPerformance", key: "exception", host: "example.com", enabled: true });
+  await show("idle", {}, { performance: {...performance, exceptions: ["example.com"]} });
+  await settings.getByRole("button", { name: "Remove example.com" }).click();
+  eq(await lastSent(settings, "setPerformance"), { cmd: "setPerformance", key: "exception", host: "example.com", enabled: false });
   await category("Import").click();
   await settings.getByRole("button", { name: "Import from this computer" }).click();
   eq(await lastSent(settings, "importInstalledArc"), { cmd: "importInstalledArc" });
@@ -2437,6 +2455,27 @@ await check("new tab page: tiles become up to 6 chips; a chip goes to its site",
   eq(await ntp.evaluate(() => [...document.querySelectorAll(".chip")].map((c) => c.innerText.trim())), ["Site 1", "Site 2", "Site 3", "Site 4", "Site 5", "Site 6"]);
   await ntp.click(".chip:nth-child(2)");
   eq((await sent(ntp)).pop(), { cmd: "go", text: "https://s2.example/" });
+  await ntp.close();
+});
+
+await check("search hints use only the fixed origin, once, after opting in to Go", async () => {
+  const ntp = await newPage("newtab.html", 1000, 700);
+  // Intercept insertion so the test never has to contact the search provider.
+  await ntp.evaluate(() => {
+    window.hints = [];
+    const append = document.head.append.bind(document.head);
+    document.head.append = (...nodes) => {
+      if (nodes[0]?.rel === "preconnect") window.hints.push(nodes[0].href);
+      else append(...nodes);
+    };
+  });
+  await ntp.fill("#text", "private query");
+  await deliver(ntp, { type: "prewarm", enabled: true });
+  await ntp.fill("#text", "another private query");
+  eq(await ntp.evaluate(() => window.hints), []);
+  await ntp.click("#mode-go");
+  await ntp.fill("#text", "another private query edited");
+  eq(await ntp.evaluate(() => window.hints), ["https://www.google.com/"]);
   await ntp.close();
 });
 
@@ -5553,6 +5592,7 @@ await check("an identical snapshot preserves the compact toolbar's rendered pixe
 
 await checkScenery({ newPage, deliver, eq, check, baseState });
 await checkPolish({ check, eq, newPage, deliver, baseState, toolbarState, agentState, lastSent, answerItems });
+await checkResourceMedia({ check, browser, eq });
 await check("no script errors", async () => eq(errors, []));
 await browser.close();
 console.log(`\n${passed} passed, ${failed} failed`);

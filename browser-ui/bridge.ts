@@ -11,6 +11,20 @@ export type SettingsSnapshot = {
     notes: string | null;
     error: string | null;
   };
+  performance: {
+    dataSaver: boolean;
+    blockAds: boolean;
+    blockTrackers: boolean;
+    preventAutoplay: boolean;
+    deferMedia: boolean;
+    prioritizeForeground: boolean;
+    adaptiveResources: boolean;
+    progressiveReads: boolean;
+    lightweightFetch: boolean;
+    prewarm: boolean;
+    exceptions: string[];
+  };
+  performanceError: string | null;
   sidebarDocked: boolean;
   interfaceFontScale: number;
   importBusy: boolean;
@@ -22,6 +36,8 @@ export type SettingsSnapshot = {
 };
 
 type SettingsCommand =
+  | { cmd: "setPerformance"; key: Exclude<keyof SettingsSnapshot["performance"], "exceptions">; enabled: boolean }
+  | { cmd: "setPerformance"; key: "exception"; host: string; enabled: boolean }
   | { cmd: "setInterfaceFont"; scale: number }
   | {
       cmd: "ready" | "toggleSidebar" | "checkUpdate" | "downloadUpdate" | "restartForUpdate"

@@ -107,6 +107,7 @@ pub struct Session {
     pub sidebar_width: Option<i32>,
     pub sidebar_docked: Option<bool>,
     pub interface_font_scale: Option<u16>,
+    pub performance: crate::browser::performance::Preferences,
     /// Normal (restored) window rect in screen pixels, and whether it was maximized.
     pub window: Option<([i32; 4], bool)>,
     /// Saved profiles, and the next profile id to give out (ids are never reused).
@@ -244,6 +245,7 @@ pub fn parse(text: &str) -> Option<Session> {
         split_ratio,
         sidebar_width: v["sidebarWidth"].as_i64().map(|w| w as i32),
         sidebar_docked: v["sidebarDocked"].as_bool(),
+        performance: crate::browser::performance::Preferences::parse(&v["performance"]),
         interface_font_scale: v["interfaceFontScale"].as_u64().and_then(|v| u16::try_from(v).ok())
             .filter(|scale| INTERFACE_FONT_SCALES.contains(scale)),
         window,
@@ -273,6 +275,7 @@ pub fn serialize(s: &Session) -> Value {
         "profiles": profiles["profiles"], "nextProfile": s.next_profile,
         "sidebarWidth": s.sidebar_width, "sidebarDocked": s.sidebar_docked,
         "interfaceFontScale": s.interface_font_scale,
+        "performance": s.performance.json(),
         "window": s.window.map(|(rect, maximized)| json!({ "rect": rect, "maximized": maximized })),
     })
 }
@@ -360,6 +363,17 @@ pub fn try_write_atomic(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn performance_preserves_the_individual_choices_under_the_preset() {
+        let s = parse(r#"{"tabs":[],"performance":{"dataSaver":true,"blockAds":true,"exceptions":["example.com"]}}"#).unwrap();
+        let stored = serialize(&s);
+        assert_eq!(stored["performance"]["dataSaver"], true);
+        assert_eq!(stored["performance"]["blockAds"], true);
+        assert_eq!(stored["performance"]["blockTrackers"], false);
+        assert_eq!(parse(&stored.to_string()).unwrap().performance, s.performance);
+        assert_eq!(parse(r#"{"tabs":[]}"#).unwrap().performance, Default::default());
+    }
 
     #[test]
     fn interface_font_scale_round_trips_and_older_sessions_use_the_default() {

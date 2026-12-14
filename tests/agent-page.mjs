@@ -50,6 +50,7 @@ function headlessShell() {
 const { chromium, webkit } = loadPlaywright();
 const WEBKIT = process.env.BROWSER_ENGINE === "webkit";
 const FILE = readFileSync(fileURLToPath(new URL("../ui/agent-page.js", import.meta.url)), "utf8");
+const READINESS = readFileSync(fileURLToPath(new URL("../ui/agent-ready.js", import.meta.url)), "utf8");
 const FIXTURES = fileURLToPath(new URL("./fixtures/agent/", import.meta.url));
 const NAME = "__a" + randomBytes(4).toString("hex");
 const SRC = FILE.replaceAll("__AGENT__", NAME);
@@ -238,6 +239,38 @@ await check("the file evaluates again and again as a top-level script, keeping t
   await evalScript(P, SRC.replace("var VERSION = 3;", "var VERSION = 4;"));
   eq(await js(P, (n) => [window.__keep === window[n], window[n].version], NAME), [false, 4], "replaced by v4");
   await P.page.context().close();
+});
+
+await check("progressive reading waits for visible content and skips a busy application shell", async () => {
+  const P = await open("news.html");
+  try {
+    await P.page.setContent('<main>Loading</main><aside>' + "Navigation ".repeat(80) + '</aside>');
+    eq(await evalScript(P, READINESS), 1);
+    await js(P, () => { document.querySelector("main").innerText = "Fact from a primary source. ".repeat(32); });
+    eq(await evalScript(P, READINESS), 2);
+    await js(P, () => { document.querySelector("main").setAttribute("aria-busy", "true"); });
+    eq(await evalScript(P, READINESS), 1);
+    await js(P, () => { document.querySelector("main").removeAttribute("aria-busy"); document.querySelector("main").hidden = true; });
+    eq(await evalScript(P, READINESS), 1);
+  } finally { await P.page.context().close(); }
+});
+
+await check("a lightweight shell requests a full load, while static pages and sign-in walls do not", async () => {
+  const P = await open("news.html");
+  const shell = '<script src="/missing.js"></script>';
+  try {
+    const wantsScript = async (html, lightweight = true) => {
+      await P.page.setContent(html);
+      return !!(await okCall(P, "snapshot", { lightweight })).needsScript;
+    };
+    eq(await wantsScript("<main>Loading</main>" + shell), true);
+    eq(await wantsScript("<nav>" + "Link ".repeat(100) + "</nav><main></main>" + shell), true);
+    eq(await wantsScript('<main aria-busy="true">' + "Placeholder ".repeat(50) + "</main>" + shell), true);
+    eq(await wantsScript("<main>Loading</main>" + shell, false), false);
+    eq(await wantsScript("<main>Brief report</main>"), false);
+    eq(await wantsScript("<main>" + "A longer report. ".repeat(50) + "</main>" + shell), false);
+    eq(await wantsScript('<h1>Sign in</h1><input type="password">' + shell), false);
+  } finally { await P.page.context().close(); }
 });
 
 // ================================================================== the shop: sensitive fields

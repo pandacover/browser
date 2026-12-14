@@ -51,6 +51,21 @@ The editor processes photos locally. It saves a resized JPEG in the browser's
 `session.json`. The original stays untouched. On startup the browser removes unused
 copies once neither the session nor its recovery backup references them.
 
+### Performance and Data Saver
+
+Open **Settings → Performance**. All nine switches start off. **Data Saver** enables them together across spaces. Turning Data Saver off restores the previous switches. Changing a switch while Data Saver is on makes the current choices your custom settings. Reload an open page to apply all changes.
+
+- **Block ads** and **Block trackers** filter subresources from separate lists of known domains. Browser keeps these lists locally. Pages can still contain first-party ads and tracking.
+- **Prevent autoplay** pauses ordinary media until the first pointer or keyboard interaction in the main document. **Defer offscreen media** asks the engine to lazy-load images and frames without explicit loading instructions and reduce audio and video preloading. The engine may already have started some downloads.
+- **Prioritize visible tabs** gives active pages a head start of up to three seconds before starting queued background loads, then admits one per timer tick while the page stays busy. Opening a waiting tab starts it immediately. Fewer parallel agent tasks start during a visible load.
+- **Adapt to device resources** reduces parallel work based on available CPU cores, Windows memory pressure and Mac memory or Low Power Mode. On Windows, eligible idle tabs can sleep after two minutes, or 30 seconds under pressure. Visible tabs, active agent work, playing audio and loading pages are protected from early suspension.
+- **Read pages early** lets the agent check for useful text once the document is ready. Interactions and follow-up reads keep their normal checks. **Lightweight research** skips images, media, fonts and external scripts on eligible HTTPS pages opened by research readers. The same browser profile handles sign-ins, redirects and caching. Inline scripts still run. If a page needs scripts, the reader can retry the original permitted address once. It reports an incomplete source when a retry is unsafe.
+- **Preconnect to Google** allows an early connection to www.google.com when a multiword query looks like a search in the command bar or in **Go** mode. Google can see the connection before you press Enter. The hint contains no query text. The engine controls connection reuse.
+
+Use **Site exceptions** for pages that rely on blocked resources. Enter the exact hostname, such as `www.example.com`. This exempts the site from request filtering, media changes and early reads. Adding `www.google.com` also disables search preconnection. Scheduling applies across tabs.
+
+The command bar retains up to eight recent local history and bookmark searches in memory for up to 30 seconds of reuse. History and bookmark edits invalidate the results. See [the benchmark guide](docs/performance-benchmark.md) for repeatable throttling tests.
+
 ### Import from Arc
 
 Open **Settings → Import → Import from this computer** to copy supported data from

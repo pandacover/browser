@@ -38,6 +38,8 @@ mod context;
 mod entry;
 mod outside;
 mod page_kind;
+pub(crate) mod performance;
+pub(crate) mod resources;
 mod profiles;
 mod profiles_run;
 mod settings;
@@ -478,6 +480,9 @@ pub enum Event {
     UiMessage(Surface, String),
     TabUpdated(TabId),
     TabNavigating(TabId, String),
+    #[cfg(windows)]
+    TabDocumentReady(TabId),
+    TabNavigationAborted(TabId),
     TabLoaded(TabId),
     TabBackground(TabId, String),
     /// The page's icon URL as JSON, from `platform::FAVICON_SCRIPT`.
@@ -1011,6 +1016,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         peek_armed: true,
         sidebar_width_dip: SIDEBAR_DEFAULT_DIP,
         interface_font_scale: 100,
+        performance: performance::Runtime::default(),
         sidebar_toggle: None,
         sidebar_toggle_ready: false,
         sidebar_toggle_sent: None,
@@ -1036,6 +1042,8 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
             browser.sidebar_width_dip = w.clamp(SIDEBAR_MIN_DIP, SIDEBAR_MAX_DIP);
         }
         browser.sidebar_docked = s.sidebar_docked.unwrap_or(true);
+        browser.performance.prefs = s.performance.clone();
+        browser.sample_resources();
         browser.interface_font_scale = s.interface_font_scale.unwrap_or(100);
         if let Some((r, max)) = s.window {
             let rect = Rect { left: r[0], top: r[1], right: r[2], bottom: r[3] };
@@ -1138,6 +1146,8 @@ struct Tab {
     popup: Option<(TabViewId, platform::PopupRequest)>,
     /// URL to load once the webview exists.
     pending_url: Option<String>,
+    light_url: Option<String>,
+    light_retry: bool,
     /// Bounds last given to the webview.
     bounds: Rect,
     url: String,
@@ -1147,6 +1157,8 @@ struct Tab {
     title: String,
     favicon: String,
     loading: bool,
+    /// A committed document may be probed for a useful first read before load finishes.
+    document_ready: bool,
     can_back: bool,
     can_forward: bool,
     crashed: bool,
@@ -1192,12 +1204,15 @@ impl Tab {
             #[cfg(windows)]
             popup: None,
             pending_url: Some(url.clone()),
+            light_url: None,
+            light_retry: false,
             bounds: Rect::default(),
             url,
             navigating_to_blank: false,
             title,
             favicon,
             loading: false,
+            document_ready: false,
             can_back: false,
             can_forward: false,
             crashed: false,
@@ -1243,6 +1258,7 @@ impl Tab {
     }
 
     fn begin_view(&mut self, key: TabViewId, pane: usize) {
+        self.document_ready = false;
         self.view_id = Some(key);
         self.view_profile = self.profile;
         self.creating = true;
@@ -1252,6 +1268,8 @@ impl Tab {
 
     fn reset_view(&mut self) {
         self.view_id = None;
+        self.light_url = None;
+        self.light_retry = false;
         self.creating = false;
         self.view_profile = None;
         self.navigating_to_blank = false;
@@ -1454,6 +1472,7 @@ pub struct Browser {
     peek_armed: bool,
     sidebar_width_dip: i32,
     interface_font_scale: u16,
+    performance: performance::Runtime,
     suspend_after: Duration,
     ui_dir: String,
     /// Fingerprint of the current session snapshot submitted to the writer.
@@ -1485,15 +1504,14 @@ impl Browser {
             Event::EnvironmentReady(_, Ok(env)) => {
                 self.host.set_env(env);
                 self.env_ready = true;
+                // Queue visible documents before background launches and secondary UI surfaces.
+                let visible = self.visible_tabs();
+                for &id in &visible { self.ensure_webview(id); }
                 for surface in UI_SURFACES {
                     self.create_ui_view(surface);
                 }
-                let visible = self.visible_tabs();
-                let wanted: Vec<TabId> =
-                    self.tabs.iter().filter(|t| !t.suspended || visible.contains(&t.id)).map(|t| t.id).collect();
-                for id in wanted {
-                    self.ensure_webview(id);
-                }
+                let wanted: Vec<_> = self.tabs.iter().filter(|t| !t.suspended && !visible.contains(&t.id)).map(|t| t.id).collect();
+                for id in wanted { self.start_background(id); }
             }
             Event::EnvironmentReady(_, Err(e)) => fatal(&e),
             #[cfg(windows)]
@@ -1556,6 +1574,9 @@ impl Browser {
             Event::TabNavigating(id, uri) => {
                 let recovered = self.tab_mut(id).and_then(|tab| {
                     tab.loading = true;
+                    // wry's Started fires on WebKit commit. WebView2 starts before
+                    // commit, so wait for the new document's DOMContentLoaded.
+                    tab.document_ready = cfg!(target_os = "macos");
                     tab.navigating_to_blank = uri == "about:blank";
                     std::mem::take(&mut tab.crashed).then(|| tab.view.clone()).flatten()
                 });
@@ -1573,11 +1594,30 @@ impl Browser {
                 }
                 self.refresh_tab(id);
             }
+            #[cfg(windows)]
+            Event::TabDocumentReady(id) => {
+                if let Some(tab) = self.tab_mut(id).filter(|t| t.loading) {
+                    tab.document_ready = true;
+                    self.wake_page_reads(id);
+                }
+            }
+            Event::TabNavigationAborted(id) => {
+                if let Some(tab) = self.tab_mut(id)
+                    && tab.view.as_ref().is_some_and(|v| v.take_navigation_abort()) {
+                    tab.loading = false;
+                    tab.document_ready = false;
+                    self.ui_dirty = true;
+                    self.wake_page_reads(id);
+                    self.drain_background();
+                }
+            }
             Event::TabLoaded(id) => {
                 if let Some(tab) = self.tab_mut(id) {
                     tab.loading = false;
+                    tab.document_ready = false;
                 }
                 self.on_tab_loaded_for_agent(id);
+                self.drain_background();
                 self.read_tab_background(id);
                 // Engines without a favicon API (WebKit) ask the page for its icon instead.
                 if let (Some(script), Some((key, view))) =
@@ -1832,6 +1872,8 @@ impl Browser {
     fn recover_browser_process(&mut self) {
         log("WebView2 browser process exited; rebuilding browser views");
         self.env_ready = false;
+        self.performance.pending.clear();
+        self.host.kill_timer(performance::TIMER_BACKGROUND);
         self.env_generation += 1;
         self.finish_swap();
         for outgoing in self.closing.drain(..) {
@@ -1840,7 +1882,7 @@ impl Browser {
         self.reset_ui();
         self.close_ui();
         for tab in &mut self.tabs {
-            let suspended = tab.suspended || (tab.view.is_none() && !tab.creating);
+            let suspended = tab.suspended || (tab.view.is_none() && !tab.creating && !tab.loading);
             if let Some(view) = tab.view.take() {
                 view.close();
                 tab.crashed = false;
@@ -2534,6 +2576,7 @@ impl Browser {
             "text": text,
             "active": self.active,
             "tabs": tabs,
+            "prewarm": self.prewarm_search(),
             "suggestions": self.suggestions(mode, if mode == CommandMode::Current { "" } else { &text }),
             "actions": tools::palette(),
         });
@@ -2643,7 +2686,7 @@ impl Browser {
         }
         let found = match mode {
             CommandMode::Archive => self.library.search_archive(text, ARCHIVE_RESULTS),
-            _ => self.library.search(text, now_secs(), COMMAND_SUGGESTIONS),
+            _ => self.performance.suggestions.search(&self.library, text, now_secs(), COMMAND_SUGGESTIONS),
         };
         found.iter().map(|s| item(s.kind.name(), &s.page, s.at)).collect()
     }
@@ -2922,9 +2965,11 @@ impl Browser {
     fn open_tab_in(&mut self, url: String, activate: bool, opener: Option<TabId>, profile: Option<ProfileId>) -> TabId {
         let id = next_tab_id();
         self.insert_today_tab(id, url, self.space, opener, profile);
-        self.ensure_webview(id);
         if activate {
+            self.ensure_webview(id);
             self.activate(id);
+        } else if self.env_ready {
+            self.start_background(id);
         }
         id
     }
@@ -3102,6 +3147,7 @@ impl Browser {
             self.host.move_to_pane(&view, pane)?;
         }
         view.configure_tab(key, &self.ui_dir)?;
+        view.set_performance(self.view_policy(id), &self.performance.prefs.exceptions);
         // Agent tabs start muted (WebKit can't mute: a no-op on macOS).
         if tab.owner.is_some() {
             view.toggle_mute();
@@ -3526,7 +3572,7 @@ impl Browser {
             tab.group = group;
         }
         // An agent tab put among the user's own is theirs now ("Keep this tab").
-        tab.owner = None;
+        let was_agent = tab.owner.take().is_some();
         tab.agent_until = None;
         let pin = pinned.unwrap_or(tab.pin.is_some()) && tab.url != NEW_TAB_URL;
         if pin && tab.pin.is_none() {
@@ -3545,6 +3591,7 @@ impl Browser {
             None => section.last().map_or(self.tabs.len(), |&i| i + 1),
         };
         self.tabs.insert(pos, tab);
+        if was_agent { self.apply_tab_performance(id); }
         self.ui_dirty = true;
     }
 
@@ -3981,6 +4028,7 @@ impl Browser {
         let visible = self.visible_tabs().contains(&id)
             && self.split_preview().is_none_or(|(source, _)| source == id);
         let Some(tab) = self.tab_mut(id) else { return };
+        if tab.background == color { return; }
         tab.background = color;
         if let Some(v) = &tab.view {
             v.set_background(color);
@@ -4326,6 +4374,10 @@ impl Browser {
             #[cfg(windows)]
             if !docked {
                 self.cover_page_resize_edge();
+            } else {
+                // A rapid reversal must not leave the old expansion mask over the new card.
+                self.host.kill_timer(TIMER_PAGE_RESIZE_EDGE);
+                self.host.uncover_page_resize_edge();
             }
         } else if from != to || self.slide.is_some() {
             // A reversal starts from the last position we actually laid out.
@@ -4384,6 +4436,20 @@ impl Browser {
         }
     }
 
+    // WebView2 resizes its child windows separately from the native pane batch.
+    // On expansion, prepare the wider surface while it is still clipped. On
+    // contraction, clip the old surface first so the parent's background cannot
+    // show through between the child resize and the pane move.
+    fn fit_child(view: &View, current: &mut Rect, next: Rect, after_move: &mut Vec<(View, Rect)>) {
+        if *current == next { return; }
+        if cfg!(windows) && next.width() < current.width() && next.height() == current.height() {
+            after_move.push((view.clone(), next));
+        } else {
+            view.set_bounds(next);
+        }
+        *current = next;
+    }
+
     fn layout(&mut self) {
         let rects = self.pane_rects();
         let geometry = self.split_geometry(rects);
@@ -4409,14 +4475,11 @@ impl Browser {
         let show_split_pane = rects[1].right > rects[1].left;
         let split_pane_change = (show_split_pane != self.split_pane_shown).then_some(show_split_pane);
         self.split_pane_shown = show_split_pane;
-        // The pages first, so they start laying out at their new size while the panes move.
+        let mut after_move = Vec::new();
         for (&id, &b) in visible.iter().zip(&bounds) {
             let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else { continue };
             if let Some(v) = &tab.view {
-                if tab.bounds != b {
-                    v.set_bounds(b);
-                    tab.bounds = b;
-                }
+                Self::fit_child(v, &mut tab.bounds, b, &mut after_move);
             }
             if preview_source.is_none_or(|source| source == id) {
                 self.host.set_pane_color(tab.pane, tab.background);
@@ -4425,7 +4488,7 @@ impl Browser {
         if let Some(source) = preview_source {
             self.host.set_pane_color(1 - self.pane_index(source), self.navigation_background(self.space, NEW_TAB_URL));
         }
-        self.place_toolbars(&rects);
+        self.place_toolbars(&rects, &mut after_move);
         let width = self.host.scale(SIDEBAR_TOGGLE_WIDTH_DIP);
         let height = self.host.scale(SIDEBAR_TOGGLE_HEIGHT_DIP);
         let top = sidebar.top + (self.host.scale(TOOLBAR_HEIGHT_DIP) - height) / 2;
@@ -4447,6 +4510,9 @@ impl Browser {
             sidebar, toggle, agent: self.agent_rect(), page_corners: corners, color: self.chrome_color(),
             corner_pixels: corners.map(|rect| self.editor.frame.raster(rect)),
         });
+        for (view, bounds) in after_move {
+            view.set_bounds(bounds);
+        }
         self.place_agent();
         self.place_command_bar();
         self.sync_scenery();
@@ -4473,18 +4539,15 @@ impl Browser {
     /// Each card's toolbar along its top. They never hide (that would drop their picture):
     /// in full screen they wait just above their card, out of sight. A card that isn't shown
     /// keeps its toolbar at the size a split's side would have, ready for when one shows.
-    fn place_toolbars(&mut self, rects: &[Rect; 2]) {
+    fn place_toolbars(&mut self, rects: &[Rect; 2], after_move: &mut Vec<(View, Rect)>) {
         let height = self.host.scale(TOOLBAR_HEIGHT_DIP);
         let top = if self.fullscreen { -height } else { 0 };
         let split_rects = self.split_card_rects(self.content_rect(), self.split.map_or(SPLIT_EVEN_RATIO, |split| split.ratio));
         for (pane, r) in rects.iter().enumerate() {
             let width = if r.right > r.left { r.width() } else { split_rects[pane].width() };
             let b = Rect { left: 0, top, right: width.max(0), bottom: top + height };
-            if b != self.toolbar_bounds[pane]
-                && let Some(v) = &self.toolbars[pane]
-            {
-                v.set_bounds(b);
-                self.toolbar_bounds[pane] = b;
+            if let Some(v) = &self.toolbars[pane] {
+                Self::fit_child(v, &mut self.toolbar_bounds[pane], b, after_move);
             }
         }
     }
@@ -4635,7 +4698,9 @@ impl Browser {
     /// memory further; it resumes instantly when shown again.
     pub fn on_timer(&mut self, timer_id: TimerId) {
         match timer_id {
+            performance::TIMER_BACKGROUND => self.drain_background(),
             TIMER_SUSPEND => {
+                self.sample_resources();
                 self.suspend_idle_tabs();
                 self.archive_idle_tabs();
                 self.close_finished_agent_tabs();
@@ -4689,7 +4754,13 @@ impl Browser {
         keep.extend(self.retiring.iter().map(|r| r.id));
         // A task's tabs keep running while it works in them.
         keep.extend(self.agent.held_tabs());
-        for id in suspendable(&self.tabs, now, self.suspend_after, &keep) {
+        let mut delay = self.suspend_after;
+        if self.performance.prefs.policy().adaptive_resources {
+            // A tab playing audio or finishing navigation should not be frozen sooner.
+            keep.extend(self.tabs.iter().filter(|t| t.audible || t.loading).map(|t| t.id));
+            delay = delay.min(Duration::from_secs(if self.performance.constrained { 30 } else { 120 }));
+        }
+        for id in suspendable(&self.tabs, now, delay, &keep) {
             let Some(tab) = self.tab_mut(id) else { continue };
             let (Some(v), Some(key)) = (&tab.view, tab.view_id) else { continue };
             if !tab.crashed {
@@ -4772,7 +4843,7 @@ impl Browser {
         tab.owner = Some(task);
         tab.profile = profile;
         tab.space = if self.spaces.iter().any(|s| s.id == space) { space } else { self.space };
-        self.ensure_webview(id);
+        self.start_background(id);
         id
     }
 
@@ -4791,6 +4862,7 @@ impl Browser {
         let mut hash = session_hash(&self.tabs, &self.spaces, self.split, self.space, &self.profiles);
         (r, maximized, self.sidebar_width_dip, self.sidebar_docked, self.interface_font_scale).hash(&mut hash);
         self.editor.presets.hash(&mut hash);
+        self.performance.prefs.hash(&mut hash);
         let revision = hash.finish();
         if self.submitted_session == Some(revision) {
             return;
@@ -4800,6 +4872,7 @@ impl Browser {
         value.sidebar_width = Some(self.sidebar_width_dip);
         value.sidebar_docked = Some(self.sidebar_docked);
         value.interface_font_scale = Some(self.interface_font_scale);
+        value.performance = self.performance.prefs.clone();
         value.window = Some(([r.left, r.top, r.right, r.bottom], maximized));
         self.writer.session(value);
         self.submitted_session = Some(revision);

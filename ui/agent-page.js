@@ -1317,6 +1317,17 @@
     if (t0 === 0 && !snap.root) {
       var blocked = blockedHint(text);
       if (blocked) res.blocked = blocked;
+      // Only suggest retrying an application shell on a lightweight whole-page
+      // fetch. Rust owns the navigation target and repeats the permission checks.
+      if (a.lightweight && !blocked && D.querySelector("script[src]")) {
+        // Navigation links and footer text can dwarf an empty application shell.
+        var content = D.querySelector("main,[role=main]") || D.querySelector("article");
+        var primary = content ? (content.innerText || "").trim() : text.trim();
+        if (primary.length < 320 || content && (content.closest('[aria-busy="true"]') || !content.getClientRects().length)
+            || /(?:please )?enable javascript|javascript (?:is )?required/i.test(primary.slice(0, 1200))) {
+          res.needsScript = true;
+        }
+      }
     }
     // Screened around this part only; flagged spans are clipped to it. Hidden text goes with the first.
     res.flags = screenText(text, snap.c, [[t0, tEnd]]).filter(function (f) { return f.end > t0 && f.start < tEnd; }).map(function (f) {

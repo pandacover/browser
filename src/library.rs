@@ -83,7 +83,40 @@ impl Kind {
     }
 }
 
-#[derive(Debug)]
+/// An edit followed by Backspace often repeats an expensive lookup. Weak pointers
+/// invalidate even on an in-place change (Arc::make_mut detaches weak references)
+/// without making the next visit clone the entire history.
+#[derive(Default)]
+pub(crate) struct SearchCache(std::cell::RefCell<CachedResults>);
+
+#[derive(Default)]
+struct CachedResults {
+    history: std::sync::Weak<Vec<Visit>>,
+    bookmarks: std::sync::Weak<Vec<Page>>,
+    rows: std::collections::VecDeque<(String, u64, usize, Vec<Suggestion>)>,
+}
+
+impl SearchCache {
+    pub fn search(&self, library: &Library, text: &str, now: u64, limit: usize) -> Vec<Suggestion> {
+        if text.len() > 256 { return library.search(text, now, limit); }
+        let mut cache = self.0.borrow_mut();
+        let history = Arc::downgrade(&library.history.0);
+        let bookmarks = Arc::downgrade(&library.bookmarks.0);
+        if !cache.history.ptr_eq(&history) || !cache.bookmarks.ptr_eq(&bookmarks) {
+            *cache = CachedResults { history, bookmarks, ..Default::default() };
+        }
+        if let Some((_, _, _, results)) = cache.rows.iter().find(|(q, t, n, _)|
+            q == text && *n == limit && now.checked_sub(*t).is_some_and(|age| age < 30)) {
+            return results.clone();
+        }
+        let results = library.search(text, now, limit);
+        cache.rows.truncate(7);
+        cache.rows.push_front((text.to_owned(), now, limit, results.clone()));
+        results
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Suggestion {
     pub kind: Kind,
     pub page: Page,
@@ -686,6 +719,23 @@ mod tests {
         assert_eq!(restored.history.len(), 1);
         assert_eq!(restored.history[0].page.url, "https://a.test/?q=1");
         assert_eq!(restored.bookmarks.len(), 2);
+    }
+
+    #[test]
+    fn command_cache_follows_bookmarks_history_and_deletions() {
+        let cache = SearchCache::default();
+        let mut lib = Library::default();
+        let lookup = |l: &Library| cache.search(l, "one", NOW, 10);
+        assert!(lookup(&lib).is_empty());
+        let p = page("https://one.com", "One");
+        lib.record_visit(p.clone(), NOW);
+        assert_eq!(lookup(&lib)[0].kind, Kind::History);
+        assert_eq!(lookup(&lib)[0].kind, Kind::History);
+        lib.toggle_bookmark(p);
+        assert_eq!(lookup(&lib)[0].kind, Kind::Bookmark);
+        lib.history.clear();
+        lib.bookmarks.clear();
+        assert!(lookup(&lib).is_empty());
     }
 
     #[test]

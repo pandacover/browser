@@ -195,3 +195,18 @@ button.switch {
   .section-tabs { flex-direction: row; flex-wrap: wrap; }
   .section-tabs button { padding-inline: 8px; }
 }
+
+#site-exception {
+  flex: 1 1 12em;
+  min-width: 0;
+  max-width: 100%;
+  min-height: var(--control-height);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  padding: 7px 10px;
+  color: var(--text);
+  background: var(--field);
+  font-size: var(--t-s);
+}
+#performance .actions { margin-bottom: var(--space-4); }
+#performance [role="alert"] { color: var(--danger); }

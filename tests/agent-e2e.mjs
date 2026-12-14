@@ -1,9 +1,11 @@
 // Native Windows agent smoke test. Runs the real WebView2 browser and tool loop using only
 // a temporary profile, a local page, and scripted model responses.
 //   node tests/agent-e2e.mjs
+//   BROWSER_READ_BENCH=5 node tests/agent-e2e.mjs  (also time reads during a slow load)
+//   BROWSER_READ_ONLY=1 BROWSER_READ_BENCH=7 node tests/agent-e2e.mjs  (benchmark only)
 
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -11,11 +13,15 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Cdp, targets } from "./cdp.mjs";
+import { spawnWebViewHost } from "./webview-host.mjs";
+import { benchmarkReads, readFixture, readRequest } from "./agent-read-benchmark.mjs";
 
 assert.equal(process.platform, "win32", "Native agent test requires Windows WebView2");
 
 function testExecutable() {
-  const result = spawnSync("cargo", ["test", "--locked", "--no-run", "--message-format=json"], {
+  // Reuse the Windows x64 test build in the release workflow.
+  const profile = process.env.BROWSER_AGENT_RELEASE === "1" ? ["--release", "--target", "x86_64-pc-windows-msvc"] : [];
+  const result = spawnSync("cargo", ["test", "--locked", "--no-run", "--message-format=json", ...profile], {
     windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
   });
   if (result.error) throw result.error;
@@ -69,6 +75,7 @@ const mayRead = new Promise((resolve) => { releaseRead = resolve; });
 
 const fixtures = createServer(async (request, reply) => {
   try {
+    if (process.env.BROWSER_READ_BENCH && await readFixture(request.url, reply)) return;
     if (request.url === "/page") {
       reply.writeHead(200, { "Content-Type": "text/html; charset=UTF-8" });
       reply.end('<!doctype html><title>Review fixture</title><h1>Paper order 47</h1><button type="button" onclick="this.dataset.count = Number(this.dataset.count || 0) + 1">Send confirmation</button>');
@@ -116,6 +123,7 @@ const fixtures = createServer(async (request, reply) => {
       return;
     }
     assert.equal(request.headers.authorization, "Bearer fixture-openai");
+    if (process.env.BROWSER_READ_BENCH && readRequest(body, reply, { complete, responseTool })) return;
     const input = JSON.stringify(body.input);
     assert.ok(!input.includes("Read paper order 47"), "The ongoing Anthropic task switched to OpenAI");
     if (body.instructions.startsWith("Update the rolling task summary")) {
@@ -233,7 +241,7 @@ const port = await listen(fixtures);
 const probe = createServer();
 const cdpPort = await listen(probe);
 await new Promise((resolve) => probe.close(resolve));
-const child = spawn(exe, ["--ignored", "--exact", "native_agent_test::scripted_host", "--nocapture"], {
+const child = spawnWebViewHost(exe, ["--ignored", "--exact", "native_agent_test::scripted_host", "--nocapture"], {
   env: {
     ...process.env,
     BROWSER_AGENT_E2E_PORT: String(port),
@@ -276,7 +284,7 @@ async function connectPage(url, ready) {
   });
 }
 
-try {
+async function runAgentTests() {
   chrome = await connectPage("https://browser.ui/chrome.html");
   const visibleToggle = "document.querySelector('#agent-button')?.offsetWidth > 0";
   const toolbar = await connectPage("https://browser.ui/toolbar.html", visibleToggle);
@@ -308,6 +316,12 @@ try {
     return task(s)?.state === expected && s;
   });
   await waitFor("scripted Anthropic configuration", async () => (await state())?.provider?.id === "anthropic");
+
+  if (process.env.BROWSER_READ_ONLY === "1") {
+    await send("useProvider", { provider: "openai" });
+    await waitFor("scripted OpenAI configuration", async () => (await state()).provider?.id === "openai");
+    return benchmarkReads({ chrome, connectPage, waitFor, page, send, awaitTask });
+  }
 
   await waitFor("embedded sidebar", async () =>
     await page.eval("innerWidth") < initialWidth && await panel.eval("document.querySelector('#win-close')?.offsetWidth > 0"));
@@ -453,6 +467,13 @@ try {
   assert.equal((await state()).chat.id, selected);
   await waitFor("stalled socket to close", () => stalledClosed, 3500);
   console.log("ok   Stop closes the stalled provider request and ends the native task");
+  if (process.env.BROWSER_READ_BENCH) {
+    await benchmarkReads({ chrome, connectPage, waitFor, page, send, awaitTask });
+  }
+}
+
+try {
+  await runAgentTests();
 } finally {
   releaseRead();
   if (chrome && child.exitCode === null) {

@@ -13,6 +13,7 @@ mod files;
 mod frame;
 mod login;
 mod notify;
+mod resources;
 
 pub use login::set_start_at_login;
 
@@ -1154,6 +1155,7 @@ impl Drop for PopupRequest {
 #[derive(Clone)]
 pub struct View {
     controller: Rc<Controller>,
+    resources: Rc<resources::Resources>,
     view: ICoreWebView2,
 }
 
@@ -1161,7 +1163,7 @@ impl View {
     fn new(native: ICoreWebView2Controller, host: Option<TabHost>) -> Result<View> {
         let controller = Rc::new(Controller { native, host: RefCell::new(host), closed: Cell::new(false) });
         let view = unsafe { controller.native.CoreWebView2()? };
-        Ok(View { controller, view })
+        Ok(View { controller, view, resources: Rc::default() })
     }
 
     fn host(&self) -> Option<HWND> {
@@ -1268,6 +1270,7 @@ impl View {
 
     /// Settings and events for a tab's webview.
     pub fn configure_tab(&self, key: TabViewId, ui_dir: &str) -> Res<()> {
+        self.resources.navigation.bind(key);
         self.configure_tab_inner(key, ui_dir).map_err(|e| e.to_string())
     }
 
@@ -1302,6 +1305,7 @@ impl View {
     }
 
     pub fn navigate(&self, url: &str) -> Res<()> {
+        if self.resources.navigation.defer(url) { return Ok(()); }
         unsafe { self.view.Navigate(&HSTRING::from(url)) }.map_err(|e| e.to_string())
     }
 
@@ -1319,19 +1323,27 @@ impl View {
         let _ = self.try_reload();
     }
 
+    pub fn take_navigation_abort(&self) -> bool {
+        self.resources.navigation.take_abort()
+    }
+
     pub fn try_reload(&self) -> Res<()> {
+        if self.resources.navigation.reload_pending() { return Ok(()); }
         unsafe { self.view.Reload() }.map_err(|e| e.to_string())
     }
 
     pub fn stop(&self) {
+        self.resources.navigation.cancel();
         let _ = unsafe { self.view.Stop() };
     }
 
     pub fn back(&self) {
+        self.resources.navigation.supersede();
         let _ = unsafe { self.view.GoBack() };
     }
 
     pub fn forward(&self) {
+        self.resources.navigation.supersede();
         let _ = unsafe { self.view.GoForward() };
     }
 
@@ -1573,10 +1585,17 @@ unsafe fn register_tab_events(key: TabViewId, view: &ICoreWebView2) -> Result<()
             })),
             &mut token,
         )?;
+        // A replacement navigation can start before the old document finishes.
+        // Neither of the old callbacks may release a pending agent read.
+        let navigation = Rc::new(Cell::new(0u64));
+        let starting = navigation.clone();
         view.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 let mut uri = String::new();
                 if let Some(args) = args {
+                    let mut nav = 0;
+                    let _ = args.NavigationId(&mut nav);
+                    starting.set(nav);
                     let mut s = PWSTR::null();
                     if args.Uri(&mut s).is_ok() {
                         uri = take_pwstr(s);
@@ -1587,8 +1606,25 @@ unsafe fn register_tab_events(key: TabViewId, view: &ICoreWebView2) -> Result<()
             })),
             &mut token,
         )?;
+        if let Ok(v2) = view.cast::<ICoreWebView2_2>() {
+            let ready = navigation.clone();
+            let _ = v2.add_DOMContentLoaded(
+                &DOMContentLoadedEventHandler::create(Box::new(move |_, args| {
+                    let mut nav = 0;
+                    if args.is_some_and(|a| a.NavigationId(&mut nav).is_ok()) && nav == ready.get() {
+                        key.post(Event::TabDocumentReady(id));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
         view.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+            &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                let mut nav = 0;
+                if args.is_some_and(|a| a.NavigationId(&mut nav).is_ok()) && navigation.get() != 0 && nav != navigation.get() {
+                    return Ok(());
+                }
                 key.post(Event::TabLoaded(id));
                 Ok(())
             })),

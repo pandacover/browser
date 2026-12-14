@@ -1,4 +1,5 @@
 <script>
+  import { prewarmSearch } from "./prewarm.js";
   import ControlHint from "./ControlHint.svelte";
   import { attachComposer } from "./composer-view.js";
   import { RadioGroup } from "bits-ui";
@@ -15,6 +16,7 @@
   let tiles = $state.raw([]);
   const badIcons = new SvelteSet();
   let chosen = false;
+  let prewarm = false;
 
   function looksLikeAddress(value) {
     const url = value.trim() && addressToUrl(value.trim());
@@ -24,11 +26,16 @@
   function setMode(next) {
     chosen = true;
     mode = next;
+    maybePrewarm();
   }
 
   function choose(next) {
     setMode(next);
     text.focus();
+  }
+
+  function maybePrewarm() {
+    if (prewarm && mode === "go" && /\S\s+\S/.test(text.value) && !looksLikeAddress(text.value)) prewarmSearch();
   }
 
   function refresh() {
@@ -37,6 +44,7 @@
     text.style.height = "auto";
     text.style.height = `${text.scrollHeight}px`;
     composer.paint();
+    maybePrewarm();
   }
 
   function submit() {
@@ -80,9 +88,11 @@
     });
     const disconnect = connectSurface((message) => {
       if (message.type === "ntp") {
+        prewarm = !!message.prewarm;
         const supplied = Array.isArray(message.tiles) ? message.tiles : [];
         flushSync(() => { tiles = supplied.filter((tile) => tile?.url).slice(0, 6); });
-      } else if (message.type === "composerItems") composer.receive(message);
+      } else if (message.type === "prewarm") prewarm = !!message.enabled;
+      else if (message.type === "composerItems") composer.receive(message);
     });
     refresh();
     text.focus();
