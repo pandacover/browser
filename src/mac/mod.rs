@@ -74,6 +74,7 @@ use crate::{
 mod files;
 mod login;
 mod notify;
+mod resources;
 
 pub use files::downloads_dir;
 pub use login::set_start_at_login;
@@ -1531,7 +1532,6 @@ fn tab_configuration(ui_dir: &str, store: &Store) -> Res<Retained<WKWebViewConfi
     let config = unsafe { WKWebViewConfiguration::new(mtm) };
     let scheme = mtm.alloc::<TabScheme>().set_ivars(ui_dir.to_string());
     let scheme: Retained<TabScheme> = unsafe { msg_send![super(scheme), init] };
-    let ipc: Retained<TabIpc> = unsafe { msg_send![mtm.alloc::<TabIpc>(), init] };
     unsafe {
         let store = match store {
             Store::Main => WKWebsiteDataStore::defaultDataStore(mtm),
@@ -1540,7 +1540,6 @@ fn tab_configuration(ui_dir: &str, store: &Store) -> Res<Retained<WKWebViewConfi
         };
         config.setWebsiteDataStore(&store);
         config.setURLSchemeHandler_forURLScheme(Some(ProtocolObject::from_ref(&*scheme)), &NSString::from_str(SCHEME));
-        config.userContentController().addScriptMessageHandler_name(ProtocolObject::from_ref(&*ipc), &NSString::from_str("ipc"));
     }
     Ok(config)
 }
@@ -1548,6 +1547,15 @@ fn tab_configuration(ui_dir: &str, store: &Store) -> Res<Retained<WKWebViewConfi
 fn build_tab_view(key: TabViewId, parent: &NSView, config: Retained<WKWebViewConfiguration>, background: Rgb) -> Res<View> {
     let id = key.tab;
     let (r, g, b) = background;
+    // Popups can inherit their opener's content controller. Use one per view so
+    // lightweight research rules can never be applied to a user's other tab.
+    let mtm = MainThreadMarker::new().ok_or("WebKit views must be built on the main thread")?;
+    unsafe {
+        let content = WKUserContentController::new(mtm);
+        let ipc: Retained<TabIpc> = msg_send![mtm.alloc::<TabIpc>(), init];
+        content.addScriptMessageHandler_name(ProtocolObject::from_ref(&*ipc), &NSString::from_str("ipc"));
+        config.setUserContentController(&content);
+    }
     let builder = WebViewBuilder::new().with_webview_configuration(config);
     let builder = match safari_user_agent() {
         Some(user_agent) => builder.with_user_agent(user_agent),
@@ -1575,7 +1583,6 @@ fn build_tab_view(key: TabViewId, parent: &NSView, config: Retained<WKWebViewCon
 
     let wk = webview.webview();
     let inner = unsafe { wk.UIDelegate() }.ok_or("WebKit UI delegate is missing")?;
-    let mtm = MainThreadMarker::new().ok_or("WebKit views must be built on the main thread")?;
     let delegate = mtm.alloc::<TabWindowDelegate>().set_ivars(TabWindowIvars { key, inner });
     let delegate: Retained<TabWindowDelegate> = unsafe { msg_send![super(delegate), init] };
     unsafe { wk.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
@@ -1700,6 +1707,7 @@ impl Drop for PageObserver {
 }
 
 struct ViewInner {
+    resources: resources::Resources,
     webview: WebView,
     wk: Retained<WryWebView>,
     _observer: Option<Retained<PageObserver>>,
@@ -1731,7 +1739,7 @@ impl View {
         if let Some(id) = tab {
             TAB_VIEWS.with(|t| t.borrow_mut().push((Retained::as_ptr(&wk) as usize, id)));
         }
-        View(Rc::new(ViewInner { webview, wk, _observer: observer, _window_delegate: window_delegate }))
+        View(Rc::new(ViewInner { resources: resources::Resources::default(), webview, wk, _observer: observer, _window_delegate: window_delegate }))
     }
 
     /// Set up when it was made.
@@ -1743,11 +1751,13 @@ impl View {
     }
 
     /// Set up when it was made.
-    pub fn configure_tab(&self, _key: TabViewId, _ui_dir: &str) -> Res<()> {
+    pub fn configure_tab(&self, key: TabViewId, _ui_dir: &str) -> Res<()> {
+        self.0.resources.navigation.bind(key);
         Ok(())
     }
 
     pub fn navigate(&self, url: &str) -> Res<()> {
+        if self.0.resources.navigation.defer(url) { return Ok(()); }
         self.0.webview.load_url(url).map_err(|e| e.to_string())
     }
 
@@ -1763,19 +1773,27 @@ impl View {
         let _ = self.try_reload();
     }
 
+    pub fn take_navigation_abort(&self) -> bool {
+        self.0.resources.navigation.take_abort()
+    }
+
     pub fn try_reload(&self) -> Res<()> {
+        if self.0.resources.navigation.reload_pending() { return Ok(()); }
         self.0.webview.reload().map_err(|e| e.to_string())
     }
 
     pub fn stop(&self) {
+        self.0.resources.navigation.cancel();
         unsafe { self.0.wk.stopLoading() };
     }
 
     pub fn back(&self) {
+        self.0.resources.navigation.supersede();
         let _ = unsafe { self.0.wk.goBack() };
     }
 
     pub fn forward(&self) {
+        self.0.resources.navigation.supersede();
         let _ = unsafe { self.0.wk.goForward() };
     }
 

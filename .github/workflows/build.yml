@@ -92,6 +92,51 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" dist/portable/
           cp -R ui dist/portable/ui
 
+      # Exercise the packaged browser and reuse the release test binary for the
+      # scripted agent. Keep benchmarks out of version publishing on main.
+      - name: Ensure WebView2 is installed for native benchmarks
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        timeout-minutes: 4
+        run: |
+          $runtime = Join-Path ${env:ProgramFiles(x86)} 'Microsoft/EdgeWebView/Application/*/msedgewebview2.exe'
+          if (!(Test-Path $runtime)) {
+            choco install webview2-runtime --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Benchmark navigation, switches, local search and agent reads
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        timeout-minutes: 8
+        shell: bash
+        env:
+          BROWSER_AGENT_RELEASE: "1"
+          BROWSER_READ_ONLY: "1"
+          BROWSER_READ_BENCH: "7"
+          BROWSER_READ_OUTPUT: performance/agent-reads.json
+        run: |
+          exe=dist/portable/browser.exe
+          test_ui="target/${{ matrix.target }}/release/deps/ui"
+          mkdir -p performance "$test_ui"
+          cp -R dist/portable/ui/. "$test_ui/"
+          # Collect the remaining diagnostics even if one workload fails.
+          failed=0
+          node tests/performance-benchmark.mjs "$exe" --runs=5 --modes=control,saver --out=performance/navigation.json 2>&1 | tee performance/navigation.log || failed=1
+          node tests/performance-benchmark.mjs "$exe" --runs=1 --scenarios=normal --modes=ads,trackers,media,autoplay,exception --out=performance/switches.json 2>&1 | tee performance/switches.log || failed=1
+          node tests/performance-benchmark.mjs "$exe" --history --runs=100 --out=performance/history.json 2>&1 | tee performance/history.log || failed=1
+          node tests/agent-e2e.mjs 2>&1 | tee performance/agent-reads.log || failed=1
+          for workload in navigation switches history agent-reads; do
+            test -s "performance/$workload.json" || failed=1
+          done
+          exit "$failed"
+
+      - name: Upload Windows performance measurements
+        if: always() && runner.os == 'Windows' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-windows-x64
+          path: performance/
+          if-no-files-found: warn
+
       - name: Build Windows installer
         if: runner.os == 'Windows'
         env:

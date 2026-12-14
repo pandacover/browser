@@ -1,12 +1,14 @@
 <script lang="ts">
   import { Select, Switch, Tabs } from "bits-ui";
   import { onMount } from "svelte";
+  import Performance from "./Performance.svelte";
   import Modal from "./Modal.svelte";
   import { connect, send, type SettingsSnapshot } from "./bridge";
 
   const categories = [
     ["appearance", "Appearance"],
     ["updates", "Updates"],
+    ["performance", "Performance"],
     ["import", "Import"],
     ["passwords", "Passwords"],
   ];
@@ -145,6 +147,14 @@
               </div>
               <p id="update-note" class="detail" hidden={!updateNote}>{updateNote}</p>
               <p id="release-notes" class="detail notes" hidden={!update?.notes}>{update?.notes}</p>
+            </section>
+          {/snippet}
+        </Tabs.Content>
+
+        <Tabs.Content id="performance" value="performance">
+          {#snippet child({ props })}
+            <section {...props}>
+              <Performance {settings} />
             </section>
           {/snippet}
         </Tabs.Content>

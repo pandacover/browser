@@ -3210,10 +3210,14 @@ impl Browser {
         }
     }
 
-    pub(super) fn on_tab_loaded_for_agent(&mut self, id: TabId) {
-        self.install_page_entry(id);
+    pub(super) fn wake_page_reads(&mut self, id: TabId) {
         let loading: Vec<TaskId> = self.agent.tasks_iter().filter(|t| t.op.as_ref().is_some_and(|o| o.tab == id && matches!(o.stage, Stage::Load))).map(|t| t.id).collect();
         self.agent.kick.extend(loading);
+    }
+
+    pub(super) fn on_tab_loaded_for_agent(&mut self, id: TabId) {
+        self.install_page_entry(id);
+        self.wake_page_reads(id);
         if let Some(t) = self.agent.working_in(id).map(|t| t.id) {
             self.with_task(t, |b| b.glow_after_load(id));
         }
@@ -3231,6 +3235,14 @@ impl Browser {
         for t in self.agent.tasks_iter_mut() {
             if t.glow_tab == Some(id) {
                 t.glow_tab = None;
+            }
+            // A reply for an earlier document must never supply the next page's
+            // content. Ignore the stale script request and recheck site permissions.
+            if let Some(op) = t.op.as_mut().filter(|o| o.tab == id && matches!(o.act, tools::Act::Read)
+                && matches!(o.stage, Stage::Probe { .. } | Stage::Run))
+            {
+                op.req = 0;
+                op.stage = Stage::Load;
             }
         }
         // A fill or a gesture still sending input can't continue on a different document.

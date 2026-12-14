@@ -33,6 +33,7 @@ use crate::{
 
 mod batch;
 mod pointer;
+mod reading;
 
 pub(super) use batch::Batch;
 use batch::batch_phrases;
@@ -141,6 +142,8 @@ pub(super) enum Act {
 pub(super) enum Stage {
     /// The tab's page is loading.
     Load,
+    /// A read-only early readiness check, bounded by the original page deadline.
+    Probe { url: String },
     /// The act's script or DevTools call is running.
     Run,
     /// Looking at the target (`locate`, or `focusEditable` for a key). For a screenshot: the
@@ -699,6 +702,7 @@ impl Browser {
             "navigate" => {
                 let url = s("url");
                 let old = self.tab(id).map(|t| t.url.clone()).unwrap_or_default();
+                self.prepare_research_load(id, &url);
                 self.load_in_tab(id, &url);
                 self.agent.t.tab = Some(id);
                 let undo = (!old.is_empty() && old != NEW_TAB_URL).then_some(Undo::Go(id, old));
@@ -706,6 +710,9 @@ impl Browser {
             }
             "back" | "forward" | "reload" | "stop" => {
                 let Some(v) = view else { return Outcome::Failed(format!("Tab {id} isn't loaded.")) };
+                if name != "stop" {
+                    self.prepare_research_load(id, "");
+                }
                 let t = self.tab(id);
                 match name {
                     "back" if !t.is_some_and(|t| t.can_back) => return Outcome::Failed("There's nothing to go back to.".into()),
@@ -718,6 +725,7 @@ impl Browser {
                 if name != "stop" {
                     if let Some(t) = self.tab_mut(id) {
                         t.loading = true;
+                        t.document_ready = false;
                     }
                 }
                 self.agent.t.tab = Some(id);
@@ -860,6 +868,7 @@ impl Browser {
     fn load_in_tab(&mut self, id: TabId, url: &str) {
         let Some(tab) = self.tab_mut(id) else { return };
         tab.loading = true;
+        tab.document_ready = false;
         match tab.view.clone() {
             Some(v) => {
                 let _ = v.navigate(url);
@@ -958,7 +967,9 @@ impl Browser {
         let (task, space) = (self.agent.t.id, self.agent.t.space);
         // The task's space's default profile, unless it asked for one or runs signed in apart.
         let profile = self.agent_open_profile(input, Some(space))?;
-        Ok(self.open_agent_tab(url, task, space, profile))
+        let id = self.open_agent_tab(url.clone(), task, space, profile);
+        self.prepare_research_load(id, &url);
+        Ok(id)
     }
 
     /// Spaces and their tabs, for get_browser_state. Never the sign-in tab.
@@ -1116,10 +1127,11 @@ impl Browser {
                 // Past the deadline, try anyway: a page that never finishes loading is
                 // often usable.
                 if self.tab(tab_id).is_some_and(|t| t.loading) && now < deadline {
-                    return true;
+                    return self.probe_first_read(tab_id);
                 }
                 self.start_act()
             }
+            Stage::Probe { .. } => now < deadline || self.start_act(),
             Stage::Run | Stage::Locate | Stage::Hide(_) | Stage::Touch(_) | Stage::VerifyTouch { .. } | Stage::Upload(..) | Stage::Fill(_) | Stage::Capture { .. }
                 if now >= deadline => {
                 match &op.act {
@@ -1185,12 +1197,16 @@ impl Browser {
             }
         }
         let input = op.call.input.clone().unwrap_or_default();
+        let lightweight = reading::first_read(op) && self.performance_policy(tab_id).lightweight_fetch;
         let given = |k: &str| (!input[k].is_null()).then(|| input[k].clone());
         self.ensure_glow(tab_id);
         match act {
             Act::Read => {
                 self.page_eval(tab_id, "sweep", json!({}));
                 let mut args = json!({ "maxChars": READ_CHARS, "maxElements": READ_ELEMENTS });
+                if lightweight {
+                    args["lightweight"] = json!(true);
+                }
                 for k in ["from", "within"] {
                     if let Some(v) = given(k) {
                         args[k] = v;
@@ -1309,6 +1325,9 @@ impl Browser {
             return self.pointer_result(result);
         }
         let (stage, act, tab, dispatched) = (op.stage.clone(), op.act.clone(), op.tab, op.effect_dispatched);
+        if let Stage::Probe { url } = stage {
+            return self.probe_result(tab, &url, result);
+        }
         if let Stage::Changes { summary, url, detail } = stage {
             // The action happened either way; a page that can't answer just says less.
             let v = result.map(|s| page_value(&s)).unwrap_or(Value::Null);
@@ -1369,6 +1388,14 @@ impl Browser {
             (Stage::Locate, Act::Fill { what, approved }) => self.fill_located(what, approved, value),
             (Stage::Run, _) | (Stage::Locate, _) if value["ok"] != true => self.op_fail(&script_error()),
             (Stage::Run, Act::Read) => {
+                if value["needsScript"] == true && self.performance_policy(tab).lightweight_fetch
+                    && self.agent.t.op.as_ref().is_some_and(reading::first_read)
+                {
+                    if self.retry_research_document(tab) {
+                        return true;
+                    }
+                    return self.op_fail("The lightweight page is incomplete. A full load couldn't be retried safely. Report this source as unavailable.");
+                }
                 let text = self.format_snapshot(tab, &value);
                 self.op_done(ToolOutput::Text(text), None)
             }
@@ -2002,7 +2029,7 @@ impl Browser {
             seen.push(url);
             tiles.push(json!({ "url": url, "title": title, "favicon": favicon }));
         }
-        json!({ "type": "ntp", "tiles": tiles })
+        json!({ "type": "ntp", "tiles": tiles, "prewarm": self.prewarm_search() })
     }
 }
 

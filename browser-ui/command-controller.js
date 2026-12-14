@@ -1,3 +1,4 @@
+import { prewarmSearch } from "./prewarm.js";
 import { attachComposer } from "./composer-view.js";
 export default function initialize(view, directions, dialog, showAppearance, connectView) {
   // Command bar: type an address or a search, jump to an open tab, a bookmark or a page from
@@ -61,6 +62,7 @@ export default function initialize(view, directions, dialog, showAppearance, con
   const chip = (key) => (MAC && MAC_CHIPS[key]) || key;
 
   let open = false;
+  let prewarm = false;
   let mode = "current";
   let tabs = [];
   let openUrls = new Set();
@@ -102,6 +104,7 @@ export default function initialize(view, directions, dialog, showAppearance, con
     const msg = event.data;
     if (msg.type === "open") {
       open = true;
+      prewarm = !!msg.prewarm;
       mode = msg.mode;
       box.dataset.mode = mode;
       box.classList.toggle("split-preview", !!msg.splitPreview);
@@ -328,7 +331,10 @@ export default function initialize(view, directions, dialog, showAppearance, con
       const request = resetQuery(text);
       if (!tagged && (mode === "archive" || (text && text !== initialText.trim()))) {
         queryTimer = setTimeout(() => {
-          if (open && seq === request) send("query", { text, seq: request });
+          if (!open || seq !== request) return;
+          send("query", { text, seq: request });
+          if (prewarm && items[selected]?.kind === "go" && items[selected].url.startsWith(SEARCH_URL)
+              && text.length >= 3 && /\S\s+\S/.test(text)) prewarmSearch();
         }, QUERY_DELAY_MS);
       }
     }
