@@ -49,6 +49,7 @@ section > h2 { margin-bottom: 10px; }
 }
 .section-content section { margin-top: 0; }
 .settings-page .section-content h2 { margin-bottom: 16px; font-size: 1.5rem; }
+#password-space { overflow-wrap: anywhere; }
 
 .row {
   display: grid;

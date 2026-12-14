@@ -43,6 +43,7 @@
   let request = 0;
   let update: ReturnType<typeof setTimeout>;
   let resetScroll = true;
+  let paging = false;
   let showDelete = $state(false);
   let deletion = $state<{ section: Section; keys: string[]; unassigned: boolean }>();
   let focusEntries = false;
@@ -56,7 +57,11 @@
     post({ cmd: "list", section, offset, query, request: ++request, unassigned: unassigned || undefined });
   }
 
-  function resetPage() {
+  function resetPage(changingPage = false) {
+    // Retire old actions immediately, including during the search debounce.
+    paging = changingPage;
+    loaded = false;
+    rows = [];
     resetScroll = true;
     selected.clear();
   }
@@ -67,8 +72,6 @@
     request++;
     offset = 0;
     query = notice = "";
-    rows = [];
-    loaded = false;
     resetPage();
     list();
   }
@@ -84,7 +87,7 @@
 
   function goToPage(pageOffset: number) {
     offset = pageOffset;
-    resetPage();
+    resetPage(true);
     list();
   }
 
@@ -150,9 +153,10 @@
     });
     entries.scrollTop = scrollTop;
     if ((key !== undefined && !keys.has(key)) || (active === entries && !rows.length)
-      || (newPage && (active?.id === "previous" || active?.id === "next"))) {
+      || (paging && (active === document.body || active?.id === "previous" || active?.id === "next"))) {
       (rows.length ? entries : filter).focus({ preventScroll: true });
     }
+    paging = false;
     resetScroll = false;
   }
 
@@ -224,7 +228,7 @@
             {query.trim() ? "No matching results." : unassigned ? "No unassigned passwords." : emptyCopy[section]}
           </p>
           <!-- svelte-ignore a11y_no_noninteractive_tabindex (The scrollable record list accepts Page Down and End.) -->
-          <ul id="entries" role="list" tabindex="0" bind:this={entries} hidden={!rows.length}>
+          <ul id="entries" role="list" tabindex="0" bind:this={entries} hidden={!rows.length} aria-busy={!loaded}>
             {#each rows as item (keyFor(item))}
               {@const key = keyFor(item)}
               {@const download = section === "downloads"}

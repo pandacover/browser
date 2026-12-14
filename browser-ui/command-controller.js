@@ -329,8 +329,9 @@ export default function initialize(view, directions, dialog, connectView) {
     }
     const kept = keep ? items.findIndex((i) => i.key === keep) : -1;
     selected = kept >= 0 ? kept : 0;
-    if (mode === "split") results.scrollTop = 0;
     render();
+    if (selected === 0) results.scrollTop = 0;
+    else document.getElementById("result-" + selected)?.scrollIntoView({ block: "nearest" });
   }
 
   function render() {
@@ -474,6 +475,7 @@ export default function initialize(view, directions, dialog, connectView) {
     const b = e.target.closest("button");
     if (!b) return;
     e.preventDefault();
+    if (e.button !== 0) return;
     if (b.dataset.settings) send("openSettings", { page: b.dataset.settings });
     else if (b.dataset.voiceEdit !== undefined) voiceEdit();
   });

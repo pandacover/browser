@@ -36,6 +36,7 @@ html, body {
    box, whose own text goes clear meanwhile. */
 .cmd-field { flex: 1; min-width: 0; height: 100%; position: relative; display: flex; }
 .cmd-ghost { position: absolute; inset: 0; display: flex; align-items: center; overflow: hidden; white-space: pre; pointer-events: none; font: 1rem var(--ui); color: var(--text); }
+.cmd-ghost[hidden] { display: none; }
 .cmd-ghost .partial { color: var(--faint); }
 #query.ghosted { color: transparent; }
 #query[readonly] { caret-color: transparent; }
@@ -111,12 +112,20 @@ html, body {
   border-top: 1px solid var(--line);
 }
 #results:empty, #results[hidden] { display: none; }
-#box[data-mode=split] #results { max-height: calc(100vh - 58px); overflow-y: auto; overscroll-behavior: contain; }
-#box.split-preview #results { max-height: none; min-height: 0; margin-top: 4px; padding: 4px 0 0; border: 0; }
+/* Scroll only the list when the native popup is shorter than its contents. */
+#box:is([data-mode=newTab], [data-mode=current], [data-mode=archive]) {
+  display: flex;
+  flex-direction: column;
+  max-height: 100vh;
+}
+#form, #voice-bar { flex: none; }
+#results { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+#box[data-mode=split] #results { max-height: calc(100vh - 58px); }
+#box.split-preview #results { max-height: none; margin-top: 4px; padding: 4px 0 0; border: 0; }
 #box.split-preview .result .label { max-width: 100%; }
 #box.split-preview .result .detail { flex: 0 1 auto; }
 
-#box .cmenu.inline { max-height: 438px; border-top: 1px solid var(--line); box-shadow: none; padding: 6px; }
+#box .cmenu.inline { min-height: 0; max-height: 438px; border-top: 1px solid var(--line); box-shadow: none; padding: 6px; }
 
 .group {
   padding: 10px 12px 6px;

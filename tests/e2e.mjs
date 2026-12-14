@@ -154,11 +154,14 @@ await check("search terms go to the search engine", async () => {
     return url;
   };
   await waitFor("search url", async () => {
-    const url = (await active()).url;
-    return url.includes("google.") && decoded(url).includes("browser e2e test");
+    const { url, loading } = await active();
+    return !loading && url.includes("google.") && decoded(url).includes("browser e2e test");
   });
   await toolbar.eval("document.querySelector('#back').click(); true");
-  await waitFor("back to example.org", async () => (await active()).url === "https://example.org/");
+  await waitFor("back to example.org", async () => {
+    const tab = await active();
+    return tab.url === "https://example.org/" && !tab.loading;
+  });
 });
 
 await check("Ctrl+T opens what you type in a new tab", async () => {
@@ -403,7 +406,8 @@ await check("the same sidebar button opens and closes the sidebar", async () => 
   if (before[2] !== 32 || before[3] !== 26) throw new Error(`Unexpected toggle size ${before.slice(2)}`);
   if ((await toolbar.eval("innerHeight")) !== 40) throw new Error("Unexpected toolbar height");
   const dockedWidth = await toolbar.eval("innerWidth");
-  const fullWidth = dockedWidth + (await ui.eval("sidebar.clientWidth"));
+  // With the sidebar hidden the card has a left gutter too (PAGE_GUTTER_DIP).
+  const fullWidth = dockedWidth + (await ui.eval("sidebar.clientWidth")) - 8;
   const cssColor = (cdp) => cdp.eval("getComputedStyle(document.body).backgroundColor");
   const sameTint = async () => {
     const color = await cssColor(ui);
@@ -419,23 +423,30 @@ await check("the same sidebar button opens and closes the sidebar", async () => 
   await changeColor(original);
   await waitFor("original color restored", async () => (await cssColor(ui)) === initialColor && (await sameTint()));
   const expanded = () => toggle.eval("document.querySelector('#sidebar-toggle').getAttribute('aria-expanded') === 'true'");
-  await toolbar.eval(`window.dockWidths = [];
-    window.recordDockWidth = () => dockWidths.push(innerWidth);
-    addEventListener('resize', recordDockWidth); true`);
-  await click();
-  await waitFor("sidebar hidden", async () => (await state()).sidebar === "hidden" && !(await expanded()));
-  await waitFor("toolbar fills the window edge to edge", async () => (await toolbar.eval("innerWidth")) === fullWidth);
-  if (JSON.stringify(await geometry()) !== JSON.stringify(before)) throw new Error("The sidebar button moved when closed");
-  await click();
-  await waitFor("sidebar open", async () => (await state()).sidebar === "docked" && (await expanded()));
-  await waitFor("toolbar resized exactly once per sidebar toggle", async () => {
-    const widths = await toolbar.eval("dockWidths.filter((width, i) => width !== dockWidths[i - 1])");
-    if (widths.some((width) => width !== fullWidth && width !== dockedWidth)) throw new Error(`Intermediate toolbar widths: ${widths}`);
-    return widths.length === 2 && widths[0] === fullWidth && widths[1] === dockedWidth;
-  });
-  await toolbar.eval("removeEventListener('resize', recordDockWidth); true");
-  if (JSON.stringify(await geometry()) !== JSON.stringify(before)) throw new Error("The sidebar button moved when opened");
-  toggle.close();
+  try {
+    await toolbar.eval(`window.dockWidths = [];
+      window.recordDockWidth = () => dockWidths.push(innerWidth);
+      addEventListener('resize', recordDockWidth); true`);
+    await click();
+    await waitFor("sidebar hidden", async () => (await state()).sidebar === "hidden" && !(await expanded()));
+    await waitFor("toolbar expands up to the page gutter", async () => (await toolbar.eval("innerWidth")) === fullWidth);
+    if (JSON.stringify(await geometry()) !== JSON.stringify(before)) throw new Error("The sidebar button moved when closed");
+    await click();
+    await waitFor("sidebar open", async () => (await state()).sidebar === "docked" && (await expanded()));
+    await waitFor("toolbar resized exactly once per sidebar toggle", async () => {
+      const widths = await toolbar.eval("dockWidths.filter((width, i) => width !== dockWidths[i - 1])");
+      if (widths.some((width) => width !== fullWidth && width !== dockedWidth)) throw new Error(`Intermediate toolbar widths: ${widths}`);
+      return widths.length === 2 && widths[0] === fullWidth && widths[1] === dockedWidth;
+    });
+    if (JSON.stringify(await geometry()) !== JSON.stringify(before)) throw new Error("The sidebar button moved when opened");
+  } finally {
+    await toolbar.eval("removeEventListener('resize', recordDockWidth); true");
+    if ((await state()).sidebar !== "docked") {
+      await click();
+      await waitFor("sidebar restored", async () => (await state()).sidebar === "docked");
+    }
+    toggle.close();
+  }
 });
 
 await check("Settings renders the native snapshot and applies the interface font across the window", async () => {
@@ -566,19 +577,28 @@ await check("a sidebar swipe previews another space and restores its own tabs wh
 if (pid) await check("touching the left edge with the sidebar hidden slides it out, and it slides back", async () => {
   await ui.eval("send('toggleSidebar'); true");
   await waitFor("hidden", async () => (await state()).sidebar === "hidden");
-  // Simulate the mouse in the window's left margin without moving the real cursor.
-  const { execFileSync } = await import("node:child_process");
-  execFileSync("powershell", ["-NoProfile", "-Command", `
-    Add-Type 'using System; using System.Runtime.InteropServices; public class M { [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); }';
-    $h = (Get-Process -Id ${Number(pid)}).MainWindowHandle;
-    [M]::PostMessage($h, 0x200, 0, (300 -shl 16) -bor 2) | Out-Null`]);
-  await waitFor("peek", async () => (await state()).sidebar === "peek");
-  // The real cursor isn't over the sidebar, so it slides back by itself, once.
-  await waitFor("slides back", async () => (await state()).sidebar === "hidden", 4000);
-  await sleep(800);
-  if ((await state()).sidebar !== "hidden") throw new Error("slid out again on its own");
-  await ui.eval("send('toggleSidebar'); true");
-  await waitFor("docked", async () => (await state()).sidebar === "docked");
+  // A peek lasts only 300 ms if the actual cursor is elsewhere. Record its
+  // arrival even when the PowerShell process takes longer than that to exit.
+  await ui.eval(`window.sawPeek = false;
+    window.onPeek = ({ data }) => { if (data.sidebar === "peek") window.sawPeek = true; };
+    chrome.webview.addEventListener("message", onPeek); true`);
+  try {
+    // Simulate the mouse in the window's left margin without moving the real cursor.
+    const { execFileSync } = await import("node:child_process");
+    execFileSync("powershell", ["-NoProfile", "-Command", `
+      Add-Type 'using System; using System.Runtime.InteropServices; public class M { [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); }';
+      $h = (Get-Process -Id ${Number(pid)}).MainWindowHandle;
+      [M]::PostMessage($h, 0x200, 0, (300 -shl 16) -bor 2) | Out-Null`]);
+    await waitFor("peek", () => ui.eval("sawPeek"));
+    // The real cursor isn't over the sidebar, so it slides back by itself, once.
+    await waitFor("slides back", async () => (await state()).sidebar === "hidden", 4000);
+    await sleep(800);
+    if ((await state()).sidebar !== "hidden") throw new Error("slid out again on its own");
+  } finally {
+    await ui.eval("chrome.webview.removeEventListener('message', onPeek); true");
+    await ui.eval("send('toggleSidebar'); true");
+    await waitFor("docked", async () => (await state()).sidebar === "docked");
+  }
 });
 
 await check("with the sidebar hidden, Ctrl+T opens the command bar without sliding it out", async () => {
@@ -594,13 +614,17 @@ await check("with the sidebar hidden, Ctrl+T opens the command bar without slidi
 });
 
 if (!skipFocusStealing) await check("maximize and restore update the window button", async () => {
+  const buttonLabel = () => toolbar.eval("document.querySelector('#win-max')?.getAttribute('aria-label')");
   await ui.eval("send('maximize'); true");
   await waitFor("maximized", async () => (await state()).maximized);
-  if (!(await ui.eval("document.body.classList.contains('maximized')"))) throw new Error("icon not updated");
-  // Regression: moving focus into a page (as closing the active tab does) used to swallow
-  // the restore command.
-  await ui.eval("send('focusContent'); send('maximize'); true");
-  await waitFor("restored", async () => !(await state()).maximized);
+  try {
+    await waitFor("Restore button", async () => (await buttonLabel()) === "Restore");
+  } finally {
+    // Moving focus into a page used to swallow the restore command.
+    await ui.eval("send('focusContent'); send('maximize'); true");
+    await waitFor("restored", async () => !(await state()).maximized);
+  }
+  await waitFor("Maximize button", async () => (await buttonLabel()) === "Maximize");
 });
 
 // Briefly covers the whole screen.
@@ -663,7 +687,9 @@ await check("profiles keep cookies apart, and a temporary profile's are gone wit
   const page = async (url, previous = []) => {
     const t = await waitFor(`page ${url}`, async () => (await targets()).find((t) => t.url === url && !previous.includes(t.id)));
     const cdp = await Cdp.connect(t.webSocketDebuggerUrl);
-    await waitFor(`${url} loaded`, () => cdp.eval("document.readyState === 'complete'"));
+    // A newly created target can still be showing its initial document.
+    await waitFor(`${url} loaded`, () => cdp.eval(`location.href === ${JSON.stringify(url)}
+      && document.readyState === "complete" && window.origin === location.origin`));
     return cdp;
   };
   const move = async (tab, profile, name) => {

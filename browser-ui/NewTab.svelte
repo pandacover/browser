@@ -55,7 +55,7 @@
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       submit();
-    } else if (event.key === "Tab" && !event.ctrlKey && !event.altKey) {
+    } else if (event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault();
       setMode(mode === "ask" ? "go" : "ask");
     }

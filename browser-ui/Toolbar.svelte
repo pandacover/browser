@@ -123,7 +123,7 @@
       <svg viewBox="0 0 16 16"><path d="M6.25 3.5L10.75 8l-4.5 4.5"/></svg>
     </button>
     <button id="reload" class="tb" class:loading title={loading ? "Stop" : keys("Reload (F5)")}
-      aria-label="Reload" hidden={!!error} onclick={() => send(loading ? "stop" : "reload")}>
+      aria-label={loading ? "Stop" : "Reload"} hidden={!!error} onclick={() => send(loading ? "stop" : "reload")}>
       <svg class="reload-icon" viewBox="0 0 16 16"><path d="M13.25 8a5.25 5.25 0 1 1-1.54-3.71M12.25 1.75v2.75H9.5"/></svg>
       <svg class="stop-icon" viewBox="0 0 16 16"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>
     </button>
