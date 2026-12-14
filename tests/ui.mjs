@@ -5440,13 +5440,42 @@ await check("toolbar and new-tab controls have valid accessible names and roles"
 
 await check("an identical snapshot preserves the compact toolbar's rendered pixels", async () => {
   const page = await newPage("toolbar.html", 310, 40, { colorScheme: "dark", reducedMotion: "reduce" });
+  const capture = async (state) => {
+    await deliver(page, state);
+    // Font readiness alone doesn't guarantee the updated toolbar has been painted.
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    return (await page.screenshot({ animations: "disabled" })).toString("base64");
+  };
   try {
-    await deliver(page, toolbarState);
-    await page.evaluate(() => document.fonts.ready);
-    const before = await page.screenshot({ animations: "disabled" });
-    await deliver(page, { ...toolbarState, tab: { ...toolbarState.tab } });
-    const after = await page.screenshot({ animations: "disabled" });
-    eq(after.equals(before), true);
+    // WebKit can still be transitioning the Back icon's color at capture time
+    // with reduced motion. Disable transitions before applying the first state.
+    await page.addStyleTag({ content: "#toolbar * { transition: none !important; }" });
+    const before = await capture(toolbarState);
+    const after = await capture({ ...toolbarState, tab: { ...toolbarState.tab } });
+    // Compare every RGBA channel independently of PNG metadata and compression.
+    await page.evaluate(async (screenshots) => {
+      const [a, b] = await Promise.all(screenshots.map(async (png) => {
+        const image = new Image();
+        image.src = "data:image/png;base64," + png;
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.naturalWidth;
+        canvas.height = image.naturalHeight;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(image, 0, 0);
+        return ctx.getImageData(0, 0, canvas.width, canvas.height);
+      }));
+      if (a.width !== b.width || a.height !== b.height) throw new Error("Toolbar screenshot dimensions changed");
+      const i = a.data.findIndex((value, index) => value !== b.data[index]);
+      if (i !== -1) {
+        const pixel = Math.floor(i / 4);
+        const rgba = (image) => image.data.slice(pixel * 4, pixel * 4 + 4).join(",");
+        throw new Error(`Toolbar pixel (${pixel % a.width}, ${Math.floor(pixel / a.width)}) changed from ${rgba(a)} to ${rgba(b)}`);
+      }
+    }, [before, after]);
   } finally {
     await page.close();
   }
