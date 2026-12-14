@@ -1,0 +1,58 @@
+/* An isolated stacking context keeps all controls, including native focus rings,
+   above the backdrop. Only the image receives a filter. */
+html[data-scene] { background: var(--scene-base); }
+html[data-scene] body { isolation: isolate; background: transparent; }
+html[data-scene] {
+  --space-surface: var(--scene-surface) !important;
+  --raised: var(--scene-surface);
+  --muted: color-mix(in srgb, var(--text) 80%, var(--scene-base));
+  --text-soft: color-mix(in srgb, var(--text) 90%, var(--scene-base));
+}
+#window-scene {
+  position: fixed;
+  pointer-events: none;
+  z-index: -1;
+  overflow: hidden;
+  background: var(--scene-gradient);
+  contain: strict;
+}
+#window-scene img {
+  display: block;
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: var(--scene-focus);
+  transform-origin: var(--scene-focus);
+  transform: scale(var(--scene-zoom));
+  filter: blur(var(--scene-blur)) brightness(calc(1 - var(--scene-dim) * .8));
+  transition: opacity 200ms var(--ease);
+}
+#window-scene::before, #window-scene::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+#window-scene::before { background: var(--scene-gradient); opacity: var(--scene-veil); }
+#window-scene::after { background-image: var(--scene-noise); opacity: var(--scene-grain); }
+[data-scene=sidebar] #tab-list {
+  border-radius: var(--r-l);
+  background: color-mix(in srgb, var(--scene-surface) var(--scene-tabs), transparent);
+}
+[data-scene][data-material=glass] :is(#search, #address, .tab.active, .composer) {
+  box-shadow: inset 0 1px rgb(255 255 255 / .22), var(--shadow-sm);
+}
+[data-scene=page][data-picture] h1 {
+  color: white;
+  text-shadow: 0 1px 4px rgb(0 0 0 / .5), 0 2px 18px rgb(0 0 0 / .35);
+}
+[data-scene=page][data-picture] main {
+  background: radial-gradient(ellipse 55% 36% at 50% 16%, rgb(10 15 30 / .39), transparent);
+}
+[data-scene=page] .chip { background: var(--scene-surface); }
+@media (forced-colors: active) {
+  #window-scene { display: none; }
+  html[data-scene] body { background: Canvas; }
+  [data-scene=page][data-picture] h1 { color: CanvasText; text-shadow: none; }
+}

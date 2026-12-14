@@ -44,6 +44,26 @@
   --grad: linear-gradient(120deg, #c9a6f5 0%, #9ca9f2 45%, #74c4f3 100%);
   --grad-a: #c9a6f5;
   --grad-b: #74c4f3;
+  /* Spacing and type scale for browser-owned controls. Toolbar metrics also drive the native layout. */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --control-compact: 32px;
+  --control-height: 36px;
+  --motion-fast: 120ms;
+  --motion-popup: 160ms;
+  --motion-theme: 200ms;
+  --r-dialog: 18px;
+  --t-dialog: 1.125rem;
+  --danger: #b4232f;
+  --danger-fill: #c32e39;
+  --on-danger: #fff;
+  --scrim: rgba(18, 19, 25, .26);
   --chrome-row: 40px;
   --chrome-control-height: 26px;
   --r-s: 6px;
@@ -81,6 +101,10 @@
     --shadow-md: 0 6px 18px -4px rgba(0, 0, 0, 0.6);
     --float-shadow: 0 0 0 1px var(--line), 0 18px 44px -10px rgba(0, 0, 0, 0.8);
     --accent: #60a5fa;
+    --danger: #ff999e;
+    --danger-fill: #fd9298;
+    --on-danger: #35070d;
+    --scrim: rgba(6, 6, 10, .5);
     --ink: #fafafa;
     --on-ink: #0a0a0a;
     --send-off: #404040;
@@ -89,6 +113,8 @@
 }
 
 :root, .space-preview {
+  --danger-soft: color-mix(in srgb, var(--danger) 12%, transparent);
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
   --raised: var(--neutral-raised);
   --muted: var(--neutral-muted);
   --field: var(--neutral-field);
@@ -179,7 +205,27 @@ kbd {
 
 .num { font-variant-numeric: tabular-nums; }
 
-/* Looping agent animations: honour reduced motion. */
+/* Keep reduced motion consistent across all surfaces. */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+}
+
+.control-hint {
+  position: fixed;
+  z-index: 100;
+  pointer-events: none;
+  width: max-content;
+  max-width: min(32ch, calc(100vw - 8px));
+  max-height: min(8em, calc(100vh - 8px));
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  padding: 5px 8px;
+  font: 500 var(--t-xs)/1.4 var(--ui);
+  border-radius: var(--r-s);
+  background: var(--ink);
+  color: var(--on-ink);
+  box-shadow: var(--shadow-sm);
+}
+@media (max-height: 55px) {
+  .control-hint { white-space: nowrap; text-overflow: ellipsis; padding-block: 4px; }
 }

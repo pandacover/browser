@@ -1,8 +1,9 @@
 <script>
-  import { onMount } from "svelte";
+  import { flushSync, onMount } from "svelte";
   import AtSign from "@lucide/svelte/icons/at-sign";
   import initialize from "./command-controller.js";
 
+  import AppearanceEditor from "./AppearanceEditor.svelte";
   import SidebarDialog from "./SidebarDialog.svelte";
   import SplitDirection from "./SplitDirection.svelte";
   import CommandResults from "./CommandResults.svelte";
@@ -11,11 +12,18 @@
   let directions;
   let dialog;
   let controller;
+  let appearance = $state.raw(null);
+  let editor = $state();
+  function showAppearance(message) {
+    if (message?.type === "appearanceError") editor?.reportError(message);
+    else if (message?.type === "wallpaper") editor?.receiveImage(message);
+    else flushSync(() => { appearance = message; });
+  }
   let icon = $state("");
   let mac = $state(false);
   let keyLabel = $state((key) => key);
   onMount(() => {
-    initialize(view, directions, dialog, (value) => {
+    initialize(view, directions, dialog, showAppearance, (value) => {
       controller = value;
       icon = value.icon;
       mac = value.mac;
@@ -27,6 +35,9 @@
 <!-- Floats over the page (Ctrl+T / Ctrl+L) in its own popup window. The host sizes the
      window to #box, and only shows it once this page has drawn what it was opened with. -->
 <div id="box">
+  {#if appearance}
+    {#key appearance.token}<AppearanceEditor bind:this={editor} session={appearance} />{/key}
+  {/if}
   <SidebarDialog bind:this={dialog} />
   <SplitDirection bind:this={directions} choose={(side) => controller.chooseSide(side)}
     close={() => controller.closePicker()} separate={() => controller.unsplit()} />

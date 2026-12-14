@@ -124,6 +124,8 @@ jobs:
             foreach ($surface in @('agent', 'settings')) {
               if (!(Test-Path "$install/ui/$surface.bundle.css")) { throw "Missing $surface UI stylesheet" }
             }
+            node tests/appearance-assets.mjs "$install/ui"
+            if ($LASTEXITCODE -ne 0) { throw "Missing appearance assets" }
             if ((Get-Content "$install/version" -Raw) -ne $env:VERSION) {
               throw 'Installed version does not match the release'
             }
@@ -166,6 +168,7 @@ jobs:
             [[ -s "$ui/$surface.html" && -s "$ui/$surface.bundle.js" ]]
           done
           [[ -s "$ui/settings.bundle.css" && -s "$ui/agent.bundle.css" ]]
+          node tests/appearance-assets.mjs "$ui"
 
       - uses: actions/upload-artifact@v4
         with:

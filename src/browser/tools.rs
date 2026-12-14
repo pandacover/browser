@@ -97,7 +97,7 @@ pub(super) enum Undo {
     ToSpace(TabId, SpaceId),
     Go(TabId, String),
     Rename(SpaceId, String),
-    Color(SpaceId, String),
+    Color(SpaceId, String, Value),
     Restore(Vec<String>),
     Bookmark(Page),
     Sidebar,
@@ -748,8 +748,9 @@ impl Browser {
                     let Some(space) = self.space_mut(sp) else { return Outcome::Failed("There's no such space.".into()) };
                     Undo::Rename(sp, std::mem::replace(&mut space.name, value))
                 } else {
+                    let layer = self.spaces.iter().find(|s| s.id == sp).map(|s| s.appearance.clone()).unwrap_or_default();
                     let Some(previous) = self.set_space_color(sp, &value) else { return Outcome::Failed("Choose a color from the space palette.".into()) };
-                    Undo::Color(sp, previous)
+                    Undo::Color(sp, previous, layer)
                 };
                 self.ui_dirty = true;
                 ok_undo("Done.", undo)
@@ -892,8 +893,17 @@ impl Browser {
                     s.name = name;
                 }
             }
-            Undo::Color(sp, color) => {
+            Undo::Color(sp, color, layer) => {
                 self.set_space_color(sp, &color);
+                if let Some(s) = self.space_mut(sp) {
+                    if layer.is_null() { s.appearance = layer; }
+                    else if !s.appearance.is_null() {
+                        s.appearance["points"] = layer["points"].clone();
+                        s.appearance["intensity"] = layer["intensity"].clone();
+                    }
+                }
+                self.ui_dirty = true;
+                self.layout();
             }
             Undo::Restore(urls) => {
                 for url in urls {

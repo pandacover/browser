@@ -114,7 +114,7 @@
           <span class="ctx attached-chip research-chip"><span>Research</span><button type="button" class="ctx-x" data-research-off="" aria-label="Don't research"><X /></button></span>
         {/if}
         {#each state?.attached || [] as attachment (attachment.id)}
-          <span class="ctx attached-chip" data-kind={attachment.kind}><span>{attachment.label}</span><button type="button" class="ctx-x" data-detach={attachment.id} aria-label="Remove"><X /></button></span>
+          <span class="ctx attached-chip" data-kind={attachment.kind}><span>{attachment.label}</span><button type="button" class="ctx-x" data-detach={attachment.id} aria-label={"Remove " + attachment.label}><X /></button></span>
         {/each}
       </span>
       <button id="takeover" type="button" class="tb-text" hidden={!busy || state?.ask?.kind === "handoff"}
@@ -147,7 +147,7 @@
         <Toggle.Root id="history-chip" class="ctx toggle" pressed={!!context.history} onPressedChange={() => handlers.toggleHistory()}
           title="Send the titles and addresses of recent pages that match your message"><History /><span>Recent history</span></Toggle.Root>
         <span class="grow"></span>
-        <button id="stop" type="button" class="stop" hidden={!busy} onclick={() => handlers.send("stop")}><span class="sq"></span>Stop<kbd>Esc</kbd></button>
+        <button id="stop" type="button" class="stop" title="Stop (Esc)" aria-label="Stop" hidden={!busy} onclick={() => handlers.send("stop")}><span class="sq"></span>Stop<kbd>Esc</kbd></button>
         <button id="mic" type="button" class="mic" aria-label="Talk" class:on={voice.on} aria-pressed={!!voice.on} title={voice.title}><Mic /></button>
         <button id="send" type="submit" class="send" aria-label="Send" disabled={!hasText || !!unavailable} hidden={busy && !hasText}><ArrowUp /></button>
         <button id="send-more" type="button" class="send-more" aria-label="More ways to send" aria-haspopup="menu" hidden={!hasText || !!unavailable} onclick={menu}><ChevronDown /></button>

@@ -29,6 +29,28 @@ it. Open **Settings** from the space selector (Ctrl+, on Windows or ⌘, on macO
 **Check for updates** to check manually. Portable and development builds can check the release
 feed and open the release page. Installed builds can also download and install updates in place.
 
+### Customize a Space
+
+Open the Space menu and choose **Customize appearance…** or go to **Settings → Appearance**.
+The editor previews the current Space across the browser. Choose **Apply** to keep it or
+**Cancel** or Esc to discard it. **Reset space** previews the original flat tint.
+
+- **Color** lets you drag one to three points, edit hex values and adjust intensity and grain.
+  The arrow keys move the selected point. Hold Shift for larger steps.
+- **Background** includes six offline scenes. Choose a JPEG, PNG or WebP to use your own.
+  Drag the preview to position it, or use the arrow keys. Adjust zoom, blur and dimming.
+  **Use image colors** suggests a palette from the picture.
+- **Materials** offers Solid, Frosted and Glass. Expand **Surface opacity** for separate
+  controls for the sidebar, toolbar, tab list and agent panel. A minimum tint protects legibility.
+  The tab list sits on top of the sidebar. Website content stays opaque.
+- **Themes** saves a named copy of the current preview for other Spaces. Saving, renaming
+  and deleting a theme take effect immediately. Existing Spaces retain their applied copies.
+
+The editor processes photos locally. It saves a resized JPEG in the browser's
+`wallpapers` data folder when you apply it or save a theme. Only its ID goes into
+`session.json`. The original stays untouched. On startup the browser removes unused
+copies once neither the session nor its recovery backup references them.
+
 ### Import from Arc
 
 Open **Settings → Import → Import from this computer** to copy supported data from

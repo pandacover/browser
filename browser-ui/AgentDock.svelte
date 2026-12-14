@@ -62,8 +62,9 @@
           {@render stop()}{@render chat()}
         {/if}
       {:else}
-        <span class="node ok">{@html snapshot.runOutcome && snapshot.runOutcome.status !== "completed" ? icons.warn : icons.check}</span>
-        <span class="dock-what">{snapshot.dockText || "Done."}</span>{@render where()}<span class="vr"></span>
+        {@const issue = snapshot.runOutcome && snapshot.runOutcome.status !== "completed"}
+        <span class="node ok" class:issue>{@html issue ? icons.warn : icons.check}</span>
+        <span class="dock-what" role="status">{snapshot.dockText || snapshot.runOutcome?.label || "Done."}</span>{@render where()}<span class="vr"></span>
         {#if snapshot.runOutcome?.canResume}
           <button type="button" class="dock-link primary" data-act="continue">Resume</button>
         {/if}

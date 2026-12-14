@@ -249,19 +249,18 @@
     function place() {
       const r = (o.anchor || input).getBoundingClientRect();
       const view = doc.defaultView;
-      const left = Math.max(8, r.left);
-      el.style.left = `${left}px`;
-      el.style.width = `${Math.min(Math.max(220, r.width), view.innerWidth - left - 8)}px`;
-      if (o.placement === "below") {
-        const top = Math.min(r.bottom + 6, view.innerHeight - 88);
-        el.style.top = `${top}px`;
-        el.style.bottom = "";
-        el.style.maxHeight = `${view.innerHeight - top - 8}px`;
-      } else {
-        el.style.bottom = `${view.innerHeight - r.top + 6}px`;
-        el.style.top = "";
-        el.style.maxHeight = `${Math.max(120, r.top - 14)}px`;
-      }
+      const width = Math.min(Math.max(220, r.width), view.innerWidth - 16);
+      const above = r.top - 14;
+      const below = view.innerHeight - r.bottom - 14;
+      // On a short split pane, open towards the larger gap. Leave room for
+      // the first group heading and one full row before scrolling.
+      const down = o.placement === "below" ? below >= 120 || below >= above : above < 120 && below > above;
+      const available = Math.min(view.innerHeight - 16, Math.max(84, down ? below : above));
+      el.style.left = `${Math.max(8, Math.min(r.left, view.innerWidth - width - 8))}px`;
+      el.style.width = `${width}px`;
+      el.style.maxHeight = `${available}px`;
+      el.style.top = down ? `${view.innerHeight - available - 8}px` : "";
+      el.style.bottom = down ? "" : `${view.innerHeight - available - 8}px`;
     }
 
     function close() {

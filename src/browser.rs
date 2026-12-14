@@ -29,8 +29,10 @@
 //! event synchronously.
 
 mod agent_run;
+pub(crate) mod appearance;
 mod arc_import;
 mod files;
+pub(crate) mod frame_scene;
 mod library_view;
 mod context;
 mod entry;
@@ -243,6 +245,7 @@ pub struct ChromeLayout {
     pub toggle: Rect,
     pub agent: Rect,
     pub page_corners: [Rect; 4],
+    pub corner_pixels: [Vec<u8>; 4],
     pub color: Rgb,
 }
 
@@ -322,10 +325,10 @@ fn split_menu_rects(card: Rect, from_right: i32, height: i32, scale: impl Fn(i32
 }
 
 /// Center a popup inside its host, keeping room around it even in a small window.
-fn centered_popup_rects(card: Rect, width_dip: i32, height: i32, scale: impl Fn(i32) -> i32) -> (Rect, Rect) {
+fn centered_popup_rects(card: Rect, width_dip: i32, height: i32, max_height_dip: i32, scale: impl Fn(i32) -> i32) -> (Rect, Rect) {
     let inset = scale(20).min(card.width().min(card.height()) / 8);
     let width = scale(width_dip).min(card.width() - 2 * inset);
-    let max_height = scale(480).min(card.height() - 2 * inset);
+    let max_height = scale(max_height_dip).min(card.height() - 2 * inset);
     let height = scale(height).min(max_height);
     let left = card.left + (card.width() - width) / 2;
     let top = card.top + (card.height() - height) / 2;
@@ -646,6 +649,7 @@ enum CommandMode {
     SplitPreview(TabId, SplitSide),
     /// Sidebar dialogs use the floating window so the sidebar's native clipping never applies.
     DeleteSpace(SpaceId),
+    Appearance,
     Updates { confirm: bool },
 }
 
@@ -685,6 +689,7 @@ impl CommandMode {
             CommandMode::Archive => "archive",
             CommandMode::Split(_) | CommandMode::SplitPreview(..) => "split",
             CommandMode::SplitSide { .. } => "splitSide",
+            CommandMode::Appearance => "appearance",
             CommandMode::DeleteSpace(_) => "deleteSpace",
             CommandMode::Updates { .. } => "updates",
         }
@@ -767,6 +772,7 @@ fn session_hash(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space: Spa
         (t.id, saved_url(t), saved_title(t), &t.favicon, t.space, &t.group, &t.color, &t.pin, t.last_used, t.profile).hash(&mut hash);
     }
     for s in spaces {
+        s.appearance.hash(&mut hash);
         (s.id, &s.name, &s.color, s.active, s.profile, &s.arc_source, &s.tab_groups, &s.collapsed_tab_groups).hash(&mut hash);
     }
     for p in profiles.iter().filter(|p| !p.temporary) {
@@ -810,6 +816,7 @@ fn session_snapshot(tabs: &[Tab], spaces: &[Space], split: Option<Split>, space:
             profile: profiles.existing(t.profile),
         }).collect(),
         spaces: spaces.iter().map(|s| session::SavedSpace {
+            appearance: s.appearance.clone(),
             name: s.name.clone(),
             color: s.color.clone(),
             active: s.active.and_then(tab_index),
@@ -944,6 +951,7 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
     let env_secs = |name: &str| std::env::var(name).ok().and_then(|s| s.parse::<u64>().ok());
     let suspend_after = env_secs("BROWSER_SUSPEND_SECS").map(Duration::from_secs).unwrap_or(DEFAULT_SUSPEND_AFTER);
     let (writer, loaded) = storage::Writer::open(session::user_data_dir()).map_err(|err| format!("Couldn’t open browser storage. {err}"))?;
+    if loaded.session_issue.is_none() { appearance::collect_images(); }
     let storage_issue = [loaded.session_issue, loaded.library_issue.clone()].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let mut library = loaded.library;
     library.dirty |= loaded.library_issue.is_some();
@@ -957,7 +965,8 @@ pub fn start(host: Host, urls: Vec<String>, palette: Palette) -> Result<bool, St
         ui: None,
         ui_ready: false,
         ui_dirty: true,
-        space_surface_sent: None,
+        editor: appearance::Editor::default(),
+        theme_sent: None,
         sidebar_sent: Value::Null,
         updater: Updater::new(),
         settings: settings::State::default(),
@@ -1295,6 +1304,7 @@ fn sidebar_order_matches(tabs: &[&Tab], previous: &[Value]) -> bool {
 }
 
 struct Space {
+    appearance: Value,
     id: SpaceId,
     name: String,
     color: String,
@@ -1378,7 +1388,8 @@ pub struct Browser {
     ui: Option<View>,
     ui_ready: bool,
     ui_dirty: bool,
-    space_surface_sent: Option<Rgb>,
+    editor: appearance::Editor,
+    theme_sent: Option<u64>,
     sidebar_sent: Value,
     updater: Updater,
     settings: settings::State,
@@ -1579,6 +1590,10 @@ impl Browser {
                     self.apply_tab_interface_font(tab);
                 }
                 self.apply_tab_space_theme(id);
+                if self.tab(id).is_some_and(|t| t.url == NEW_TAB_URL) {
+                    self.editor.sent.remove(&format!("page{id}"));
+                    self.sync_scenery();
+                }
             }
             Event::TabBackground(id, css) => {
                 if self.tab(id).is_some_and(|tab| !matches!(tab.url.as_str(), SETTINGS_URL | LIBRARY_URL | NEW_TAB_URL))
@@ -1634,7 +1649,7 @@ impl Browser {
             Event::Command(cmd) => self.run(cmd),
             Event::CommandBarDeactivated => {
                 // Ignore the deactivation we cause ourselves when closing it.
-                if self.command_open && !self.host.command_bar_active() && !self.defer_split_menu_dismissal() {
+                if self.command_open && !self.editor.choosing && !self.host.command_bar_active() && !self.defer_split_menu_dismissal() {
                     self.close_command_bar(false);
                 }
             }
@@ -1683,18 +1698,18 @@ impl Browser {
     }
 
     fn chrome_color(&self) -> Rgb {
-        self.palette.space_chrome(self.current_space().map_or("", |space| &space.color))
+        self.current_space().map_or(self.palette.strip, |s| self.palette.appearance_chrome(self.accent(s), self.appearance(s)))
     }
 
     fn space_surface(&self) -> Option<Rgb> {
-        self.current_space().and_then(|space| self.palette.space_surface(&space.color))
+        self.current_space().and_then(|space| self.palette.space_surface(self.accent(space)))
     }
 
     fn navigation_background(&self, space: SpaceId, url: &str) -> Rgb {
         if !url.starts_with(UI_ORIGIN) {
             return WHITE;
         }
-        let color = self.spaces.iter().find(|s| s.id == space).map_or("", |s| &s.color);
+        let color = self.spaces.iter().find(|s| s.id == space).map_or("", |s| self.accent(s));
         match url {
             NEW_TAB_URL => self.palette.space_page(color),
             SETTINGS_URL | LIBRARY_URL => self.palette.space_surface(color).unwrap_or(self.palette.page),
@@ -1721,7 +1736,7 @@ impl Browser {
         let Some(tab) = self.tab(id).filter(|tab| matches!(tab.url.as_str(), SETTINGS_URL | LIBRARY_URL | NEW_TAB_URL)) else { return };
         let background = self.navigation_background(tab.space, &tab.url);
         if let Some(view) = &tab.view {
-            let surface = self.spaces.iter().find(|s| s.id == tab.space).and_then(|s| self.palette.space_surface(&s.color));
+            let surface = self.spaces.iter().find(|s| s.id == tab.space).and_then(|s| self.palette.space_surface(self.accent(s)));
             Self::apply_view_theme(view, surface, (tab.url == NEW_TAB_URL).then_some(background));
         }
         self.set_tab_background(id, background);
@@ -1729,10 +1744,19 @@ impl Browser {
 
     fn sync_space_theme(&mut self) {
         let color = self.space_surface();
-        if self.space_surface_sent == color {
-            return;
+        let mut hash = DefaultHasher::new();
+        (self.space, color, self.palette.dark).hash(&mut hash);
+        for s in &self.spaces { (s.id, &s.color, self.appearance(s)).hash(&mut hash); }
+        let revision = hash.finish();
+        if self.theme_sent == Some(revision) { return; }
+        self.theme_sent = Some(revision);
+        if self.current_space().is_none_or(|s| self.appearance(s).is_null()) && self.editor.frame.clear() {
+            // Reset both the margins and the corner masks even when no pane moved.
+            self.host.set_frame_scene(Vec::new());
+            self.layout();
+        } else {
+            self.sync_scenery();
         }
-        self.space_surface_sent = color;
         if let Some(view) = &self.command {
             view.set_background(color.unwrap_or(self.palette.panel));
             self.apply_space_theme(view);
@@ -1740,7 +1764,9 @@ impl Browser {
         for view in self.agent.views.iter().flatten() {
             self.apply_space_theme(view);
         }
-        let ids: Vec<_> = self.tabs.iter().filter(|tab| matches!(tab.url.as_str(), SETTINGS_URL | LIBRARY_URL | NEW_TAB_URL))
+        let visible = self.editor.space.map(|_| self.visible_tabs());
+        let ids: Vec<_> = self.tabs.iter().filter(|tab| matches!(tab.url.as_str(), SETTINGS_URL | LIBRARY_URL | NEW_TAB_URL)
+            && visible.as_ref().is_none_or(|ids| ids.contains(&tab.id)))
             .map(|tab| tab.id).collect();
         for id in ids {
             self.apply_tab_space_theme(id);
@@ -1837,12 +1863,23 @@ impl Browser {
         match msg["cmd"].as_str().unwrap_or_default() {
             "ready" => {
                 self.ui_ready = true;
+                self.editor.sent.remove("sidebar");
+                self.theme_sent = None;
                 if let Some(view) = &self.ui { self.apply_interface_font(view); }
                 self.sidebar_width_sent = None;
                 self.layout_sidebar_view(self.sidebar_rect());
                 self.ui_dirty = true;
                 self.sidebar_sent = Value::Null;
             }
+            "frameScene" => self.update_frame_scene(&msg),
+            "displayMode" => {
+                if let Some(dark) = msg["dark"].as_bool() && self.palette.dark != dark {
+                    self.palette = Palette::new(dark);
+                    self.ui_dirty = true;
+                    self.layout();
+                }
+            }
+            "openAppearance" => self.open_command_bar(CommandMode::Appearance),
             "openCommandBar" => self.run(Command::EditAddress),
             // The sidebar's "Search tabs or ask" box.
             "search" => self.run(Command::NewTab),
@@ -2083,6 +2120,8 @@ impl Browser {
         let command = match msg["cmd"].as_str().unwrap_or_default() {
             "ready" => {
                 self.toolbar_ready[pane] = true;
+                self.editor.sent.remove(&format!("toolbar{pane}"));
+                self.theme_sent = None;
                 if let Some(view) = &self.toolbars[pane] { self.apply_interface_font(view); }
                 self.toolbar_sent[pane].clear();
                 self.ui_dirty = true;
@@ -2194,7 +2233,7 @@ impl Browser {
             "bookmarked": tab.is_some_and(|t| self.library.is_bookmarked(&t.url)),
             // The other card of a split on screen.
             "inactive": !preview && self.split_shown().is_some() && tab.map(|t| t.id) != self.active,
-            "color": self.current_space().map_or("", |s| s.color.as_str()),
+            "color": self.current_space().map_or("", |s| self.accent(s)),
             "chromeColor": crate::theme::css_color(self.chrome_color()),
             "surfaceColor": self.space_surface().map(crate::theme::css_color),
             // The first card leaves room for the fixed toggle and the native macOS controls.
@@ -2227,6 +2266,12 @@ impl Browser {
             return;
         };
         let cmd = msg["cmd"].as_str().unwrap_or_default();
+        if self.command_mode == CommandMode::Appearance && !matches!(cmd, "ready" | "present" | "height" | "close") {
+            if self.command_shown && let Err(text) = self.editor_message(cmd, &msg) && let Some(view) = &self.command {
+                view.post_json(&json!({"type":"appearanceError","text":text,"token":self.editor.token,"cmd":cmd,"presets":self.editor.presets}).to_string());
+            }
+            return;
+        }
         if self.command_mode.is_dialog() && !matches!(cmd, "ready" | "height" | "present" | "close") {
             if !self.command_shown {
                 return;
@@ -2392,7 +2437,7 @@ impl Browser {
     /// Open the command bar, archive, or split picker. The bar appears after "present".
     fn open_command_bar(&mut self, mode: CommandMode) {
         self.cancel_split_menu_dismissal();
-        if self.split_preview().is_some() {
+        if self.split_preview().is_some() || self.editor.space.is_some() {
             self.close_command_bar(false);
         }
         if !self.command_ready {
@@ -2403,8 +2448,9 @@ impl Browser {
             self.set_fullscreen(false);
         }
         let Some(view) = self.command.clone() else { return };
-        if mode.is_dialog() {
+        if mode.is_dialog() || mode == CommandMode::Appearance {
             let message = match mode {
+                CommandMode::Appearance => self.open_editor(),
                 CommandMode::DeleteSpace(id) => {
                     let Some(space) = self.spaces.iter().find(|s| s.id == id && self.spaces.len() > 1) else { return };
                     json!({ "type": "open", "mode": mode.name(), "space": { "id": id, "name": space.name } })
@@ -2522,6 +2568,7 @@ impl Browser {
         }
         let preview = self.split_preview();
         self.command_open = false;
+        self.end_editor();
         self.voice_gone(crate::voice::Target::CommandBar);
         if self.command_shown {
             self.command_shown = false;
@@ -2604,13 +2651,15 @@ impl Browser {
     /// Where the command bar goes: centered over the page card. While closed it waits out of
     /// sight at the same size, still rendering.
     fn place_command_bar(&mut self) {
-        let (frame, bounds) = if self.command_mode.is_dialog() {
-            centered_popup_rects(self.host.client_rect(), 400, self.command_height_dip, |dip| self.host.scale(dip))
+        let (frame, bounds) = if self.command_mode == CommandMode::Appearance {
+            centered_popup_rects(self.host.client_rect(), 440, 600, 600, |dip| self.host.scale(dip))
+        } else if self.command_mode.is_dialog() {
+            centered_popup_rects(self.host.client_rect(), 400, self.command_height_dip, 480, |dip| self.host.scale(dip))
         } else if let Some((source, _)) = self.split_preview() {
             let pane = 1 - self.pane_index(source);
             let mut card = self.pane_rects()[pane];
             card.top += self.toolbar_height().min(card.height());
-            centered_popup_rects(card, 520, self.command_height_dip, |dip| self.host.scale(dip))
+            centered_popup_rects(card, 520, self.command_height_dip, 480, |dip| self.host.scale(dip))
         } else if let CommandMode::SplitSide { source, from_right_dip, .. } = self.command_mode {
             let card = self.pane_rects()[self.pane_index(source)];
             split_menu_rects(card, self.host.scale(from_right_dip), self.command_height_dip, |dip| self.host.scale(dip))
@@ -2640,6 +2689,7 @@ impl Browser {
         {
             self.close_command_bar(false);
         }
+        if self.editor.space.is_some_and(|id| id != self.space || self.current_space().is_none()) { self.close_command_bar(false); }
         self.ui_dirty = false;
         self.sync_space_theme();
         for pane in 0..2 {
@@ -2716,7 +2766,7 @@ impl Browser {
         let spaces: Vec<Value> = self
             .spaces
             .iter()
-            .map(|s| json!({ "id": s.id, "name": s.name, "color": s.color, "profile": self.profiles.existing(s.profile) }))
+            .map(|s| json!({ "id": s.id, "name": s.name, "color": self.accent(s), "profile": self.profiles.existing(s.profile) }))
             .collect();
         let adjacent = self.spaces.iter().position(|s| s.id == self.space).map(|index| {
             [index.checked_sub(1), index.checked_add(1)].into_iter().flatten()
@@ -2727,8 +2777,8 @@ impl Browser {
                     json!({
                         "id": space.id,
                         "active": active,
-                        "chromeColor": crate::theme::css_color(self.palette.space_chrome(&space.color)),
-                        "surfaceColor": self.palette.space_surface(&space.color).map(crate::theme::css_color),
+                        "chromeColor": crate::theme::css_color(self.palette.appearance_chrome(self.accent(space), self.appearance(space))),
+                        "surfaceColor": self.palette.space_surface(self.accent(space)).map(crate::theme::css_color),
                         "tabGroups": space.tab_groups,
                         "collapsedTabGroups": space.collapsed_tab_groups,
                         "tabs": tabs.into_iter().map(tab_json).collect::<Vec<_>>(),
@@ -2798,6 +2848,9 @@ impl Browser {
         match msg["cmd"].as_str() {
             Some("ready") => {
                 self.sidebar_toggle_ready = true;
+                self.editor.sent.remove("toggle");
+                self.theme_sent = None;
+                self.ui_dirty = true;
                 self.sidebar_toggle_sent = None;
                 self.layout();
             }
@@ -2944,6 +2997,7 @@ impl Browser {
 
     /// Bring back the last session. Its tabs stay asleep (no webview) until they're first shown.
     fn restore(&mut self, s: session::Session) {
+        self.editor.presets = s.presets;
         self.profiles = Profiles::from_saved(&s.profiles, s.next_profile);
         // Older sessions shared Main, or a single imported Arc profile. Preserve the
         // first space's cookies and give the remaining spaces clean persistent stores.
@@ -2951,6 +3005,7 @@ impl Browser {
         let mut owners = HashMap::new();
         for saved in &s.spaces {
             let mut space = self.new_space(saved.name.clone(), saved.color.clone());
+            space.appearance = saved.appearance.clone();
             space.profile = if owners.contains_key(&saved.profile) {
                 Some(self.profiles.add_for_space(&space.name, &space.color))
             } else {
@@ -3551,7 +3606,7 @@ impl Browser {
         };
         let color = pastel_color(&color).unwrap_or(SPACE_COLORS[n % SPACE_COLORS.len()]).to_string();
         Space {
-            id, name, color, tab_groups: Vec::new(), collapsed_tab_groups: Vec::new(), active: None, profile: None, arc_source: None,
+            appearance: Value::Null, id, name, color, tab_groups: Vec::new(), collapsed_tab_groups: Vec::new(), active: None, profile: None, arc_source: None,
         }
     }
 
@@ -3589,9 +3644,15 @@ impl Browser {
 
     fn set_space_color(&mut self, id: SpaceId, color: &str) -> Option<String> {
         let color = pastel_color(color)?;
+        if self.editor.space == Some(id) { self.close_command_bar(false); }
         let space = self.space_mut(id)?;
+        let custom = !space.appearance.is_null();
+        if custom {
+            space.appearance["points"] = json!([{"color":color,"x":0.5,"y":0.5}]);
+            space.appearance["intensity"] = json!(40);
+        }
         let previous = std::mem::replace(&mut space.color, color.to_string());
-        if previous != color {
+        if custom || previous != color {
             self.ui_dirty = true;
             if self.space == id {
                 self.layout();
@@ -3931,7 +3992,7 @@ impl Browser {
     }
 
     fn run(&mut self, cmd: Command) {
-        if self.command_open && self.command_mode.is_dialog() {
+        if self.command_open && (self.command_mode.is_dialog() || self.command_mode == CommandMode::Appearance) {
             // Escape can arrive as a native shortcut while a task is running.
             if matches!(cmd, Command::StopAgent) {
                 self.close_command_bar(true);
@@ -4036,7 +4097,7 @@ impl Browser {
     /// sidebar). If the command bar was open, the user has moved on from it.
     pub fn on_window_focus(&mut self) {
         if self.command_shown {
-            if self.defer_split_menu_dismissal() {
+            if self.editor.choosing || self.defer_split_menu_dismissal() {
                 return;
             }
             self.close_command_bar(false);
@@ -4315,6 +4376,7 @@ impl Browser {
         }
         if !self.minimized {
             self.host.move_sidebar_overlay(self.sidebar_rect());
+            self.sync_scenery();
         }
         if !finished {
             self.host.pace_animation();
@@ -4378,11 +4440,16 @@ impl Browser {
         }
         self.layout_sidebar_view(sidebar);
         self.update_sidebar_toggle();
+        if let Some(edges) = self.editor.frame.gutters(self.host.client_rect(), self.host.scale(1000)) {
+            self.host.set_frame_scene(edges);
+        }
         self.host.move_panes(rects, split_pane_change, divider, ChromeLayout {
             sidebar, toggle, agent: self.agent_rect(), page_corners: corners, color: self.chrome_color(),
+            corner_pixels: corners.map(|rect| self.editor.frame.raster(rect)),
         });
         self.place_agent();
         self.place_command_bar();
+        self.sync_scenery();
     }
 
     fn layout_sidebar_view(&mut self, sidebar: Rect) {
@@ -4723,11 +4790,13 @@ impl Browser {
         let maximized = maximized || self.maximized;
         let mut hash = session_hash(&self.tabs, &self.spaces, self.split, self.space, &self.profiles);
         (r, maximized, self.sidebar_width_dip, self.sidebar_docked, self.interface_font_scale).hash(&mut hash);
+        self.editor.presets.hash(&mut hash);
         let revision = hash.finish();
         if self.submitted_session == Some(revision) {
             return;
         }
         let mut value = session_snapshot(&self.tabs, &self.spaces, self.split, self.space, &self.profiles);
+        value.presets = self.editor.presets.clone();
         value.sidebar_width = Some(self.sidebar_width_dip);
         value.sidebar_docked = Some(self.sidebar_docked);
         value.interface_font_scale = Some(self.interface_font_scale);
@@ -5089,7 +5158,7 @@ mod tests {
 
     fn space(id: u32, active: Option<TabId>, profile: Option<u32>) -> Space {
         Space {
-            id, name: format!("S{id}"), color: "#5b6cf0".into(), tab_groups: Vec::new(),
+            appearance: serde_json::Value::Null, id, name: format!("S{id}"), color: "#5b6cf0".into(), tab_groups: Vec::new(),
             collapsed_tab_groups: Vec::new(), active, profile, arc_source: None,
         }
     }
@@ -5218,7 +5287,7 @@ mod tests {
         for (width, height, scale) in [(1280, 800, 1), (911, 647, 2), (480, 320, 1)] {
             let client = Rect { left: 0, top: 0, right: width, bottom: height };
             for measured in [120, 520] {
-                let (frame, bounds) = super::centered_popup_rects(client, 400, measured, |dip| dip * scale);
+                let (frame, bounds) = super::centered_popup_rects(client, 400, measured, 480, |dip| dip * scale);
                 assert!((frame.left + frame.right - width).abs() <= 1);
                 assert!((frame.top + frame.bottom - height).abs() <= 1);
                 assert!(frame.left > 0 && frame.top > 0);

@@ -707,7 +707,8 @@ export default function initialize(updates, agentGroupView) {
     }));
     if (space) {
       items.push("-", { heading: "Colour" },
-        { swatches: state.colors || [], selected: space.color, pick: (color) => send("spaceColor", { space: space.id, color }) });
+        { swatches: state.colors || [], selected: space.color, pick: (color) => send("spaceColor", { space: space.id, color }) },
+        { label: "Customize appearance…", run: () => send("openAppearance") });
     }
     items.push("-", { label: "Rename space", icon: ICONS.rename, run: startRename }, { label: "New space", icon: ICONS.plus, run: newSpace });
     const at = { x: r.left, y: r.bottom + 4 };

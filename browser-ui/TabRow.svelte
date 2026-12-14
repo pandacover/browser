@@ -24,6 +24,7 @@
 </script>
 
 <div class="tab tab-row" role="tab" bind:this={element} data-id={id} aria-selected={row.active}
+  tabindex={row.active ? 0 : -1} aria-label={row.title} aria-haspopup="menu"
   class:active={row.active} class:agent-tab={row.task} class:split-partner={row.splitPartner}
   class:in-split={row.split} class:loading={row.loading && !row.newTab} class:inactive={row.inactive}
   class:aging={row.aging} class:pinned={row.pinned} class:unloaded={row.unloaded}
@@ -69,7 +70,7 @@
   <button class="tab-more" title="Tab menu" aria-label="Tab menu" aria-haspopup="menu" tabindex="-1">
     <svg viewBox="0 0 16 16"><path d="M3.75 8h.01M8 8h.01M12.25 8h.01" stroke-width="2.3"/></svg>
   </button>
-  <button class="tab-close" title={keys(row.pinned ? "Unload tab (Ctrl+W)" : "Close tab (Ctrl+W)")} aria-label="Close tab" tabindex="-1">
+  <button class="tab-close" title={keys(row.pinned ? "Unload tab (Ctrl+W)" : "Close tab (Ctrl+W)")} aria-label={row.pinned ? "Unload tab" : "Close tab"} tabindex="-1">
     <svg viewBox="0 0 16 16"><path d="M4.75 4.75l6.5 6.5M11.25 4.75l-6.5 6.5"/></svg>
   </button>
 </div>

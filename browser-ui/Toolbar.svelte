@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ControlHint from "./ControlHint.svelte";
   import { Progress, Toggle } from "bits-ui";
   import Bookmark from "@lucide/svelte/icons/bookmark";
   import WindowControls from "./WindowControls.svelte";
@@ -21,7 +22,7 @@
   const keys = (hint: string) => mac ? shortcuts.reduce((text, [from, to]) => text.replace(from, to), hint) : hint;
   const agentTitles = { off: "Open the agent (Ctrl+J)", open: "Close the agent (Ctrl+J)", busy: "The agent is working (Ctrl+J)", attn: "The agent needs you (Ctrl+J)" };
   let model = $state.raw<ToolbarState>({});
-  let copied = $state(false);
+  let copyStatus = $state("");
   let copyTimer: ReturnType<typeof setTimeout>;
   let url = $derived(model.tab?.url || "");
   let error = $derived(model.tab?.error || "");
@@ -52,10 +53,13 @@
 
   async function copy() {
     if (!url) return;
-    try { await navigator.clipboard.writeText(url); } catch { return; }
-    copied = true;
+    const address = url;
+    let result = "Copied";
+    try { await navigator.clipboard.writeText(address); } catch { result = "Copy failed"; }
+    if (url !== address) return;
+    copyStatus = result;
     clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => { copied = false; }, 1200);
+    copyTimer = setTimeout(() => { copyStatus = ""; }, 1600);
   }
 
   function syncDisabled(button: HTMLButtonElement, disabled: boolean) {
@@ -100,7 +104,10 @@
 
   onMount(() => {
     const disconnect = connectSurface((message: ToolbarState) => {
-      if (message.type === "state") flushSync(() => { model = message; });
+      if (message.type === "state") flushSync(() => {
+        if ((message.tab?.url || "") !== url) copyStatus = "";
+        model = message;
+      });
     });
     Object.defineProperty(window, "state", { get: () => model, configurable: true });
     Object.assign(window, { send });
@@ -143,10 +150,11 @@
       </span>
       <span id="address-text" class:empty={!host && !error}><span id="page-error" role="status">{error}</span><span id="address-host">{host}</span><span id="address-path">{path}</span></span>
     </button>
-    <button id="copy-link" class="tb" title={copied ? "Copied" : "Copy link"} aria-label="Copy link" tabindex="-1" class:done={copied} disabled={!url} onclick={copy}>
+    <button id="copy-link" class="tb" title={copyStatus || "Copy link"} aria-label="Copy link" class:done={copyStatus === "Copied"} disabled={!url} onclick={copy}>
       <svg class="copy-icon" viewBox="0 0 16 16"><path d="M6.75 9.25l2.5-2.5M5.5 7.25L4.25 8.5a2.47 2.47 0 0 0 3.5 3.5L9 10.75M7 5.25L8.25 4a2.47 2.47 0 0 1 3.5 3.5L10.5 8.75"/></svg>
       <svg class="done-icon" viewBox="0 0 16 16"><path d="M3.75 8.25l2.75 2.75 5.75-6"/></svg>
     </button>
+    <span id="copy-status" class:failed={copyStatus === "Copy failed"} role="status">{copyStatus}</span>
   </div>
   <div id="toolbar-end" class="toolbar-side">
     <!-- The page button: only on pages a site skill knows (an email thread: "Handle this email";
@@ -177,3 +185,5 @@
     {#snippet child({ props })}<div {...props} id="progress"></div>{/snippet}
   </Progress.Root>
 </header>
+
+<ControlHint />

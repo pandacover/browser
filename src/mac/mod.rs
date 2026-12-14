@@ -36,7 +36,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSApplication, NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowButton,
+    NSCompositingOperation, NSImage, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowButton,
 };
 use objc2_core_graphics::CGColor;
 use objc2_quartz_core::{CALayer, CATransaction};
@@ -559,10 +559,18 @@ define_class!(
     /// from the top left like on Windows; dragging its bare margins moves the window.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
+    #[ivars = RefCell<Vec<(NSRect, Retained<NSImage>)>>]
     #[name = "BrowserRootView"]
     struct RootView;
 
     impl RootView {
+        #[unsafe(method(drawRect:))]
+        fn draw(&self, _rect: NSRect) {
+            for (rect, image) in self.ivars().borrow().iter() {
+                draw_frame_image(image, *rect);
+            }
+        }
+
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
@@ -650,10 +658,30 @@ define_class!(
     }
 );
 
+fn frame_image(rect: Rect, rgba: Vec<u8>) -> Option<Retained<NSImage>> {
+    use objc2_core_graphics::{CGBitmapInfo, CGImageAlphaInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage};
+    let (w, h) = (rect.width() as usize, rect.height() as usize);
+    if rgba.is_empty() || rgba.len() != w * h * 4 { return None }
+    let data = NSData::from_vec(rgba);
+    let provider = CGDataProvider::with_cf_data(Some((*data).as_ref()))?;
+    let color = CGColorSpace::new_device_rgb()?;
+    let image = unsafe { CGImage::new(w, h, 8, 32, w * 4, Some(&color),
+        CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0), Some(&provider),
+        std::ptr::null(), true, CGColorRenderingIntent::RenderingIntentDefault) }?;
+    Some(NSImage::initWithCGImage_size(NSImage::alloc(), &image, ns_rect(rect).size))
+}
+
+fn draw_frame_image(image: &NSImage, rect: NSRect) {
+    unsafe {
+        image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+            rect, NSRect::ZERO, NSCompositingOperation::SourceOver, 1., true, None);
+    }
+}
+
 define_class!(
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = (Cell<Rgb>, usize)]
+    #[ivars = (Cell<Rgb>, usize, RefCell<Vec<u8>>)]
     #[name = "BrowserPageCorner"]
     struct PageCorner;
 
@@ -669,12 +697,19 @@ define_class!(
             let radius = self.bounds().size.width;
             let control = radius * (1.0 - 0.552_284_75);
             let path = NSBezierPath::bezierPath();
-            let (color, index) = self.ivars();
+            let (color, index, pixels) = self.ivars();
             let point = |x, y| NSPoint::new(if index & 1 == 0 { x } else { radius - x }, if index & 2 == 0 { y } else { radius - y });
             path.moveToPoint(point(0.0, 0.0));
             path.lineToPoint(point(radius, 0.0));
             path.curveToPoint_controlPoint1_controlPoint2(point(0.0, radius), point(control, 0.0), point(0.0, control));
             path.closePath();
+            let side = radius as i32;
+            let rect = Rect { right: side, bottom: side, ..Rect::default() };
+            if let Some(image) = frame_image(rect, pixels.borrow().clone()) {
+                path.addClip();
+                draw_frame_image(&image, self.bounds());
+                return;
+            }
             let (r, g, b) = color.get();
             NSColor::colorWithSRGBRed_green_blue_alpha(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0).setFill();
             path.fill();
@@ -684,7 +719,7 @@ define_class!(
 
 impl PageCorner {
     fn new(mtm: MainThreadMarker, parent: &NSView, color: Rgb, index: usize) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars((Cell::new(color), index));
+        let this = Self::alloc(mtm).set_ivars((Cell::new(color), index, RefCell::new(Vec::new())));
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         parent.addSubview(&this);
         this.setWantsLayer(true);
@@ -692,12 +727,13 @@ impl PageCorner {
         this
     }
 
-    fn place(&self, rect: Rect, color: Rgb) {
+    fn place(&self, rect: Rect, color: Rgb, pixels: Vec<u8>) {
         let shown = rect.width() > 0;
         if shown {
             let changed = self.frame().size.width != rect.width() as f64;
             self.setFrame(ns_rect(rect));
-            if self.ivars().0.replace(color) != color || changed {
+            if self.ivars().0.replace(color) != color || changed || *self.ivars().2.borrow() != pixels {
+                self.ivars().2.replace(pixels);
                 self.setNeedsDisplay(true);
             }
         }
@@ -739,7 +775,7 @@ impl SplitDivider {
 
 impl RootView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(());
+        let this = Self::alloc(mtm).set_ivars(RefCell::new(Vec::new()));
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         // AppKit sends mouse moves to the webview under the cursor; a tracking area also
         // reports them here.
@@ -1247,7 +1283,14 @@ impl Host {
         true
     }
 
-    /// The color card pane `pane` shows where its webview hasn't drawn yet.
+    pub fn set_frame_scene(&self, strips: Vec<browser::frame_scene::Strip>) {
+        let images = strips.into_iter().filter_map(|strip| {
+            Some((ns_rect(strip.rect), frame_image(strip.rect, strip.rgba)?))
+        }).collect();
+        self.root.ivars().replace(images);
+        self.root.setNeedsDisplay(true);
+    }
+
     pub fn set_pane_color(&self, pane: usize, rgb: Rgb) {
         self.panes[pane].set_color(rgb);
     }
@@ -1266,8 +1309,8 @@ impl Host {
             self.move_split_divider(r);
         }
         self.split_divider.setHidden(divider.is_none());
-        for (corner, rect) in self.page_corners.iter().zip(chrome.page_corners) {
-            corner.place(rect, chrome.color);
+        for ((corner, rect), pixels) in self.page_corners.iter().zip(chrome.page_corners).zip(chrome.corner_pixels) {
+            corner.place(rect, chrome.color, pixels);
         }
         if self.sidebar_color.replace(chrome.color) != chrome.color {
             self.sidebar.set_color(chrome.color);
@@ -1390,6 +1433,7 @@ fn mime_type(path: &Path) -> &'static str {
         "json" => "application/json",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "webp" => "image/webp",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
         _ => "application/octet-stream",

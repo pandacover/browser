@@ -196,6 +196,31 @@ pub fn run(urls: Vec<String>, hidden: bool) -> std::result::Result<(), Box<dyn s
     Ok(())
 }
 
+// WM_ERASEBKGND can run while the browser is positioning its child windows.
+thread_local! {
+    static FRAME_SCENE: RefCell<Vec<browser::frame_scene::Strip>> = const { RefCell::new(Vec::new()) };
+}
+
+fn paint_scene(wparam: WPARAM) {
+    use windows::Win32::Graphics::Gdi::*;
+    FRAME_SCENE.with_borrow(|strips| {
+        let dc = HDC(wparam.0 as _);
+        for strip in strips {
+            let r = strip.rect;
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: r.width(), biHeight: -r.height(),
+                    biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default()
+                }, ..Default::default()
+            };
+            unsafe {
+                SetDIBitsToDevice(dc, r.left, r.top, r.width() as u32, r.height() as u32,
+                    0, 0, 0, r.height() as u32, strip.rgba.as_ptr().cast(), &info, DIB_RGB_COLORS);
+            }
+        }
+    });
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -213,7 +238,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_NCCALCSIZE => frame::on_nccalcsize(hwnd, wparam, lparam),
             WM_NCHITTEST => frame::on_nchittest(hwnd, wparam, lparam),
-            WM_ERASEBKGND => frame::pane_proc(hwnd, msg, wparam, lparam),
+            WM_ERASEBKGND => {
+                let result = frame::pane_proc(hwnd, msg, wparam, lparam);
+                paint_scene(wparam);
+                result
+            }
             WM_SIZE => {
                 browser::with_browser_or_defer(|b| b.on_resize());
                 LRESULT(0)
@@ -473,7 +502,7 @@ pub struct Host {
     split_divider: frame::SplitDivider,
     /// Overlays that round the outside corners of the page area.
     page_corners: [HWND; 4],
-    corner_style: Cell<Option<(i32, Rgb)>>,
+    corner_style: RefCell<Option<(i32, Rgb, [Vec<u8>; 4])>>,
     page_resize_edge: HWND,
     resize_edge_style: Cell<Option<(i32, i32, Rgb)>>,
     dialog_backdrop: HWND,
@@ -516,7 +545,7 @@ impl Host {
             panes: [content_pane, split_pane],
             split_divider,
             page_corners,
-            corner_style: Cell::new(None),
+            corner_style: RefCell::new(None),
             page_resize_edge,
             resize_edge_style: Cell::new(None),
             dialog_backdrop,
@@ -875,6 +904,15 @@ impl Host {
         true
     }
 
+    pub fn set_frame_scene(&self, mut strips: Vec<browser::frame_scene::Strip>) {
+        for strip in &mut strips {
+            // GDI reads top-down BGRA, while the shared rasterizer produces RGBA.
+            for pixel in strip.rgba.chunks_exact_mut(4) { pixel.swap(0, 2); }
+        }
+        FRAME_SCENE.replace(strips);
+        unsafe { let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, true); }
+    }
+
     /// The color card pane `pane` shows where its webview hasn't drawn yet.
     pub fn set_pane_color(&self, pane: usize, rgb: Rgb) {
         frame::set_pane_color(self.panes[pane], rgb);
@@ -903,16 +941,17 @@ impl Host {
             }
         }
         if let Some(size) = chrome.page_corners.iter().map(|corner| corner.width()).find(|width| *width > 0) {
-            let style = (size, chrome.color);
-            if self.corner_style.replace(Some(style)) != Some(style) {
+            let style = (size, chrome.color, chrome.corner_pixels);
+            if self.corner_style.borrow().as_ref() != Some(&style) {
                 for (index, hwnd) in self.page_corners.into_iter().enumerate() {
-                    frame::paint_corner(hwnd, size, chrome.color, index);
+                    frame::paint_corner(hwnd, size, chrome.color, &style.2[index], index);
                 }
+                self.corner_style.replace(Some(style));
             }
         }
         for (hwnd, rect) in self.page_corners.into_iter().zip(chrome.page_corners) {
             let shown = rect.width() > 0;
-            let size = self.corner_style.get().map_or(0, |(size, _)| size);
+            let size = self.corner_style.borrow().as_ref().map_or(0, |style| style.0);
             // Keep the layered bitmap at its current size while the corner is hidden.
             let place = if shown { rect } else { Rect { left: 0, top: 0, right: size, bottom: size } };
             moves.push((hwnd, to_rect(place), None, Some(shown)));

@@ -55,7 +55,8 @@ body.mac #topbar { padding-left: 108px; }
   padding: 0 8px 0 6px;
   border-radius: var(--r);
   color: var(--text-soft);
-  font: 500 var(--t)/1 var(--display);
+  font: 620 var(--t)/1 var(--display);
+  letter-spacing: -.015em;
   transition: color 120ms;
 }
 #space-selector:hover,
@@ -80,7 +81,7 @@ body.mac #space-selector[data-clipped] { visibility: hidden; }
   border: 0;
   border-radius: var(--r);
   background: var(--raised);
-  box-shadow: inset 0 0 0 1px var(--text);
+  box-shadow: var(--focus-ring);
   color: var(--text);
   font: 500 var(--t)/1 var(--display);
   text-align: center;
@@ -103,8 +104,11 @@ body.mac #space-selector[data-clipped] { visibility: hidden; }
   background: var(--raised);
   color: var(--muted);
   text-align: left;
+  box-shadow: inset 0 0 0 1px var(--line), var(--shadow-sm);
+  transition: color var(--motion-fast);
 }
-#search:hover { background: var(--field-hover); }
+#search:hover { background: var(--field-hover); color: var(--text-soft); }
+#search:active { background: var(--field); }
 #search svg { width: 15px; height: 15px; }
 #search .search-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #search kbd + kbd { margin-left: -4px; }
@@ -128,9 +132,10 @@ body.mac #space-selector[data-clipped] { visibility: hidden; }
   overflow-x: hidden;
   touch-action: pan-y;
   padding: 0 4px;
-  scrollbar-width: none;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted) 42%, transparent) transparent;
+  scrollbar-gutter: stable;
 }
-#tab-list:hover { scrollbar-width: thin; }
 .space-preview {
   transform: translateX(var(--space-preview-offset));
   background: var(--preview-chrome, var(--strip));
@@ -180,7 +185,18 @@ body.mac #space-selector[data-clipped] { visibility: hidden; }
   text-align: left;
 }
 .tab-group-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tab-group-count { flex: none; min-width: 16px; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+.tab-group-toggle .group-chevron { width: 14px; height: 14px; transition: transform var(--motion-fast) var(--ease); }
+.tab-group-toggle[aria-expanded="false"] .group-chevron { transform: rotate(-90deg); }
+.tab-group-count {
+  flex: none;
+  min-width: 20px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--hover);
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
 .tab-group-menu svg { width: 14px; height: 14px; flex: none; color: var(--muted); }
 .tab-group-menu { flex: none; width: 24px; height: 24px; display: grid; place-items: center; border-radius: var(--r-s); }
 .tab-group-menu:hover, .tab-group-menu[aria-expanded="true"] { background: var(--pressed); }
@@ -208,7 +224,7 @@ body.mac #space-selector[data-clipped] { visibility: hidden; }
   font-weight: 500;
 }
 .pin-target { position: relative; flex: none; }
-.pinned-label { height: 24px; }
+.pinned-label { height: 24px; font-weight: 600; }
 .tab-actions { display: flex; justify-content: space-between; align-items: center; gap: 4px; }
 .tab-actions button {
   display: inline-flex;
@@ -247,7 +263,7 @@ body.mac #space-selector[data-clipped] { visibility: hidden; }
   align-items: center;
   justify-content: center;
   gap: 7px;
-  border: 1px dashed var(--faint);
+  border: 1px dashed var(--muted);
   border-radius: var(--r);
   background: var(--strip);
   color: var(--text-soft);
@@ -256,7 +272,7 @@ body.mac #space-selector[data-clipped] { visibility: hidden; }
 }
 #drop-pin svg { width: 14px; height: 14px; stroke-width: 2.3; }
 body.dragging-unpinned #drop-pin { display: flex; animation: fade-in 120ms ease-out; }
-body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color: var(--muted); background: var(--tab-active); color: var(--text); }
+body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--raised)); color: var(--text); }
 @keyframes fade-in { from { opacity: 0; } }
 
 .tab-row {
@@ -277,8 +293,13 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
 .tab-row:hover:not(.active) { background: var(--hover); }
 .tab-row:active:not(.active) { background: var(--pressed); }
 
-.tab.active { background: var(--tab-active); color: var(--text); font-weight: 500; }
+.tab.active {
+  background: var(--tab-active);
+  color: var(--text);
+  box-shadow: inset 0 1px rgba(255, 255, 255, .12), inset 0 0 0 1px var(--line), var(--shadow-sm);
+}
 .tab.active .tab-title { font-weight: 600; }
+.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .tab[data-colored]:not(.dragging) { background: color-mix(in srgb, var(--tab-color) 7%, var(--strip)); }
 .tab[data-colored]:hover:not(.active, .dragging) { background: color-mix(in srgb, var(--tab-color) 11%, var(--strip)); }
 .tab.active[data-colored]:not(.dragging) {
@@ -307,6 +328,13 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
   flex: none;
   width: 16px;
   height: 16px;
+}
+/* Quiet backplate for transparent favicons on dark surfaces. */
+@media (prefers-color-scheme: dark) {
+  .tab:not(.inactive, .loading) .favicon:not(.missing) {
+    background-color: rgb(255 255 255 / .24);
+    box-shadow: 0 0 0 1px rgb(255 255 255 / .24);
+  }
 }
 .favicon {
   width: 16px;
@@ -422,10 +450,13 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
 .tab-pin:hover,
 .tab-more:hover,
 .tab-more[aria-expanded="true"] { background: var(--pressed); color: var(--text); }
+.tab-close:hover { background: var(--danger-soft); color: var(--danger); }
+.tab.muted .tab-audio { background: var(--hover); color: var(--text-soft); }
 
 /* ⋯ and close show on hover, and always on the active tab (and ⋯ while its menu is open).
    An unloaded pinned tab has nothing to close. */
 .tab:hover .tab-more,
+.tab:focus-visible .tab-more,
 .tab.active .tab-more,
 .tab-more[aria-expanded="true"],
 .tab:hover:not(.unloaded) .tab-close,
@@ -533,7 +564,7 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
 /* As wide as "Archived", so the flash after auto-archiving moves nothing. */
 #archive-label { display: inline-flex; flex-direction: column; }
 #archive-label::after { content: "Archived"; height: 0; overflow: hidden; visibility: hidden; }
-#archive-count { color: var(--faint); font-weight: 400; }
+#archive-count { color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
 #archive-count:empty { display: none; }
 #archive.flash, #archive.flash #archive-count { color: var(--text); }
 /* ------------------------------------------------------------------ menus */
@@ -545,11 +576,13 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
   max-width: calc(var(--sidebar-width, 100vw) - 12px);
   max-height: calc(100vh - 12px);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   padding: 6px;
   border-radius: var(--r-l);
   background: var(--raised);
   box-shadow: var(--float-shadow);
-  animation: menu-in 120ms var(--ease);
+  animation: menu-in var(--motion-popup) var(--ease);
 }
 #menu[hidden] { display: none; }
 @keyframes menu-in { from { opacity: 0; transform: scale(0.97) translateY(-2px); } }
@@ -566,7 +599,9 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
   color: var(--text);
   transition: background-color 80ms;
 }
-.menu-item:hover:not(:disabled) { background: var(--field); }
+.menu-item:is(:hover, [data-highlighted]):enabled { background: var(--field); }
+.menu-item:focus-visible { outline-offset: -2px; }
+.menu-item:active:enabled { background: var(--field-hover); }
 .menu-item > svg { width: 15px; height: 15px; color: var(--muted); }
 .menu-icon-space { flex: none; width: 15px; }
 .menu-label {
@@ -574,6 +609,16 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* Named commands may need two lines at the largest interface scale. */
+.menu-item:not(.checked):has(.menu-label:last-child) {
+  height: auto;
+  min-height: 34px;
+  padding-block: 6px;
+}
+.menu-item:not(.checked) .menu-label:last-child {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .menu-dot {
   flex: none;
@@ -592,16 +637,16 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
   max-width: 45%;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--faint);
+  color: var(--muted);
   font-size: var(--t-xs);
-  word-spacing: 2px;
+  font-variant-numeric: tabular-nums;
 }
 /* A choice (a space): a check marks the current one. */
 .space-choice { display: flex; align-items: center; }
 .space-choice > :first-child { flex: 1; min-width: 0; }
 .space-delete { width: 28px; height: 28px; color: var(--muted); }
 .space-delete svg { width: 15px; height: 15px; }
-.space-delete:is(:hover, [data-highlighted]):enabled { color: var(--close-hover); }
+.space-delete:is(:hover, [data-highlighted]):enabled { color: var(--danger); background: var(--danger-soft); }
 .space-delete:disabled { opacity: .45; }
 @media (max-width: 220px) {
   .space-choice .menu-hint { display: none; }
@@ -630,8 +675,8 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
   font: inherit;
   outline: none;
 }
-.menu-input:focus { box-shadow: 0 0 0 2px var(--space, var(--accent)); }
-.menu-error { padding: 5px 4px 0; color: var(--close-hover, #e5484d); font-size: var(--t-xs); }
+.menu-input:focus { box-shadow: var(--focus-ring); }
+.menu-error { padding: 6px 4px 0; color: var(--danger); font-size: var(--t-xs); overflow-wrap: anywhere; }
 .menu-error:empty { display: none; }
 #notice {
   position: absolute;
@@ -639,35 +684,42 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
   right: 10px;
   bottom: 56px;
   z-index: 20;
-  padding: 8px 10px;
-  border-radius: var(--r-m, 8px);
+  padding: 12px 14px;
+  border-radius: var(--r-l);
   background: var(--raised);
   box-shadow: var(--float-shadow);
   color: var(--text);
-  font-size: var(--t-s, 0.75rem);
+  font-size: var(--t-s);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  animation: rise var(--motion-popup) var(--ease);
 }
 #notice[hidden] { display: none; }
 .menu-item:disabled { color: var(--faint); }
 .menu-item:disabled > svg { color: var(--faint); }
-.menu-item.danger:hover:not(:disabled) { background: var(--close-hover); color: #fff; }
-.menu-item.danger:hover:not(:disabled) > svg,
-.menu-item.danger:hover:not(:disabled) .menu-hint { color: #fff; }
+.menu-item.danger:enabled, .menu-item.danger:enabled > svg { color: var(--danger); }
+.menu-item.danger:is(:hover, [data-highlighted]):enabled { background: var(--danger-soft); }
 .menu-sep {
   height: 1px;
   margin: 6px 4px;
-  background: var(--line);
+  background: color-mix(in srgb, var(--line) 80%, transparent);
 }
 .menu-heading {
   padding: 6px 10px 4px;
   color: var(--muted);
   font-size: var(--t-xs);
-  font-weight: 500;
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }
 .menu-swatches {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: repeat(8, 18px);
+  gap: 8px 6px;
+  justify-content: space-between;
   padding: 4px 10px 8px;
+}
+@container (max-width: 213px) {
+  .menu-swatches { grid-template-columns: repeat(4, 18px); }
 }
 .swatch {
   width: 18px;
@@ -675,7 +727,10 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
   border-radius: 5px;
   border: 1px solid var(--line);
   background: color-mix(in srgb, var(--color) 84%, var(--raised));
+  transition: transform var(--motion-fast) var(--ease);
 }
+.swatch:hover { transform: scale(1.1); }
+.swatch:focus-visible { outline-offset: 3px; }
 .swatch.selected { box-shadow: 0 0 0 2px var(--raised), 0 0 0 3.5px var(--text-soft); }
 
 /* ------------------------------------------------------------------ resize */

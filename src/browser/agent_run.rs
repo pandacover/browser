@@ -1615,6 +1615,9 @@ impl Browser {
             "outsideOn" | "outsideRemove" | "outsideAnswer" => self.outside_message(msg),
             "ready" => {
                 self.agent.ready[i] = true;
+                if i == 0 { self.editor.sent.remove("agent"); }
+                self.theme_sent = None;
+                self.ui_dirty = true;
                 if let Some(view) = &self.agent.views[i] {
                     self.apply_interface_font(view);
                     self.apply_space_theme(view);

@@ -25,15 +25,21 @@
       display: flex;
       flex-direction: column;
       align-items: center;
-      padding: clamp(12px, 100vh - 440px, 112px) min(32px, 5vw) 12px;
-      animation: in 320ms 40ms var(--ease) both;
+      padding: clamp(12px, 100vh - 440px, min(16vh, 160px)) clamp(12px, 5vw, 32px) 12px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      animation: in var(--motion-theme) var(--ease) both;
     }
-    @keyframes in { from { opacity: 0; transform: translateY(6px); } }
+    main > h1 { flex: none; }
+    @keyframes in { from { opacity: 0; transform: translateY(4px); } }
     h1 {
-      margin: 0 0 24px;
-      font: 500 1.75rem/1.2 var(--display);
-      letter-spacing: -0.025em;
+      margin: 0 0 var(--space-6);
+      font: 610 clamp(1.25rem, 4vw, 1.875rem)/1.2 var(--display);
+      letter-spacing: -0.035em;
       color: var(--text);
+      text-align: center;
+      text-wrap: balance;
     }
 
     /* The composer. */
@@ -42,13 +48,15 @@
       flex: none;
       display: flex;
       flex-direction: column;
-      padding: 16px 12px 12px 18px;
+      padding: 18px 14px 14px 20px;
       border-radius: var(--r-xl);
       background: var(--raised);
       box-shadow: 0 0 0 1px var(--line), var(--shadow-md);
-      transition: box-shadow 160ms;
+      transition: box-shadow var(--motion-popup);
     }
-    #ask-box:focus-within { box-shadow: 0 0 0 1px var(--line-strong), var(--shadow-md); }
+    #ask-box:focus-within {
+      box-shadow: 0 0 0 1px var(--line-strong), 0 8px 24px -10px rgb(0 0 0 / .18), var(--shadow-md);
+    }
     #text {
       min-height: 52px;
       max-height: clamp(52px, 100vh - 230px, 200px);
@@ -58,12 +66,14 @@
       resize: none;
       padding: 0;
       color: var(--text);
-      line-height: 1.45;
+      font: 400 1rem/1.5 var(--ui);
+      caret-color: var(--accent);
+      scrollbar-width: thin;
       user-select: text;
       -webkit-user-select: text;
     }
     #text::placeholder { color: var(--muted); }
-    .row { display: flex; align-items: center; gap: 6px; }
+    .row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
     .grow { flex: 1; }
 
     /* Ask | Go */
@@ -92,18 +102,19 @@
       border-radius: 50%;
       background: var(--ink);
       color: var(--on-ink);
-      transition: background-color 120ms, opacity 120ms;
+      transition: background-color var(--motion-fast), opacity var(--motion-fast), transform var(--motion-fast);
     }
     #send:hover:not(:disabled) { opacity: 0.85; }
+    #send:active:not(:disabled) { transform: scale(.94); }
     #send:disabled { background: var(--send-off); color: #fff; }
     #send svg { width: 15px; height: 15px; stroke-width: 2; }
 
     /* Places you go: pill chips. */
     #chips {
       max-width: min(720px, 100%);
+      margin-top: var(--space-5);
       overflow-y: auto;
       scrollbar-width: thin;
-      margin-top: 16px;
       display: flex;
       flex-wrap: wrap;
       justify-content: center;
@@ -112,36 +123,45 @@
     #chips:empty { display: none; }
     .chip {
       max-width: min(220px, 100%);
-      height: 34px;
+      height: var(--control-height);
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 0 14px;
+      padding: 0 14px 0 12px;
       border-radius: 999px;
       background: var(--raised);
       box-shadow: inset 0 0 0 1px var(--line);
       color: var(--text-soft);
-      transition: background-color 120ms;
+      font-size: var(--t-s);
+      font-weight: 500;
+      transition: background-color var(--motion-fast), box-shadow var(--motion-fast), transform var(--motion-fast);
     }
-    .chip:hover { background: var(--field); }
+    .chip:hover { background: var(--field); box-shadow: inset 0 0 0 1px var(--line-strong), var(--shadow-sm); }
+    .chip:active { transform: scale(.98); }
     .chip span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .chip img, .chip svg { width: 14px; height: 14px; flex: none; border-radius: 4px; }
     .chip svg { color: var(--muted); }
-    @media (max-height: 360px), (max-width: 280px) {
-      h1 { font-size: 1.25rem; margin-bottom: 12px; text-align: center; }
+    @media (max-width: 300px), (max-height: 360px) {
+      main { padding: 16px 10px; }
+      h1 { font-size: 1.25rem; margin-bottom: 12px; }
+      #ask-box { padding: 12px 10px 10px; }
+      .seg button { padding-inline: 8px; }
+      .seg svg, .grow { display: none; }
+      .row { justify-content: space-between; flex-wrap: wrap; }
       #chips { margin-top: 8px; }
     }
     @media (max-width: 260px) {
       main { padding-inline: 8px; }
       #ask-box { padding: 10px 8px; }
-      .seg svg { display: none; }
       .seg button { padding-inline: 5px; }
-      .row { gap: 2px; flex-wrap: wrap; }
+      .row { gap: 2px; }
     }
   </style>
   <script src="address.js" defer></script>
   <script src="composer.js" defer></script>
   <script src="newtab.bundle.js" defer></script>
+  <link rel="stylesheet" href="scenery.css">
+  <script src="scenery.js" defer></script>
 </head>
 <body></body>
 </html>
