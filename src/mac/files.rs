@@ -27,6 +27,9 @@ struct Running {
     url: String,
     id: u64,
     path: PathBuf,
+    // WKDownload holds its delegate weakly. Wry owns that delegate even after a
+    // download-only popup has been removed from the window.
+    _popup: Option<super::View>,
 }
 
 thread_local! {
@@ -42,9 +45,19 @@ pub fn downloads_dir() -> PathBuf {
 /// name in use), and report it.
 pub(super) fn download_started(tab: TabId, url: String, path: &Path) -> bool {
     let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
-    RUNNING.with(|r| r.borrow_mut().push(Running { tab, url, id, path: path.to_path_buf() }));
+    RUNNING.with(|r| r.borrow_mut().push(Running { tab, url, id, path: path.to_path_buf(), _popup: None }));
     browser::post(Event::Download(Download { id, tab, path: path.to_path_buf(), state: DownloadState::InProgress, bytes: 0 }));
     true
+}
+
+impl super::View {
+    pub fn keep_download_alive(&self, id: u64) {
+        RUNNING.with(|running| {
+            if let Some(download) = running.borrow_mut().iter_mut().find(|d| d.id == id) {
+                download._popup = Some(self.clone());
+            }
+        });
+    }
 }
 
 /// wry's download-completed handler (success or not).

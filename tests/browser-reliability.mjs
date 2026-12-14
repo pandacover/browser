@@ -22,7 +22,14 @@ if (unknown) throw new Error(`Unknown test "${unknown}". Available tests: ${[...
 const temporary = await realpath(tmpdir());
 const root = await mkdtemp(join(temporary, "browser-reliability-"));
 const children = new Set();
+const audioFixture = "ID3 Browser download fixture";
 const fixture = createServer((request, response) => {
+  if (request.url.startsWith("/audio.mp3")) {
+    const disposition = request.url.includes("download") ? "attachment" : "inline";
+    response.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Disposition": `${disposition}; filename="engine.mp3"` });
+    response.end(audioFixture);
+    return;
+  }
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
   response.end(`<!doctype html><title>${new URL(request.url, "http://localhost").pathname}</title>`);
 });
@@ -618,6 +625,32 @@ async function checkPopups(base) {
         return ok;
       })()
     `, true), true, "a same-origin blank popup must be accessible immediately");
+
+    const downloads = join(profile, "downloads");
+    await mkdir(downloads);
+    await opener.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads });
+    await opener.eval('window.open("/audio.mp3?download", "_blank"); true', true);
+    await waitFor("MP3 attachment with the server's filename", async () =>
+      await readFile(join(downloads, "engine.mp3"), "utf8") === audioFixture);
+    const sidebar = (await targets(port)).find((target) => target.url === "https://browser.ui/chrome.html");
+    const ui = await Cdp.connect(sidebar.webSocketDebuggerUrl);
+    try {
+      await waitFor("download popup to disappear and the opener to be active", () =>
+        ui.eval(`state.tabs.length === 1 && state.tabs[0].url === ${JSON.stringify(url)} && state.tabs[0].id === state.active`));
+    } finally {
+      ui.close();
+    }
+    await opener.eval('window.open("/audio.mp3", "_blank"); true', true);
+    const inline = await waitFor("inline audio preview", async () =>
+      (await targets(port)).find((target) => target.url === base + "/audio.mp3"));
+    const player = await Cdp.connect(inline.webSocketDebuggerUrl);
+    try {
+      await waitFor("native media player", () => player.eval('!!document.querySelector("audio,video")'));
+      await player.eval("window.close()").catch(() => {});
+    } finally {
+      player.close();
+    }
+    console.log("ok   audio attachments download and inline audio opens in the player");
 
     const ordinary = base + "/ordinary-tab";
     await opener.eval(`

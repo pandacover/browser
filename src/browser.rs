@@ -592,6 +592,7 @@ pub enum Command {
     ReopenClosedTab,
     /// Ctrl+L: the command bar, editing the current page's address.
     EditAddress,
+    CopyTabUrl,
     NextTab,
     PrevTab,
     /// 0-based index; `usize::MAX` selects the last tab.
@@ -1144,6 +1145,9 @@ struct Tab {
     view_id: Option<TabViewId>,
     #[cfg(windows)]
     popup: Option<(TabViewId, platform::PopupRequest)>,
+    /// WebKit may turn a popup's first navigation into a download without committing a page.
+    #[cfg(target_os = "macos")]
+    popup: Option<TabViewId>,
     /// URL to load once the webview exists.
     pending_url: Option<String>,
     light_url: Option<String>,
@@ -1201,7 +1205,6 @@ impl Tab {
             view: None,
             creating: false,
             view_id: None,
-            #[cfg(windows)]
             popup: None,
             pending_url: Some(url.clone()),
             light_url: None,
@@ -1281,7 +1284,6 @@ impl Tab {
         self.suspending = false;
         self.parked = false;
         self.bounds = Rect::default();
-        #[cfg(windows)]
         self.popup.take();
     }
 
@@ -1563,6 +1565,10 @@ impl Browser {
                 self.send_settings();
             }
             Event::Download(d) => {
+                #[cfg(target_os = "macos")]
+                if d.state == DownloadState::InProgress {
+                    self.dismiss_download_popup(&d);
+                }
                 if self.library.record_download(d.id, d.path.clone(), d.bytes, d.state.clone(), now_secs()) {
                     self.library_changed("downloads");
                 }
@@ -1577,6 +1583,8 @@ impl Browser {
                     // wry's Started fires on WebKit commit. WebView2 starts before
                     // commit, so wait for the new document's DOMContentLoaded.
                     tab.document_ready = cfg!(target_os = "macos");
+                    #[cfg(target_os = "macos")]
+                    tab.popup.take();
                     tab.navigating_to_blank = uri == "about:blank";
                     std::mem::take(&mut tab.crashed).then(|| tab.view.clone()).flatten()
                 });
@@ -2245,7 +2253,8 @@ impl Browser {
 
     /// In split view, make the side `id` is on the active tab.
     fn activate_split_side(&mut self, id: TabId) {
-        if self.split_preview().is_none() && self.active != Some(id) && self.split_shown().is_some_and(|s| s.has(id)) {
+        if !self.fullscreen && self.split_preview().is_none() && self.active != Some(id) && self.split_shown().is_some_and(|s| s.has(id)) {
+            self.set_fullscreen(false);
             self.active = Some(id);
             self.remember_active();
             self.update_window_title();
@@ -3016,6 +3025,7 @@ impl Browser {
         tab.begin_view(key, pane);
         tab.pending_url = None; // WebKit owns the first navigation of its popup.
         tab.loading = tab.url != "about:blank";
+        tab.popup = tab.loading.then_some(opener);
         let result = result.and_then(|view| {
             self.host.move_to_pane(&view, pane)?;
             Ok(view)
@@ -3024,6 +3034,24 @@ impl Browser {
         if space == self.space {
             self.activate(key.tab);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn dismiss_download_popup(&mut self, download: &Download) {
+        let id = download.tab;
+        let Some(tab) = self.tab(id).filter(|t| t.pin.is_none()) else { return };
+        let (Some(opener), Some(view)) = (tab.popup, &tab.view) else { return };
+        if !self.tab(opener.tab).is_some_and(|t| t.accepts_view(opener) && t.space == tab.space) {
+            return;
+        }
+        view.keep_download_alive(download.id);
+        if self.active == Some(id) {
+            self.activate(opener.tab);
+            self.focus_content();
+        }
+        // There was no page to archive or reopen.
+        self.tab_mut(id).expect("checked above").url.clear();
+        self.remove_tab(id, false);
     }
 
     fn tab_view_ready(&mut self, key: TabViewId, result: Result<View, String>) {
@@ -3229,9 +3257,7 @@ impl Browser {
         if self.active == Some(id) || self.tab(id).is_none() {
             return;
         }
-        if self.fullscreen {
-            self.set_fullscreen(false);
-        }
+        self.set_fullscreen(false);
         let before = self.visible_tabs();
         self.set_active(Some(id), &before);
     }
@@ -3434,6 +3460,7 @@ impl Browser {
     /// the next `sync_views` can keep it there until the tab replacing it has drawn.
     fn close_view(&mut self, id: TabId, view: View, pane: usize, bounds: Rect, before: &[TabId]) {
         if before.contains(&id) {
+            view.exit_fullscreen();
             self.closing.push(Retiring { id, view, pane, bounds, close: true });
         } else if let Some(r) = self.retiring.iter_mut().find(|r| r.id == id && !r.close) {
             // Still showing from a swap in progress: close it when that ends.
@@ -3844,9 +3871,7 @@ impl Browser {
             return;
         }
         let same_section = a.pin.is_some() == o.pin.is_some();
-        if self.fullscreen {
-            self.set_fullscreen(false);
-        }
+        self.set_fullscreen(false);
         let before = self.visible_tabs();
         if let Some(old) = self.split.take() {
             self.place_in_pane(old.right);
@@ -3909,6 +3934,8 @@ impl Browser {
         let Some(id) = self.active else { return };
         let minimized = self.minimized;
         let Some(tab) = self.tab_mut(id) else { return };
+        #[cfg(target_os = "macos")]
+        tab.popup.take();
         match &tab.view {
             Some(view) => {
                 if let Err(e) = view.navigate(&url) {
@@ -4065,6 +4092,14 @@ impl Browser {
                 }
             }
             Command::EditAddress => self.open_command_bar(CommandMode::Current),
+            Command::CopyTabUrl => {
+                if let Some(tab) = self.active.and_then(|id| self.tab(id))
+                    && !tab.url.is_empty() && tab.url != NEW_TAB_URL
+                    && let Err(error) = platform::copy_text(&tab.url)
+                {
+                    log(&format!("Could not copy the tab address: {error}"));
+                }
+            }
             Command::Settings => self.open_settings(),
             // These go through the current space's tabs, in sidebar order.
             Command::NextTab | Command::PrevTab => {
@@ -4658,21 +4693,29 @@ impl Browser {
     }
 
     fn on_fullscreen_changed(&mut self, id: TabId) {
+        let Some(view) = self.tab(id).and_then(|tab| tab.view.as_ref()) else { return };
+        let Some(on) = view.contains_fullscreen() else { return };
         if self.active != Some(id) {
-            // In split view, the other side can go full screen too.
-            if !self.split_shown().is_some_and(|s| s.has(id)) {
+            // The outgoing page's asynchronous exit must never reselect it.
+            if !on {
+                return;
+            }
+            if !self.visible_tabs().contains(&id) {
+                view.exit_fullscreen();
                 return;
             }
             self.active = Some(id);
             self.remember_active();
+            self.update_window_title();
         }
-        let Some(view) = self.active_view() else { return };
-        if let Some(on) = view.contains_fullscreen() {
-            self.set_fullscreen(on);
-        }
+        self.set_fullscreen(on);
     }
 
     fn set_fullscreen(&mut self, on: bool) {
+        // WebKit can present a video in its own window while our window is still windowed.
+        if !on && let Some(view) = self.active_view() {
+            view.exit_fullscreen();
+        }
         if on == self.fullscreen {
             return;
         }

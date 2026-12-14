@@ -1,6 +1,6 @@
 [package]
 name = "browser"
-version = "0.6.7"
+version = "0.6.8"
 edition = "2024"
 
 [dependencies]
@@ -32,6 +32,7 @@ windows-future = "0.3"
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
+    "ApplicationModel_DataTransfer",
     "Foundation",
     "Security_Credentials_UI",
     "Win32_Foundation",

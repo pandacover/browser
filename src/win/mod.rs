@@ -1543,6 +1543,12 @@ impl View {
         unsafe { v3.TrySuspend(&handler) }.is_ok()
     }
 
+    pub fn exit_fullscreen(&self) {
+        if self.contains_fullscreen() == Some(true) {
+            self.eval("if (document.fullscreenElement) document.exitFullscreen().catch(() => {});");
+        }
+    }
+
     pub fn contains_fullscreen(&self) -> Option<bool> {
         let mut b = BOOL::default();
         unsafe { self.view.ContainsFullScreenElement(&mut b) }.ok().map(|_| b.as_bool())
@@ -1890,13 +1896,25 @@ fn voice_for_key(vk: VIRTUAL_KEY, down: bool, up: bool, repeat: bool) -> Option<
     None
 }
 
+pub fn copy_text(text: &str) -> Result<()> {
+    use windows::ApplicationModel::DataTransfer::{Clipboard, DataPackage};
+    let data = DataPackage::new()?;
+    data.SetText(&HSTRING::from(text))?;
+    Clipboard::SetContent(&data)?;
+    Clipboard::Flush()
+}
+
 fn command_for_key(vk: VIRTUAL_KEY) -> Option<Command> {
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+    shortcut(vk, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU))
+}
+
+fn shortcut(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> Option<Command> {
     use Command::*;
     Some(match (ctrl, shift, alt, vk) {
         (true, false, false, VK_T | VK_K) => NewTab,
         (true, true, false, VK_T) => ReopenClosedTab,
+        (true, true, false, VK_C) => CopyTabUrl,
         (true, false, false, VK_W) | (true, false, false, VK_F4) => CloseTab,
         (true, false, false, VK_L) | (false, false, true, VK_D) | (false, false, false, VK_F6) => EditAddress,
         (true, false, false, VK_TAB) | (true, false, false, VK_NEXT) => NextTab,
@@ -1922,4 +1940,11 @@ fn command_for_key(vk: VIRTUAL_KEY) -> Option<Command> {
         (false, false, true, k) if (0x31..=0x39).contains(&k.0) => SelectSpace((k.0 - 0x31) as usize),
         _ => return None,
     })
+}
+
+#[test]
+fn copy_address_leaves_normal_copy_to_the_page() {
+    assert!(matches!(shortcut(VK_C, true, true, false), Some(Command::CopyTabUrl)));
+    assert!(shortcut(VK_C, true, false, false).is_none());
+    assert!(shortcut(VK_C, true, true, true).is_none());
 }

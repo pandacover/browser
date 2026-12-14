@@ -36,7 +36,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSApplication, NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSCompositingOperation, NSImage, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowButton,
+    NSCompositingOperation, NSImage, NSPasteboard, NSPasteboardTypeString, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowButton,
 };
 use objc2_core_graphics::CGColor;
 use objc2_quartz_core::{CALayer, CATransaction};
@@ -45,7 +45,8 @@ use objc2_foundation::{
     NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSUUID,
 };
 use objc2_web_kit::{
-    WKNavigationAction, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate, WKURLSchemeHandler, WKURLSchemeTask,
+    WKFullscreenState, WKNavigationAction, WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy,
+    WKScriptMessage, WKScriptMessageHandler, WKUIDelegate, WKURLSchemeHandler, WKURLSchemeTask,
     WKUserContentController, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 use tao::{
@@ -401,6 +402,13 @@ fn next_deadline() -> Option<Instant> {
 
 // ------------------------------------------------------------------ menu bar
 
+pub fn copy_text(text: &str) -> Res<()> {
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+        .then_some(()).ok_or_else(|| "Could not write to the pasteboard".into())
+}
+
 fn build_menu() -> muda::Result<Menu> {
     let cmd = Modifiers::META;
     let item = |id: &str, text: &str, mods: Modifiers, key: Code| {
@@ -446,6 +454,7 @@ fn build_menu() -> muda::Result<Menu> {
             &sep(),
             &PredefinedMenuItem::cut(None),
             &PredefinedMenuItem::copy(None),
+            &item("copyTabUrl", "Copy Tab URL", cmd | Modifiers::SHIFT, Code::KeyC),
             &PredefinedMenuItem::paste(None),
             &PredefinedMenuItem::select_all(None),
         ],
@@ -526,6 +535,7 @@ fn menu_command(id: &str) -> Option<Command> {
         "newTab" | "searchTabs" => NewTab,
         "reopenTab" => ReopenClosedTab,
         "editAddress" => EditAddress,
+        "copyTabUrl" => CopyTabUrl,
         "closeTab" => CloseTab,
         "toggleSidebar" => ToggleSidebar,
         "browserSettings" => Settings,
@@ -1583,15 +1593,24 @@ fn build_tab_view(key: TabViewId, parent: &NSView, config: Retained<WKWebViewCon
 
     let wk = webview.webview();
     let inner = unsafe { wk.UIDelegate() }.ok_or("WebKit UI delegate is missing")?;
-    let delegate = mtm.alloc::<TabWindowDelegate>().set_ivars(TabWindowIvars { key, inner });
+    let navigation = unsafe { wk.navigationDelegate() }.ok_or("WebKit navigation delegate is missing")?;
+    let delegate = mtm.alloc::<TabWindowDelegate>().set_ivars(TabWindowIvars { key, inner, navigation });
     let delegate: Retained<TabWindowDelegate> = unsafe { msg_send![super(delegate), init] };
-    unsafe { wk.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+    unsafe {
+        wk.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        wk.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    }
     Ok(View::new(webview, Some(key), Some(delegate)))
 }
 
 struct TabWindowIvars {
     key: TabViewId,
     inner: Retained<ProtocolObject<dyn WKUIDelegate>>,
+    navigation: Retained<ProtocolObject<dyn WKNavigationDelegate>>,
+}
+
+fn is_attachment(disposition: &str) -> bool {
+    disposition.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
 }
 
 define_class!(
@@ -1601,22 +1620,48 @@ define_class!(
     #[name = "BrowserTabWindowDelegate"]
     struct TabWindowDelegate;
 
-    // Wry still handles the file picker and media permissions.
+    // Wry still handles the file picker, media permissions, navigation and WKDownload callbacks.
     unsafe impl NSObjectProtocol for TabWindowDelegate {
         #[unsafe(method(respondsToSelector:))]
         fn responds_to_selector(&self, selector: Sel) -> bool {
             let own: bool = unsafe { msg_send![super(self), respondsToSelector: selector] };
-            own || self.ivars().inner.respondsToSelector(selector)
+            own || self.ivars().inner.respondsToSelector(selector) || self.ivars().navigation.respondsToSelector(selector)
         }
     }
 
     impl TabWindowDelegate {
         #[unsafe(method_id(forwardingTargetForSelector:))]
         fn forwarding_target(&self, selector: Sel) -> Option<Retained<AnyObject>> {
-            self.ivars().inner.respondsToSelector(selector).then(|| {
-                // ProtocolObject has the same native object layout as AnyObject.
-                unsafe { Retained::cast_unchecked(self.ivars().inner.clone()) }
-            })
+            // ProtocolObject has the same native object layout as AnyObject.
+            let ivars = self.ivars();
+            if ivars.inner.respondsToSelector(selector) {
+                Some(unsafe { Retained::cast_unchecked(ivars.inner.clone()) })
+            } else if ivars.navigation.respondsToSelector(selector) {
+                Some(unsafe { Retained::cast_unchecked(ivars.navigation.clone()) })
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe impl WKNavigationDelegate for TabWindowDelegate {
+        // Wry otherwise allows any displayable MIME type, even an MP3 or PDF sent as an attachment.
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn response_policy(
+            &self,
+            webview: &WKWebView,
+            response: &WKNavigationResponse,
+            decide: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            let native = unsafe { response.response() };
+            if native.downcast_ref::<NSHTTPURLResponse>()
+                .and_then(|http| http.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
+                .is_some_and(|header| is_attachment(&header.to_string()))
+            {
+                decide.call((WKNavigationResponsePolicy::Download,));
+            } else {
+                unsafe { self.ivars().navigation.webView_decidePolicyForNavigationResponse_decisionHandler(webview, response, decide) };
+            }
         }
     }
 
@@ -1717,7 +1762,10 @@ struct ViewInner {
 impl Drop for ViewInner {
     fn drop(&mut self) {
         if self._window_delegate.is_some() {
-            unsafe { self.wk.setUIDelegate(None) };
+            unsafe {
+                self.wk.setUIDelegate(None);
+                self.wk.setNavigationDelegate(None);
+            }
         }
         // Its address may be reused, so it must not be mistaken for the tab any more.
         let address = Retained::as_ptr(&self.wk) as usize;
@@ -1819,7 +1867,10 @@ impl View {
 
     pub fn close(&self) {
         if self.0._window_delegate.is_some() {
-            unsafe { self.0.wk.setUIDelegate(None) };
+            unsafe {
+                self.0.wk.setUIDelegate(None);
+                self.0.wk.setNavigationDelegate(None);
+            }
         }
         let _ = self.0.webview.set_visible(false);
         self.0.wk.removeFromSuperview();
@@ -1883,6 +1934,25 @@ impl View {
         false
     }
 
+    pub fn exit_fullscreen(&self) {
+        let wk = &self.0.wk;
+        // Closing every presentation unconditionally would also dismiss picture-in-picture.
+        if wk.respondsToSelector(objc2::sel!(fullscreenState))
+            && matches!(unsafe { wk.fullscreenState() }, WKFullscreenState::EnteringFullscreen | WKFullscreenState::InFullscreen)
+        {
+            unsafe { wk.closeAllMediaPresentationsWithCompletionHandler(None) };
+        } else {
+            // Older WebKit and native video controls can present independently of the document.
+            self.eval(r#"(() => {
+                if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+                else if (document.webkitFullscreenElement) document.webkitExitFullscreen();
+                else for (const video of document.querySelectorAll("video")) {
+                    if (video.webkitPresentationMode === "fullscreen") video.webkitExitFullscreen();
+                }
+            })()"#);
+        }
+    }
+
     /// WebKit shows a page's full screen element in its own window.
     pub fn contains_fullscreen(&self) -> Option<bool> {
         None
@@ -1896,9 +1966,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_attachment_dispositions_override_inline_playback() {
+        assert!(is_attachment("attachment; filename=\"car-engine.mp3\""));
+        assert!(is_attachment(" Attachment ; filename*=UTF-8''song.mp3"));
+        assert!(is_attachment("ATTACHMENT"));
+        assert!(!is_attachment("inline; filename=\"attachment.mp3\""));
+        assert!(!is_attachment("attachment-preview"));
+        assert!(!is_attachment(""));
+    }
+
+    #[test]
     fn menu_items_map_to_commands() {
         assert!(matches!(menu_command("newTab"), Some(Command::NewTab)));
         assert!(matches!(menu_command("searchTabs"), Some(Command::NewTab)));
+        assert!(matches!(menu_command("copyTabUrl"), Some(Command::CopyTabUrl)));
         assert!(matches!(menu_command("toggleAgent"), Some(Command::ToggleAgent)));
         assert!(matches!(menu_command("askSelection"), Some(Command::AskSelection)));
         assert!(matches!(menu_command("tab:0"), Some(Command::SelectTab(0))));

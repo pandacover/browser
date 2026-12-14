@@ -556,6 +556,7 @@ bookmarks and session. What's different:
 |---|---|---|
 | Ctrl+T | ⌘T | Command bar: open what you type in a new tab |
 | Ctrl+L, Alt+D, F6 | ⌘L | Command bar: edit the current page's address |
+| Ctrl+Shift+C | ⇧⌘C | Copy the active tab's URL |
 | Ctrl+Shift+T | ⇧⌘T | Reopen closed tab |
 | Ctrl+W, Ctrl+F4 | ⌘W | Close tab (a pinned tab unloads) |
 | Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PgDn / Ctrl+PgUp | ⌥⌘→ / ⌥⌘← | Next / previous tab in this space |

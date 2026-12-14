@@ -641,6 +641,14 @@ if (!skipFocusStealing) await check("page fullscreen fills the screen and hides 
   await cdp.eval("document.exitFullscreen().then(() => true)");
   await waitFor("card again", () => cdp.eval("innerWidth < screen.width"));
   await waitFor("windowed state", async () => !(await state()).fullscreen);
+  const other = await ui.eval("state.tabs.find(t => t.id !== state.active)?.id");
+  if (!other) throw new Error("A second tab is needed to test switching away from fullscreen");
+  await cdp.eval('document.body.appendChild(document.createElement("video")).requestFullscreen().then(() => true)', true);
+  await waitFor("fullscreen video", async () => (await state()).fullscreen);
+  await ui.eval(`send("activate", {id: ${other}}); true`);
+  await waitFor("the video to leave fullscreen", () => cdp.eval("!document.fullscreenElement"));
+  await waitFor("the other tab to stay active", () => ui.eval(`!state.fullscreen && state.active === ${other}`));
+  await cdp.eval('document.querySelector("video").remove()');
   cdp.close();
 });
 
