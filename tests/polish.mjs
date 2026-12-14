@@ -53,6 +53,13 @@ export async function checkPolish({ check, eq, newPage, deliver, baseState, tool
       await deliver(page, toolbarState);
       await page.focus("#address");
       await page.keyboard.press("Tab");
+      // macOS WebKit can skip buttons with keyboard navigation disabled.
+      // Option+Tab includes them. Still require real traversal from the address.
+      if (process.platform === "darwin" && process.env.BROWSER_ENGINE === "webkit"
+          && await page.evaluate(() => document.activeElement === document.body)) {
+        await page.focus("#address");
+        await page.keyboard.press("Alt+Tab");
+      }
       eq(await page.evaluate(() => document.activeElement.id), "copy-link");
       await page.locator(".control-hint").waitFor({ state: "visible", timeout: 3000 });
       eq(await page.textContent(".control-hint"), "Copy link");
