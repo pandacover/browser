@@ -2,7 +2,7 @@
 
 On pull requests, the Windows Build job uploads `performance-windows-x64` with logs and JSON for four workloads. It checks fixture behavior and completion without imposing a hardware-dependent timing threshold. The release workflow on main skips these workloads.
 
-Run the native Windows build with Node.js 22 or newer. The harness creates a temporary profile for each mode and deletes it after closing its own browser. Leave the window visible. Avoid interacting with it during a run.
+Run the native Windows build with Node.js 22 or newer from a non-elevated terminal. WebView2 ignores debugging arguments from the environment in elevated processes. On GitHub-hosted Windows runners the harness sets a temporary WebView2 policy for the test executable and removes it on exit. The harness creates a temporary profile for each mode and deletes it after closing its own browser. Leave the window visible. Avoid interacting with it during a run.
 
 ```powershell
 node tests/performance-benchmark.mjs .\dist\portable\browser.exe --runs=5 --out=performance.json

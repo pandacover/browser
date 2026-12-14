@@ -1,6 +1,5 @@
 // Windows only. Run with Node 22+ and a release build, see docs/performance-benchmark.md.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -8,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { Cdp, targets } from "./cdp.mjs";
+import { spawnWebViewHost } from "./webview-host.mjs";
 
 const { positionals, values } = parseArgs({
   allowPositionals: true,
@@ -342,9 +342,8 @@ async function launch(mode, base, port) {
     await new Promise(done => probe.close(done));
     const env = { ...process.env, BROWSER_USER_DATA: profile, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:
       `--remote-debugging-port=${debugPort} --proxy-server=127.0.0.1:${port} --host-resolver-rules="MAP * 127.0.0.1"` };
-    delete env.WEBVIEW2_USER_DATA_FOLDER;
     const start = performance.now();
-    child = spawn(executable, [base + "/first", base + "/second"], { cwd: dirname(executable), env, stdio: "ignore" });
+    child = spawnWebViewHost(executable, [base + "/first", base + "/second"], { cwd: dirname(executable), env, stdio: "ignore" });
     child.finished = new Promise(done => {
       child.once("exit", done);
       child.once("error", done);

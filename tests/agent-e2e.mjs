@@ -5,7 +5,7 @@
 //   BROWSER_READ_ONLY=1 BROWSER_READ_BENCH=7 node tests/agent-e2e.mjs  (benchmark only)
 
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Cdp, targets } from "./cdp.mjs";
+import { spawnWebViewHost } from "./webview-host.mjs";
 import { benchmarkReads, readFixture, readRequest } from "./agent-read-benchmark.mjs";
 
 assert.equal(process.platform, "win32", "Native agent test requires Windows WebView2");
@@ -240,7 +241,7 @@ const port = await listen(fixtures);
 const probe = createServer();
 const cdpPort = await listen(probe);
 await new Promise((resolve) => probe.close(resolve));
-const child = spawn(exe, ["--ignored", "--exact", "native_agent_test::scripted_host", "--nocapture"], {
+const child = spawnWebViewHost(exe, ["--ignored", "--exact", "native_agent_test::scripted_host", "--nocapture"], {
   env: {
     ...process.env,
     BROWSER_AGENT_E2E_PORT: String(port),
