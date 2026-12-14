@@ -87,6 +87,14 @@
               <h2>Appearance</h2>
               <div class="row">
                 <div>
+                  <h3>Space theme</h3>
+                  <p>Choose colors, a background and materials for <strong>{settings?.spaceName || "this space"}</strong>.</p>
+                </div>
+                <button type="button" data-command="openAppearance" disabled={!settings}
+                  onclick={() => send({ cmd: "openAppearance" })}>Customize appearance…</button>
+              </div>
+              <div class="row">
+                <div>
                   <h3 id="sidebar-label">Show sidebar</h3>
                   <p id="sidebar-description">Keep your spaces and tabs visible beside the page.</p>
                 </div>
@@ -196,8 +204,8 @@
   {/snippet}
 </Tabs.Root>
 
-<Modal id="restart" title="Restart to install the update?" bind:open={restarting}>
-  <p>Browser will reopen with your saved tabs. Running tasks will stop.</p>
+<Modal id="restart" title="Restart to install the update?" bind:open={restarting}
+  icon="update" description="Browser will reopen with your saved tabs. Running tasks will stop.">
   <div class="actions">
     <button type="button" onclick={() => { restarting = false; }}>Cancel</button>
     <button type="button" class="primary" onclick={restartForUpdate}>Restart</button>

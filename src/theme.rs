@@ -16,6 +16,13 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub fn appearance_chrome(self, color: &str, appearance: &serde_json::Value) -> Rgb {
+        if let Some(intensity) = appearance["intensity"].as_u64() {
+            return tint(self.strip, color, intensity.min(100) as u32 * 36 / 100).unwrap_or(self.strip);
+        }
+        self.space_chrome(color)
+    }
+
     pub fn space_chrome(self, color: &str) -> Rgb {
         tint(self.strip, color, if self.dark { 16 } else { 13 }).unwrap_or(self.strip)
     }
@@ -67,6 +74,17 @@ pub fn css_color((r, g, b): Rgb) -> String {
 mod tests {
     use super::Palette;
     use crate::actions::SPACE_COLORS;
+
+    #[test]
+    fn first_paint_matches_the_bundled_tokens() {
+        let (light, dark) = include_str!("../ui/tokens.css").split_once("@media (prefers-color-scheme: dark)").unwrap();
+        for (is_dark, css) in [(false, light), (true, dark)] {
+            let palette = Palette::new(is_dark);
+            for (name, (r,g,b)) in [("strip",palette.strip), ("page",palette.page), ("neutral-raised",palette.panel)] {
+                assert!(css.contains(&format!("--{name}: #{r:02x}{g:02x}{b:02x};")), "mismatched {name}");
+            }
+        }
+    }
 
     #[test]
     fn space_pages_keep_the_hue_below_the_chrome_and_search_box() {

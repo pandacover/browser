@@ -14,6 +14,7 @@ html, body {
   padding: 0 18px;
 }
 .lead { color: var(--muted); width: 18px; height: 18px; }
+#form:focus-within .lead { color: var(--text); }
 
 #query {
   flex: 1;
@@ -61,7 +62,9 @@ html, body {
 }
 #split-side button[hidden] { display: none; }
 #split-side button:hover, #split-side button:focus-visible { background: var(--field); }
+#split-side button:active { background: var(--field-hover); }
 #split-side svg { width: 15px; height: 15px; color: var(--muted); }
+#split-side button:is(:hover, :focus-visible) svg { color: var(--text); }
 
 :is(#split-separate, #split-cancel) { flex: none; padding: 6px 8px; border-radius: var(--r-s); color: var(--muted); font-size: var(--t-xs); }
 :is(#split-separate, #split-cancel):enabled:hover { background: var(--hover); color: var(--text); }
@@ -78,7 +81,7 @@ html, body {
 #split-preview-heading {
   flex: none;
   margin: 0 6px 12px;
-  font: 500 1.75rem/1.2 var(--display);
+  font: 620 var(--t-l)/1.2 var(--display);
   letter-spacing: -0.025em;
 }
 #box.split-preview #form {
@@ -90,6 +93,7 @@ html, body {
   background: var(--field);
 }
 #box.split-preview #query { font-size: var(--t); }
+#box.split-preview #form:focus-within { box-shadow: inset 0 0 0 1px var(--line-strong), var(--focus-ring); }
 #box.split-preview #query::placeholder { color: var(--muted); }
 #box.split-preview .result .enter-hint { display: none; }
 @media (max-width: 250px) {
@@ -110,6 +114,7 @@ html, body {
   margin: 0;
   padding: 6px;
   border-top: 1px solid var(--line);
+  scrollbar-width: thin;
 }
 #results:empty, #results[hidden] { display: none; }
 /* Scroll only the list when the native popup is shorter than its contents. */
@@ -131,7 +136,7 @@ html, body {
   padding: 10px 12px 6px;
   color: var(--muted);
   font-size: var(--t-xs);
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .result {
@@ -144,6 +149,9 @@ html, body {
   cursor: default;
 }
 .result.selected { background: var(--field); }
+.result.selected .icon { color: var(--text); }
+.result.selected:not(:hover) { box-shadow: inset 0 0 0 1px var(--line-strong); }
+.result:hover:not(.selected) { background: var(--hover); }
 .result .icon {
   flex: none;
   width: 16px;
@@ -173,7 +181,20 @@ html, body {
   text-overflow: ellipsis;
 }
 .result .keys { flex: none; display: flex; gap: 4px; }
-.result .hint { flex: none; color: var(--faint); font-size: var(--t-xs); }
+.result .hint { flex: none; color: var(--muted); font-size: var(--t-xs); }
+.result .alt-action {
+  min-width: 0;
+  padding: 4px 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-radius: var(--r-s);
+  font-size: var(--t-xs);
+  font-weight: 500;
+  color: var(--text-soft);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.result .alt-action:hover { color: var(--text); background: var(--raised); }
 .result .enter-hint {
   flex: none;
   display: none;
@@ -190,33 +211,38 @@ html, body {
   #form { gap: 8px; padding-inline: 12px; }
   .result { gap: 8px; }
   .result .verb { display: none; }
-  .result .alt-action { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .result .alt-action { max-width: 34%; }
+  .result .hint, .result .keys { display: none; }
 }
 
 /* Archive mode with nothing to show. */
 .empty {
-  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  padding: var(--space-5) var(--space-4);
   color: var(--muted);
   font-size: var(--t-s);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
+.empty svg { width: 20px; height: 20px; }
 
 .command-results { min-height: 0; display: contents; }
 
-/* Native chrome centers the popup and dims the other webviews. Its height follows #box. */
+/* Native chrome centers the popup, paints its edge and dims the other webviews. */
 #box:is([data-mode=deleteSpace], [data-mode=updates]) > :not(.browser-modal) { display: none; }
-.browser-modal {
-  padding: 20px;
+#box .browser-modal {
+  position: static;
+  width: 100%;
   max-height: 100vh;
-  overflow-y: auto;
-  overflow-wrap: anywhere;
-  background: var(--raised);
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  transform: none;
+  animation: none;
 }
-.browser-modal h2 { font-size: 1rem; margin: 0 0 8px; }
-.browser-modal p { font-size: var(--t); margin: 0 0 8px; color: var(--text-soft); }
 #updates-summary:empty { display: none; }
 #updates-notes { white-space: pre-wrap; max-height: 130px; overflow: auto; }
-#updates-error, #delete-space [value=delete] { color: var(--close-hover); }
-.dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 20px; }
-.dialog-actions button { min-height: 32px; padding: 6px 12px; border-radius: var(--r-s); font-weight: 500; }
-.dialog-actions button:hover { background: var(--field); }
-#updates-action { background: var(--ink); color: var(--on-ink); }
+#updates-error { color: var(--danger); }

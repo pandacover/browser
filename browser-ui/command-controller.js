@@ -1,5 +1,5 @@
 import { attachComposer } from "./composer-view.js";
-export default function initialize(view, directions, dialog, connectView) {
+export default function initialize(view, directions, dialog, showAppearance, connectView) {
   // Command bar: type an address or a search, jump to an open tab, a bookmark or a page from
   // history, run an action, ask the agent, or (in archive mode) reopen an archived tab.
   // The host sends {type:"open", mode, text, tabs, active, suggestions, actions} and later {type:"closed"}.
@@ -27,6 +27,7 @@ export default function initialize(view, directions, dialog, connectView) {
   const splitCancel = $("#split-cancel");
   const splitPreviewHeading = $("#split-preview-heading");
   const isDialog = () => mode === "deleteSpace" || mode === "updates";
+  const hasEditor = () => mode === "appearance" || isDialog();
   const isSplitMode = () => mode === "split" || mode === "splitSide";
 
   const MAX_ITEMS = 10; // what fits in the bar's tallest window
@@ -110,7 +111,8 @@ export default function initialize(view, directions, dialog, connectView) {
       splitPreviewHeading.hidden = !msg.splitPreview;
       directions.show(mode === "splitSide", !!msg.canSeparate, !!msg.keyboard);
       dialog.show(isDialog() ? msg : null);
-      if (isSplitMode() || isDialog()) {
+      showAppearance(mode === "appearance" ? msg : null);
+      if (isSplitMode() || hasEditor()) {
         dictation.reset();
         voiceMsg = null;
         renderVoice();
@@ -127,7 +129,7 @@ export default function initialize(view, directions, dialog, connectView) {
       composer.setText(initialText);
       query.placeholder = PLACEHOLDERS[mode] || PLACEHOLDER;
       query.setAttribute("aria-label", query.placeholder);
-      if (mode !== "splitSide" && !isDialog()) {
+      if (mode !== "splitSide" && !hasEditor()) {
         update(true); // the host sent the suggestions for this text along with it
         query.focus();
         query.select();
@@ -138,6 +140,8 @@ export default function initialize(view, directions, dialog, connectView) {
       requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => {
         if (open) send("present", { height: box.offsetHeight });
       })));
+    } else if ((msg.type === "appearanceError" || msg.type === "wallpaper") && open && mode === "appearance") {
+      showAppearance(msg);
     } else if (msg.type === "update" && open && mode === "updates") {
       dialog.refresh(msg.update);
     } else if (msg.type === "suggestions") {
@@ -147,7 +151,7 @@ export default function initialize(view, directions, dialog, connectView) {
       update(true);
     } else if (msg.type === "composerItems") {
       composer.receive(msg);
-    } else if (msg.type === "dictation" && !isSplitMode() && !isDialog()) {
+    } else if (msg.type === "dictation" && !isSplitMode() && !hasEditor()) {
       voiceMsg = msg;
       dictation.update(msg);
       renderVoice();
@@ -155,6 +159,7 @@ export default function initialize(view, directions, dialog, connectView) {
       // Hidden by now: reset for next time.
       open = false;
       dialog.show(null);
+      showAppearance(null);
       directions.show(false);
       resetQuery("");
       composer.clear();
@@ -523,7 +528,7 @@ export default function initialize(view, directions, dialog, connectView) {
     }
   }, true);
   document.addEventListener("contextmenu", (e) => {
-    if (e.target !== query) e.preventDefault();
+    if (e.target !== query && !e.target.closest("#appearance-editor input")) e.preventDefault();
   });
 
   connectView({ choose, chooseSide, closePicker, unsplit, icon: ICONS.tab, keyLabel: chip, mac: MAC });

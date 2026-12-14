@@ -305,16 +305,17 @@ pub fn create_corner(parent: HWND) -> Result<HWND> {
     }
 }
 
-/// Draw a corner window: `size` pixels square, `color` outside an arc of radius `size`.
-pub fn paint_corner(hwnd: HWND, size: i32, color: (u8, u8, u8), index: usize) {
+/// Blend the scene outside the arc, falling back to the plain Space color.
+pub fn paint_corner(hwnd: HWND, size: i32, color: Rgb, scene: &[u8], index: usize) {
     if size <= 0 {
         return;
     }
     let alpha = corner_mask(size, index);
     paint_layered(hwnd, size, size, |pixels| {
         // Premultiplied BGRA.
-        let (r, g, b) = color;
+        let mut scene = scene.chunks_exact(4);
         for (p, &a) in pixels.iter_mut().zip(&alpha) {
+            let (r, g, b) = scene.next().map_or(color, |c| (c[0], c[1], c[2]));
             let m = |c: u8| (c as u32 * a as u32 + 127) / 255;
             *p = (a as u32) << 24 | m(r) << 16 | m(g) << 8 | m(b);
         }

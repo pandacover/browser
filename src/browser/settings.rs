@@ -119,6 +119,7 @@ impl Browser {
         }
         match msg["cmd"].as_str().unwrap_or_default() {
             cmd @ ("checkUpdate" | "downloadUpdate" | "restartForUpdate") => self.on_update_command(cmd),
+            "openAppearance" => self.open_command_bar(super::CommandMode::Appearance),
             "toggleSidebar" => self.run(Command::ToggleSidebar),
             "setInterfaceFont" => {
                 if let Some(scale) = msg["scale"].as_u64().and_then(|v| u16::try_from(v).ok())

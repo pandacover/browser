@@ -1,0 +1,122 @@
+/* Shared by in-page prompts and the native command popup. The latter sizes itself to the
+   dialog's natural height and supplies its own frame, shadow and backdrop. */
+.browser-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: var(--scrim);
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+}
+.browser-modal {
+  position: fixed;
+  z-index: 81;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(400px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  padding: var(--space-6);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid color-mix(in srgb, white 12%, transparent);
+  border-radius: var(--r-dialog);
+  box-shadow: var(--float-shadow);
+}
+.browser-modal[data-state=open] { animation: dialog-in var(--motion-popup) var(--ease); }
+.browser-modal-overlay[data-state=open] { animation: dialog-dim var(--motion-popup) var(--ease); }
+@keyframes dialog-in {
+  from { opacity: 0; transform: translate(-50%, -50%) scale(.98); }
+}
+@keyframes dialog-dim { from { opacity: 0; } }
+
+.dialog-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-l);
+  color: var(--accent);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  margin-bottom: var(--space-4);
+}
+.dialog-icon svg { width: 19px; height: 19px; stroke-width: 1.8; }
+.browser-modal:is([data-kind=delete], [data-kind=remove]) .dialog-icon {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+.browser-modal .dialog-title {
+  margin: 0;
+  font: 630 var(--t-dialog)/1.3 var(--display);
+  letter-spacing: -.025em;
+}
+.browser-modal p, .browser-modal .dialog-description {
+  margin: var(--space-2) 0 0;
+  color: var(--text-soft);
+  font: 400 var(--t)/1.5 var(--ui);
+}
+.browser-modal .actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-6);
+}
+.browser-modal button {
+  min-height: var(--control-height);
+  max-width: 100%;
+  padding: 7px 14px;
+  border-radius: var(--r);
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  background: transparent;
+  font: 560 var(--t-s)/1.35 var(--ui);
+  cursor: pointer;
+  transition: background-color var(--motion-fast), transform var(--motion-fast);
+}
+.browser-modal button.primary {
+  border-color: transparent;
+  background: var(--ink);
+  color: var(--on-ink);
+}
+.browser-modal:is([data-kind=delete], [data-kind=remove]) button.primary {
+  background: var(--danger-fill);
+  color: var(--on-danger);
+}
+.browser-modal button:not(.primary):enabled:hover { background: var(--field-hover); }
+.browser-modal button.primary:enabled:hover { filter: brightness(.92); opacity: 1; }
+.browser-modal button:focus-visible { outline-offset: 2px; }
+.browser-modal button:active:enabled { transform: scale(.98); }
+.browser-modal button:disabled { opacity: .55; cursor: default; }
+
+@media (max-width: 320px), (max-height: 300px) {
+  .browser-modal {
+    width: calc(100% - 16px);
+    max-height: calc(100% - 16px);
+    padding: var(--space-4);
+    border-radius: var(--r-l);
+  }
+  .browser-modal .dialog-icon { display: none; }
+  .browser-modal .dialog-title { font-size: 1rem; }
+  .browser-modal .actions { margin-top: var(--space-4); }
+  .browser-modal button { min-height: var(--control-compact); padding: 6px 10px; }
+}
+@media (max-width: 260px) {
+  .browser-modal { padding: var(--space-3); }
+  .browser-modal .dialog-title { font-size: .9375rem; line-height: 1.2; }
+  .browser-modal .dialog-description { font-size: var(--t-xs); line-height: 1.35; }
+  .browser-modal .actions { margin-top: var(--space-3); }
+  .browser-modal button { padding: 6px; flex: 1 1 auto; font-size: var(--t-xs); }
+  /* The heading still gives the record type and exact count. */
+  .browser-modal .action-detail { display: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .browser-modal-overlay { -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+@media (forced-colors: active) {
+  .browser-modal { border-color: CanvasText; }
+  .browser-modal button { border-color: ButtonText; }
+}

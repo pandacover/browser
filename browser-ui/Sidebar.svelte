@@ -1,4 +1,5 @@
 <script>
+  import ControlHint from "./ControlHint.svelte";
   import Library from "@lucide/svelte/icons/library";
   import { onMount } from "svelte";
   import initialize from "./chrome-controller.js";
@@ -11,7 +12,31 @@
   let agents;
   let controller;
   onMount(() => { controller = initialize(updates, agents); });
+
+  // Tab enters the selected row. Arrow keys let the user inspect other tab
+  // titles before committing the switch, including in the agent group.
+  function navigateTabs(event) {
+    const tab = event.target;
+    if (!(tab instanceof HTMLElement) || !tab.matches(".tab") || event.metaKey || event.altKey || event.ctrlKey) return;
+    const key = event.key;
+    if (key === "ContextMenu" || (event.shiftKey && key === "F10")) {
+      event.preventDefault();
+      tab.querySelector(".tab-more").click();
+    } else if (key === "Enter" || key === " ") {
+      event.preventDefault();
+      post({ cmd: "activate", id: Number(tab.dataset.id) });
+    } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(key)) {
+      event.preventDefault();
+      const tabs = [...document.querySelectorAll("#tab-list .tab")].filter(row => row.getClientRects().length);
+      const index = tabs.indexOf(tab);
+      const next = key === "Home" ? 0 : key === "End" ? tabs.length - 1 :
+        (index + (key === "ArrowDown" ? 1 : -1) + tabs.length) % tabs.length;
+      tabs[next]?.focus();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={navigateTabs} />
 
 <!-- The agent's gradient, for the ring around the favicon of the tab it works in. -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -84,3 +109,5 @@
   <!-- Tab group errors stay visible for a few seconds. -->
   <div id="notice" role="alert" hidden></div>
 </aside>
+
+<ControlHint />

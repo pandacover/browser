@@ -2,6 +2,13 @@
   import { Checkbox, Tabs } from "bits-ui";
   import Check from "@lucide/svelte/icons/check";
   import Minus from "@lucide/svelte/icons/minus";
+  import Trash from "@lucide/svelte/icons/trash-2";
+  import ListMinus from "@lucide/svelte/icons/list-minus";
+  import Bookmark from "@lucide/svelte/icons/bookmark";
+  import History from "@lucide/svelte/icons/history";
+  import Download from "@lucide/svelte/icons/download";
+  import KeyRound from "@lucide/svelte/icons/key-round";
+  import Search from "@lucide/svelte/icons/search";
   import { flushSync, onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import Modal from "./Modal.svelte";
@@ -17,6 +24,7 @@
   };
   const recordNames = { bookmarks: "bookmark", history: "history entry", passwords: "password", downloads: "download record" };
   const pluralNames = { bookmarks: "bookmarks", history: "history entries", passwords: "passwords", downloads: "download records" };
+  const sectionIcons = { bookmarks: Bookmark, downloads: Download, history: History, passwords: KeyRound };
   const emptyCopy = {
     bookmarks: "No bookmarks yet. Use the bookmark button in the toolbar to save a page.",
     downloads: "New downloads will appear here.",
@@ -46,7 +54,8 @@
   let paging = false;
   let showDelete = $state(false);
   let deletion = $state<{ section: Section; keys: string[]; unassigned: boolean }>();
-  let focusEntries = false;
+  let returnFocus: HTMLElement | undefined;
+  let EmptyIcon = $derived(query.trim() ? Search : sectionIcons[section]);
 
   function keyFor(item: Record) {
     return section === "downloads" ? String(item.id) : (item.key ?? "");
@@ -96,28 +105,58 @@
     if (checked) for (const item of rows) selected.add(keyFor(item));
   }
 
-  function confirmDelete(keys: string[]) {
+  function confirmation(target: Section, count: number) {
+    const single = count === 1;
+    const subject = single ? `this ${recordNames[target]}` : `${count} ${pluralNames[target]}`;
+    if (target === "downloads") {
+      return {
+        title: single ? "Remove this download from the list?" : `Remove ${count} downloads from the list?`,
+        description: "Files stay on disk and active downloads will continue.",
+        verb: "Remove", detail: " from list",
+      };
+    }
+    const scope = deletion?.unassigned ? "Unassigned" : `“${spaceName}”`;
+    const descriptions = {
+      history: `This will remove the selected ${single ? "entry" : "entries"} from your browsing history.`,
+      bookmarks: `This will remove the selected ${single ? "page" : "pages"} from your bookmarks.`,
+      passwords: `This will remove the saved ${single ? "login" : "logins"} from ${scope}.`,
+    };
+    return {
+      title: `Delete ${subject}?`,
+      description: descriptions[target] + " You can’t undo this.",
+      verb: "Delete", detail: single ? "" : ` ${count} ${target === "history" ? "entries" : pluralNames[target]}`,
+    };
+  }
+
+  function confirmDelete(keys: string[], trigger: HTMLElement) {
+    returnFocus = trigger;
     deletion = { section, keys, unassigned };
     showDelete = true;
   }
 
   function deleteEntries() {
-    if (!deletion) return;
+    if (!showDelete || !deletion) return;
     const { section: targetSection, keys } = deletion;
     if (section === targetSection) {
       notice = "";
       for (const key of keys) selected.delete(key);
-      focusEntries = true;
+      // Keep keyboard users near the deleted row. Resolve the target before a host
+      // response can remove it, and fall back to search if the page is now empty.
+      const surviving = [...entries.querySelectorAll<HTMLElement>(".entry")]
+        .filter(row => !keys.includes(row.dataset.key!));
+      const index = rows.findIndex(item => keys.includes(keyFor(item)));
+      const next = surviving[Math.min(index, surviving.length - 1)];
+      returnFocus = next?.querySelector<HTMLElement>("[data-control=select]") ?? filter;
     }
     showDelete = false;
     post({ cmd: "deleteEntries", section: targetSection, unassigned: deletion.unassigned || undefined, keys: targetSection === "downloads" ? keys.map(Number) : keys });
   }
 
   function closeFocus(event: Event) {
-    if (!focusEntries) return;
-    focusEntries = false;
     event.preventDefault();
-    (rows.length ? entries : filter).focus({ preventScroll: true });
+    const target = returnFocus?.isConnected && !returnFocus.matches(":disabled") ? returnFocus : filter;
+    target.focus({ preventScroll: true });
+    returnFocus = undefined;
   }
 
   function detail(item: Record) {
@@ -186,7 +225,8 @@
           {#snippet child({ props: listProps })}
             <nav {...listProps} class="section-tabs">
               {#each Object.entries(sections) as [value, label] (value)}
-                <Tabs.Trigger {value} data-section={value}>{label}</Tabs.Trigger>
+                {@const SectionIcon = sectionIcons[value as Section]}
+                <Tabs.Trigger {value} data-section={value}><SectionIcon aria-hidden="true" />{label}</Tabs.Trigger>
               {/each}
             </nav>
           {/snippet}
@@ -219,12 +259,17 @@
               </Checkbox.Root>
               Select page
             </label>
-            <button id="delete-selected" type="button" disabled={!selected.size} onclick={() => confirmDelete([...selected])}>
-              {selected.size ? `Delete selected (${selected.size})` : "Delete selected"}
+            <button id="delete-selected" type="button" disabled={!selected.size}
+              onclick={(event) => confirmDelete([...selected], event.currentTarget)}>
+              {section === "downloads" ? "Remove" : "Delete"} selected{selected.size ? ` (${selected.size})` : ""}
             </button>
           </div>
           <p id="notice" role="status" hidden={!notice}>{notice}</p>
+          {#if !loaded && !notice}
+            <div class="record-loading" role="status" aria-label={`Loading ${sections[section]}`}></div>
+          {/if}
           <p id="empty" role="status" hidden={!loaded || !!rows.length}>
+            <EmptyIcon aria-hidden="true" />
             {query.trim() ? "No matching results." : unassigned ? "No unassigned passwords." : emptyCopy[section]}
           </p>
           <!-- svelte-ignore a11y_no_noninteractive_tabindex (The scrollable record list accepts Page Down and End.) -->
@@ -235,12 +280,12 @@
               {@const title = download ? item.name || "Download" : item.title || item.url || ""}
               {@const location = item.path || item.url}
               {@const summary = detail(item)}
-              <li class="entry" data-key={key}>
+              <li class="entry" data-key={key} class:selected={selected.has(key)}>
                 <Checkbox.Root class="record-checkbox" data-control="select" aria-label={"Select " + title}
                   checked={selected.has(key)} onCheckedChange={(checked) => checked ? selected.add(key) : selected.delete(key)}>
                   {#if selected.has(key)}<Check size={12} />{/if}
                 </Checkbox.Root>
-                <div>
+                <div class="entry-details">
                   {#if download || section === "passwords"}
                     <span class="entry-title">{title}</span>
                     {#if section === "passwords"}<div class="entry-location username">{item.username || "No username"}</div>{/if}
@@ -264,7 +309,12 @@
                     <button type="button" data-control="reveal" aria-label={"Show in folder " + title}
                       onclick={() => { notice = ""; post({ cmd: "revealDownload", id: item.id }); }}>Show in folder</button>
                   {/if}
-                  <button type="button" data-control="delete" aria-label={"Delete " + title} onclick={() => confirmDelete([key])}>Delete</button>
+                  <button type="button" data-control="delete"
+                    title={download ? "Remove from list" : "Delete"}
+                    aria-label={download ? `Remove ${title} from list` : "Delete " + title}
+                    onclick={(event) => confirmDelete([key], event.currentTarget)}>
+                    {#if download}<ListMinus aria-hidden="true" />{:else}<Trash aria-hidden="true" />{/if}
+                  </button>
                 </div>
               </li>
             {/each}
@@ -281,11 +331,15 @@
 </Tabs.Root>
 
 {#if deletion}
+  {@const prompt = confirmation(deletion.section, deletion.keys.length)}
   <Modal id="delete-dialog" bind:open={showDelete} onCloseAutoFocus={closeFocus}
-    title={deletion.keys.length === 1 ? `Delete this ${recordNames[deletion.section]}?` : `Delete ${deletion.keys.length} ${pluralNames[deletion.section]}?`}>
+    icon={deletion.section === "downloads" ? "remove" : "delete"}
+    title={prompt.title} description={prompt.description}>
     <div class="actions">
-      <button type="button" onclick={() => { showDelete = false; }}>Cancel</button>
-      <button type="button" class="primary" onclick={deleteEntries}>Delete</button>
+      <button type="button" data-dialog-focus onclick={() => { showDelete = false; }}>Cancel</button>
+      <button type="button" class="primary" aria-label={prompt.verb + prompt.detail} onclick={deleteEntries}>
+        {prompt.verb}<span class="action-detail">{prompt.detail}</span>
+      </button>
     </div>
   </Modal>
 {/if}

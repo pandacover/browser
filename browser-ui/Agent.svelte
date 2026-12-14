@@ -1,4 +1,5 @@
 <script>
+  import ControlHint from "./ControlHint.svelte";
   import { flushSync, onMount } from "svelte";
   import initialize from "./agent-controller.js";
 
@@ -119,3 +120,5 @@
 </AgentPanel>
 
 <AgentDock bind:this={dock} {icons} {mac} />
+
+<ControlHint />

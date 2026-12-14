@@ -1,8 +1,31 @@
 <script>
   import { DropdownMenu, ToggleGroup } from "bits-ui";
+  import { onMount } from "svelte";
 
   let { items, variant, select, dismiss, checkIcon, deleteIcon } = $props();
   const noFocus = (event) => event.preventDefault();
+
+  // Sidebar menus are mounted independently from their trigger. Keep keyboard
+  // focus anchored to the original control, including when a submenu replaces it.
+  onMount(() => {
+    if (variant !== "sidebar") return;
+    const menu = document.getElementById("menu");
+    const trigger = document.activeElement;
+    if (trigger?.matches(":focus-visible") && !menu.querySelector(".menu-input")) {
+      menu.querySelector(".menu-item:enabled, .swatch")?.focus({ preventScroll: true });
+    }
+    function escape(event) {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      const owner = document.querySelector("#sidebar [aria-haspopup=menu][aria-expanded=true]");
+      const target = owner?.closest(".tab") || owner || trigger;
+      dismiss();
+      if (target?.isConnected && !menu.contains(target)) target.focus({ preventScroll: true });
+    }
+    window.addEventListener("keydown", escape, true);
+    return () => window.removeEventListener("keydown", escape, true);
+  });
 
   function onSelect(event, item) {
     event.preventDefault();

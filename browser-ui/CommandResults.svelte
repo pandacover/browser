@@ -2,6 +2,7 @@
   import { Command } from "bits-ui";
   import { flushSync } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
+  import SearchX from "@lucide/svelte/icons/search-x";
 
   let { choose, tabIcon, chip, mac } = $props();
   let items = $state.raw([]);
@@ -65,7 +66,9 @@
                 {/snippet}
               </Command.Item>
             {:else}
-              {#if empty}<li class="empty" role="presentation">{empty}</li>{/if}
+              {#if empty}
+                <li class="empty" role="presentation"><SearchX aria-hidden="true" /><span role="status">{empty}</span></li>
+              {/if}
             {/each}
           </ul>
         {/snippet}

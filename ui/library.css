@@ -6,8 +6,18 @@ html, body { height: 100%; overflow: hidden; }
   overflow-y: auto;
   padding-bottom: clamp(12px, 3vh, 24px);
 }
-.library-page .section-nav { align-self: start; }
+.library-page .section-nav { align-self: start; top: 0; }
+.library-page .section-tabs button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.library-page .section-tabs svg { width: 15px; height: 15px; stroke-width: 1.8; }
+@media (max-width: 740px) {
+  .library-page .section-tabs svg { display: none; }
+}
 .library-page .section-content {
+  container-type: inline-size;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -41,45 +51,112 @@ html, body { height: 100%; overflow: hidden; }
   background: var(--field);
   color: var(--text);
   border: 1px solid var(--line);
-  border-radius: var(--r-s);
+  border-radius: var(--r);
   padding: 6px 10px 6px 36px;
+  transition: background-color var(--motion-fast), border-color var(--motion-fast), box-shadow var(--motion-fast);
 }
-#filter:focus-visible { border-color: var(--accent); }
+#filter::placeholder { color: var(--muted); }
+#filter:hover { background: var(--field-hover); }
+#filter:focus { border-color: var(--accent); background: var(--raised); box-shadow: var(--focus-ring); }
+.search:focus-within { color: var(--accent); }
 #selection { justify-content: space-between; margin-top: clamp(6px, 2vh, 14px); }
 #selection[hidden] { display: none; }
-#selection label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+#selection label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding-left: var(--space-2);
+  color: var(--text-soft);
+  cursor: pointer;
+  font-size: var(--t-s);
+  font-weight: 540;
+}
+#delete-selected { min-height: var(--control-compact); padding-block: 5px; border-color: transparent; }
+#delete-selected:disabled { visibility: hidden; }
+#delete-selected:enabled { background: var(--danger-soft); color: var(--danger); }
+#delete-selected:hover:enabled { background: var(--danger-fill); color: var(--on-danger); }
 button.record-checkbox {
   display: grid;
   place-items: center;
-  width: 16px;
-  min-height: 16px;
-  height: 16px;
-  margin: 0;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
   padding: 0;
-  border: 1px solid var(--muted);
-  border-radius: 3px;
-  background: var(--field);
+  border: 0;
+  border-radius: var(--r-s);
+  background: transparent;
   color: var(--on-ink);
 }
-button.record-checkbox[aria-checked=true],
-button.record-checkbox[aria-checked=mixed] { background: var(--ink); color: var(--on-ink); }
-button.record-checkbox:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button.record-checkbox::before, button.record-checkbox svg { grid-area: 1 / 1; }
+button.record-checkbox::before {
+  content: "";
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--muted);
+  border-radius: 5px;
+  background: var(--raised);
+  transition: background-color var(--motion-fast), border-color var(--motion-fast);
+}
+button.record-checkbox[aria-checked=true]::before,
+button.record-checkbox[aria-checked=mixed]::before { background: var(--ink); border-color: var(--ink); }
+button.record-checkbox svg { width: 12px; height: 12px; stroke-width: 3; z-index: 1; animation: check-in var(--motion-fast) var(--ease); }
+@keyframes check-in { from { transform: scale(.65); opacity: .4; } }
+@media (forced-colors: active) {
+  button.record-checkbox::before { border-color: ButtonText; }
+  button.record-checkbox svg { color: Highlight; }
+}
 #entries {
   min-height: min(48px, 25vh);
   overflow-y: auto;
   overscroll-behavior-y: contain;
   list-style: none;
-  padding: 0;
+  padding: 2px 0;
+  scrollbar-width: thin;
   margin: clamp(6px, 2vh, 14px) 0 0;
 }
 .entry {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 10px 16px;
-  padding: 12px 0;
-  border-bottom: 1px solid var(--line);
+  gap: 8px 12px;
+  position: relative;
+  padding: 12px 8px;
+  border-radius: var(--r-l);
+  transition: background-color var(--motion-fast);
 }
+.entry + .entry { margin-top: 2px; }
+.entry + .entry::before {
+  content: "";
+  position: absolute;
+  inset: -1px 8px auto 44px;
+  height: 1px;
+  background: color-mix(in srgb, var(--line) 66%, transparent);
+}
+.entry:is(:hover, :focus-within) { background: var(--hover); }
+.entry.selected { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.entry.selected:hover { background: color-mix(in srgb, var(--accent) 13%, transparent); }
+.entry:is(.selected, :hover, :focus-within) :is(.entry-location, .entry-status) {
+  color: color-mix(in srgb, var(--muted) 72%, var(--text));
+}
+.entry:is(.selected, :hover, :focus-within)::before,
+.entry:is(.selected, :hover, :focus-within) + .entry::before { background: transparent; }
+.entry-details { min-width: 0; }
+.entry-details > * + * { margin-top: 2px; }
+.entry .actions { justify-content: end; gap: 4px; }
+.entry .actions button { min-height: var(--control-compact); padding: 5px 9px; }
+.entry .actions [data-control=delete] {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  width: var(--control-compact);
+  border-color: transparent;
+  color: var(--muted);
+  background: transparent;
+}
+.entry .actions [data-control=delete]:is(:hover, :focus-visible) { color: var(--danger); background: var(--danger-soft); }
+.entry .actions [data-control=delete] svg { stroke-width: 1.75; }
 .entry-title {
   display: block;
   max-width: 100%;
@@ -98,7 +175,30 @@ button.entry-title:hover:enabled { background: transparent; text-decoration: und
 .entry-location { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .entry-status, #notice { overflow-wrap: anywhere; }
 .entry-location, .entry-status, #range { color: var(--muted); font-size: var(--t-xs); }
-#notice, #empty { margin-top: 16px; }
+#notice {
+  margin-top: var(--space-4);
+  border-radius: var(--r);
+  padding: var(--space-3);
+  background: var(--field);
+  color: var(--text-soft);
+}
+#empty {
+  max-width: 32ch;
+  margin: clamp(12px, 12vh, 112px) auto 0;
+  text-align: center;
+  text-wrap: balance;
+}
+#empty svg { display: block; margin: 0 auto var(--space-3); width: 28px; height: 28px; }
+.record-loading {
+  margin: var(--space-6) var(--space-2);
+  border-radius: var(--r);
+  height: 12px;
+  width: 65%;
+  background: var(--field);
+  box-shadow: 0 20px 0 var(--field);
+  animation: loading-appear var(--motion-popup) 200ms both;
+}
+@keyframes loading-appear { from { opacity: 0; } }
 #pages { justify-content: end; margin-top: clamp(6px, 2vh, 14px); }
 #pages[hidden] { display: none; }
 #range { margin-right: auto; }
@@ -109,8 +209,21 @@ button.entry-title:hover:enabled { background: transparent; text-decoration: und
 .entry-location.username { white-space: normal; overflow-wrap: anywhere; }
 
 @media (max-width: 540px) {
+  .entry { column-gap: var(--space-2); }
+}
+@container (max-width: 510px) {
+  .entry:has(.actions button + button) { grid-template-columns: auto minmax(0, 1fr); }
+  .entry:has(.actions button + button) .actions { grid-column: 2; justify-content: start; }
+  #selection label { padding-left: 0; gap: var(--space-2); }
+  .entry { padding-inline: 0 4px; }
+  .entry .record-checkbox:focus-visible { outline-offset: -1px; }
+}
+@container (max-width: 280px) {
   .entry { grid-template-columns: auto minmax(0, 1fr); }
-  .entry > .actions { grid-column: 2; }
+  .entry > .actions { grid-column: 2; justify-content: start; }
+  #selection label { gap: 3px; }
+  #delete-selected { max-width: 50%; overflow-wrap: anywhere; }
+  #delete-selected:disabled { display: none; }
 }
 
 @media (max-width: 420px) {
@@ -131,7 +244,7 @@ button.entry-title:hover:enabled { background: transparent; text-decoration: und
     line-height: 1.2;
   }
   #selection label, #notice { font-size: var(--t-xs); }
-  #notice { margin-top: 6px; }
+  #notice { margin-top: 6px; padding: 4px; }
   .entry { padding-block: 7px; row-gap: 4px; }
   #filter { min-height: 30px; padding-block: 4px; }
 }
@@ -140,6 +253,7 @@ button.entry-title:hover:enabled { background: transparent; text-decoration: und
   .library-page { gap: 6px; }
   .library-page nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .library-page nav button { padding-inline: 4px; overflow-wrap: anywhere; }
+  #pages { flex-wrap: wrap; }
   #downloads-folder span { display: none; }
 }
 

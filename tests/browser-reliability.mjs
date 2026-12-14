@@ -1,5 +1,7 @@
 // Native browser regression tests. Run with the path to a freshly built browser executable:
-// node tests/browser-reliability.mjs <browser executable> [launches empty damaged spaces arc popups engine]
+// node tests/browser-reliability.mjs <browser executable> [launches empty damaged appearance spaces arc popups engine]
+// Windows timings are opt-in. Select appearance-startup for alternating fresh profiles,
+// or set BROWSER_APPEARANCE_STRESS=full with appearance for continuous resizing and editing.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, rmdir, writeFile } from "node:fs/promises";
@@ -12,8 +14,9 @@ import { Cdp, targets } from "./cdp.mjs";
 const executable = process.argv[2] && resolve(process.argv[2]);
 if (!executable) throw new Error("Pass the path to the browser executable.");
 const checks = new Map([["launches", checkLaunches], ["empty", checkEmptySession], ["damaged", checkDamagedProfile]]);
-if (process.platform === "win32") checks.set("spaces", checkSpaces).set("arc", checkArcImport).set("popups", checkPopups).set("engine", checkBrowserProcessRecovery);
+if (process.platform === "win32") checks.set("appearance", checkAppearance).set("spaces", checkSpaces).set("arc", checkArcImport).set("popups", checkPopups).set("engine", checkBrowserProcessRecovery);
 const selected = process.argv.length > 3 ? process.argv.slice(3) : [...checks.keys()];
+if (process.platform === "win32") checks.set("appearance-startup", measureStartup);
 const unknown = selected.find((name) => !checks.has(name));
 if (unknown) throw new Error(`Unknown test "${unknown}". Available tests: ${[...checks.keys()].join(", ")}.`);
 const temporary = await realpath(tmpdir());
@@ -190,6 +193,199 @@ async function checkDamagedProfile(base) {
     await waitFor("a preserved copy of the damaged library", () => preserved(profile, "library.json", library));
     console.log("ok   damaged session and library files are preserved for recovery");
   } finally {
+    await stop(browser);
+  }
+}
+
+// Alternate fresh profiles so the first run doesn't consistently favor one variant.
+// CDP timing is a local diagnostic. Avoid a machine-dependent pass/fail threshold.
+async function measureStartup() {
+  const samples = [[], []];
+  for (let i = 0; i < 10; i++) for (let j = 0; j < 2; j++) {
+    const themed = (i + j) % 2;
+    const seed = seedSession([]);
+    if (themed) seed.spaces[0].appearance = {
+      points:[{color:"#b9c3f1",x:.3,y:.4},{color:"#b9dfce",x:.7,y:.6}],
+      intensity:40, wallpaper:"reverie", material:"glass", opacity:{sidebar:44,toolbar:48,tabs:8,agent:56}
+    };
+    const profile = await profileWith("boot-" + i + "-" + j, seed);
+    const port = await availablePort();
+    const start = performance.now();
+    const browser = launch(profile, [], port);
+    let client;
+    try {
+      const target = await waitFor("initial tab", async () => (await targets(port)).find(t => t.url === "https://browser.ui/newtab.html"));
+      client = await Cdp.connect(target.webSocketDebuggerUrl);
+      const ready = await waitFor("first usable New Tab frame", () => client.eval(`(async () => {
+        if (!location.href.endsWith("/newtab.html") || !document.querySelector("#ask-box")) return false;
+        await document.fonts.ready;
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        return true;
+      })()`));
+      assert.ok(ready);
+      const ms = Math.round(performance.now()-start);
+      samples[themed].push(ms);
+      if (themed) await waitFor("full wallpaper", () => client.eval('!!document.querySelector("#window-scene img")?.complete'));
+      console.log("    ", themed ? "wallpaper" : "plain", ms, "ms to controls",
+        themed ? Math.round(performance.now()-start) + " ms to image" : "");
+    } finally {
+      client?.close();
+      await stop(browser);
+    }
+  }
+  for (const [index, times] of samples.entries()) {
+    times.sort((a,b) => a-b);
+    console.log("     median startup", index ? "wallpaper" : "plain", (times[4]+times[5])/2, "ms");
+  }
+}
+
+// Opt-in local performance check. The clock includes the next animation frame
+// of the sidebar after a real editor event has made a round trip via the host.
+async function measureAppearance(editor, sidebar) {
+  await editor.eval('document.querySelectorAll(".ae-sections button")[0].click()');
+  await sidebar.eval(`window.__painted = {};
+    const original = window.__setScenery;
+    window.__setScenery = function(...args) {
+      original(...args);
+      const value = args[2].appearance?.intensity;
+      requestAnimationFrame(() => window.__painted[value] = performance.timeOrigin + performance.now());
+    };`);
+  const samples = [];
+  for (let i = 1; i <= 50; i++) {
+    const start = await editor.eval(`(() => {
+      const slider = document.querySelector('#appearance-editor input[type="range"]');
+      const t = performance.timeOrigin + performance.now();
+      slider.value = ${i};
+      slider.dispatchEvent(new Event('input', {bubbles:true}));
+      return t;
+    })()`);
+    const end = await waitFor("preview " + i, () => sidebar.eval(`window.__painted[${i}]`));
+    samples.push(end - start);
+  }
+  samples.sort((a,b) => a-b);
+  console.log("     preview → sidebar median " + samples[24].toFixed(1) + " ms, p95 " + samples[47].toFixed(1) + " ms");
+  if (process.env.BROWSER_APPEARANCE_STRESS === "full") {
+    // Exercise the same messages sent during a sidebar drag. Keep both
+    // animation loops in the WebViews so CDP latency doesn't pace the test.
+    const exercise = `new Promise(resolve => {
+      const slider = document.querySelector('#appearance-editor input[type=range]');
+      let start, previous;
+      const intervals = [];
+      function frame(t) {
+        start ??= t;
+        if (previous !== undefined) intervals.push(t - previous);
+        previous = t;
+        const fraction = (1 + Math.sin((t - start) / 500)) / 2;
+        if (slider) {
+          slider.value = Math.round(100 * fraction);
+          slider.dispatchEvent(new Event('input', {bubbles:true}));
+        } else {
+          chrome.webview.postMessage(JSON.stringify({cmd:"sidebarWidth", width:Math.round(220 + 100 * fraction)}));
+        }
+        if (t - start < 30000) return requestAnimationFrame(frame);
+        intervals.sort((a,b) => a-b);
+        resolve({frames:intervals.length, p95:intervals[Math.floor(intervals.length * .95)]});
+      }
+      requestAnimationFrame(frame);
+    })`;
+    const results = await Promise.all([editor.eval(exercise), sidebar.eval(exercise)]);
+    for (const [i, sample] of results.entries()) {
+      console.log("    ", i ? "sidebar" : "editor", sample.frames, "frames over 30 seconds, p95", sample.p95.toFixed(1), "ms");
+    }
+  }
+  await editor.eval('document.querySelectorAll(".ae-sections button")[1].click()');
+}
+
+async function checkAppearance() {
+  const port = await availablePort();
+  const profile = await profileWith("appearance", seedSession([]));
+  const connect = async (name) => {
+    const url = "https://browser.ui/" + name + ".html";
+    const target = await waitFor(name, async () => (await targets(port)).find(t => t.url === url));
+    const page = await Cdp.connect(target.webSocketDebuggerUrl);
+    clients.push(page);
+    await waitFor("loaded " + name, () => page.eval('document.readyState === "complete"'));
+    return page;
+  };
+  const clients = [];
+  let browser = launch(profile, [], port);
+  try {
+    const ui = await connect("chrome");
+    const popup = await connect("command");
+    const tab = await connect("newtab");
+    const open = async () => {
+      await ui.eval('chrome.webview.postMessage(JSON.stringify({cmd:"openAppearance"}))');
+      await waitFor("editor", () => popup.eval('!!document.querySelector("#appearance-editor") && document.hasFocus()'));
+    };
+    const click = name => popup.eval(`Array.from(document.querySelectorAll("#appearance-editor button")).find(el => el.textContent.trim() === ${JSON.stringify(name)}).click()`);
+    const scene = async (page, id) => waitFor("wallpaper " + id, () => page.eval(`document.querySelector("#window-scene img")?.src.endsWith("/${id}" + (location.pathname.endsWith("/chrome.html") ? "-thumb" : "") + ".webp")`));
+    await open();
+    await click("Background");
+    await click("Reverie");
+    await scene(ui, "reverie");
+    await scene(tab, "reverie");
+    if (process.env.BROWSER_APPEARANCE_STRESS) await measureAppearance(popup, ui);
+    await click("Cancel");
+    await waitFor("preview discarded", () => ui.eval('!document.querySelector("#window-scene")'));
+    assert.ok(!(await readSession(profile)).spaces[0].appearance);
+    await open();
+    await click("Background");
+    await click("Solitude");
+    await scene(tab, "solitude");
+    await click("Apply");
+    const saved = await waitFor("persisted scene", async () => {
+      const session = await readSession(profile);
+      return session.spaces[0].appearance?.wallpaper === "solitude" && session;
+    });
+    assert.ok(!saved.spaces[1].appearance);
+    for (const client of clients.splice(0)) client.close();
+    await stop(browser);
+    browser = launch(profile, [], port);
+    const restored = await connect("chrome");
+    await scene(restored, "solitude");
+    const newTab = await connect("newtab");
+    await scene(newTab, "solitude");
+    console.log("ok   appearance previews on both surfaces, cancels, applies and survives restart");
+
+    // Supply a small local photo through the same input as the system picker.
+    const editor = await connect("command");
+    await restored.eval('chrome.webview.postMessage(JSON.stringify({cmd:"openAppearance"}))');
+    await waitFor("restored editor", () => editor.eval('!!document.querySelector("#appearance-editor") && document.hasFocus()'));
+    await editor.eval('document.querySelectorAll(".ae-sections button")[1].click()');
+    const {root} = await editor.send("DOM.getDocument");
+    const {nodeId} = await editor.send("DOM.querySelector", { nodeId: root.nodeId, selector: "input[type=file]" });
+    await editor.send("DOM.setFileInputFiles", { nodeId, files: [resolve("ui/wallpapers/eden-thumb.webp")] });
+    await waitFor("local image preview", () => newTab.eval('document.querySelector("#window-scene img:last-child")?.src.startsWith("data:image/jpeg;")'));
+    await editor.eval('document.querySelector(".ae-apply").click()');
+    const photo = await waitFor("local image ID", async () => {
+      const id = (await readSession(profile)).spaces[0].appearance?.wallpaper;
+      return id?.length === 36 && id;
+    });
+    assert.equal((await readFile(join(profile, "wallpapers", photo)))[0], 255);
+    assert.ok(!(await readFile(sessionPath(profile), "utf8")).includes("data:image/"));
+    console.log("ok   local image is normalized, previewed and stored outside session JSON");
+
+    // Read runtime IDs from the next sidebar state instead of assuming persisted indexes.
+    await restored.eval(`window.__spaceIds = null;
+      chrome.webview.addEventListener("message", e => {
+        if (e.data.type === "state") window.__spaceIds = e.data.spaces.map(s => s.id);
+      });
+      chrome.webview.postMessage(JSON.stringify({cmd:"ready"}))`);
+    const ids = await waitFor("Space IDs", () => restored.eval("window.__spaceIds"));
+    const switches = process.env.BROWSER_APPEARANCE_STRESS ? 50 : 2;
+    for (let i = 0; i < switches; i++) {
+      const destination = (i + 1) % 2;
+      await restored.eval(`chrome.webview.postMessage(JSON.stringify({cmd:"switchSpace",space:${ids[destination]}}))`);
+      await waitFor("Space change", () => restored.eval(destination
+        ? 'document.querySelector("#space-name").textContent === "Reading" && !document.querySelector("#window-scene")'
+        : 'document.querySelector("#space-name").textContent === "Research" && document.querySelector("#window-scene img")?.src.startsWith("data:image/jpeg;")'));
+    }
+    console.log("ok   wallpaper isolation across " + switches + " Space switches");
+  } catch (error) {
+    if (browser.diagnostics) console.error(browser.diagnostics);
+    throw error;
+  } finally {
+    for (const client of clients) client.close();
     await stop(browser);
   }
 }

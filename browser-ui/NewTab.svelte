@@ -1,4 +1,5 @@
 <script>
+  import ControlHint from "./ControlHint.svelte";
   import { attachComposer } from "./composer-view.js";
   import { RadioGroup } from "bits-ui";
   import Globe from "@lucide/svelte/icons/globe";
@@ -121,3 +122,5 @@
     {/each}
   </div>
 </main>
+
+<ControlHint />

@@ -8,8 +8,10 @@
 // Needs playwright-core and its headless shell (`npx playwright install chromium-headless-shell`).
 // Set PLAYWRIGHT_CORE to the module folder and CHROME_PATH to the executable if they aren't found.
 
+import { checkAppearance, checkScenery } from "./appearance.mjs";
 import { createRequire } from "node:module";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { checkPolish } from "./polish.mjs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
@@ -49,6 +51,7 @@ const bundles = [...surfaces.map((surface) => surface + ".bundle.js"), "settings
 if (!bundles.every((file) => existsSync(new URL(file, UI)))) {
   throw new Error("Build the browser UI first with npm --prefix browser-ui run build");
 }
+if (process.env.BROWSER_UI_CAPTURES) mkdirSync(process.env.BROWSER_UI_CAPTURES, { recursive: true });
 let passed = 0, failed = 0;
 const check = async (name, fn) => {
   try { await fn(); passed++; console.log("ok  ", name); }
@@ -123,6 +126,8 @@ const SHOWN = `window.__shown = (el) => {
 const addShown = (page) => page.addScriptTag({ content: SHOWN });
 // Rows that just appeared fade or open in; wait for that before judging what's visible.
 const settled = (page) => page.waitForFunction(() => !document.querySelector(".entering, .grow-in"));
+
+await checkAppearance({ newPage, deliver, lastSent, sent, eq, check });
 
 // ------------------------------------------------------------------ command bar
 const bar = await newPage("command.html", 680, 640);
@@ -1046,7 +1051,7 @@ await check("the space menu opens on a left click with space actions and Setting
   await ui.click("#space-selector");
   const items = await ui.evaluate(() => [...document.querySelectorAll("#menu .menu-item")].map((b) =>
     [b.querySelector(".menu-label").textContent, b.querySelector(".menu-hint")?.textContent || "", b.getAttribute("aria-checked")]));
-  eq(items, [["Home", "Alt 1", "true"], ["Work", "Alt 2", "false"], ["Rename space", "", null], ["New space", "", null], ["Settings…", "Ctrl ,", null]]);
+  eq(items, [["Home", "Alt 1", "true"], ["Work", "Alt 2", "false"], ["Customize appearance…", "", null], ["Rename space", "", null], ["New space", "", null], ["Settings…", "Ctrl ,", null]]);
   eq(await ui.evaluate(() => document.querySelectorAll("#menu .swatch").length), 8);
   eq(await ui.evaluate(() => document.querySelector("#space-selector").getAttribute("aria-expanded")), "true");
   const sel = await rect(ui, "#space-selector");
@@ -1054,6 +1059,9 @@ await check("the space menu opens on a left click with space actions and Setting
   if (menu.left < 0 || menu.right > 256 || menu.top < sel.bottom) throw new Error("menu misplaced: " + JSON.stringify(menu));
   await clickMenu("Work");
   eq((await lastSent(ui, "switchSpace")).space, 2);
+  await ui.click("#space-selector");
+  await clickMenu("Customize appearance…");
+  eq(await lastSent(ui, "openAppearance"), { cmd: "openAppearance" });
   // A colour for the current space.
   await ui.click("#space-selector");
   await ui.click("#menu .swatch:nth-child(3)");
@@ -1644,6 +1652,7 @@ await check("Library opens from the sidebar and shows current downloads, bookmar
   eq((await list()).unassigned, undefined);
   await show([login]);
   await library.click('[data-control="delete"]');
+  eq(await library.locator("#delete-dialog .dialog-description").innerText(), "This will remove the saved login from “Work”. You can’t undo this.");
   await library.click('#delete-dialog button.primary');
   await library.waitForFunction(() => __sent.some(m => m.cmd === "deleteEntries" && m.section === "passwords"));
   eq(await lastSent(library, "deleteEntries"), { cmd: "deleteEntries", section: "passwords", keys: [login.key] });
@@ -1741,8 +1750,8 @@ await check("Library deletes individual and selected records after confirmation"
   };
   const dialog = library.getByRole("dialog");
   const selectPage = library.getByRole("checkbox", { name: "Select page" });
-  const confirm = async (expected) => {
-    await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+  const confirm = async (expected, name = "Delete") => {
+    await dialog.getByRole("button", { name, exact: true }).click();
     await library.waitForFunction((command) => window.__sent.some((msg) => JSON.stringify(msg) === JSON.stringify(command)), expected);
     eq(await lastSent(library, "deleteEntries"), expected);
   };
@@ -1759,6 +1768,7 @@ await check("Library deletes individual and selected records after confirmation"
   await confirm({ cmd: "deleteEntries", section: "bookmarks", keys: ["first"] });
   await refresh("bookmarks", [two]);
   eq(await library.getByRole("button", { name: "Delete First" }).count(), 0);
+  await library.waitForFunction(() => document.activeElement.getAttribute("aria-label") === "Select Second");
 
   await library.getByRole("tab", { name: "History", exact: true }).click();
   await show([one, two], { total: 3, pageSize: 2 });
@@ -1775,18 +1785,76 @@ await check("Library deletes individual and selected records after confirmation"
   await selectPage.click();
   await library.getByRole("button", { name: "Delete selected (2)" }).click();
   eq(await dialog.getByRole("heading").textContent(), "Delete 2 history entries?");
-  await confirm({ cmd: "deleteEntries", section: "history", keys: ["first", "second"] });
+  await confirm({ cmd: "deleteEntries", section: "history", keys: ["first", "second"] }, "Delete 2 entries");
 
   await library.getByRole("tab", { name: "Downloads", exact: true }).click();
   await show([{ id: 17, name: "Movie", state: "in_progress" }, { id: 18, name: "Report", state: "completed" }]);
   await selectPage.click();
-  await library.getByRole("button", { name: "Delete selected (2)" }).click();
-  eq(await dialog.getByRole("heading").textContent(), "Delete 2 download records?");
-  await confirm({ cmd: "deleteEntries", section: "downloads", keys: [17, 18] });
+  await library.getByRole("button", { name: "Remove selected (2)" }).click();
+  eq(await dialog.getByRole("heading").textContent(), "Remove 2 downloads from the list?");
+  eq(await dialog.locator(".dialog-description").innerText(), "Files stay on disk and active downloads will continue.");
+  await confirm({ cmd: "deleteEntries", section: "downloads", keys: [17, 18] }, "Remove from list");
   await refresh("downloads", []);
   eq(await selectPage.isVisible(), false);
   eq(await library.getByText("New downloads will appear here.").isVisible(), true);
   await library.close();
+});
+
+await check("History confirmation groups its actions, keeps safe focus and fits small panes", async () => {
+  const rows = Array.from({ length: 50 }, (_, i) => ({
+    key: `doc-${i}`, title: `Design notes · Revision ${i + 1}`, url: `https://example.test/notes/${i}`, at: 1797102000 - i * 60,
+  }));
+  const axe = readFileSync(new URL("../browser-ui/node_modules/axe-core/axe.min.js", import.meta.url), "utf8");
+  for (const colorScheme of ["light", "dark"]) {
+    const page = await newPage("library.html", 960, 640, { colorScheme, reducedMotion: "reduce" });
+    try {
+      await page.getByRole("tab", { name: "History" }).click();
+      await deliver(page, { type: "libraryPage", request: (await lastSent(page, "list")).request, total: 50, offset: 0, pageSize: 50, rows });
+      const capture = async name => {
+        if (process.env.BROWSER_UI_CAPTURES) {
+          const file = `${WEBKIT ? "webkit" : "chromium"}-${colorScheme}-${name}.png`;
+          await page.screenshot({ path: join(process.env.BROWSER_UI_CAPTURES, file), animations: "disabled" });
+        }
+      };
+      await capture("history");
+      await page.locator("#select-page").click();
+      const trigger = page.locator("#delete-selected");
+      const dialog = page.getByRole("dialog", { name: "Delete 50 history entries?" });
+      await trigger.press("Enter");
+      await dialog.waitFor();
+      await page.waitForFunction(() => document.activeElement.hasAttribute("data-dialog-focus"));
+      eq(await dialog.evaluate(el => document.getElementById(el.getAttribute("aria-describedby"))?.innerText),
+        "This will remove the selected entries from your browsing history. You can’t undo this.");
+      await capture("history-deletion");
+      eq(await dialog.evaluate(el => {
+        const description = el.querySelector(".dialog-description");
+        const heading = getComputedStyle(el.querySelector("[role=heading]"));
+        return [el.offsetWidth, parseFloat(getComputedStyle(el).paddingLeft), heading.fontSize, Number(heading.fontWeight) >= 600,
+          el.querySelector(".actions").offsetTop - description.offsetTop - description.offsetHeight,
+          el.querySelector("button.primary").offsetHeight >= 36];
+      }), [400, 24, "18px", true, 24, true]);
+      // Run axe without injecting an inline script tag into this CSP-protected page.
+      await page.evaluate(axe);
+      eq(await page.evaluate(async () => (await window.axe.run(document.querySelector("#delete-dialog"), {
+        runOnly: ["aria-dialog-name", "aria-valid-attr-value", "button-name", "color-contrast"],
+      })).violations.map(v => v.id)), []);
+      await page.keyboard.press("Enter");
+      await dialog.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.activeElement.id === "delete-selected");
+      eq(await lastSent(page, "deleteEntries"), undefined, "Enter on Cancel keeps the selection");
+      await page.setViewportSize({ width: 200, height: 245 });
+      await page.evaluate(() => document.documentElement.style.setProperty("--interface-font-scale", "1.25"));
+      await trigger.press("Enter");
+      await dialog.waitFor();
+      eq(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth && el.offsetHeight <= innerHeight && el.scrollTop === 0),
+        true, "the compact dialog opens with the full title in view");
+      await capture("history-deletion-compact");
+      await dialog.getByRole("button", { name: "Delete 50 entries" }).click();
+      eq((await sent(page)).filter(m => m.cmd === "deleteEntries"), [{ cmd: "deleteEntries", section: "history", keys: rows.map(row => row.key) }]);
+    } finally {
+      await page.close();
+    }
+  }
 });
 
 await check("Settings groups appearance, updates, import and passwords in keyboard-accessible tabs", async () => {
@@ -1821,6 +1889,8 @@ await check("Settings groups appearance, updates, import and passwords in keyboa
   eq(await settings.getByRole("tabpanel").count(), 1);
   eq(await settings.getByRole("tablist").getAttribute("aria-orientation"), "vertical");
   eq(await sidebar.getAttribute("aria-checked"), "true");
+  await settings.getByRole("button", { name: "Customize appearance…" }).click();
+  eq(await lastSent(settings, "openAppearance"), { cmd: "openAppearance" });
   await sidebar.press("Space");
   eq(await lastSent(settings, "toggleSidebar"), { cmd: "toggleSidebar" });
   eq(await sidebar.getAttribute("aria-checked"), "true", "the switch waits for the host");
@@ -5481,6 +5551,8 @@ await check("an identical snapshot preserves the compact toolbar's rendered pixe
   }
 });
 
+await checkScenery({ newPage, deliver, eq, check, baseState });
+await checkPolish({ check, eq, newPage, deliver, baseState, toolbarState, agentState, lastSent, answerItems });
 await check("no script errors", async () => eq(errors, []));
 await browser.close();
 console.log(`\n${passed} passed, ${failed} failed`);

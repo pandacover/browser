@@ -66,6 +66,7 @@ pub struct SavedTab {
 
 #[derive(Debug, Default)]
 pub struct SavedSpace {
+    pub appearance: Value,
     pub name: String,
     pub color: String,
     /// Index into `Session::tabs` of the tab that was showing in this space.
@@ -93,6 +94,7 @@ pub const INTERFACE_FONT_SCALES: [u16; 4] = [90, 100, 110, 125];
 
 #[derive(Debug, Default)]
 pub struct Session {
+    pub presets: Vec<Value>,
     pub tabs: Vec<SavedTab>,
     /// Never empty after `parse`.
     pub spaces: Vec<SavedSpace>,
@@ -179,6 +181,7 @@ pub fn parse(text: &str) -> Option<Session> {
             let collapsed_tab_groups = parse_tab_groups(&sp["collapsedTabGroups"]).into_iter()
                 .filter(|name| tab_groups.contains(name)).collect();
             SavedSpace {
+                appearance: crate::browser::appearance::parse(&sp["appearance"]),
                 name: s(&sp["name"]), color: color(&sp["color"]), active: index(&sp["active"]), profile: profile(&sp["profile"]),
                 arc_source: sp["arcSource"].as_str().map(str::to_string),
                 tab_groups, collapsed_tab_groups,
@@ -233,6 +236,7 @@ pub fn parse(text: &str) -> Option<Session> {
         (n.len() == 4).then(|| ([n[0], n[1], n[2], n[3]], v["window"]["maximized"].as_bool().unwrap_or(false)))
     });
     Some(Session {
+        presets: crate::browser::appearance::presets(&v["appearancePresets"]),
         tabs,
         space: index(&v["space"]).filter(|&i| i < space_count).unwrap_or(0),
         spaces,
@@ -258,11 +262,12 @@ pub fn serialize(s: &Session) -> Value {
         "lastUsed": t.last_used, "profile": t.profile,
     })).collect();
     let spaces: Vec<_> = s.spaces.iter().map(|sp| json!({
-        "name": sp.name, "color": sp.color, "active": sp.active, "profile": sp.profile,
+        "name": sp.name, "color": sp.color, "appearance": sp.appearance, "active": sp.active, "profile": sp.profile,
         "arcSource": sp.arc_source, "tabGroups": sp.tab_groups, "collapsedTabGroups": sp.collapsed_tab_groups,
     })).collect();
     let profiles = profiles_json(&s.profiles, s.next_profile);
     json!({
+        "appearancePresets": s.presets,
         "version": 2, "tabs": tabs, "spaces": spaces, "space": s.space, "split": s.split,
         "splitRatio": s.split_ratio,
         "profiles": profiles["profiles"], "nextProfile": s.next_profile,

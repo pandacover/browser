@@ -25,7 +25,7 @@ type SettingsCommand =
   | { cmd: "setInterfaceFont"; scale: number }
   | {
       cmd: "ready" | "toggleSidebar" | "checkUpdate" | "downloadUpdate" | "restartForUpdate"
-        | "importInstalledArc" | "chooseArcFile" | "chooseArcFolder" | "choosePasswords" | "managePasswords";
+        | "openAppearance" | "importInstalledArc" | "chooseArcFile" | "chooseArcFolder" | "choosePasswords" | "managePasswords";
     };
 
 type MessageListener = (event: MessageEvent<unknown>) => void;
@@ -86,4 +86,44 @@ export function connectSurface<Message = Record<string, unknown>>(receive: (mess
 
 export function post(command: { cmd: string; [key: string]: unknown }) {
   (window.chrome?.webview ?? window.ipc)?.postMessage(JSON.stringify(command));
+}
+
+export type Appearance = {
+  points: { color: string; x: number; y: number }[];
+  intensity: number;
+  grain: number;
+  wallpaper: string;
+  x: number;
+  y: number;
+  zoom: number;
+  dim: number;
+  blur: number;
+  material: "solid" | "frosted" | "glass";
+  opacity: { sidebar: number; toolbar: number; tabs: number; agent: number };
+};
+
+export type ThemePreset = { id: string; name: string; appearance: Appearance };
+
+export type AppearanceSession = {
+  type: "open";
+  mode: "appearance";
+  token: number;
+  space: { id: number; name: string; color: string };
+  colors: string[];
+  appearance: Appearance | null;
+  presets: ThemePreset[];
+  assets: Record<string, string>;
+};
+
+type AppearanceCommand =
+  | { cmd: "previewAppearance" | "applyAppearance"; appearance: Appearance | null }
+  | { cmd: "choosingWallpaper"; active: boolean }
+  | { cmd: "importWallpaper"; id: string; data: string }
+  | { cmd: "loadWallpaper"; id: string }
+  | ({ cmd: "savePreset" } & ThemePreset)
+  | { cmd: "deletePreset"; id: string }
+  | { cmd: "close" };
+
+export function editAppearance(token: number, command: AppearanceCommand) {
+  post({ ...command, token });
 }
