@@ -1378,6 +1378,8 @@ export default function initialize({ panel, setModels, transcript, dock, report,
       return;
     }
     if (!["Control", "Shift", "Alt", "Meta"].includes(e.key) && voiceEdit()) return;
+    // Let the open select consume Escape before dismissing its parent view or sheet.
+    if (e.key === "Escape" && $('.agent-select[aria-expanded="true"]')) return;
     const choosingTab = $("#target-picker").getAttribute("aria-expanded") === "true";
     if ((e.key === "Escape" && !$("#menu").hidden) || (e.key === "Tab" && choosingTab)) {
       if (e.key === "Escape") e.preventDefault();
@@ -1396,16 +1398,18 @@ export default function initialize({ panel, setModels, transcript, dock, report,
       closeRoutineForm();
       return;
     }
-    if (rform && e.target.closest?.("#rsheet")) return;
+    if (rform || sheet) return;
     if (e.key === "Escape" && foldersView) {
       e.preventDefault();
       showFolders(false);
       return;
     }
-    if (sheet && e.target.closest?.("#sheet")) return;
-    const ask = state && state.ask;
-    const typing = e.target.closest?.("textarea, input, select, #target-picker, .tab-choice-menu");
-    if (ask && e.key === "Enter" && !typing && ask.buttons && ask.buttons.length && !ask.verifying) {
+    // An open settings view can hide a pending question without resolving it.
+    const ask = mode === "panel" && $("#transcript").hidden ? null : state?.ask;
+    // Only use the default answer when nothing is focused. A focused control (including
+    // “Not now”) must handle Enter itself, just as it handles a click.
+    if (ask && e.key === "Enter" && e.target === document.body && !e.defaultPrevented
+        && !e.isComposing && !e.repeat && ask.buttons?.length && !ask.verifying) {
       e.preventDefault();
       send("approve", { id: ask.id, answer: ask.buttons[0].answer });
     } else if (e.key === "Escape" && ask && ask.kind === "handoff") {

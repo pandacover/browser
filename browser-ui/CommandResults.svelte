@@ -20,6 +20,12 @@
   export function select(index) {
     flushSync(() => { selected = index; });
   }
+
+  function activate(event, item, background = false) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.button === 0) choose(item, background);
+  }
 </script>
 
 <Command.Root value={String(selected)} shouldFilter={false} disableInitialScroll disablePointerSelection vimBindings={false}>
@@ -35,7 +41,7 @@
               <Command.Item id={"result-" + index} value={String(index)} forceMount>
                 {#snippet child({ props: itemProps })}
                   <li {...itemProps} class="result" class:selected={selected === index}
-                    onmousedown={(event) => { event.preventDefault(); choose(item); }}>
+                    onmousedown={(event) => activate(event, item)}>
                     <span class="icon">
                       {#if item.favicon && !brokenFavicons.has(item.favicon)}
                         <img src={item.favicon} alt="" onerror={() => brokenFavicons.add(item.favicon)}>
@@ -52,7 +58,7 @@
                     {/if}
                     {#if item.kind === "ask"}
                       <button type="button" class="alt-action" tabindex="-1" title={mac ? "⌥↵" : "Alt+Enter"}
-                        onmousedown={(event) => { event.preventDefault(); event.stopPropagation(); choose(item, true); }}>Run in the background</button>
+                        onmousedown={(event) => activate(event, item, true)}>Run in the background</button>
                     {/if}
                     <span class="enter-hint"><span class="verb">{item.verb}</span><kbd>Enter</kbd></span>
                   </li>

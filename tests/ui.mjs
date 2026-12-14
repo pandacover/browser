@@ -355,6 +355,58 @@ await check("compact Split picker fits long results and scrolls only for keyboar
   }
 });
 
+await check("command bar: secondary clicks cannot run actions, send tasks or insert saved prompts", async () => {
+  const page = await newPage("command.html", 680, 520);
+  try {
+    await deliver(page, { type: "open", mode: "newTab", active: 1, tabs, actions });
+    await page.locator(".result").last().click({ button: "right" });
+    await page.locator(".result").first().click({ button: "middle" });
+    await page.fill("#query", "find my flights");
+    await page.click(".alt-action", { button: "right" });
+    await page.fill("#query", "");
+    await page.keyboard.type("/");
+    const { seq } = await lastSent(page, "composerItems");
+    await deliver(page, { type: "composerItems", seq, kind: "prompt", items: [{ id: 3, name: "Trip", text: "Plan a trip" }] });
+    await page.click(".cmi", { button: "right" });
+    eq(await page.inputValue("#query"), "/");
+    eq((await sent(page)).filter(({ cmd }) => ["runAction", "switchTab", "ask", "promptUsed"].includes(cmd)), []);
+    await page.click(".cmi");
+    await page.click(".alt-action");
+    eq(await lastSent(page, "ask"), { cmd: "ask", text: "Plan a trip", background: true });
+  } finally {
+    await page.close();
+  }
+});
+
+await check("short command popups scroll results and mentions without losing the input", async () => {
+  const page = await newPage("command.html", 240, 220);
+  try {
+    const suggestions = Array.from({ length: 10 }, (_, i) => ({
+      kind: "bookmark", title: `Guide ${i}`, url: `https://example.test/${i}`, at: 0,
+    }));
+    const checkLast = async (selector) => {
+      await page.keyboard.press("ArrowUp");
+      eq((await rect(page, "#query")).top, 0, "query stays on screen");
+      const row = await rect(page, selector);
+      eq(Math.round(row.top) >= 58 && Math.round(row.bottom) <= 220, true, "last row in view");
+    };
+    for (const mode of ["archive", "current", "newTab"]) {
+      await deliver(page, { type: "open", mode, active: 1, tabs, actions, suggestions });
+      await checkLast(".result.selected");
+      eq(await page.evaluate(() => document.querySelector("#results").scrollTop > 0), true);
+    }
+    await page.click("#tag-tab");
+    const { seq } = await lastSent(page, "composerItems");
+    const items = suggestions.map((item, id) => ({ ...item, kind: "tab", id }));
+    await deliver(page, { type: "composerItems", kind: "mention", seq, items });
+    await checkLast(".cmi.sel");
+    await page.keyboard.press("Enter");
+    eq(await page.inputValue("#query"), "@Guide 9 ");
+  } finally {
+    await page.close();
+  }
+});
+
 await check("asking the agent has a second action, Run in the background (button or Alt+Enter)", async () => {
   await deliver(bar, { type: "open", mode: "current", text: "", active: 1, tabs, actions, suggestions: [] });
   await type("label my emails");
@@ -472,6 +524,7 @@ await check("command bar voice: heard words fill the box (grey until final), the
   if (!h || h.height < 58 + 24) throw new Error(`the window grows for the status line: ${JSON.stringify(h)}`);
   await deliver(bar, dict({ state: "listening", seq: 4, text: "Weather in Lisbon this weekend", partial: "" }));
   eq((await greyAndText(bar, "#cmd-ghost")).ghost, false);
+  eq(await bar.locator("#cmd-ghost").isVisible(), false, "the old transcript is no longer painted over the input");
   eq(await bar.evaluate(() => items.some((i) => i.kind === "ask")), true, "it lists asking the agent too");
   await deliver(bar, dict({ state: "countdown", seq: 4, text: "Weather in Lisbon this weekend", sendIn: 2 }));
   eq(await bar.evaluate(() => [query.readOnly, document.querySelector("#voice-bar").textContent.trim()]), [false, "Sending in 2 sEdit"]);
@@ -1289,6 +1342,64 @@ await check("dragging past an agent row keeps regular tabs unpinned", async () =
   eq([m.id, m.pinned, m.to], [5, false, 0]);
 });
 
+await check("fast sidebar drags cross multiple rows and release outside the list", async () => {
+  const page = await newPage("chrome.html", 280, 610);
+  try {
+    const state = { ...baseState, tabs: Array.from({ length: 9 }, (_, i) => tab(i + 1)), splitShown: false };
+    await deliver(page, state);
+    const first = await rect(page, '.tab[data-id="1"]');
+    const last = await rect(page, '.tab[data-id="9"]');
+    const actions = await rect(page, "#tab-actions");
+    for (const [start, y, id, to, pinned] of [
+      [last, actions.top + 4, 9, 0, true],
+      [first, last.bottom + 4, 1, 8, false],
+    ]) {
+      await page.mouse.move(60, start.top + 16);
+      await page.mouse.down();
+      await page.mouse.move(60, y, { steps: 2 });
+      await page.mouse.move(279, y);
+      await page.mouse.up();
+      eq(await lastSent(page, "moveTab"), { cmd: "moveTab", id, to, pinned });
+      eq(await page.locator(".dragging, .dragging-unpinned, .over-pinned").count(), 0);
+      await deliver(page, state);
+    }
+  } finally {
+    await page.close();
+  }
+});
+
+await check("cancelled sidebar drags and closed source tabs restore host order and accept new tabs", async () => {
+  const page = await newPage("chrome.html", 280, 610);
+  try {
+    const state = { ...baseState, tabs: [tab(1), tab(2), tab(3)], splitShown: false };
+    await page.evaluate(() => document.addEventListener("pointerdown", (e) => { window.__pointer = e.pointerId; }));
+    for (const reason of ["pointercancel", "lostpointercapture", "close"]) {
+      await deliver(page, state);
+      const row = await rect(page, '.tab[data-id="3"]');
+      await page.mouse.move(60, row.top + 16);
+      await page.mouse.down();
+      await page.mouse.move(60, row.top - 30);
+      eq(await page.locator(".dragging").count(), 1);
+      if (reason === "close") {
+        await deliver(page, { ...state, active: 1, tabs: [tab(1), tab(2)] });
+      } else {
+        await page.evaluate((type) => {
+          document.querySelector("#tabs").dispatchEvent(new PointerEvent(type, { pointerId: window.__pointer }));
+        }, reason);
+      }
+      await page.mouse.up();
+      eq(await lastSent(page, "moveTab"), undefined, reason);
+      eq(await page.locator(".dragging, .dragging-unpinned, .over-pinned").count(), 0, reason);
+      const order = () => page.locator("#tabs .tab").evaluateAll((rows) => rows.map((el) => Number(el.dataset.id)));
+      eq(await order(), reason === "close" ? [1, 2] : [1, 2, 3], reason);
+      await deliver(page, { ...state, tabs: [...state.tabs, tab(4)] });
+      eq(await order(), [1, 2, 3, 4], reason);
+    }
+  } finally {
+    await page.close();
+  }
+});
+
 await check("new space: the top selector creates it and opens the name field", async () => {
   await deliver(ui, baseState);
   await ui.click("#space-selector");
@@ -1579,6 +1690,44 @@ await check("compact Library keeps records reachable and preserves row focus dur
   }
 });
 
+await check("Library retires stale actions while filtering or changing pages", async () => {
+  const library = await newPage("library.html", 640, 480);
+  try {
+    const list = () => lastSent(library, "list");
+    const first = { key: "first", title: "First", url: "https://first.test/" };
+    const second = { key: "second", title: "Second", url: "https://second.test/" };
+    const reply = (request, rows) => deliver(library, {
+      type: "libraryPage", request, rows, total: 3, pageSize: 2, offset: 0,
+    });
+    const initial = (await list()).request;
+    await reply(initial, [first, second]);
+    await library.click("#select-page");
+    await library.fill("#filter", "First");
+    const staleActions = library.locator(".entry:visible, #selection:visible, #pages:visible");
+    eq(await staleActions.count(), 0, "no old actions during debounce");
+    await library.waitForFunction(() => __sent.some(m => m.cmd === "list" && m.query === "First"));
+    const filtered = (await list()).request;
+    await reply(initial, [first, second]);
+    eq(await staleActions.count(), 0, "an old reply cannot restore the old selection");
+    await library.fill("#filter", "");
+    await library.waitForFunction(id => __sent.some(m => m.cmd === "list" && m.request > id), filtered);
+    const current = (await list()).request;
+    await reply(current, [first, second]);
+    await reply(filtered, [first]);
+    eq(await library.locator(".entry").count(), 2, "late reply ignored");
+    eq(await library.locator("#delete-selected").isDisabled(), true);
+    await library.click("#next");
+    eq(await staleActions.count(), 0, "no stale actions during pagination");
+    await library.click("#filter");
+    await deliver(library, {
+      type: "libraryPage", request: (await list()).request, rows: [first], total: 3, pageSize: 2, offset: 2,
+    });
+    eq(await library.evaluate(() => document.activeElement.id), "filter", "late page does not steal focus");
+  } finally {
+    await library.close();
+  }
+});
+
 await check("Library deletes individual and selected records after confirmation", async () => {
   const library = await newPage("library.html", 440, 640);
   const list = () => lastSent(library, "list");
@@ -1767,6 +1916,13 @@ await check("Settings groups appearance, updates, import and passwords in keyboa
   eq(await fontValue(), "125%");
   await category("Appearance").press("ArrowLeft");
   eq(await focused(), "passwords-tab", "horizontal arrows wrap around");
+  await show("idle", {}, { spaceName: "W".repeat(40) });
+  await settings.evaluate(() => document.documentElement.style.setProperty("--interface-font-scale", "1.25"));
+  for (const width of [200, 390, 421, 760]) {
+    await settings.setViewportSize({ width, height: 720 });
+    eq(await settings.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true,
+      `long password destination fits at ${width}px`);
+  }
   await settings.close();
 });
 
@@ -1917,8 +2073,11 @@ await check("toolbar leaves room for the fixed toggle when the sidebar is closed
 await check("toolbar: loading turns reload into stop", async () => {
   await deliver(bar1, { ...toolbarState, tab: { ...toolbarState.tab, loading: true } });
   eq(await bar1.evaluate(() => document.querySelector("#reload").title), "Stop");
-  await bar1.click("#reload");
+  await bar1.getByRole("button", { name: "Stop", exact: true }).click();
   eq((await sent(bar1)).pop().cmd, "stop");
+  await deliver(bar1, toolbarState);
+  await bar1.getByRole("button", { name: "Reload", exact: true }).click();
+  eq((await sent(bar1)).pop().cmd, "reload");
 });
 
 await check("toolbar: a new tab page shows the placeholder, no bookmark or copy link", async () => {
@@ -2173,6 +2332,33 @@ await check("new tab page: heading, composer, no tiles yet, page background", as
   await checkTheme(dark, "rgb(31, 33, 41)", "rgb(62, 64, 72)");
   await checkTheme(dark, "rgb(41, 32, 34)", "rgb(72, 63, 64)");
   await dark.close();
+});
+
+await check("new tab page: narrow and short panes keep the composer, suggestions and recent sites accessible", async () => {
+  const page = await newPage("newtab.html", 320, 254);
+  try {
+    const tiles = ntpTiles.map((tile) => ({ ...tile, title: "A very long recent site title" }));
+    await deliver(page, { type: "ntp", tiles });
+    await page.keyboard.type("@");
+    const { seq } = await lastSent(page, "composerItems");
+    const items = tiles.map((tile, id) => ({ ...tile, id, kind: "tab" }));
+    await deliver(page, { type: "composerItems", kind: "mention", seq, items });
+    const inView = (selector) => page.locator(selector).evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight;
+    });
+    eq(await inView(".cmenu"), true, "mention popup");
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 200, height: 360 });
+    eq(await inView("#send"), true, "narrow pane");
+    await page.locator(".chip").last().click();
+    eq(await lastSent(page, "go"), { cmd: "go", text: tiles[5].url });
+    await page.setViewportSize({ width: 480, height: 262 });
+    await page.fill("#text", "Long prompt\n".repeat(12));
+    eq(await inView("#send"), true, "multiline input");
+  } finally {
+    await page.close();
+  }
 });
 
 await check("new tab page: tiles become up to 6 chips; a chip goes to its site", async () => {
@@ -2605,6 +2791,7 @@ await check("agent: the site question answers Allow, Only this task, Not now, or
   eq(await shown(), ["Allow", "Only this task", "Not now"]);
   await page.click('[data-answer="task"]');
   eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "task" });
+  await page.evaluate(() => document.activeElement.blur());
   await page.keyboard.press("Enter");
   eq((await sent(page)).pop(), { cmd: "approve", id: 9, answer: "always" }, "Enter is the first answer");
   await page.keyboard.press("Escape");
@@ -2616,9 +2803,102 @@ await check("agent: the site question answers Allow, Only this task, Not now, or
   await page.close();
 });
 
+await check("agent: Enter and Space activate only the focused control during a permission question", async () => {
+  for (const mode of ["panel", "dock"]) {
+    const page = await newPage("agent.html", 380, 760);
+    await deliver(page, agentState({ mode, phase: "asking", ask: siteAsk }));
+    const actions = async () => (await sent(page)).filter((m) => m.cmd !== "size");
+    const activate = async (selector, key, expected) => {
+      const before = (await actions()).length;
+      await page.locator(selector).press(key);
+      eq((await actions()).slice(before), expected, `${mode} ${selector} ${key}`);
+    };
+    await activate(".ask .more > button", "Enter", []);
+    for (const answer of ["always", "task", "no", "never"]) {
+      for (const key of ["Enter", "Space"]) {
+        await activate(`[data-answer="${answer}"]`, key, [{ cmd: "approve", id: siteAsk.id, answer }]);
+      }
+    }
+    if (mode === "panel") await activate("#takeover", "Enter", [{ cmd: "takeOver" }]);
+    else await activate('#dock [data-act="open"]', "Enter", [{ cmd: "open" }]);
+    await page.close();
+  }
+});
+
 const sitesState = (over = {}) => agentState({
   sites: [{ site: "github.com", level: "act" }, { site: "http://localhost:3000", level: "read" }, { site: "mybank.com", level: "blocked" }],
   switches: { history: true, navigate: false, act: true }, siteError: "", ...over,
+});
+
+await check("agent: a permission question behind another view never takes its Enter or Escape", async () => {
+  const page = await newPage("agent.html", 380, 760);
+  await deliver(page, sitesState({ phase: "asking", ask: siteAsk }));
+  for (const [button, item, view] of [
+    ["#agent-settings", "Site permissions", "#sites"],
+    ["#agent-options", "Routines", "#routines"],
+    ["#agent-options", "Saved prompts", "#sheet"],
+  ]) {
+    await page.click(button);
+    await page.click(`#menu .mi:has-text("${item}")`);
+    await page.locator(view).waitFor();
+    await page.evaluate(() => document.activeElement.blur());
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Escape");
+    eq((await sent(page)).filter((m) => m.cmd === "approve"), [], item);
+    eq(await page.locator(view).isHidden(), true, item);
+    eq(await page.locator(".ask").isVisible(), true);
+  }
+  await page.close();
+});
+
+await check("agent: Escape dismisses a nested select before leaving the view or discarding a routine draft", async () => {
+  const page = await newPage("agent.html", 372, 740);
+  await deliver(page, sitesState());
+  const dismissSelect = async (selector, view) => {
+    const trigger = page.locator(selector + " + .agent-control .agent-select");
+    await trigger.click();
+    await page.locator(".agent-select-options").waitFor();
+    await page.keyboard.press("Escape");
+    await page.locator(".agent-select-options").waitFor({ state: "hidden" });
+    eq(await page.locator(view).isVisible(), true, view);
+    eq(await trigger.getAttribute("aria-expanded"), "false");
+  };
+  await page.click("#agent-settings");
+  await page.click("#menu button:has-text('Site permissions')");
+  await page.fill("#site-input", "travel.example");
+  await dismissSelect("#site-level", "#sites");
+  eq(await page.inputValue("#site-input"), "travel.example");
+  await page.keyboard.press("Escape");
+  eq(await page.locator("#sites").isHidden(), true);
+  await page.click("#agent-options");
+  await page.click("#menu button:has-text('Routines')");
+  await page.click("[data-ract=new]");
+  await page.fill("#rform textarea", "Check prices");
+  await dismissSelect("#rform [name=kind]", "#rsheet");
+  eq(await page.inputValue("#rform textarea"), "Check prices");
+  await page.keyboard.press("Escape");
+  eq(await page.locator("#rsheet").isHidden(), true);
+  await page.close();
+});
+
+await check("agent: routine report choices have separate rows and round indicators in narrow panels", async () => {
+  const page = await newPage("agent.html", 372, 740);
+  await deliver(page, agentState());
+  await page.click("#agent-options");
+  await page.click("#menu button:has-text('Routines')");
+  await page.click("[data-ract=new]");
+  for (const width of [372, 240]) {
+    await page.setViewportSize({ width, height: 740 });
+    await page.click("[data-report=every]");
+    const first = await rect(page, "[data-report=changes]");
+    const second = await rect(page, "[data-report=every]");
+    eq(first.bottom < second.top, true, "report options are separated");
+    for (const item of ["changes", "every"]) {
+      const dot = await rect(page, `[data-report=${item}] .report-dot`);
+      eq(dot.width >= 12 && dot.width === dot.height, true, item);
+    }
+  }
+  await page.close();
 });
 
 await check("agent: Site permissions lists, changes and removes sites, adds one, and sets the switches", async () => {
@@ -4704,6 +4984,27 @@ await check("panel: after Continue in chat the transcript has the quick action, 
   await page.close();
 });
 
+await check("Ctrl+L: replacing the selected address with @ or / opens the corresponding picker", async () => {
+  const page = await newPage("command.html", 680, 520);
+  try {
+    for (const [key, kind] of [["@", "mention"], ["/", "prompt"]]) {
+      await deliver(page, { type: "open", mode: "current", active: 1, text: tabs[0].url, tabs });
+      await page.keyboard.type(key);
+      eq((await lastSent(page, "composerItems"))?.kind, kind);
+      await answerItems(page);
+      eq(await cOpen(page), true);
+      await deliver(page, { type: "closed" });
+    }
+    await deliver(page, { type: "open", mode: "current", text: tabs[0].url, tabs });
+    await page.keyboard.insertText("https://example.org/@travel");
+    eq(await cOpen(page), false, "inserting a complete URL keeps navigation active");
+    await page.keyboard.press("Enter");
+    eq(await lastSent(page, "submit"), { cmd: "submit", url: "https://example.org/@travel", newTab: false });
+  } finally {
+    await page.close();
+  }
+});
+
 await check("command bar: an email address still navigates", async () => {
   await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [], actions });
   await type("name@example.com");
@@ -4828,6 +5129,9 @@ await check("new tab page: @ mentions and / prompts; Tab fills blanks, then swit
   await ntp.keyboard.type("x");
   await ntp.keyboard.press("Tab");
   eq(await ntp.evaluate(() => document.querySelector("#mode-go").getAttribute("aria-checked")), "true", "without blanks, Tab switches as before");
+  await ntp.keyboard.press("Shift+Tab");
+  eq(await ntp.evaluate(() => document.activeElement.id === "text"), false, "Shift+Tab leaves the composer");
+  eq(await ntp.locator("#mode-go").getAttribute("aria-checked"), "true", "leaving the composer keeps the mode");
   await ntp.close();
 });
 
@@ -5136,13 +5440,42 @@ await check("toolbar and new-tab controls have valid accessible names and roles"
 
 await check("an identical snapshot preserves the compact toolbar's rendered pixels", async () => {
   const page = await newPage("toolbar.html", 310, 40, { colorScheme: "dark", reducedMotion: "reduce" });
+  const capture = async (state) => {
+    await deliver(page, state);
+    // Font readiness alone doesn't guarantee the updated toolbar has been painted.
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    return (await page.screenshot({ animations: "disabled" })).toString("base64");
+  };
   try {
-    await deliver(page, toolbarState);
-    await page.evaluate(() => document.fonts.ready);
-    const before = await page.screenshot({ animations: "disabled" });
-    await deliver(page, { ...toolbarState, tab: { ...toolbarState.tab } });
-    const after = await page.screenshot({ animations: "disabled" });
-    eq(after.equals(before), true);
+    // WebKit can still be transitioning the Back icon's color at capture time
+    // with reduced motion. Disable transitions before applying the first state.
+    await page.addStyleTag({ content: "#toolbar * { transition: none !important; }" });
+    const before = await capture(toolbarState);
+    const after = await capture({ ...toolbarState, tab: { ...toolbarState.tab } });
+    // Compare every RGBA channel independently of PNG metadata and compression.
+    await page.evaluate(async (screenshots) => {
+      const [a, b] = await Promise.all(screenshots.map(async (png) => {
+        const image = new Image();
+        image.src = "data:image/png;base64," + png;
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.naturalWidth;
+        canvas.height = image.naturalHeight;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(image, 0, 0);
+        return ctx.getImageData(0, 0, canvas.width, canvas.height);
+      }));
+      if (a.width !== b.width || a.height !== b.height) throw new Error("Toolbar screenshot dimensions changed");
+      const i = a.data.findIndex((value, index) => value !== b.data[index]);
+      if (i !== -1) {
+        const pixel = Math.floor(i / 4);
+        const rgba = (image) => image.data.slice(pixel * 4, pixel * 4 + 4).join(",");
+        throw new Error(`Toolbar pixel (${pixel % a.width}, ${Math.floor(pixel / a.width)}) changed from ${rgba(a)} to ${rgba(b)}`);
+      }
+    }, [before, after]);
   } finally {
     await page.close();
   }

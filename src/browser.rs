@@ -299,12 +299,11 @@ fn command_bar_rects(card: Rect, height_dip: i32, split_picker: bool, scale: imp
     let w = (cw - scale(40)).clamp(scale(COMMAND_MIN_WIDTH_DIP), scale(COMMAND_WIDTH_DIP)).min(cw);
     let top = (ch / 6).max(scale(24));
     let min_height = scale(COMMAND_MIN_HEIGHT_DIP).min(ch);
-    let max_height = if split_picker {
-        (ch - top - scale(16)).clamp(min_height, scale(COMMAND_MAX_HEIGHT_DIP))
-    } else {
-        scale(COMMAND_MAX_HEIGHT_DIP)
-    };
-    let h = scale(height_dip).min(ch - scale(40)).clamp(min_height, max_height).min(ch);
+    // Give the webview the same height limit as the frame so long lists scroll
+    // inside the visible popup, including when the window is resized.
+    let inset = if split_picker { (top + scale(16)).max(scale(40)) } else { scale(40) };
+    let max_height = (ch - inset).clamp(min_height, scale(COMMAND_MAX_HEIGHT_DIP));
+    let h = scale(height_dip).clamp(min_height, max_height);
     let x = card.left + (cw - w) / 2;
     let y = card.top + top.min(ch - h);
     (Rect { left: x, top: y, right: x + w, bottom: y + h }, Rect { left: 0, top: 0, right: w, bottom: max_height })
@@ -4945,7 +4944,7 @@ mod tests {
                 assert!(frame.top >= card.top && frame.bottom <= card.bottom);
                 assert!(frame.height() >= 58.min(card.height()));
                 assert_eq!(webview.width(), width);
-                assert!(webview.height() >= frame.height());
+                assert_eq!(webview.height(), frame.height(), "a full list must fit its visible frame");
             }
         }
     }

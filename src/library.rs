@@ -182,12 +182,33 @@ impl Library {
         let page = |v: &Value| Page::new(&s(&v["url"]), &s(&v["title"]), &s(&v["favicon"]));
         let list = |key: &str| v[key].as_array().into_iter().flatten();
         let ok = |p: &Page| recordable(&p.url);
+        // Library rows are keyed by URL. Duplicate keys in a saved profile prevent
+        // the whole page from rendering, so reconcile them before pagination.
+        let mut history = Entries::<Visit>::default();
+        let mut positions = HashMap::new();
+        for item in list("history") {
+            let Some(url) = item["url"].as_str().filter(|url| recordable(url)) else { continue };
+            let visits = item["visits"].as_u64().unwrap_or(1).min(u32::MAX as u64) as u32;
+            let last = item["last"].as_u64().unwrap_or(0);
+            let index = *positions.entry(url).or_insert(history.len());
+            if let Some(existing) = history.get_mut(index) {
+                existing.visits = existing.visits.max(visits);
+                if last > existing.last {
+                    existing.last = last;
+                    let newer = page(item);
+                    if !newer.title.is_empty() { existing.page.title = newer.title; }
+                    if !newer.favicon.is_empty() { existing.page.favicon = newer.favicon; }
+                }
+            } else {
+                history.push(Visit { page: page(item), visits, last });
+            }
+        }
+        let mut saved = HashSet::new();
         Some(Library {
-            history: list("history")
-                .map(|e| Visit { page: page(e), visits: e["visits"].as_u64().unwrap_or(1) as u32, last: e["last"].as_u64().unwrap_or(0) })
-                .filter(|e| ok(&e.page))
-                .collect(),
-            bookmarks: list("bookmarks").map(page).filter(ok).collect(),
+            history,
+            bookmarks: list("bookmarks")
+                .filter(|item| item["url"].as_str().is_some_and(|url| recordable(url) && saved.insert(url)))
+                .map(page).collect(),
             archive: list("archive")
                 .map(|e| Archived { page: page(e), at: e["at"].as_u64().unwrap_or(0) })
                 .filter(|e| ok(&e.page))
@@ -636,6 +657,35 @@ mod tests {
 
     fn urls(found: &[Suggestion]) -> Vec<&str> {
         found.iter().map(|s| s.page.url.as_str()).collect()
+    }
+
+    #[test]
+    fn repeated_saved_urls_restore_one_row_per_section() {
+        let mut lib = Library::from_json(r#"{
+            "bookmarks": [
+                {"url":"https://a.test/","title":"Pinned"},
+                {"url":"https://b.test/"},
+                {"url":"https://a.test/","title":"Old name"}
+            ],
+            "history": [
+                {"url":"https://a.test/","title":"Old","last":1,"visits":7,"favicon":"icon"},
+                {"url":"https://a.test/?q=1","last":2},
+                {"url":"https://a.test/","title":"New","last":3,"visits":2}
+            ]
+        }"#);
+        assert_eq!(lib.bookmarks.len(), 2);
+        assert_eq!(lib.bookmarks[0].title, "Pinned");
+        assert_eq!(lib.bookmarks[1].url, "https://b.test/");
+        assert_eq!(lib.history.len(), 2);
+        let visit = &lib.history[0];
+        assert_eq!((visit.last, visit.visits), (3, 7));
+        assert_eq!(visit.page, Page::new("https://a.test/", "New", "icon"));
+        let key = visit.page.library_key();
+        assert!(lib.remove_history(&HashSet::from([key.as_str()])));
+        let restored = Library::from_json(&lib.to_json());
+        assert_eq!(restored.history.len(), 1);
+        assert_eq!(restored.history[0].page.url, "https://a.test/?q=1");
+        assert_eq!(restored.bookmarks.len(), 2);
     }
 
     #[test]

@@ -249,12 +249,14 @@
     function place() {
       const r = (o.anchor || input).getBoundingClientRect();
       const view = doc.defaultView;
-      el.style.left = `${Math.max(8, r.left)}px`;
-      el.style.width = `${Math.max(220, Math.min(r.width, view.innerWidth - 16))}px`;
+      const left = Math.max(8, r.left);
+      el.style.left = `${left}px`;
+      el.style.width = `${Math.min(Math.max(220, r.width), view.innerWidth - left - 8)}px`;
       if (o.placement === "below") {
-        el.style.top = `${r.bottom + 6}px`;
+        const top = Math.min(r.bottom + 6, view.innerHeight - 88);
+        el.style.top = `${top}px`;
         el.style.bottom = "";
-        el.style.maxHeight = `${Math.max(120, view.innerHeight - r.bottom - 14)}px`;
+        el.style.maxHeight = `${view.innerHeight - top - 8}px`;
       } else {
         el.style.bottom = `${view.innerHeight - r.top + 6}px`;
         el.style.top = "";
@@ -381,7 +383,8 @@
     /** `committed`: an IME just committed its text (what it typed counts as typed now). */
     function onInput(e, committed = false) {
       const text = input.value;
-      const grew = text.length > last.length || committed;
+      // Typing over selected text (e.g. a Ctrl+L address) can shorten the input.
+      const inserted = text.length > last.length || committed || e?.inputType === "insertText";
       mentions = shift(mentions, last, text, input.selectionEnd);
       last = text;
       if (!blanks(text).length) blanksOn = false;
@@ -389,7 +392,7 @@
       paint();
       if ((e && e.isComposing) || composing) return;
       const c = input.selectionStart;
-      if (grew && c > 0 && input.selectionEnd === c) {
+      if (inserted && c > 0 && input.selectionEnd === c) {
         // Just typed: "/" first in the box, or "@" starting a word.
         if (text[c - 1] === "/" && c === 1) active = { kind: "prompt", start: 0 };
         else if (text[c - 1] === "@" && mentionAt(text, c, mentions.map((m) => m.start))) active = { kind: "mention", start: c - 1 };
@@ -447,6 +450,7 @@
     });
     el.addEventListener("mousedown", (e) => {
       e.preventDefault(); // keep the focus in the input
+      if (e.button !== 0) return;
       const b = e.target.closest(".cmi");
       if (b) pick(Number(b.dataset.i));
     });

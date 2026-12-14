@@ -102,6 +102,7 @@ export default function initialize(updates, agentGroupView) {
       }
       state = msg;
       userTabs = new Map(state.tabs.map((tab) => [tab.id, tab]));
+      if (drag && (changedSpace || state.sidebar === "hidden" || !userTabs.has(drag.id))) clearDrag();
       const swipe = spaceSwipe;
       const arriving = swipe?.waiting && swipe.neighbor.id === state.space;
       if (arriving && swipe.animation && state.sidebar !== "hidden") return;
@@ -409,15 +410,14 @@ export default function initialize(updates, agentGroupView) {
   // ------------------------------------------------------------------ tab dragging
 
   function startDrag(e, el, id) {
-    drag = { el, id, startY: e.clientY, moved: false, pinned: el.classList.contains("pinned") };
-    el.setPointerCapture?.(e.pointerId);
-    el.addEventListener("pointermove", onDragMove);
-    el.addEventListener("pointerup", endDrag, { once: true });
-    el.addEventListener("pointercancel", endDrag, { once: true });
+    if (drag) return;
+    // Reordering a row detaches it from the DOM, which would drop its pointer capture.
+    tabsEl.setPointerCapture(e.pointerId);
+    drag = { el, id, pointerId: e.pointerId, startY: e.clientY, moved: false, pinned: el.classList.contains("pinned") };
   }
 
   function onDragMove(e) {
-    if (!drag) return;
+    if (drag?.pointerId !== e.pointerId) return;
     const dy = e.clientY - drag.startY;
     if (!drag.moved && Math.abs(dy) < 5) return;
     if (!drag.moved) {
@@ -428,17 +428,16 @@ export default function initialize(updates, agentGroupView) {
       closeMenu();
     }
 
-    // Swap with a neighbour (a tab, or the action row) once the pointer passes its midpoint.
+    // A fast gesture can cross several rows between events. Find the last midpoint
+    // crossed before moving the row, so we only have to lay it out once.
     const siblings = [...tabsEl.children].filter((row) => !row.hidden);
     const index = siblings.indexOf(drag.el);
-    const next = siblings[index + 1];
-    const prev = siblings[index - 1];
+    const midpoint = (row) => row.getBoundingClientRect().top + row.offsetHeight / 2;
+    let target = index;
+    while (target + 1 < siblings.length && e.clientY > midpoint(siblings[target + 1])) target++;
+    while (target > 0 && target <= index && e.clientY < midpoint(siblings[target - 1])) target--;
     const before = drag.el.offsetTop;
-    if (next && e.clientY > next.getBoundingClientRect().top + next.offsetHeight / 2) {
-      tabsEl.insertBefore(next, drag.el);
-    } else if (prev && e.clientY < prev.getBoundingClientRect().top + prev.offsetHeight / 2) {
-      tabsEl.insertBefore(drag.el, prev);
-    }
+    if (target !== index) tabsEl.insertBefore(drag.el, target < index ? siblings[target] : siblings[target].nextSibling);
     // However tall the rows are (an agent row is taller), follow the row's new place.
     drag.startY += drag.el.offsetTop - before;
     drag.el.style.transform = `translateY(${e.clientY - drag.startY}px)`;
@@ -446,16 +445,27 @@ export default function initialize(updates, agentGroupView) {
     document.body.classList.toggle("over-pinned", children.indexOf(drag.el) < children.indexOf(tabActions));
   }
 
-  function endDrag() {
-    if (!drag) return;
-    const { el, id, moved, needsRender } = drag;
-    el.removeEventListener("pointermove", onDragMove);
+  function clearDrag() {
+    const { el, pointerId } = drag;
+    drag = null;
+    if (tabsEl.hasPointerCapture(pointerId)) tabsEl.releasePointerCapture(pointerId);
     el.classList.remove("dragging");
     el.style.transform = "";
     document.body.classList.remove("dragging-unpinned", "over-pinned");
-    drag = null;
-    if (!moved) {
-      if (needsRender) renderTabs();
+  }
+
+  tabsEl.addEventListener("pointermove", onDragMove);
+  tabsEl.addEventListener("pointerup", endDrag);
+  tabsEl.addEventListener("pointercancel", endDrag);
+  tabsEl.addEventListener("lostpointercapture", endDrag);
+  function endDrag(e) {
+    if (drag?.pointerId !== e.pointerId) return;
+    const commit = e.type === "pointerup";
+    if (commit) onDragMove(e);
+    const { el, id, moved, needsRender } = drag;
+    clearDrag();
+    if (!commit || !moved) {
+      if (moved || needsRender) renderTabs();
       return;
     }
     // Above the action row is pinned; positions count within each section.

@@ -25,7 +25,7 @@
       display: flex;
       flex-direction: column;
       align-items: center;
-      padding: 112px 32px 0;
+      padding: clamp(12px, 100vh - 440px, 112px) min(32px, 5vw) 12px;
       animation: in 320ms 40ms var(--ease) both;
     }
     @keyframes in { from { opacity: 0; transform: translateY(6px); } }
@@ -39,6 +39,7 @@
     /* The composer. */
     #ask-box {
       width: min(720px, 100%);
+      flex: none;
       display: flex;
       flex-direction: column;
       padding: 16px 12px 12px 18px;
@@ -50,7 +51,7 @@
     #ask-box:focus-within { box-shadow: 0 0 0 1px var(--line-strong), var(--shadow-md); }
     #text {
       min-height: 52px;
-      max-height: 200px;
+      max-height: clamp(52px, 100vh - 230px, 200px);
       border: 0;
       outline: 0;
       background: none;
@@ -100,6 +101,8 @@
     /* Places you go: pill chips. */
     #chips {
       max-width: min(720px, 100%);
+      overflow-y: auto;
+      scrollbar-width: thin;
       margin-top: 16px;
       display: flex;
       flex-wrap: wrap;
@@ -108,7 +111,7 @@
     }
     #chips:empty { display: none; }
     .chip {
-      max-width: 220px;
+      max-width: min(220px, 100%);
       height: 34px;
       display: inline-flex;
       align-items: center;
@@ -124,6 +127,17 @@
     .chip span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .chip img, .chip svg { width: 14px; height: 14px; flex: none; border-radius: 4px; }
     .chip svg { color: var(--muted); }
+    @media (max-height: 360px), (max-width: 280px) {
+      h1 { font-size: 1.25rem; margin-bottom: 12px; text-align: center; }
+      #chips { margin-top: 8px; }
+    }
+    @media (max-width: 260px) {
+      main { padding-inline: 8px; }
+      #ask-box { padding: 10px 8px; }
+      .seg svg { display: none; }
+      .seg button { padding-inline: 5px; }
+      .row { gap: 2px; flex-wrap: wrap; }
+    }
   </style>
   <script src="address.js" defer></script>
   <script src="composer.js" defer></script>
