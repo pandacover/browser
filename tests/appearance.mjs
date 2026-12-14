@@ -139,11 +139,15 @@ export async function checkAppearance({ newPage, deliver, lastSent, sent, eq, ch
       await button(page, "Background").click();
       const file = page.locator("#appearance-editor input[type=file]");
       await file.setInputFiles({ name: "bad.png", mimeType: "image/png", buffer: Buffer.from("invalid") });
-      eq(await page.getByRole("alert").count(), 1);
+      // setInputFiles dispatches change before the async file header read finishes.
+      const alert = page.getByRole("alert");
+      await alert.waitFor({ state: "visible" });
+      eq(await alert.innerText(), "Choose a JPEG, PNG or WebP image.");
       eq(await lastSent(page, "importWallpaper"), undefined);
       const buffer = readFileSync(new URL("../ui/wallpapers/eden-thumb.webp", import.meta.url));
       await file.setInputFiles({ name: "my-photo.webp", mimeType: "image/webp", buffer });
       await page.waitForFunction(() => window.__sent.some(m => m.cmd === "importWallpaper"));
+      eq(await alert.count(), 0);
       const imported = await lastSent(page, "importWallpaper");
       eq(imported.data.startsWith("data:image/jpeg;base64,"), true);
       eq((await preview(page)).wallpaper, imported.id);
