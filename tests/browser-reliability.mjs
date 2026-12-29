@@ -1,5 +1,5 @@
 // Native browser regression tests. Run with the path to a freshly built browser executable:
-// node tests/browser-reliability.mjs <browser executable> [launches empty damaged appearance spaces arc popups engine]
+// node tests/browser-reliability.mjs <browser executable> [launches empty damaged appearance spaces arc popups engine headless-tabs]
 // Windows timings are opt-in. Select appearance-startup for alternating fresh profiles,
 // or set BROWSER_APPEARANCE_STRESS=full with appearance for continuous resizing and editing.
 import assert from "node:assert/strict";
@@ -10,13 +10,14 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Cdp, targets } from "./cdp.mjs";
+import { spawnWebViewHost } from "./webview-host.mjs";
 
 const executable = process.argv[2] && resolve(process.argv[2]);
 if (!executable) throw new Error("Pass the path to the browser executable.");
 const checks = new Map([["launches", checkLaunches], ["empty", checkEmptySession], ["damaged", checkDamagedProfile]]);
 if (process.platform === "win32") checks.set("appearance", checkAppearance).set("spaces", checkSpaces).set("arc", checkArcImport).set("popups", checkPopups).set("engine", checkBrowserProcessRecovery);
 const selected = process.argv.length > 3 ? process.argv.slice(3) : [...checks.keys()];
-if (process.platform === "win32") checks.set("appearance-startup", measureStartup);
+if (process.platform === "win32") checks.set("appearance-startup", measureStartup).set("headless-tabs", checkHeadlessTabs);
 const unknown = selected.find((name) => !checks.has(name));
 if (unknown) throw new Error(`Unknown test "${unknown}". Available tests: ${[...checks.keys()].join(", ")}.`);
 const temporary = await realpath(tmpdir());
@@ -24,6 +25,11 @@ const root = await mkdtemp(join(temporary, "browser-reliability-"));
 const children = new Set();
 const audioFixture = "ID3 Browser download fixture";
 const fixture = createServer((request, response) => {
+  if (request.url === "/never-finishes") {
+    response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    response.write("<!doctype html><title>Loading</title>");
+    return; // The test stops this navigation.
+  }
   if (request.url.startsWith("/audio.mp3")) {
     const disposition = request.url.includes("download") ? "attachment" : "inline";
     response.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Disposition": `${disposition}; filename="engine.mp3"` });
@@ -74,7 +80,9 @@ function launch(profile, urls = [], debugPort, environment = {}) {
   delete env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS;
   delete env.WEBVIEW2_USER_DATA_FOLDER;
   if (debugPort) env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = `--remote-debugging-port=${debugPort}`;
-  const child = spawn(executable, urls, { cwd: dirname(executable), env, stdio: ["ignore", "ignore", "pipe"] });
+  const hidden = urls.includes("--background");
+  const run = hidden ? spawnWebViewHost : spawn;
+  const child = run(executable, urls, { cwd: dirname(executable), env, windowsHide: hidden, stdio: ["ignore", "ignore", "pipe"] });
   child.diagnostics = "";
   child.stderr.on("data", (data) => { child.diagnostics = (child.diagnostics + data).slice(-4000); });
   child.finished = new Promise((accept) => {
@@ -393,6 +401,66 @@ async function checkAppearance() {
     throw error;
   } finally {
     for (const client of clients) client.close();
+    await stop(browser);
+  }
+}
+
+// Exercise real WebView2 controllers without bringing any browser window on screen.
+// A seeded session suppresses the first-run command popup. Use only local documents.
+async function checkHeadlessTabs(base) {
+  const port = await availablePort();
+  const count = 300;
+  const tabs = Array.from({ length: count }, (_, i) => ({ url: base + "/tab-" + i, space: 0, profile: 7 }));
+  const profile = await profileWith("hidden-tabs", seedSession(tabs));
+  const browser = launch(profile, ["--background"], port);
+  let ui, left, right;
+  try {
+    const connect = async url => {
+      const target = await waitFor(url, async () => (await targets(port)).find(t => t.url === url));
+      return Cdp.connect(target.webSocketDebuggerUrl);
+    };
+    ui = await connect("https://browser.ui/chrome.html");
+    const state = expression => ui.eval(`(() => { const s = window.state; return ${expression}; })()`);
+    const send = (cmd, detail = {}) => ui.eval(`send(${JSON.stringify(cmd)}, ${JSON.stringify(detail)}); true`);
+    const [first, second] = await waitFor("restored tabs", () =>
+      state(`s.tabs.length === ${count} && !s.tabs[0].loading && s.tabs.slice(0, 2).map(t => t.id)`));
+    left = await connect(tabs[0].url);
+    const full = await waitFor("initial width", () => left.eval("innerWidth > 0 && innerWidth"));
+    await send("splitWith", { id: second });
+    right = await connect(tabs[1].url);
+    await waitFor("split pages", async () => await state("s.splitShown") &&
+      await left.eval(`innerWidth > 0 && innerWidth < ${full}`) && await right.eval(`innerWidth > 0 && innerWidth < ${full}`));
+    // Closing the right side must keep the left side, even with 298 more tabs below it.
+    await send("activate", { id: second });
+    await send("closeTab", { id: second });
+    await waitFor("remaining split page", async () => await state(`!s.splitShown && s.active === ${first}`) &&
+      await left.eval(`innerWidth === ${full}`));
+    await send("reopenTab");
+    await waitFor("restored address", () => state(`s.tabs.length === ${count} && s.tabs.find(t => t.id === s.active)?.url === ${JSON.stringify(tabs[1].url)}`));
+    await send("activate", { id: first });
+    await send("navigate", { url: base + "/never-finishes" });
+    await waitFor("pending response", () => state("s.tabs.some(t => t.id === s.active && t.loading && t.url.endsWith('/never-finishes'))"));
+    await send("stop");
+    await waitFor("stopped navigation", () => state("!s.tabs.find(t => t.id === s.active).loading"));
+    await send("back");
+    await waitFor("back", () => left.eval("location.pathname === '/tab-0' && document.readyState === 'complete'"));
+    await send("forward");
+    await waitFor("forward", () => left.eval("location.pathname === '/never-finishes'"));
+    await send("stop");
+    await send("clearToday");
+    await waitFor("empty space stays open", () => state("s.tabs.length === 1 && s.tabs[0].newTab && !s.tabs[0].loading"));
+    const saved = await waitFor("persisted replacement", async () => {
+      const session = await readSession(profile);
+      return session.tabs.length === 1 && session.tabs[0].url.endsWith("/newtab.html") && session;
+    });
+    assert.equal(saved.spaces[0].active, 0);
+    assert.equal(await state("s.archiveCount"), count);
+    assert.equal(browser.exitCode, null);
+    console.log("ok   hidden WebView2 session, split close, reopen, stop, history, bulk archive and persistence");
+  } finally {
+    left?.close();
+    right?.close();
+    ui?.close();
     await stop(browser);
   }
 }

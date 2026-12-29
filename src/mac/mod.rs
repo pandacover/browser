@@ -37,15 +37,18 @@ use objc2::{
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSApplication, NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
     NSCompositingOperation, NSImage, NSPasteboard, NSPasteboardTypeString, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowButton,
+    NSWindowDidDeminiaturizeNotification, NSWindowDidMiniaturizeNotification,
 };
 use objc2_core_graphics::CGColor;
 use objc2_quartz_core::{CALayer, CATransaction};
 use objc2_foundation::{
     NSData, NSDate, NSDictionary, NSError, NSHTTPURLResponse, NSKeyValueChangeKey, NSKeyValueObservingOptions,
-    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSUUID,
+    NSNotification, NSNotificationCenter, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSUUID,
+    NSURL, NSURLErrorFailingURLErrorKey, NSURLRequest,
 };
 use objc2_web_kit::{
-    WKFullscreenState, WKNavigationAction, WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy,
+    WKDownload, WKFullscreenState, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
+    WKNavigationResponse, WKNavigationResponsePolicy,
     WKScriptMessage, WKScriptMessageHandler, WKUIDelegate, WKURLSchemeHandler, WKURLSchemeTask,
     WKUserContentController, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
@@ -57,7 +60,7 @@ use tao::{
     window::{Theme, Window, WindowBuilder},
 };
 use wry::{
-    NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebViewExtDarwin,
+    NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebViewExtDarwin,
     WebViewExtMacOS, WryWebView,
     http::{Request, Response},
     raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle},
@@ -72,8 +75,10 @@ use crate::{
     voice,
 };
 
+mod destinations;
 mod files;
 mod login;
+mod navigation;
 mod notify;
 mod resources;
 
@@ -233,6 +238,7 @@ pub fn run(urls: Vec<String>, hidden: bool) -> Result<(), Box<dyn std::error::Er
                 // The hold-to-talk key's release would go to whatever has focus now.
                 WindowEvent::Focused(false) => {
                     TALK_KEY.set(false);
+                    browser::post(Event::CommandBarDeactivated);
                     browser::post(Event::Voice(VoiceInput::Blur));
                     browser::post(Event::SplitResize(SplitResize::Cancel));
                 }
@@ -575,6 +581,13 @@ define_class!(
     struct RootView;
 
     impl RootView {
+        // Minimizing to the Dock and restoring don't change the window's
+        // dimensions, so tao need not send a resize for either transition.
+        #[unsafe(method(browserMiniaturizationChanged:))]
+        fn miniaturization_changed(&self, _notification: &NSNotification) {
+            browser::post(Event::Resize);
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw(&self, _rect: NSRect) {
             for (rect, image) in self.ivars().borrow().iter() {
@@ -1004,6 +1017,14 @@ impl Host {
         root.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
         content.addSubview(&root);
         root.setWantsLayer(true);
+        unsafe {
+            let center = NSNotificationCenter::defaultCenter();
+            for name in [NSWindowDidMiniaturizeNotification, NSWindowDidDeminiaturizeNotification] {
+                center.addObserver_selector_name_object(
+                    &root, objc2::sel!(browserMiniaturizationChanged:), Some(name), Some(&ns_window),
+                );
+            }
+        }
 
         // Added bottom to top: the sidebar stacks above the page so it can slide over it.
         let panes = [PaneView::new(mtm, &root, true), PaneView::new(mtm, &root, true)];
@@ -1147,6 +1168,8 @@ impl Host {
             .with_accept_first_mouse(true)
             // Making a webview must not bring the app to the front (focus is handled here).
             .with_focused(false)
+            // Avoid exposing its temporary 200-point frame before setup_ui.
+            .with_visible(false)
             .build_as_child(&Parent::of(parent))
             .map_err(|e| e.to_string())?;
         browser::post(Event::UiViewReady(generation, surface, Ok(View::new(webview, None, None))));
@@ -1164,8 +1187,15 @@ impl Host {
     /// Move a tab's webview into card pane `pane`.
     pub fn move_to_pane(&self, view: &View, pane: usize) -> Res<()> {
         let wk = &view.0.wk;
+        if wk.isDescendantOf(&self.panes[pane]) {
+            return Ok(());
+        }
+        let focused = self.focus_in(wk);
         wk.removeFromSuperview();
         self.panes[pane].addSubview(wk);
+        if focused {
+            view.focus();
+        }
         Ok(())
     }
 
@@ -1346,9 +1376,6 @@ impl Host {
         CATransaction::commit();
     }
 
-    /// The event loop paces animation in `request_animate`.
-    pub fn pace_animation(&self) {}
-
     /// Run `Browser::animate` again at the next frame.
     pub fn request_animate(&self) {
         if ANIMATE_AT.get().is_none() {
@@ -1395,7 +1422,7 @@ impl Host {
     /// After the command bar is hidden: don't leave keyboard focus in it.
     pub fn command_window_hidden(&self) {
         if self.focus_in(&self.command) {
-            self.ns_window.makeFirstResponder(Some(&self.root));
+            self.ns_window.makeFirstResponder(None);
         }
     }
 
@@ -1575,14 +1602,7 @@ fn build_tab_view(key: TabViewId, parent: &NSView, config: Retained<WKWebViewCon
         .with_bounds(wry_rect(Rect { left: 0, top: 0, right: 200, bottom: 200 }))
         .with_background_color((r, g, b, 255))
         .with_initialization_script_for_main_only(TAB_IPC_SCRIPT, true)
-        .with_on_page_load_handler(move |event, url| match event {
-            PageLoadEvent::Started => key.post(Event::TabNavigating(id, url)),
-            PageLoadEvent::Finished => key.post(Event::TabLoaded(id)),
-        })
         .with_document_title_changed_handler(move |_| key.post(Event::TabUpdated(id)))
-        .with_on_web_content_process_terminate_handler(move || key.post(Event::TabCrashed(id)))
-        .with_download_started_handler(move |url, path| files::download_started(id, url, path))
-        .with_download_completed_handler(move |url, path, ok| files::download_completed(id, url, path, ok))
         .with_devtools(true)
         .with_back_forward_navigation_gestures(true)
         .with_accept_first_mouse(true)
@@ -1594,7 +1614,7 @@ fn build_tab_view(key: TabViewId, parent: &NSView, config: Retained<WKWebViewCon
     let wk = webview.webview();
     let inner = unsafe { wk.UIDelegate() }.ok_or("WebKit UI delegate is missing")?;
     let navigation = unsafe { wk.navigationDelegate() }.ok_or("WebKit navigation delegate is missing")?;
-    let delegate = mtm.alloc::<TabWindowDelegate>().set_ivars(TabWindowIvars { key, inner, navigation });
+    let delegate = mtm.alloc::<TabWindowDelegate>().set_ivars(TabWindowIvars { key, inner, navigation, load: Default::default() });
     let delegate: Retained<TabWindowDelegate> = unsafe { msg_send![super(delegate), init] };
     unsafe {
         wk.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -1607,10 +1627,41 @@ struct TabWindowIvars {
     key: TabViewId,
     inner: Retained<ProtocolObject<dyn WKUIDelegate>>,
     navigation: Retained<ProtocolObject<dyn WKNavigationDelegate>>,
+    load: navigation::Navigation,
+}
+
+fn navigation_id(navigation: Option<&WKNavigation>) -> usize {
+    navigation.map_or(0, |n| std::ptr::from_ref(n) as usize)
+}
+
+impl TabWindowIvars {
+    fn stop(&self) {
+        if self.load.stop() {
+            self.key.post(Event::TabNavigationAborted(self.key.tab));
+        }
+    }
+
+    fn failed(&self, navigation: Option<&WKNavigation>, error: &NSError) {
+        let id = navigation_id(navigation);
+        if navigation::is_cancellation(&error.domain().to_string(), error.code()) {
+            if self.load.is_current(id) {
+                self.stop();
+            }
+        } else if let Some(serial) = self.load.fail(id) {
+            let url = error.userInfo().objectForKey(unsafe { NSURLErrorFailingURLErrorKey })
+                .and_then(|u| u.downcast::<NSURL>().ok()).and_then(|u| u.absoluteString())
+                .map(|s| s.to_string()).unwrap_or_default();
+            self.key.post(Event::TabNavigationFailed(self.key.tab, serial, url));
+        }
+    }
 }
 
 fn is_attachment(disposition: &str) -> bool {
     disposition.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+}
+
+fn download_policy(requested: bool, has_url: impl FnOnce() -> bool) -> Option<WKNavigationActionPolicy> {
+    requested.then(|| if has_url() { WKNavigationActionPolicy::Download } else { WKNavigationActionPolicy::Cancel })
 }
 
 define_class!(
@@ -1620,7 +1671,7 @@ define_class!(
     #[name = "BrowserTabWindowDelegate"]
     struct TabWindowDelegate;
 
-    // Wry still handles the file picker, media permissions, navigation and WKDownload callbacks.
+    // Wry still handles the file picker, media permissions and ordinary navigation.
     unsafe impl NSObjectProtocol for TabWindowDelegate {
         #[unsafe(method(respondsToSelector:))]
         fn responds_to_selector(&self, selector: Sel) -> bool {
@@ -1645,6 +1696,79 @@ define_class!(
     }
 
     unsafe impl WKNavigationDelegate for TabWindowDelegate {
+        // Wry reports commit and success only. WebKit can instead fail before
+        // commit (offline, DNS, TLS) or while loading the committed document.
+        #[unsafe(method(webView:didStartProvisionalNavigation:))]
+        fn provisional(&self, _view: &WKWebView, nav: Option<&WKNavigation>) {
+            let ivars = self.ivars();
+            if ivars.load.start(navigation_id(nav)) {
+                ivars.key.post(Event::TabProvisional(ivars.key.tab));
+            }
+        }
+
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn commit(&self, view: &WKWebView, nav: Option<&WKNavigation>) {
+            if self.ivars().load.commit(navigation_id(nav)) {
+                let key = self.ivars().key;
+                let url = unsafe { view.URL() }.and_then(|url| url.absoluteString()).map(|s| s.to_string()).unwrap_or_default();
+                key.post(Event::TabNavigating(key.tab, url));
+                // Wry also flushes scripts queued before the first commit.
+                unsafe { self.ivars().navigation.webView_didCommitNavigation(view, nav) };
+            }
+        }
+
+        #[unsafe(method(webView:didFinishNavigation:))]
+        fn finish(&self, _view: &WKWebView, nav: Option<&WKNavigation>) {
+            if self.ivars().load.finish(navigation_id(nav)) {
+                let key = self.ivars().key;
+                key.post(Event::TabLoaded(key.tab));
+            }
+        }
+
+        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+        fn provisional_failure(&self, _view: &WKWebView, nav: Option<&WKNavigation>, error: &NSError) {
+            self.ivars().failed(nav, error);
+        }
+
+        #[unsafe(method(webView:didFailNavigation:withError:))]
+        fn failure(&self, _view: &WKWebView, nav: Option<&WKNavigation>, error: &NSError) {
+            self.ivars().failed(nav, error);
+        }
+
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        fn process_terminated(&self, _view: &WKWebView) {
+            let ivars = self.ivars();
+            ivars.load.crash();
+            ivars.key.post(Event::TabCrashed(ivars.key.tab));
+        }
+
+        // Wry cancels explicit download links unless its own URL-based
+        // download handler is installed. Route them directly to WKDownload.
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn action_policy(
+            &self,
+            view: &WKWebView,
+            action: &WKNavigationAction,
+            decide: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            let requested = action.respondsToSelector(objc2::sel!(shouldPerformDownload)) && unsafe { action.shouldPerformDownload() };
+            if let Some(policy) = download_policy(requested, || unsafe { action.request() }.URL().is_some()) {
+                decide.call((policy,));
+            } else {
+                unsafe { self.ivars().navigation.webView_decidePolicyForNavigationAction_decisionHandler(view, action, decide) };
+            }
+        }
+
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn action_download(&self, _view: &WKWebView, _action: &WKNavigationAction, download: &WKDownload) {
+            files::attach_download(download, self.ivars().key.tab);
+        }
+
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn response_download(&self, _view: &WKWebView, _response: &WKNavigationResponse, download: &WKDownload) {
+            files::attach_download(download, self.ivars().key.tab);
+        }
+
         // Wry otherwise allows any displayable MIME type, even an MP3 or PDF sent as an attachment.
         #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
         fn response_policy(
@@ -1654,10 +1778,15 @@ define_class!(
             decide: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
         ) {
             let native = unsafe { response.response() };
-            if native.downcast_ref::<NSHTTPURLResponse>()
+            let attachment = native.downcast_ref::<NSHTTPURLResponse>()
                 .and_then(|http| http.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
-                .is_some_and(|header| is_attachment(&header.to_string()))
-            {
+                .is_some_and(|header| is_attachment(&header.to_string()));
+            if attachment || !unsafe { response.canShowMIMEType() } {
+                // The response becomes a download without committing a page.
+                // A subframe's attachment must not stop the top-level load.
+                if unsafe { response.isForMainFrame() } && self.ivars().load.is_provisional() {
+                    self.ivars().stop();
+                }
                 decide.call((WKNavigationResponsePolicy::Download,));
             } else {
                 unsafe { self.ivars().navigation.webView_decidePolicyForNavigationResponse_decisionHandler(webview, response, decide) };
@@ -1756,12 +1885,12 @@ struct ViewInner {
     webview: WebView,
     wk: Retained<WryWebView>,
     _observer: Option<Retained<PageObserver>>,
-    _window_delegate: Option<Retained<TabWindowDelegate>>,
+    window_delegate: Option<Retained<TabWindowDelegate>>,
 }
 
 impl Drop for ViewInner {
     fn drop(&mut self) {
-        if self._window_delegate.is_some() {
+        if self.window_delegate.is_some() {
             unsafe {
                 self.wk.setUIDelegate(None);
                 self.wk.setNavigationDelegate(None);
@@ -1787,7 +1916,7 @@ impl View {
         if let Some(id) = tab {
             TAB_VIEWS.with(|t| t.borrow_mut().push((Retained::as_ptr(&wk) as usize, id)));
         }
-        View(Rc::new(ViewInner { resources: resources::Resources::default(), webview, wk, _observer: observer, _window_delegate: window_delegate }))
+        View(Rc::new(ViewInner { resources: resources::Resources::default(), webview, wk, _observer: observer, window_delegate }))
     }
 
     /// Set up when it was made.
@@ -1804,9 +1933,29 @@ impl View {
         Ok(())
     }
 
+    fn tab_delegate(&self) -> Option<&TabWindowIvars> {
+        self.0.window_delegate.as_ref().map(|d| d.ivars())
+    }
+
     pub fn navigate(&self, url: &str) -> Res<()> {
+        // Wry unwraps NSURL and discards WKWebView's nullable result. An
+        // invalid address must neither abort the app nor strand a new tab.
+        let native = NSURL::URLWithString(&NSString::from_str(url)).filter(|url| url.scheme().is_some())
+            .ok_or("Invalid page address")?;
+        if let Some(tab) = self.tab_delegate() {
+            tab.load.supersede();
+        }
         if self.0.resources.navigation.defer(url) { return Ok(()); }
-        self.0.webview.load_url(url).map_err(|e| e.to_string())
+        let request = NSURLRequest::requestWithURL(&native);
+        self.track_navigation(unsafe { self.0.wk.loadRequest(&request) })
+    }
+
+    fn track_navigation(&self, navigation: Option<Retained<WKNavigation>>) -> Res<()> {
+        let nav = navigation.ok_or("WebKit could not start navigation")?;
+        if let Some(tab) = self.tab_delegate() {
+            tab.load.request(navigation_id(Some(&nav)));
+        }
+        Ok(())
     }
 
     pub fn page_zoom(&self) -> f64 {
@@ -1822,36 +1971,54 @@ impl View {
     }
 
     pub fn take_navigation_abort(&self) -> bool {
-        self.0.resources.navigation.take_abort()
+        let deferred = self.0.resources.navigation.take_abort();
+        self.tab_delegate().is_some_and(|tab| tab.load.take_abort()) || deferred
+    }
+
+    pub fn take_navigation_failure(&self, serial: u64) -> bool {
+        self.tab_delegate().is_some_and(|tab| tab.load.take_failure(serial))
+    }
+
+    pub fn has_committed_page(&self) -> bool {
+        self.tab_delegate().is_some_and(|tab| tab.load.has_page())
     }
 
     pub fn try_reload(&self) -> Res<()> {
         if self.0.resources.navigation.reload_pending() { return Ok(()); }
-        self.0.webview.reload().map_err(|e| e.to_string())
+        self.track_navigation(unsafe { self.0.wk.reload() })
     }
 
     pub fn stop(&self) {
         self.0.resources.navigation.cancel();
+        if let Some(tab) = self.tab_delegate() {
+            tab.stop();
+        }
         unsafe { self.0.wk.stopLoading() };
     }
 
     pub fn back(&self) {
         self.0.resources.navigation.supersede();
-        let _ = unsafe { self.0.wk.goBack() };
+        let _ = self.track_navigation(unsafe { self.0.wk.goBack() });
     }
 
     pub fn forward(&self) {
         self.0.resources.navigation.supersede();
-        let _ = unsafe { self.0.wk.goForward() };
+        let _ = self.track_navigation(unsafe { self.0.wk.goForward() });
     }
 
     /// Bounds relative to the webview's pane.
     pub fn set_bounds(&self, r: Rect) {
-        self.0.wk.setFrame(ns_rect(r));
+        let frame = ns_rect(r);
+        if self.0.wk.frame() != frame {
+            self.0.wk.setFrame(frame);
+        }
     }
 
     pub fn set_visible(&self, visible: bool) {
-        let _ = self.0.webview.set_visible(visible);
+        let wk = &self.0.wk;
+        if wk.isHidden() == visible {
+            wk.setHidden(!visible);
+        }
     }
 
     /// Only needed with `HOLD_OUTGOING_TABS`.
@@ -1862,17 +2029,23 @@ impl View {
     }
 
     pub fn focus(&self) {
-        let _ = self.0.webview.focus();
+        // A queued action may outlive a tab or arrive while moving between
+        // split panes. Wry unwraps the optional window on this path.
+        let wk = &self.0.wk;
+        if let Some(window) = wk.window() && !wk.isHiddenOrHasHiddenAncestor() {
+            window.makeFirstResponder(Some(wk));
+        }
     }
 
     pub fn close(&self) {
-        if self.0._window_delegate.is_some() {
+        if self.tab_delegate().is_some() {
             unsafe {
                 self.0.wk.setUIDelegate(None);
                 self.0.wk.setNavigationDelegate(None);
+                self.0.wk.stopLoading();
             }
         }
-        let _ = self.0.webview.set_visible(false);
+        self.set_visible(false);
         self.0.wk.removeFromSuperview();
     }
 
@@ -1909,9 +2082,12 @@ impl View {
 
     pub fn state(&self) -> PageState {
         let wk = &self.0.wk;
+        // WebKit may publish a provisional URL while the previous document
+        // is still interactive. Wait for commit to change that page's address.
+        let provisional = self.tab_delegate().is_some_and(|tab| tab.load.is_provisional());
         unsafe {
             PageState {
-                url: self.0.webview.url().ok(),
+                url: if provisional { None } else { self.0.webview.url().ok() },
                 title: wk.title().map(|t| t.to_string()),
                 can_back: Some(wk.canGoBack()),
                 can_forward: Some(wk.canGoForward()),
@@ -1964,6 +2140,23 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_downloads_bypass_wrys_url_based_download_handlers() {
+        use objc2::ClassType;
+        // Registration alone can be checked without opening a WKWebView.
+        let delegate = TabWindowDelegate::class();
+        for selector in [
+            objc2::sel!(webView:decidePolicyForNavigationAction:decisionHandler:),
+            objc2::sel!(webView:navigationAction:didBecomeDownload:),
+            objc2::sel!(webView:navigationResponse:didBecomeDownload:),
+        ] {
+            assert!(delegate.instance_method(selector).is_some());
+        }
+        assert_eq!(download_policy(true, || true), Some(WKNavigationActionPolicy::Download));
+        assert_eq!(download_policy(true, || false), Some(WKNavigationActionPolicy::Cancel));
+        assert_eq!(download_policy(false, || unreachable!()), None);
+    }
 
     #[test]
     fn only_attachment_dispositions_override_inline_playback() {

@@ -2001,10 +2001,7 @@ impl Browser {
             }
             "go" => {
                 if let Some(url) = tools::address_to_url(&text) {
-                    if let Some(view) = self.tab(id).and_then(|t| t.view.clone()) {
-                        let _ = view.navigate(&url);
-                        view.focus();
-                    }
+                    self.navigate_tab(id, url);
                 }
             }
             other => log(&format!("unknown new tab page command: {other}")),

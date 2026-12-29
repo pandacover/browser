@@ -3,19 +3,13 @@
 // `message` events whose `data` is what the host sent (it calls `__browserReceive(json)`).
 // Built into the app (`include_str!` in src/mac/mod.rs) and run before the page's own scripts.
 (() => {
-  const listeners = [];
   window.chrome = window.chrome || {};
-  window.chrome.webview = {
-    postMessage: (m) => window.ipc.postMessage(typeof m === "string" ? m : JSON.stringify(m)),
-    addEventListener: (type, fn) => {
-      if (type === "message") listeners.push(fn);
-    },
-    removeEventListener: (type, fn) => {
-      const i = listeners.indexOf(fn);
-      if (i >= 0) listeners.splice(i, 1);
-    },
-  };
+  // Native dispatch deduplicates listeners and still delivers the state to
+  // other controls if one listener throws or unmounts during delivery.
+  const webview = new EventTarget();
+  webview.postMessage = (m) => window.ipc.postMessage(typeof m === "string" ? m : JSON.stringify(m));
+  window.chrome.webview = webview;
   window.__browserReceive = (data) => {
-    for (const fn of listeners.slice()) fn({ data });
+    webview.dispatchEvent(new MessageEvent("message", { data }));
   };
 })();

@@ -22,8 +22,7 @@ pub use files::downloads_dir;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::atomic::{AtomicIsize, Ordering},
-    time::Duration,
+    sync::atomic::{AtomicBool, AtomicIsize, Ordering},
 };
 
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
@@ -31,7 +30,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{
-            Dwm::{DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute},
+            Dwm::{DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
             Gdi::{
                 ClientToScreen, CreateSolidBrush, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
                 MONITORINFO, MonitorFromRect, MonitorFromWindow, ScreenToClient,
@@ -62,8 +61,11 @@ use crate::{
 type Res<T> = std::result::Result<T, String>;
 
 const WM_APP_EVENT: u32 = WM_APP + 1;
-/// Next frame of the sidebar slide; posted once per screen refresh while it moves.
+// Private main-window timers, separate from Browser's small numeric IDs.
+const TIMER_EVENT: usize = WM_APP_EVENT as usize;
 const WM_APP_ANIMATE: u32 = WM_APP + 2;
+const TIMER_ANIMATE: usize = WM_APP_ANIMATE as usize;
+const FRAME_MS: u32 = 16;
 
 const CLASS_NAME: PCWSTR = w!("BrowserWindow");
 // Resource 1 is the application icon declared by build.rs.
@@ -109,6 +111,7 @@ thread_local! {
 /// The main window again, for waking it from worker threads (posting to a window is safe from
 /// any thread; the `HWND` type itself isn't `Send`).
 static MAIN_HWND_ANY: AtomicIsize = AtomicIsize::new(0);
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 pub(crate) fn run_with_urls(mut urls: Vec<String>) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -165,15 +168,25 @@ pub fn run(urls: Vec<String>, hidden: bool) -> std::result::Result<(), Box<dyn s
         // Size the window for the monitor's DPI (CW_USEDEFAULT ignores scaling).
         let dpi = GetDpiForWindow(hwnd) as i32;
         let scale = |v: i32| v * dpi / 96;
+        let mut initial = RECT::default();
+        GetWindowRect(hwnd, &mut initial)?;
+        let mut rect = Rect {
+            left: initial.left, top: initial.top,
+            right: initial.left + scale(1280), bottom: initial.top + scale(820),
+        };
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+            rect = fit_window(rect, from_rect(info.rcWork));
+        }
         let _ = SetWindowPos(
             hwnd,
             None,
-            0,
-            0,
-            scale(1280),
-            scale(820),
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
             // FRAMECHANGED applies our WM_NCCALCSIZE (no title bar) right away.
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
         apply_to_window(hwnd, &palette);
 
@@ -188,11 +201,18 @@ pub fn run(urls: Vec<String>, hidden: bool) -> std::result::Result<(), Box<dyn s
         }
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        let result = loop {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                -1 => break Err(Error::from_thread()),
+                0 => break Ok(()),
+                _ => {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
         CoUninitialize();
+        result?;
     }
     Ok(())
 }
@@ -225,12 +245,29 @@ fn paint_scene(wparam: WPARAM) {
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_APP_EVENT => {
+            WM_APP_EVENT | WM_TIMER if msg == WM_APP_EVENT || wparam.0 == TIMER_EVENT => {
+                // Posted messages outrank input. Yield once to a low-priority timer when
+                // input is waiting. A nested COM pump can also run while Browser is borrowed,
+                // in which case immediate reposting would spin until the outer call returns.
+                let timer = msg == WM_TIMER;
+                let busy = !browser::with_browser(|_| {});
+                let yield_input = !timer && GetQueueStatus(QS_INPUT) >> 16 != 0;
+                if (busy || yield_input) && SetTimer(Some(hwnd), TIMER_EVENT, USER_TIMER_MINIMUM, None) != 0 {
+                    return LRESULT(0);
+                }
+                if timer {
+                    let _ = KillTimer(Some(hwnd), TIMER_EVENT);
+                }
+                // A callback during the drain must be able to schedule the next batch.
+                WAKE_PENDING.store(false, Ordering::Release);
                 browser::drain_events();
                 LRESULT(0)
             }
-            WM_APP_ANIMATE => {
-                browser::with_browser(|b| b.animate());
+            WM_APP_ANIMATE | WM_TIMER if msg == WM_APP_ANIMATE || wparam.0 == TIMER_ANIMATE => {
+                let _ = KillTimer(Some(hwnd), TIMER_ANIMATE);
+                if !browser::with_browser(|b| b.animate()) {
+                    schedule_animation(hwnd);
+                }
                 LRESULT(0)
             }
             login::WM_APP_TRAY => {
@@ -283,6 +320,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 browser::with_browser(|b| b.on_window_focus());
                 LRESULT(0)
             }
+            WM_KEYDOWN | WM_SYSKEYDOWN if GetFocus() == hwnd => {
+                // With no live page (for instance during tab creation) there is
+                // no WebView accelerator handler to receive Ctrl+L or Ctrl+W.
+                if let Some(cmd) = command_for_key(VIRTUAL_KEY(wparam.0 as u16)) {
+                    browser::post(Event::Command(cmd));
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             // Switching to another app: the hold-to-talk key's release would go there.
             WM_ACTIVATEAPP => {
                 if wparam.0 == 0 {
@@ -309,6 +355,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                MAIN_HWND_ANY.store(0, Ordering::Release);
+                MAIN_HWND.set(HWND::default());
+                WAKE_PENDING.store(false, Ordering::Release);
                 login::remove_icon(hwnd);
                 browser::shutdown();
                 PostQuitMessage(0);
@@ -321,6 +370,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 
 /// The command bar's window. Losing activation (a click on the page, Alt+Tab) closes it.
 extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_CLOSE {
+        // Alt+F4 goes to the active top-level window. Destroying an owned popup
+        // alone would strand its WebView and break every subsequent Ctrl+L.
+        unsafe {
+            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                let _ = PostMessageW(Some(owner), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        return LRESULT(0);
+    }
     if msg == WM_ACTIVATE && (wparam.0 & 0xffff) as u32 == WA_INACTIVE {
         browser::post(Event::CommandBarDeactivated);
     }
@@ -329,9 +388,14 @@ extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
 
 /// Wake the window procedure to drain the event queue.
 pub fn wake() {
-    let hwnd = MAIN_HWND.with(|h| h.get());
-    unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+    wake_any_thread();
+}
+
+// Every wake drains the same queues. A burst of callbacks needs only one posted
+// message, even when some of them come from background threads.
+fn post_once(pending: &AtomicBool, post: impl FnOnce() -> bool) {
+    if !pending.swap(true, Ordering::AcqRel) && !post() {
+        pending.store(false, Ordering::Release);
     }
 }
 
@@ -339,14 +403,30 @@ pub fn wake() {
 pub fn wake_any_thread() {
     let raw = MAIN_HWND_ANY.load(Ordering::Acquire);
     if raw != 0 {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+        post_once(&WAKE_PENDING, || unsafe {
+            PostMessageW(Some(HWND(raw as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0)).is_ok()
+        });
+    }
+}
+
+fn schedule_animation(hwnd: HWND) {
+    unsafe {
+        if SetTimer(Some(hwnd), TIMER_ANIMATE, FRAME_MS, None) == 0 {
+            let _ = PostMessageW(Some(hwnd), WM_APP_ANIMATE, WPARAM(0), LPARAM(0));
         }
     }
 }
 
 pub fn allow_launch_foreground(pid: u32) {
     unsafe { let _ = AllowSetForegroundWindow(pid); }
+}
+
+fn primary_button_down() -> bool {
+    unsafe {
+        // GetAsyncKeyState reports physical buttons even with left-handed settings.
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(button.0 as i32) < 0
+    }
 }
 
 /// Window commands from the UI. They aren't posted as messages because WebView2 can swallow
@@ -357,15 +437,22 @@ pub fn run_window_actions(actions: Vec<WindowAction>) {
         SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(cmd as usize)), Some(LPARAM(0)));
     };
     for action in actions {
+        if MAIN_HWND.get() != hwnd || hwnd.is_invalid() {
+            break;
+        }
         match action {
             WindowAction::Minimize => syscommand(SC_MINIMIZE),
             WindowAction::Maximize => syscommand(SC_MAXIMIZE),
             WindowAction::Restore => syscommand(SC_RESTORE),
             WindowAction::Close => syscommand(SC_CLOSE),
             WindowAction::Drag => unsafe {
-                let _ = ReleaseCapture();
+                // The WebView message may arrive after button-up or Alt+Tab. Starting
+                // a modal move then leaves it waiting for a release that already ran.
                 let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
+                if GetForegroundWindow() != hwnd || !primary_button_down() || GetCursorPos(&mut pt).is_err() {
+                    continue;
+                }
+                let _ = ReleaseCapture();
                 let lparam = ((pt.y as u16 as isize) << 16) | (pt.x as u16 as isize);
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(lparam)));
             },
@@ -480,6 +567,19 @@ fn to_rect(r: Rect) -> RECT {
 
 fn from_rect(r: RECT) -> Rect {
     Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+// A large DPI scale or a changed monitor layout can leave the toolbar (including
+// every window control) off screen even when part of the window still intersects it.
+fn fit_window(rect: Rect, work: Rect) -> Rect {
+    let width = rect.right.saturating_sub(rect.left).min(work.width());
+    let height = rect.bottom.saturating_sub(rect.top).min(work.height());
+    if width <= 0 || height <= 0 {
+        return rect;
+    }
+    let left = rect.left.clamp(work.left, work.right - width);
+    let top = rect.top.clamp(work.top, work.bottom - height);
+    Rect { left, top, right: left + width, bottom: top + height }
 }
 
 // ------------------------------------------------------------------ the window
@@ -823,7 +923,7 @@ impl Host {
     }
 
     pub fn left_button_down(&self) -> bool {
-        unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
+        primary_button_down()
     }
 
     /// Cover the whole monitor without a frame, or put the window back.
@@ -853,7 +953,7 @@ impl Host {
                     m.top,
                     m.right - m.left,
                     m.bottom - m.top,
-                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
                 );
             } else if let Some(restore) = self.fullscreen.take() {
                 SetWindowLongPtrW(hwnd, GWL_STYLE, restore.style);
@@ -865,13 +965,13 @@ impl Host {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
                 );
             }
         }
     }
 
-    /// The window's normal (restored) rect in screen pixels, and whether it's maximized.
+    /// The window's normal rect in WINDOWPLACEMENT coordinates, and whether it's maximized.
     pub fn placement(&self) -> (Rect, bool) {
         let placement = match &self.fullscreen {
             Some(restore) => restore.placement,
@@ -888,21 +988,22 @@ impl Host {
 
     /// Put the (still hidden) window where it was last time, if that's on a screen now.
     pub fn restore_placement(&self, r: Rect) -> bool {
-        let rect = to_rect(r);
-        let on_screen = unsafe { !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_invalid() };
-        if !on_screen {
+        let monitor = unsafe { MonitorFromRect(&to_rect(r), MONITOR_DEFAULTTONULL) };
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if monitor.is_invalid() || !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
             return false;
         }
+        // WINDOWPLACEMENT already excludes a taskbar on the top or left.
+        let work = from_rect(info.rcWork);
+        let (left, top) = (info.rcMonitor.left, info.rcMonitor.top);
+        let area = Rect { left, top, right: left + work.width(), bottom: top + work.height() };
         let placement = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             showCmd: SW_HIDE.0 as u32,
-            rcNormalPosition: rect,
+            rcNormalPosition: to_rect(fit_window(r, area)),
             ..Default::default()
         };
-        unsafe {
-            let _ = SetWindowPlacement(self.hwnd, &placement);
-        }
-        true
+        unsafe { SetWindowPlacement(self.hwnd, &placement) }.is_ok()
     }
 
     pub fn set_frame_scene(&self, mut strips: Vec<browser::frame_scene::Strip>) {
@@ -992,18 +1093,9 @@ impl Host {
         unsafe { let _ = ShowWindow(self.page_resize_edge, SW_HIDE); }
     }
 
-    /// Wait for the compositor after the browser lays out an animation frame.
-    pub fn pace_animation(&self) {
-        if unsafe { DwmFlush() }.is_err() {
-            std::thread::sleep(Duration::from_millis(8));
-        }
-    }
-
-    /// Run `Browser::animate` again soon (after the current messages).
+    /// A one-shot timer paces frames without blocking the message loop.
     pub fn request_animate(&self) {
-        unsafe {
-            let _ = PostMessageW(Some(self.hwnd), WM_APP_ANIMATE, WPARAM(0), LPARAM(0));
-        }
+        schedule_animation(self.hwnd);
     }
 
     /// Put the command bar's window at `r` (client coordinates), or off screen while it's
@@ -1038,6 +1130,12 @@ impl Host {
     }
 
     pub fn show_command_window(&self) {
+        if !self.window_active() || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            // The asynchronous "present" may arrive after Alt+Tab, or during
+            // a hidden launch. A never-activated popup gets no WM_ACTIVATE loss.
+            browser::post(Event::CommandBarDeactivated);
+            return;
+        }
         frame::set_cloaked(self.command_popup, false);
         unsafe {
             // Only take the foreground if we already have it (never steal it from another app).
@@ -1255,7 +1353,7 @@ impl View {
                     if let Some(args) = args {
                         let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
                         args.ProcessFailedKind(&mut kind)?;
-                        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                        if renderer_failed(kind) {
                             post(Event::UiRendererExited(surface));
                         }
                     }
@@ -1377,7 +1475,10 @@ impl View {
                 let _ = self.controller.native.SetIsVisible(true);
             }
             if let Some(host) = self.host() {
-                let _ = ShowWindow(host, if visible { SW_SHOWNA } else { SW_HIDE });
+                // Keep the incoming tab underneath the outgoing one until it has drawn.
+                let visibility = if visible { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+                let _ = SetWindowPos(host, None, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | visibility);
             }
             if !visible {
                 let _ = self.controller.native.SetIsVisible(false);
@@ -1410,7 +1511,18 @@ impl View {
     }
 
     pub fn focus(&self) {
-        let _ = unsafe { self.controller.native.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+        // A controller can finish opening after the window was minimized, the
+        // command bar took focus, or the user switched to another application.
+        unsafe {
+            let mut parent = HWND::default();
+            if self.controller.native.ParentWindow(&mut parent).is_err() || !IsWindowVisible(parent).as_bool() {
+                return;
+            }
+            let root = GetAncestor(parent, GA_ROOT);
+            if !root.is_invalid() && root == GetForegroundWindow() && !IsIconic(root).as_bool() {
+                let _ = self.controller.native.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+        }
     }
 
     pub fn close(&self) {
@@ -1566,6 +1678,11 @@ fn set_background(controller: &ICoreWebView2Controller, (r, g, b): Rgb) {
     }
 }
 
+fn renderer_failed(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> bool {
+    kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+}
+
 unsafe fn register_tab_events(key: TabViewId, view: &ICoreWebView2) -> Result<()> {
     let id = key.tab;
     let mut token = 0i64;
@@ -1718,9 +1835,7 @@ unsafe fn register_tab_events(key: TabViewId, view: &ICoreWebView2) -> Result<()
                 if let Some(args) = args {
                     let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
                     args.ProcessFailedKind(&mut kind)?;
-                    if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
-                        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
-                    {
+                    if renderer_failed(kind) {
                         key.post(Event::TabCrashed(id));
                     }
                 }
@@ -1940,6 +2055,43 @@ fn shortcut(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> Option<Comma
         (false, false, true, k) if (0x31..=0x39).contains(&k.0) => SelectSpace((k.0 - 0x31) as usize),
         _ => return None,
     })
+}
+
+#[test]
+fn callback_bursts_share_a_wake_and_a_failed_post_can_retry() {
+    let pending = AtomicBool::new(false);
+    post_once(&pending, || false);
+    assert!(!pending.load(Ordering::Acquire));
+    let mut posts = 0;
+    for _ in 0..2 {
+        for _ in 0..100 {
+            post_once(&pending, || {
+                posts += 1;
+                true
+            });
+        }
+        assert!(pending.swap(false, Ordering::AcqRel));
+    }
+    assert_eq!(posts, 2);
+}
+
+#[test]
+fn window_controls_fit_on_small_or_rearranged_monitors() {
+    let work = Rect { left: -1366, top: 40, right: 0, bottom: 768 };
+    let scaled = Rect { left: -1300, top: 80, right: 620, bottom: 1310 };
+    assert_eq!(fit_window(scaled, work), work);
+    let cropped = Rect { left: -600, top: -200, right: 400, bottom: 500 };
+    let fitted = Rect { left: -1000, top: 40, right: 0, bottom: 740 };
+    assert_eq!(fit_window(cropped, work), fitted);
+    assert_eq!(fit_window(fitted, work), fitted);
+}
+
+#[test]
+fn recover_stuck_ui_renderers_without_reloading_for_subframe_failures() {
+    assert!(renderer_failed(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED));
+    assert!(renderer_failed(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE));
+    assert!(!renderer_failed(COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED));
+    assert!(!renderer_failed(COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED));
 }
 
 #[test]

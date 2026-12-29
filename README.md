@@ -234,9 +234,9 @@ cargo run
   - Each tab's default background follows the color behind the page's right edge (read after
     load and before hiding the sidebar). So when the window is resized, the frame or two before
     the page redraws isn't a contrasting strip.
-- **Sidebar toggle (Ctrl+S)** slides, paced by `DwmFlush` so it moves on every screen refresh.
-  Hiding: the page grows underneath at once and the sidebar slides away over it. Showing: the page
-  makes room and the sidebar slides in. The hover-to-peek slide uses the same animation.
+- **Sidebar toggle (Ctrl+S)** uses a timer to animate without blocking Windows input.
+  When you hide the sidebar, the page expands underneath it as it slides away. When you
+  show it, the page makes room as the sidebar slides in. Hovering at the edge uses the same animation.
   The button sits at the left end of the sidebar's top row while the sidebar is shown, and at
   the left end of the first card's toolbar while it's hidden: the same spot both times, so
   pressing it twice needs no mouse move. A slid-out sidebar shows its own button there too.
@@ -617,6 +617,12 @@ node tests/e2e.mjs        # in a second terminal
 `node tests/browser-reliability.mjs <path-to-browser-executable>` checks session recovery and
 URL forwarding with temporary profiles. On Windows it also checks Arc import, native popups,
 and WebView2 process and renderer recovery.
+
+For a Windows check that keeps Browser hidden, run
+`node tests/browser-reliability.mjs <path-to-browser-executable> headless-tabs`.
+It starts the packaged browser with `--background`, a temporary profile and 300 restored
+tabs. It uses a local server to exercise split view, reopening a tab, stopping an unfinished
+response, Back and Forward, archiving a whole space’s unpinned tabs and saving the session.
 
 `ui.mjs` also checks the sidebar as it looks on macOS, and the macOS bridge (`ui/mac-host.js`)
 driving the real sidebar and command bar pages. On a Mac, `cargo test` runs the macOS module's

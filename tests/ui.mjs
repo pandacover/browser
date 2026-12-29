@@ -463,6 +463,24 @@ await check("an empty archive says so", async () => {
   await deliver(bar, { type: "closed" });
 });
 
+await check("reopening the command bar drops pending presentations and the previous choice", async () => {
+  const page = await newPage("command.html", 460, 250);
+  try {
+    await page.evaluate((tabs) => {
+      window.__deliver({ type: "open", mode: "newTab", tabs });
+      document.querySelector("#query").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" }));
+      if (selected !== 1) throw new Error("second tab was not selected");
+      window.__deliver({ type: "open", mode: "current", tabs });
+    }, tabs);
+    await page.waitForFunction(() => window.__sent.some((m) => m.cmd === "present"));
+    eq((await sent(page)).filter((m) => m.cmd === "present").length, 1);
+    eq(await page.evaluate(() => selected), 0);
+    await page.locator("#mic").focus();
+    await page.keyboard.press("Escape");
+    eq(await lastSent(page, "close"), { cmd: "close" });
+  } finally { await page.close(); }
+});
+
 await check("rapid command edits coalesce and invalidate older replies immediately", async () => {
   const defaultBookmark = { kind: "bookmark", title: "Default", url: "https://default.example/" };
   await deliver(bar, { type: "open", mode: "newTab", text: "", active: 1, tabs, suggestions: [defaultBookmark] });
@@ -679,6 +697,50 @@ await check("sidebar metadata updates one existing row and its menu data", async
   await deliver(ui, { type: "tabMetadata", space: 2, tabs: [{ ...updated, title: "Other space" }] });
   eq(await ui.locator('.tab[data-id="4"] .tab-title').textContent(), "Updated tab");
   await deliver(ui, baseState);
+});
+
+await check("sidebar preserves reading position and keyboard focus across background changes", async () => {
+  const page = await newPage("chrome.html", 230, 360);
+  try {
+    const state = { ...baseState, active: 1, tabs: Array.from({ length: 60 }, (_, i) => tab(i + 1)) };
+    await deliver(page, state);
+    const row = page.locator('.tab[data-id="50"]');
+    await row.focus();
+    const scroll = () => page.locator("#tab-list").evaluate(el => el.scrollTop);
+    const before = await scroll();
+    eq(before > 0, true);
+    await deliver(page, { ...state, archiveCount: 27 });
+    eq(await scroll(), before);
+    await deliver(page, { ...state, tabs: state.tabs.filter(t => t.id !== 2) });
+    eq(await row.evaluate(el => document.activeElement === el), true);
+    eq(await scroll() > 0, true);
+    await deliver(page, { ...state, active: 3 });
+    eq((await rect(page, '.tab[data-id="3"]')).top >= (await rect(page, "#tab-list")).top, true);
+  } finally { await page.close(); }
+});
+
+await check("narrow grouped, playing split tabs keep their title, menu and close button", async () => {
+  const page = await newPage("chrome.html", 420, 460);
+  try {
+    await page.evaluate(() => document.documentElement.style.setProperty("--interface-font-scale", "1.25"));
+    await deliver(page, { ...baseState, tabGroups: ["Media"], tabs: [
+      tab(3, { group: "Media", split: "left", audible: true, pinned: true, awayFromPin: true }),
+      tab(4, { group: "Media", split: "right", muted: true }),
+    ] });
+    for (const width of [256, 220, 200, 144]) {
+      await deliver(page, { type: "sidebarWidth", fraction: width / 420 });
+      for (const id of [3, 4]) {
+        const selector = '.tab[data-id="' + id + '"]';
+        const row = await rect(page, selector);
+        await page.mouse.move(row.left + 10, row.top + 10);
+        eq((await rect(page, selector + " .tab-title")).width > 0, true, width + " px title");
+        for (const button of [".tab-more", ".tab-close", ".tab-audio"]) {
+          const b = await rect(page, selector + " " + button);
+          eq(b.width > 0 && b.right <= row.right, true, width + " px " + button);
+        }
+      }
+    }
+  } finally { await page.close(); }
 });
 
 await check("sidebar: group headings, creation, assignment, rename and ungroup", async () => {
@@ -2095,6 +2157,7 @@ await check("toolbar shows a retry action when a tab cannot open", async () => {
   await bar1.evaluate(() => (window.__sent.length = 0));
   await deliver(bar1, { ...toolbarState, tab: { ...toolbarState.tab, error: "Could not open page" } });
   eq(await bar1.locator("#page-error").textContent(), "Could not open page");
+  eq(await bar1.locator("#site-icon").getAttribute("data-icon"), "info");
   eq(await bar1.locator("#retry-page").isVisible(), true);
   eq(await bar1.locator("#reload").isVisible(), false);
   await bar1.click("#retry-page");
@@ -2211,10 +2274,42 @@ await check("toolbar fits a narrow split card without overflowing", async () => 
   await deliver(bar1, toolbarState);
 });
 
+await check("narrow cards retain navigation and Stop when loading on both platforms", async () => {
+  for (const platform of ["Win32", "MacIntel"]) {
+    const page = await newPage("toolbar.html", 420, 40, { platform });
+    try {
+      const tab = { ...toolbarState.tab, url: "https://example.org/guide#install", canForward: true };
+      await deliver(page, { ...toolbarState, tab });
+      eq(await page.locator("#address-path").textContent(), "/guide#install");
+      eq(await page.locator("#forward").isVisible(), true);
+      await page.click("#forward");
+      eq(await lastSent(page, "forward"), { cmd: "forward" });
+      await page.setViewportSize({ width: 300, height: 40 });
+      for (const last of [false, true]) {
+        await deliver(page, { ...toolbarState, tab: { ...tab, loading: true }, split: true,
+          sidebarButton: !last, windowButtons: last, agentButton: last });
+        eq((await rect(page, "#omnibox")).width >= 60, true, platform);
+        eq(await page.locator("#reload").isVisible(), true);
+        await page.click("#reload");
+        eq((await sent(page)).pop(), { cmd: "stop" });
+      }
+      await page.setViewportSize({ width: 200, height: 40 });
+      const last = platform === "Win32";
+      await deliver(page, { ...toolbarState, split: true, sidebarButton: !last,
+        windowButtons: last, agentButton: last, tab: { ...tab, error: "Could not open page" } });
+      eq((await rect(page, "#omnibox")).width >= 36, true, platform);
+      await page.click("#retry-page");
+      eq((await sent(page)).pop(), { cmd: "reload" });
+    } finally { await page.close(); }
+  }
+});
+
 await check("compact toolbars keep visible controls within each card and a usable address field", async () => {
-  const narrow = await newPage("toolbar.html", 300, 40);
+  const narrow = await newPage("toolbar.html", 300, 40, { reducedMotion: "reduce" });
   try {
     const pageItem = { label: "Handle a page item with a very long description" };
+    eq(await narrow.evaluate(() => getComputedStyle(document.querySelector("#toolbar")).transitionDuration), "0s",
+      "reduced motion must not introduce a transition on toolbar padding");
     const cases = [
       [721, { pageItem }], [641, { pageItem }], [561, { pageItem }], [481, { pageItem }],
       [381, { pageItem, sidebarButton: false }], [300, { pageItem, sidebarButton: false }],
@@ -2488,7 +2583,7 @@ await check("new tab page: Enter asks the agent; an address goes; Tab or the swi
   await ntp.keyboard.type("example.com");
   eq(await ntp.evaluate(() => document.querySelector("#mode-go").getAttribute("aria-checked")), "true", "an address picks Go");
   await ntp.keyboard.press("Enter");
-  eq((await sent(ntp)).pop(), { cmd: "go", text: "example.com" });
+  eq((await sent(ntp)).pop(), { cmd: "go", text: "https://example.com" });
   // Tab switches (and the choice sticks).
   await ntp.keyboard.press("Tab");
   eq(await ntp.evaluate(() => document.querySelector("#mode-ask").getAttribute("aria-checked")), "true");
@@ -2505,6 +2600,29 @@ await check("new tab page: Enter asks the agent; an address goes; Tab or the swi
   eq(await ntp.evaluate(() => document.querySelector("#send").disabled), true);
   eq((await sent(ntp)).length, count);
   await ntp.close();
+});
+
+await check("new tab and command bar agree on explicit web destinations", async () => {
+  const page = await newPage("newtab.html", 680, 480);
+  try {
+    for (const [input, url] of [
+      ["[::1]:5173", "http://[::1]:5173"],
+      ["bücher.example", "https://xn--bcher-kva.example/"],
+      ["https://example.org/July report?q=one two", "https://example.org/July%20report?q=one%20two"],
+      ["https://www.google.com/search?q=site", "https://www.google.com/search?q=site"],
+    ]) {
+      await page.fill("#text", input);
+      eq(await page.locator("#mode-go").getAttribute("aria-checked"), "true", input);
+      await page.keyboard.press("Enter");
+      eq((await sent(page)).pop(), { cmd: "go", text: url });
+      await deliver(bar, { type: "open", mode: "current", text: "", active: 1, tabs: [] });
+      await type(input);
+      eq(await kinds(), ["go"]);
+      await bar.locator("#query").press("Enter");
+      eq(await lastSent(bar, "submit"), { cmd: "submit", url, newTab: false });
+      await deliver(bar, { type: "closed" });
+    }
+  } finally { await page.close(); }
 });
 
 await check("new tab page on macOS: tiles through __browserReceive (View::post_json), posts through window.ipc", async () => {
@@ -2581,7 +2699,15 @@ await check("macOS: the traffic lights instead of our window buttons, ⌘ shortc
   await mac.locator("#space-selector").waitFor({ state: "visible" });
   eq((await rect(mac, "#space-selector")).left, selector.left);
   await deliver(mac, { ...baseState, spaces: [{ ...baseState.spaces[0], name: "Projects and research" }, baseState.spaces[1]] });
-  await mac.locator("#space-selector").waitFor({ state: "hidden" });
+  for (const width of [220, 200, 144]) {
+    await mac.setViewportSize({ width, height: 800 });
+    const button = await rect(mac, "#space-selector");
+    eq(button.left >= 118 || button.top >= 40, true, "space selector clears traffic lights and sidebar toggle");
+    eq(button.right <= width, true);
+    await mac.click("#space-selector");
+    eq(await mac.locator("#menu").isVisible(), true);
+    await mac.keyboard.press("Escape");
+  }
   await mac.setViewportSize({ width: 420, height: 800 });
   await mac.locator("#space-selector").waitFor({ state: "visible" });
   eq((await rect(mac, "#space-selector")).left, selector.left);

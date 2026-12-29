@@ -62,6 +62,7 @@ export default function initialize(view, directions, dialog, showAppearance, con
   const chip = (key) => (MAC && MAC_CHIPS[key]) || key;
 
   let open = false;
+  let generation = 0;
   let prewarm = false;
   let mode = "current";
   let tabs = [];
@@ -103,6 +104,11 @@ export default function initialize(view, directions, dialog, showAppearance, con
   host.addEventListener("message", (event) => {
     const msg = event.data;
     if (msg.type === "open") {
+      // A second shortcut can replace an open picker directly. Neither a
+      // highlighted action nor its pending presentation belongs to the new one.
+      const opening = ++generation;
+      items = [];
+      selected = 0;
       open = true;
       prewarm = !!msg.prewarm;
       mode = msg.mode;
@@ -141,7 +147,7 @@ export default function initialize(view, directions, dialog, showAppearance, con
       // laid out, drawn, and that frame reaches the screen. Revealing the window any earlier can
       // show for a moment what it held when it was last closed.
       requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => {
-        if (open) send("present", { height: box.offsetHeight });
+        if (open && opening === generation) send("present", { height: box.offsetHeight });
       })));
     } else if ((msg.type === "appearanceError" || msg.type === "wallpaper") && open && mode === "appearance") {
       showAppearance(msg);
@@ -293,10 +299,9 @@ export default function initialize(view, directions, dialog, showAppearance, con
       items.push(...fresh.filter((s) => s.kind === "history").slice(0, EMPTY_LIMITS.recent).map((s) => pageItem(s, "Recent")));
       items.push(...actions.slice(0, EMPTY_LIMITS.actions).map((a) => actionItem(a, "Actions")));
     } else {
-      const goUrl = addressToUrl(text);
-      const isSearch = goUrl.startsWith(SEARCH_URL);
+      const { url: goUrl, isSearch } = addressIntent(text);
       items.push({
-        kind: "go",
+        kind: "go", isSearch,
         key: "go",
         url: goUrl,
         label: isSearch ? text : goUrl,
@@ -333,7 +338,7 @@ export default function initialize(view, directions, dialog, showAppearance, con
         queryTimer = setTimeout(() => {
           if (!open || seq !== request) return;
           send("query", { text, seq: request });
-          if (prewarm && items[selected]?.kind === "go" && items[selected].url.startsWith(SEARCH_URL)
+          if (prewarm && items[selected]?.isSearch
               && text.length >= 3 && /\S\s+\S/.test(text)) prewarmSearch();
         }, QUERY_DELAY_MS);
       }
@@ -423,7 +428,7 @@ export default function initialize(view, directions, dialog, showAppearance, con
   }
 
   box.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && isSplitMode() && e.target !== query) {
+    if (e.key === "Escape" && !hasEditor() && e.target !== query && !e.defaultPrevented) {
       e.preventDefault();
       closePicker();
     }
@@ -527,7 +532,7 @@ export default function initialize(view, directions, dialog, showAppearance, con
   });
   // Alt+Enter on the agent's rows: run it in the background.
   query.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && e.altKey && items[selected]?.kind === "ask" && !dictation.counting && !composer.isOpen()) {
+    if (e.key === "Enter" && e.altKey && !e.isComposing && e.keyCode !== 229 && items[selected]?.kind === "ask" && !dictation.counting && !composer.isOpen()) {
       e.preventDefault();
       e.stopImmediatePropagation();
       choose(items[selected], true);

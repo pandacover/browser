@@ -104,6 +104,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+      - name: Check navigation, split tabs and bulk archiving in hidden WebView2
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        timeout-minutes: 3
+        run: node tests/browser-reliability.mjs dist/portable/browser.exe headless-tabs
+
       - name: Benchmark navigation, switches, local search and agent reads
         if: runner.os == 'Windows' && github.event_name == 'pull_request'
         timeout-minutes: 8

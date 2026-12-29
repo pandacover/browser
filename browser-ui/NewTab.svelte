@@ -19,8 +19,7 @@
   let prewarm = false;
 
   function looksLikeAddress(value) {
-    const url = value.trim() && addressToUrl(value.trim());
-    return !!url && !url.startsWith(SEARCH_URL);
+    return addressIntent(value)?.isSearch === false;
   }
 
   function setMode(next) {
@@ -50,7 +49,12 @@
   function submit() {
     const value = text.value.trim();
     if (!value) return;
-    if (mode === "go") return post({ cmd: "go", text: value });
+    if (mode === "go") {
+      // Send an explicit web URL so the native fallback doesn't reinterpret
+      // bracketed IPs or international domain names as search terms.
+      const { isSearch, url } = addressIntent(value);
+      return post({ cmd: "go", text: !isSearch && /^https?:\/\//i.test(url) ? url : value });
+    }
     const { mentions } = composer.value();
     post(mentions.length ? { cmd: "ask", text: value, mentions } : { cmd: "ask", text: value });
   }
