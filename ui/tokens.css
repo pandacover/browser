@@ -205,9 +205,10 @@ kbd {
 
 .num { font-variant-numeric: tabular-nums; }
 
-/* Keep reduced motion consistent across all surfaces. */
+/* A nonzero duration also animates elements with the default transition-property:
+   all. Keep resize and visibility changes immediate under reduced motion. */
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition: none !important; }
 }
 
 .control-hint {

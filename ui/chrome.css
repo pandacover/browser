@@ -43,6 +43,11 @@ html, body {
   padding-left: 44px;
 }
 body.mac #topbar { padding-left: 108px; }
+/* Below the width of the native lights, sidebar toggle and a useful selector,
+   keep the selector and rename field on a second row. */
+@container (max-width: 155px) {
+  body.mac #topbar { height: calc(var(--chrome-row) + 32px); padding: var(--chrome-row) 0 0; }
+}
 
 #space-selector {
   flex: 0 1 auto;
@@ -62,8 +67,6 @@ body.mac #topbar { padding-left: 108px; }
 #space-selector:hover,
 #space-selector[aria-expanded="true"] { color: var(--text); }
 #space-selector[hidden] { display: none; }
-body.mac #space-selector { flex: none; max-width: none; }
-body.mac #space-selector[data-clipped] { visibility: hidden; }
 #space-selector .chevron { width: 14px; height: 14px; color: var(--faint); }
 #space-name {
   min-width: 0;
@@ -154,6 +157,7 @@ body.mac #space-selector[data-clipped] { visibility: hidden; }
 .agent-group.folded .agent-toggle svg { transform: rotate(-90deg); }
 
 .space-tabs {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -244,11 +248,9 @@ body.mac #space-selector[data-clipped] { visibility: hidden; }
 .new-tab svg { stroke-width: 1.8; }
 .new-tab kbd { padding: 0; background: none; box-shadow: none; color: var(--faint); font-weight: 400; }
 .archive-unpinned svg { width: 14px; height: 14px; }
-@container (max-width: 223px) { .new-tab kbd { display: none; } }
+@container (max-width: 219px) { .new-tab kbd { display: none; } }
 @container (max-width: 194px) { .archive-verb { display: none; } }
 @container (max-width: 145px) {
-  .tab-row.tab { padding-inline: 4px; gap: 2px; }
-  .tab :is(.tab-unsplit, .tab-more, .tab-close, .tab-pin, .tab-audio) { width: 21px; }
   .archive-unpinned span { display: none; }
   .tab-actions button { gap: 4px; padding-inline: 4px; }
 }
@@ -462,7 +464,7 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
 .tab:hover:not(.unloaded) .tab-close,
 .tab.active .tab-close { display: grid; }
 /* Pin (unpinned tabs) and separate a split show on hover. A new tab can't be pinned. */
-.tab:hover:not(.blank):not(.pinned):not(.agent) .tab-pin { display: grid; }
+.tab:hover:where(:not(.blank, .pinned, .agent)) .tab-pin { display: grid; }
 .tab.in-split:hover .tab-unsplit { display: grid; }
 .tab-pin svg { stroke-width: 2.3; }
 .tab-pin .unpin-icon { display: none; }
@@ -500,6 +502,30 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
 .tab-home:hover { background: var(--hover); color: var(--text); }
 .tab.away:not(.agent) .tab-home { display: inline-flex; }
 .tab.active .tab-home { color: var(--muted); }
+
+/* A grouped row is indented. Leave room for its title even with audio playing
+   in a split. The tab menu still offers pinning and separating the split. */
+@container (max-width: 245px) {
+  .tab-row.tab { gap: 4px; padding-inline: 6px 4px; }
+  .tab :is(.tab-unsplit, .tab-more, .tab-close, .tab-pin, .tab-audio) { width: 24px; }
+  .tab:is(.audible, .muted, .in-split) .tab-home span { display: none; }
+}
+@container (max-width: 205px) {
+  .tab-row.tab { gap: 2px; padding-inline: 4px; }
+  .tab :is(.tab-unsplit, .tab-more, .tab-close, .tab-pin, .tab-audio) { width: 22px; }
+  .tab-home { padding: 0 5px; }
+  .tab-home span, .tab:is(.audible, .muted, .in-split) .tab-pin { display: none; }
+}
+@container (max-width: 173px) {
+  .tab:is(.audible, .muted, .away).in-split :is(.tab-unsplit, .tab-split),
+  .tab:is(.audible, .muted).away:not(.agent) .tab-home { display: none; }
+}
+@container (max-width: 145px) {
+  .tab:is(.audible, .muted) .tab-icon { display: none; }
+  .tab-audio { order: -1; }
+  .tab:hover .tab-pin, .tab.in-split:hover .tab-unsplit,
+  .tab.in-split .tab-split, .tab.away:not(.agent) .tab-home { display: none; }
+}
 
 /* ------------------------------------------------------------------ footer: archive, spaces */
 
@@ -648,7 +674,7 @@ body.dragging-unpinned.over-pinned #drop-pin { border-style: solid; border-color
 .space-delete svg { width: 15px; height: 15px; }
 .space-delete:is(:hover, [data-highlighted]):enabled { color: var(--danger); background: var(--danger-soft); }
 .space-delete:disabled { opacity: .45; }
-@media (max-width: 220px) {
+@container (max-width: 196px) {
   .space-choice .menu-hint { display: none; }
 }
 .menu-item.checked .menu-label { font-weight: 500; }

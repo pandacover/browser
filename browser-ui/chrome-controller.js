@@ -74,6 +74,7 @@ export default function initialize(updates, agentGroupView) {
   // Tabs that appear after the first render animate in, but not when the list is replaced by
   // another space's (that would fade the whole list in on every switch).
   let renderedSpace = null;
+  let renderedActive = null;
   let renameNewSpace = false; // the "+" button was clicked: rename the space it makes
   let lastFlash = 0; // the archivedFlash last seen
   let flashTimer = 0;
@@ -118,6 +119,7 @@ export default function initialize(updates, agentGroupView) {
         const row = renderedSpace === state.space && tabEls.get(tab.id);
         if (row) updateTab(row, current, false);
       }
+      flushSync();
     }
   });
 
@@ -172,6 +174,15 @@ export default function initialize(updates, agentGroupView) {
     renderTabs();
     renderAgentGroup(animateTabs);
     updates.render(state.update);
+    flushSync();
+    // Background updates, including opening the command bar, mustn't undo a
+    // manual scroll or move the drop target under the pointer.
+    const active = tabEls.get(state.active);
+    if (active && !drag && (!animateTabs || active !== renderedActive)) {
+      const target = active.hidden ? tabsEl.querySelector(".tab-group-header[data-active]") : active;
+      target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    renderedActive = active;
   }
 
   function renderArchive() {
@@ -238,7 +249,8 @@ export default function initialize(updates, agentGroupView) {
         const row = makeRow(tab);
         const group = members.get(tab.group);
         row.classList.toggle("in-tab-group", !!group);
-        if (!drag) row.hidden = !!group && collapsed.has(tab.group);
+        const hidden = !!group && collapsed.has(tab.group);
+        if (!drag && row.hidden !== hidden) row.hidden = hidden;
         (group || ordered).push(row);
       }
       for (const [name, rows] of members) {
@@ -272,27 +284,29 @@ export default function initialize(updates, agentGroupView) {
     });
     for (const tab of state.agent?.tabs || []) seen.add(tab.id);
 
-    // Keep DOM order in sync with the host's order (skip while dragging).
-    if (drag) {
-      drag.needsRender = true;
-    } else {
-      ordered.forEach((el, index) => {
-        if (tabsEl.children[index] !== el) tabsEl.insertBefore(el, tabsEl.children[index] || null);
-      });
-      for (const [key, header] of groupEls) {
-        if (!seenGroups.has(key)) {
-          unmount(groupViews.get(header));
-          groupEls.delete(key);
-        }
-      }
-    }
+    // Remove stale nodes first. Reordering before removing a closed tab would
+    // detach every following row, including the one holding keyboard focus.
     for (const [id, el] of tabEls) {
       if (!seen.has(id)) {
         removeTabRow(el);
         tabEls.delete(id);
       }
     }
-    tabEls.get(state.active)?.scrollIntoView({ block: "nearest" });
+    if (drag) {
+      drag.needsRender = true;
+    } else {
+      for (const [key, header] of groupEls) {
+        if (!seenGroups.has(key)) {
+          unmount(groupViews.get(header));
+          groupEls.delete(key);
+        }
+      }
+      let cursor = tabsEl.firstElementChild;
+      for (const el of ordered) {
+        if (el !== cursor) tabsEl.insertBefore(el, cursor);
+        else cursor = cursor.nextElementSibling;
+      }
+    }
     renderedSpace = state.space;
   }
 
@@ -352,7 +366,7 @@ export default function initialize(updates, agentGroupView) {
     const splitPartner = !active && !!state.splitShown && !!tab.split && userTabs.has(tab.id);
     const inactive = !active && !splitPartner && !tab.agent && (tab.suspended || tab.unloaded);
     const props = { ...tab, title: tabTitle(tab), active, splitPartner, inactive };
-    flushSync(() => tabViews.get(el).update(props, !isNew));
+    tabViews.get(el).update(props, !isNew);
   }
 
   function createTabRowElement(id) {
@@ -430,19 +444,27 @@ export default function initialize(updates, agentGroupView) {
 
     // A fast gesture can cross several rows between events. Find the last midpoint
     // crossed before moving the row, so we only have to lay it out once.
-    const siblings = [...tabsEl.children].filter((row) => !row.hidden);
-    const index = siblings.indexOf(drag.el);
     const midpoint = (row) => row.getBoundingClientRect().top + row.offsetHeight / 2;
-    let target = index;
-    while (target + 1 < siblings.length && e.clientY > midpoint(siblings[target + 1])) target++;
-    while (target > 0 && target <= index && e.clientY < midpoint(siblings[target - 1])) target--;
-    const before = drag.el.offsetTop;
-    if (target !== index) tabsEl.insertBefore(drag.el, target < index ? siblings[target] : siblings[target].nextSibling);
-    // However tall the rows are (an agent row is taller), follow the row's new place.
-    drag.startY += drag.el.offsetTop - before;
+    let target;
+    for (let row = drag.el.nextElementSibling; row; row = row.nextElementSibling) {
+      if (row.hidden) continue;
+      if (e.clientY <= midpoint(row)) break;
+      target = row.nextSibling;
+    }
+    if (target === undefined) {
+      for (let row = drag.el.previousElementSibling; row; row = row.previousElementSibling) {
+        if (row.hidden) continue;
+        if (e.clientY >= midpoint(row)) break;
+        target = row;
+      }
+    }
+    if (target !== undefined) {
+      const before = drag.el.offsetTop;
+      tabsEl.insertBefore(drag.el, target);
+      drag.startY += drag.el.offsetTop - before;
+    }
     drag.el.style.transform = `translateY(${e.clientY - drag.startY}px)`;
-    const children = [...tabsEl.children];
-    document.body.classList.toggle("over-pinned", children.indexOf(drag.el) < children.indexOf(tabActions));
+    document.body.classList.toggle("over-pinned", !!(drag.el.compareDocumentPosition(tabActions) & Node.DOCUMENT_POSITION_FOLLOWING));
   }
 
   function clearDrag() {
@@ -761,6 +783,7 @@ export default function initialize(updates, agentGroupView) {
   }
 
   spaceRename.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter") endRename(true);
     else if (e.key === "Escape") endRename(false);
     else return;
@@ -853,6 +876,7 @@ export default function initialize(updates, agentGroupView) {
     spacePreview.style.setProperty("--preview-chrome", space.chromeColor || "");
     setSpaceSurface(spacePreview, space.surfaceColor);
     spacePreview.hidden = false;
+    flushSync();
     const active = spacePreview.querySelector(".tab.active:not([hidden])");
     spacePreview.scrollTop = active ? Math.max(0, active.offsetTop + active.offsetHeight - spacePreview.clientHeight) : 0;
   }
@@ -1102,14 +1126,6 @@ export default function initialize(updates, agentGroupView) {
 
   if (MAC) {
     document.body.classList.add("mac");
-    const fitSpaces = new ResizeObserver(() => {
-      if (spaceSelector.hidden) return;
-      const clipped = spaceSelector.getBoundingClientRect().right > topbar.getBoundingClientRect().right;
-      spaceSelector.toggleAttribute("data-clipped", clipped);
-      if (clipped && spaceSelector.getAttribute("aria-expanded") === "true") closeMenu();
-    });
-    fitSpaces.observe(topbar);
-    fitSpaces.observe(spaceSelector);
     // The hints written into the page at load.
     for (const el of document.querySelectorAll("[title]")) el.title = keys(el.title);
     for (const el of document.querySelectorAll("kbd")) el.textContent = keys(el.textContent).replace(/^Ctrl$/, "⌘");

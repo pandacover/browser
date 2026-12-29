@@ -11,11 +11,16 @@
   export function node() { return element; }
 
   export function update(next, animate) {
+    // Host snapshots include navigation state and timestamps that don't
+    // affect the row. Avoid invalidating every tab on each activation.
+    if (row.title === next.title && row.favicon === next.favicon &&
+        row.active === next.active && row.splitPartner === next.splitPartner && row.split === next.split &&
+        row.task === next.task && row.agent === next.agent && row.inactive === next.inactive &&
+        row.loading === next.loading && row.newTab === next.newTab && !!row.aging === !!next.aging &&
+        row.pinned === next.pinned && row.unloaded === next.unloaded && row.awayFromPin === next.awayFromPin &&
+        row.audible === next.audible && row.muted === next.muted && row.color === next.color) return;
     if (animate && next.agent && !row.agent) {
       element.classList.add("grow-in");
-      element.addEventListener("animationend", (event) => {
-        if (event.target === element) element.classList.remove("grow-in");
-      });
     } else if (!next.agent) {
       element.classList.remove("grow-in");
     }
@@ -24,6 +29,7 @@
 </script>
 
 <div class="tab tab-row" role="tab" bind:this={element} data-id={id} aria-selected={row.active}
+  onanimationend={(event) => { if (event.target === element) element.classList.remove("grow-in"); }}
   tabindex={row.active ? 0 : -1} aria-label={row.title} aria-haspopup="menu"
   class:active={row.active} class:agent-tab={row.task} class:split-partner={row.splitPartner}
   class:in-split={row.split} class:loading={row.loading && !row.newTab} class:inactive={row.inactive}

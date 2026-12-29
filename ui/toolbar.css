@@ -174,6 +174,13 @@ body.inactive #address-host { color: var(--text-soft); }
   #address { gap: 6px; padding: 0 7px; }
   #copy-link, #copy-status { display: none; }
 }
+@container (max-width: 60px) {
+  #address { padding-inline: 2px; gap: 2px; overflow: hidden; }
+  #address-text { mask-image: none; text-overflow: ellipsis; }
+}
+@container (max-width: 48px) {
+  #site-icon { display: none; }
+}
 
 #bookmark.on { color: color-mix(in srgb, var(--space, var(--accent)) 35%, var(--text)); }
 #bookmark.on svg { fill: currentColor; }
@@ -255,27 +262,37 @@ body:not(.window-buttons) #window-controls, body.mac #window-controls { display:
   }
   #page-item .word-label { display: none; }
 }
-@media (max-width: 560px) {
-  #forward, #bookmark { display: none; }
-}
 @media (max-width: 480px) {
+  #bookmark, #forward:disabled { display: none; }
   #toolbar { --toolbar-gap: 2px; --toolbar-inset: 6px; }
   #retry-page { padding: 0; justify-content: center; box-shadow: none; }
   #retry-page .word-label { display: none; }
   #retry-page svg { display: block; }
 }
-@media (max-width: 380px) {
-  #reload { display: none; }
+@media (max-width: 400px) {
+  #forward { display: none; }
+}
+/* The Windows caption buttons and macOS traffic lights occupy opposite
+   ends of a split. Preserve Reload/Stop on the card with free space. */
+@media (max-width: 365px) {
+  body.sidebar-button.window-buttons:not(.mac) :is(#page-item, #reload) { display: none; }
 }
 @media (max-width: 340px) {
   .tb { min-width: 28px; }
 }
-@media (max-width: 320px) {
-  body.sidebar-button.window-buttons:not(.mac) #page-item { display: none; }
+@media (min-width: 291px) and (max-width: 330px) {
+  body.window-buttons:not(.mac):has(#page-item:not([hidden])) #reload:not(.loading),
+  body.window-buttons:not(.mac):has(#reload.loading, #retry-page:not([hidden])) #page-item { display: none; }
+  body.sidebar-button.window-buttons:not(.mac):has(#retry-page:not([hidden])) #back { display: none; }
 }
 @media (max-width: 290px) {
   #page-item { display: none; }
   body.sidebar-button.window-buttons:not(.mac) #back { display: none; }
+}
+@media (max-width: 280px) {
+  body.window-buttons:not(.mac) #reload, body.mac.sidebar-button #reload { display: none; }
+  /* Reclaim gaps without moving the caption controls when the panel opens. */
+  body.window-buttons:not(.mac):not(.sidebar-button) #toolbar { padding-left: 0; --toolbar-gap: 0px; }
 }
 @media (max-width: 255px) {
   body.window-buttons:not(.mac) #back { display: none; }
@@ -285,7 +302,7 @@ body:not(.window-buttons) #window-controls, body.mac #window-controls { display:
   body.window-buttons:not(.mac):has(#retry-page:not([hidden])) #split { display: none; }
 }
 @media (max-width: 215px) {
-  #address { padding-inline: 2px; gap: 2px; overflow: hidden; }
+  #reload { display: none; }
 }
 @media (max-width: 195px) {
   body.window-buttons:not(.mac) #split { display: none; }
@@ -314,6 +331,9 @@ body:not(.window-buttons) #window-controls, body.mac #window-controls { display:
   body.mac.sidebar-button #back { display: none; }
 }
 @media (max-width: 220px) {
+  body.mac.sidebar-button:has(#retry-page:not([hidden])) #split { display: none; }
+}
+@media (max-width: 180px) {
   body.mac.sidebar-button #retry-page { display: none; }
 }
 @media (max-width: 190px) {

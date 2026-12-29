@@ -229,7 +229,9 @@ export async function checkScenery({ newPage, deliver, eq, check, baseState }) {
         window.firstColor = getComputedStyle(document.querySelector("#window-scene")).backgroundImage;
         render("", 100);
       }, model);
-      eq(await sidebar.evaluate(() => window.firstColor !== getComputedStyle(document.querySelector("#window-scene")).backgroundImage), true);
+      const reduced = await sidebar.evaluate(() => matchMedia("(prefers-reduced-transparency: reduce)").matches);
+      eq(await sidebar.evaluate(() => window.firstColor !== getComputedStyle(document.querySelector("#window-scene")).backgroundImage),
+        !reduced, "Only translucent surfaces respond to opacity changes");
       eq(await sidebar.locator("#window-scene img").count(), 0);
       await sidebar.evaluate(() => window.__setScenery("sidebar", [1092,672,0,4], {appearance:null}));
       eq(await sidebar.locator("#window-scene").count(), 0);

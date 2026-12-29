@@ -32,14 +32,14 @@
   let [host, path] = $derived(url && !error ? splitUrl(url) : ["", ""]);
   let agent = $derived(model.agent ?? "off");
   let label = $derived(model.pageItem?.label || "");
-  let secure = $derived(url.startsWith("https:"));
-  let insecure = $derived(url.startsWith("http:"));
+  let secure = $derived(!error && /^https:\/\//i.test(url));
+  let insecure = $derived(!error && /^http:\/\//i.test(url));
 
   function splitUrl(url: string) {
     try {
       const parsed = new URL(url);
       if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-        const suffix = parsed.pathname + parsed.search;
+        const suffix = parsed.pathname + parsed.search + parsed.hash;
         return [parsed.host.replace(/^www\./, ""), suffix === "/" ? "" : suffix];
       }
       if (parsed.protocol === "file:") return [decodeURIComponent(parsed.pathname.split("/").pop() || url), ""];
